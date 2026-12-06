@@ -1,0 +1,139 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Nephos API",
+    "description": "The public API the Nephos dashboard and CLI are built on.",
+    "license": {
+      "name": "PolyForm Shield License 1.0.0",
+      "url": "https://polyformproject.org/licenses/shield/1.0.0"
+    },
+    "version": "0.0.0"
+  },
+  "paths": {
+    "/api/events": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "`GET /api/events`: a Server-Sent Events stream.",
+        "description": "Each event has `id` (the outbox ID), `event` (`resource`, `operation` or\n`step`) and a JSON `data` body. A client that reconnects with\n`Last-Event-ID` first receives what it missed. A `resync` event means the\nclient fell behind and must refetch what it shows.",
+        "operationId": "events",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "description": "Only events of this project; it must be one the viewer can see.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "The ID of the last event the client received; a reconnecting client first receives what it missed.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A Server-Sent Events stream: `id` is the outbox ID, `event` is `resource`, `operation`, `step` or `resync`, and `data` is a JSON body",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The request carries no sign-in"
+          },
+          "403": {
+            "description": "The viewer cannot see the requested project"
+          },
+          "503": {
+            "description": "The event bus or the database is not reachable"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "`GET /healthz` — liveness.",
+        "description": "Answers as long as the process is running. It checks no dependency and\ntakes no state, so it stays available during a database or Proxmox\noutage.",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "The process is running"
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "`GET /readyz` — readiness.",
+        "description": "Checks the database with one cheap query. When it cannot, answers\n`503 Service Unavailable` with a body saying what to fix (UX-03).",
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "description": "Every dependency is reachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ready"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is not reachable; the body names it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ready"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Ready": {
+        "type": "object",
+        "description": "Body of `GET /readyz`.",
+        "required": [
+          "status",
+          "database"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "`\"ok\"`, or what failed and what to do about it."
+          },
+          "status": {
+            "type": "string",
+            "description": "`\"ready\"` when every dependency is reachable, otherwise `\"not ready\"`."
+          }
+        }
+      }
+    }
+  }
+}
