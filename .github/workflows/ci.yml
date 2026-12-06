@@ -48,9 +48,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    services:
+      # Test Postgres for nephos-store's tests (see crates/nephos-store/README.md);
+      # same service and credentials as the migrations job.
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: -D warnings
+      NEPHOS_TEST_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
