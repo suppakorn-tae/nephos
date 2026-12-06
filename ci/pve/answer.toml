@@ -1,0 +1,20 @@
+# Answer file for the unattended install of the nested Proxmox VE 9 used by the
+# pve-contract workflow (see README.md). The VM only exists on a CI runner or a
+# developer machine and is reachable through forwarded localhost ports only, so
+# the fixed root password is not a secret.
+
+[global]
+keyboard = "en-us"
+country = "us"
+fqdn = "pve-contract.example.com"
+mailto = "root@example.com"
+timezone = "UTC"
+root-password = "nephos-contract-ci"
+reboot-mode = "power-off"
+
+[network]
+source = "from-dhcp"
+
+[disk-setup]
+filesystem = "ext4"
+disk-list = ["vda"]
