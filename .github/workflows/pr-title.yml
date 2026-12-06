@@ -1,0 +1,35 @@
+name: pr-title
+
+# PRs are squash-merged with the PR title as the commit title, so the title
+# must follow Conventional Commits 1.0.0 (see AGENTS.md).
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Keep in sync with "Commits" in AGENTS.md.
+          types: |
+            feat
+            fix
+            refactor
+            perf
+            test
+            docs
+            chore
+            ci
+            revert
+          requireScope: false
+          # Lower-case subject, no trailing period: "feat(engine): job queue with SKIP LOCKED"
+          subjectPattern: ^(?![A-Z]).+[^.]$
+          subjectPatternError: |
+            The subject "{subject}" in "{title}" must start with a lower-case letter and not end with a period.

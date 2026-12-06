@@ -5,7 +5,7 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 ## 2026-12-06 — development setup
 
 - **Positioning**: Nephos is an *on-premise cloud* on Proxmox (was "private cloud"), built primarily for home labs.
-- **Commits**: Conventional Commits 1.0.0.
+- **Commits**: Conventional Commits 1.0.0, enforced on PR titles by the required `pr-title` check; squash commits take the PR title and description.
 - **Why Rust**: resource efficiency; every megabyte must justify its existence on home-lab hosts.
 
 - **Repository**: one public monorepo `suppakorn-tae/nephos`, public from day 1. Home-lab deployment values stay out of it (later a private deploy repo).
