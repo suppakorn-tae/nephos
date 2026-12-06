@@ -317,7 +317,14 @@ async fn a_dead_workers_lease_is_reaped_and_reclaimed() {
         .expect("claim")
         .expect("the reaped job is claimable again");
     assert_eq!(claimed.id, enqueued.id);
-    assert_eq!(claimed.attempts, 0, "a lost lease is not a failed attempt");
+    assert_eq!(
+        claimed.attempts, 1,
+        "a reap counts as an attempt: retries stay bounded (ARC-03)"
+    );
+    assert_eq!(
+        claimed.last_error.as_deref(),
+        Some("lease expired without a completion")
+    );
     assert!(queue.renew(claimed.id, &w2, LEASE).await.expect("renew"));
     assert!(
         !queue.renew(claimed.id, &w1, LEASE).await.expect("renew"),
@@ -333,6 +340,57 @@ async fn a_dead_workers_lease_is_reaped_and_reclaimed() {
         !queue.renew(claimed.id, &w2, LEASE).await.expect("renew"),
         "an expired lease is not renewed"
     );
+}
+
+#[tokio::test]
+async fn a_job_whose_lease_keeps_expiring_is_dead_lettered() {
+    let Some((_test, db)) = database().await else {
+        return;
+    };
+    let queue = Queue::new(db.pool());
+    let enqueued = queue
+        .enqueue(&NewJob::new("reconcile", "crashes"))
+        .await
+        .expect("enqueue");
+
+    // Crash-loop the job: claim it, let the lease expire, reap it — until the
+    // reaped-attempt budget is spent. A handler that never completes must not
+    // requeue forever (ARC-03).
+    for _ in 0..REAP_DEAD_LETTER_LIMIT {
+        let claimed = queue
+            .claim(&worker("w"), LEASE)
+            .await
+            .expect("claim")
+            .expect("the reaped job comes back");
+        assert_eq!(claimed.id, enqueued.id);
+        sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
+            .bind(claimed.id)
+            .execute(db.pool())
+            .await
+            .expect("expire the lease");
+        assert_eq!(
+            queue.reap_expired().await.expect("reap"),
+            1,
+            "each crash is reaped"
+        );
+    }
+
+    // The budget is spent: nothing more to reap, claimable, or left behind.
+    assert_eq!(queue.reap_expired().await.expect("reap again"), 0);
+    assert!(
+        queue
+            .claim(&worker("w"), LEASE)
+            .await
+            .expect("claim")
+            .is_none(),
+        "no job survives the dead-letter budget"
+    );
+    let (count,): (i64,) = sqlx::query_as("select count(*) from jobs where id = $1")
+        .bind(enqueued.id)
+        .fetch_one(db.pool())
+        .await
+        .expect("count");
+    assert_eq!(count, 0, "the crash-looping job was dead-lettered");
 }
 
 #[tokio::test]

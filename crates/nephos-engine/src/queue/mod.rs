@@ -71,6 +71,12 @@ use uuid::Uuid;
 /// The default `LISTEN`/`NOTIFY` channel of the queue.
 pub const DEFAULT_CHANNEL: &str = "nephos_jobs";
 
+/// How many times a job may be requeued by an expired lease (ARC-03, retries
+/// are bounded) before the queue dead-letters it. Matches the default
+/// [`RetryPolicy::max_attempts`]: a job whose handler keeps crashing the
+/// worker is dropped after the same budget an explicit failure would use.
+const REAP_DEAD_LETTER_LIMIT: i32 = 10;
+
 /// The connection pool the queue works through.
 type Tx<'a> = sqlx::Transaction<'a, Postgres>;
 
@@ -129,29 +135,33 @@ impl Queue {
     pub async fn enqueue(&self, job: &NewJob) -> Result<Enqueued> {
         job.validate()?;
         let mut tx = self.pool.begin().await?;
-        let inserted: Option<(Uuid,)> = sqlx::query_as(
-            "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
-             values ($1, $2, $3, $4, coalesce($5, now()))
-             on conflict (dedupe_key) do nothing
-             returning id",
-        )
-        .bind(job.job_type())
-        .bind(job.dedupe_key())
-        .bind(job.resource_id())
-        .bind(job.operation_id())
-        .bind(job.run_after_at())
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let (id, created) = match inserted {
-            Some((id,)) => (id, true),
-            None => {
-                // The key is already queued: that job is the answer.
-                let (id,): (Uuid,) = sqlx::query_as("select id from jobs where dedupe_key = $1")
-                    .bind(job.dedupe_key())
-                    .fetch_one(&mut *tx)
-                    .await?;
-                (id, false)
+        let (id, created) = loop {
+            let inserted: Option<(Uuid,)> = sqlx::query_as(
+                "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
+                 values ($1, $2, $3, $4, coalesce($5, now()))
+                 on conflict (dedupe_key) do nothing
+                 returning id",
+            )
+            .bind(job.job_type())
+            .bind(job.dedupe_key())
+            .bind(job.resource_id())
+            .bind(job.operation_id())
+            .bind(job.run_after_at())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id,)) = inserted {
+                break (id, true);
+            }
+            // The key is already queued: that job is the answer. It may be
+            // claimed and completed between the insert and this select, so ask
+            // rather than assume — a vanishing row restarts the insert instead
+            // of erroring out (retry-safe: enqueuing twice gives one job).
+            if let Some((id,)) = sqlx::query_as("select id from jobs where dedupe_key = $1")
+                .bind(job.dedupe_key())
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                break (id, false);
             }
         };
         if created {
@@ -305,22 +315,42 @@ impl Queue {
     ///
     /// Returns how many jobs came back. Safe to run on any interval and from
     /// several workers at once: the statement claims each expired row once, so
-    /// a second run returns `0`.
+    /// a second run returns `0`. Each requeue counts as an attempt, so a job
+    /// whose handler never completes — it always crashes the worker and lets
+    /// the lease run out — is dead-lettered after
+    /// [`REAP_DEAD_LETTER_LIMIT`] reaps instead of looping forever.
     pub async fn reap_expired(&self) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
-        let reaped: Vec<(Uuid,)> = sqlx::query_as(
+        let reaped: Vec<(Uuid, i32)> = sqlx::query_as(
             "update jobs
-             set lease_owner = null, lease_expires_at = null, run_after = clock_timestamp()
+             set lease_owner = null, lease_expires_at = null, run_after = clock_timestamp(),
+                 attempts = attempts + 1,
+                 last_error = 'lease expired without a completion'
              where lease_owner is not null and lease_expires_at <= clock_timestamp()
-             returning id",
+             returning id, attempts",
         )
         .fetch_all(&mut *tx)
         .await?;
+        let mut count = 0u64;
+        for (id, attempts) in &reaped {
+            count += 1;
+            if *attempts >= REAP_DEAD_LETTER_LIMIT {
+                sqlx::query("delete from jobs where id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tracing::warn!(
+                    job_id = %id,
+                    attempts,
+                    "job dead-lettered: its lease kept expiring without a completion"
+                );
+            }
+        }
         if !reaped.is_empty() {
             Self::notify(&mut tx, &self.channel).await?;
         }
         tx.commit().await?;
-        Ok(reaped.len() as u64)
+        Ok(count)
     }
 
     /// Takes the per-resource claim lock and says whether no job holds the
