@@ -397,7 +397,7 @@ mod tests {
 
     /// Stores a dummy client secret and returns its row id, so provider CRUD
     /// can reference it.
-    async fn secret_id(pool: &sqlx::PgPool) -> Uuid {
+    async fn create_secret_id(pool: &sqlx::PgPool) -> Uuid {
         // A store with a key baked in; tests only need a row to reference.
         let json = r#"{"version": 1, "active_key_id": "k1", "keys": {"k1": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#;
         let store = secrets::SecretStore::from_json(json.as_bytes()).expect("test key file");
@@ -431,12 +431,12 @@ mod tests {
         user.id
     }
 
-    fn new_provider(name: &str, issuer_url: &str) -> NewProvider {
+    fn new_provider(name: &str, issuer_url: &str, client_secret_id: SecretId) -> NewProvider {
         NewProvider {
             name: name.to_owned(),
             issuer_url: issuer_url.to_owned(),
             client_id: "client-id".to_owned(),
-            client_secret_id: SecretId::from_uuid(Uuid::nil()),
+            client_secret_id,
             scopes: "openid profile email".to_owned(),
             groups_claim: None,
             auto_create_users: false,
@@ -450,7 +450,7 @@ mod tests {
             return;
         };
         let pool = db.pool();
-        let secret_id = secret_id(pool).await;
+        let secret_id = create_secret_id(pool).await;
 
         let created = create_provider(
             pool,
@@ -498,14 +498,25 @@ mod tests {
         // Names and issuer URLs stay unique.
         let dup = create_provider(
             pool,
-            &new_provider("kanidm", "https://elsewhere.example.com"),
+            &new_provider(
+                "kanidm",
+                "https://elsewhere.example.com",
+                SecretId::from_uuid(secret_id),
+            ),
         )
         .await
         .expect_err("duplicate name");
         assert!(matches!(dup, Error::NameTaken(_)), "{dup}");
-        let dup_issuer = create_provider(pool, &new_provider("other", "https://id.example.com"))
-            .await
-            .expect_err("duplicate issuer");
+        let dup_issuer = create_provider(
+            pool,
+            &new_provider(
+                "other",
+                "https://id.example.com",
+                SecretId::from_uuid(secret_id),
+            ),
+        )
+        .await
+        .expect_err("duplicate issuer");
         assert!(matches!(dup_issuer, Error::IssuerTaken(_)), "{dup_issuer}");
 
         delete_provider(pool, created.id).await.expect("delete");
@@ -525,7 +536,7 @@ mod tests {
             return;
         };
         let pool = db.pool();
-        let secret_id = secret_id(pool).await;
+        let secret_id = create_secret_id(pool).await;
         let provider = create_provider(
             pool,
             &NewProvider {
@@ -561,9 +572,17 @@ mod tests {
                 .is_none()
         );
         // A different provider with the same subject is a different login.
-        let other = create_provider(pool, &new_provider("other", "https://other.example.com"))
-            .await
-            .expect("create other");
+        let other_secret_id = create_secret_id(pool).await;
+        let other = create_provider(
+            pool,
+            &new_provider(
+                "other",
+                "https://other.example.com",
+                SecretId::from_uuid(other_secret_id),
+            ),
+        )
+        .await
+        .expect("create other");
         assert!(
             find_identity_by_provider_subject(pool, other.id, "sub-123")
                 .await
@@ -579,7 +598,7 @@ mod tests {
             return;
         };
         let pool = db.pool();
-        let secret_id = secret_id(pool).await;
+        let secret_id = create_secret_id(pool).await;
         let provider = create_provider(
             pool,
             &NewProvider {
@@ -631,7 +650,7 @@ mod tests {
             return;
         };
         let pool = db.pool();
-        let secret_id = secret_id(pool).await;
+        let secret_id = create_secret_id(pool).await;
         let provider = create_provider(
             pool,
             &NewProvider {
