@@ -293,11 +293,14 @@ pub async fn delete_provider(pool: &PgPool, id: Uuid) -> Result<()> {
         .bind(id)
         .execute(pool)
         .await
-        .map_err(|error| match error {
-            sqlx::Error::Database(db_error) if db_error.code().as_deref() == Some("23503") => {
+        .map_err(|error| {
+            let is_fk_violation = matches!(&error, sqlx::Error::Database(db_error)
+                if db_error.message().contains("foreign key"));
+            if is_fk_violation {
                 Error::ProviderInUse(name)
+            } else {
+                Error::Sql(error)
             }
-            error => Error::Sql(error),
         })?;
     Ok(())
 }
