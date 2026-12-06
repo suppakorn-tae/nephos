@@ -6,10 +6,12 @@
 
 pub mod config;
 pub mod health;
+pub mod sse;
 
 use axum::Router;
 use axum::routing::get;
 use nephos_store::Database;
+use nephos_store::events::EventBus;
 use utoipa::OpenApi;
 
 pub use config::{Config, ConfigError, Role};
@@ -22,18 +24,25 @@ pub use config::{Config, ConfigError, Role};
 #[derive(Clone)]
 pub struct AppState {
     db: Database,
+    events: EventBus,
 }
 
 impl AppState {
     /// Wraps the database (PostgreSQL is the queue and the source of truth,
     /// AD-04) in state the router can share.
     pub fn new(db: Database) -> Self {
-        Self { db }
+        let events = EventBus::new(db.pool().clone());
+        Self { db, events }
     }
 
     /// The database handle.
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// The live event bus behind `GET /api/events` (UX-06).
+    pub fn events(&self) -> &EventBus {
+        &self.events
     }
 }
 
@@ -45,6 +54,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route(health::HEALTHZ_PATH, get(health::healthz))
         .route(health::READYZ_PATH, get(health::readyz))
+        .route(sse::EVENTS_PATH, get(sse::events))
         .with_state(state)
 }
 

@@ -11,7 +11,9 @@
 //! encrypts values with a key from `NEPHOS_MASTER_KEY_FILE` before they reach
 //! the `secrets` table.
 
+pub mod audit;
 mod error;
+pub mod events;
 pub mod secrets;
 mod testdb;
 
