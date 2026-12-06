@@ -210,24 +210,26 @@ pub async fn allocate_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<Ipv4Addr>
             Some((Some(ip),)) => return host_v4(ip.addr()),
             Some((None,)) => {}
         }
-        let taken = sqlx::query_scalar::<_, IpNet>(
-            "update virtual_machines v set private_ip = ( \
-                 select set_masklen(network(s.cidr)::inet + n, 32) \
+        // `c.ip is not null` keeps a full subnet from matching, so the row is
+        // left unchanged (never set to NULL) and no row is returned.
+        let taken = sqlx::query_scalar::<_, Option<IpNet>>(
+            "update virtual_machines v set private_ip = c.ip \
+               from subnets s, lateral ( \
+                 select set_masklen(network(s.cidr)::inet + n, 32) as ip \
                    from generate_series(2, 254) as n \
                   where not exists (select 1 from virtual_machines o \
                                      where o.private_ip = set_masklen(network(s.cidr)::inet + n, 32)) \
-                  order by n limit 1) \
-               from subnets s \
-              where v.id = $1 and s.id = v.subnet_id and v.private_ip is null \
+                  order by n limit 1) c \
+              where v.id = $1 and s.id = v.subnet_id and v.private_ip is null and c.ip is not null \
              returning v.private_ip",
         )
         .bind(vm_id)
         .fetch_optional(pool)
         .await;
         match taken {
-            Ok(Some(ip)) => return host_v4(ip.addr()),
-            // Row gone, already set by a concurrent retry, or the subnet is full: look again.
-            Ok(None) => {
+            Ok(Some(Some(ip))) => return host_v4(ip.addr()),
+            // No row updated: the VM is gone, was set concurrently, or the subnet is full.
+            Ok(Some(None) | None) => {
                 let full: bool = sqlx::query_scalar(
                     "select private_ip is null from virtual_machines where id = $1",
                 )
@@ -264,11 +266,15 @@ pub async fn release_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<bool> {
     Ok(done.rows_affected() > 0)
 }
 
-/// Allocates the lowest free VMID at or above `min` (ISO-01). The table has
+/// Allocates the lowest free VMID at or above `min` (ISO-01). `min` below
+/// [`DEFAULT_VMID_MIN`] is refused so Nephos never touches VMIDs under 10000. The table has
 /// no owner column, so the caller must store the result on its own row
 /// (`virtual_machines.vmid`, `vpc_gateways.ct_vmid`) before using it, and
 /// reuse that stored value on a retry rather than allocating again.
 pub async fn allocate_vmid(pool: &PgPool, purpose: VmidPurpose, min: i32) -> Result<i32> {
+    if min < DEFAULT_VMID_MIN {
+        return Err(Error::InvalidVmidMin(min));
+    }
     for _ in 0..MAX_ATTEMPTS {
         let inserted = sqlx::query_scalar::<_, i32>(
             "insert into vmids (vmid, purpose) \

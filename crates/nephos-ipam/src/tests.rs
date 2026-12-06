@@ -301,3 +301,93 @@ async fn pool_addresses_stay_in_range_and_skip_exclusions() {
         Ipv4Addr::new(10, 10, 40, 100)
     );
 }
+
+#[tokio::test]
+async fn full_subnet_is_exhausted_and_leaves_the_vm_unchanged() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let project = Uuid::now_v7();
+    let subnet = resource(&pool, project, "subnet", "s").await;
+    allocate_subnet(&pool, DEFAULT_VPC_RANGE, &new_subnet(subnet, 1, "v"))
+        .await
+        .expect("subnet");
+    for n in 0..253 {
+        let vm = insert_vm(&pool, subnet, n).await;
+        allocate_vm_address(&pool, vm).await.expect("fill");
+    }
+    let extra = insert_vm(&pool, subnet, 253).await;
+    assert!(matches!(
+        allocate_vm_address(&pool, extra).await,
+        Err(Error::Exhausted(_))
+    ));
+    let ip: Option<IpNet> =
+        sqlx::query_scalar("select private_ip from virtual_machines where id = $1")
+            .bind(extra)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+    assert!(ip.is_none(), "a full subnet leaves private_ip unset");
+    // Freeing one address lets the extra VM take exactly that one.
+    let held: Ipv4Addr = Ipv4Addr::new(172, 16, 4, 100);
+    sqlx::query(
+        "update virtual_machines set private_ip = null where private_ip = '172.16.4.100/32'",
+    )
+    .execute(&pool)
+    .await
+    .expect("free");
+    assert_eq!(allocate_vm_address(&pool, extra).await.expect("now"), held);
+}
+
+#[tokio::test]
+async fn vmid_floor_below_10000_is_refused() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    for min in [0, 100, 9_999] {
+        assert!(matches!(
+            allocate_vmid(&pool, VmidPurpose::Vm, min).await,
+            Err(Error::InvalidVmidMin(m)) if m == min
+        ));
+    }
+    assert_eq!(
+        allocate_vmid(&pool, VmidPurpose::Vm, 20_000)
+            .await
+            .expect("ok"),
+        20_000
+    );
+}
+
+#[tokio::test]
+async fn release_vmid_is_refused_while_a_vm_references_it() {
+    let Some((test, replica)) = setup().await else {
+        return;
+    };
+    // Foreign keys on: the allocator and release run on a plain pool.
+    let strict = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(test.url())
+        .await
+        .expect("strict pool");
+    let vmid = allocate_vmid(&strict, VmidPurpose::Vm, DEFAULT_VMID_MIN)
+        .await
+        .expect("allocate");
+    // The VM row's other parents are not needed to test the vmids key, so it is
+    // inserted on the replica pool; the restrict key on vmids still applies.
+    let vm = insert_vm(&replica, Uuid::now_v7(), vmid).await;
+    match release_vmid(&strict, vmid).await {
+        Err(Error::Sql(e)) => assert_eq!(
+            e.as_database_error()
+                .and_then(|d| d.code().map(|c| c.to_string())),
+            Some("23503".to_string()),
+            "restrict foreign key"
+        ),
+        other => panic!("expected a foreign key violation, got {other:?}"),
+    }
+    sqlx::query("delete from virtual_machines where id = $1")
+        .bind(vm)
+        .execute(&replica)
+        .await
+        .expect("delete vm");
+    assert!(release_vmid(&strict, vmid).await.expect("released"));
+}
