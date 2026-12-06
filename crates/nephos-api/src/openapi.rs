@@ -30,9 +30,24 @@ use utoipa::OpenApi;
         crate::auth::list_users,
         crate::auth::create_user,
         crate::auth::update_user,
-        crate::auth::reset_password
+        crate::auth::reset_password,
+        crate::projects::list_projects,
+        crate::projects::create_project,
+        crate::projects::get_project,
+        crate::projects::update_project,
+        crate::projects::delete_project,
+        crate::projects::add_member,
+        crate::projects::change_member_role,
+        crate::projects::remove_member,
     ),
-    components(schemas(crate::health::Ready))
+    components(schemas(
+        crate::health::Ready,
+        crate::projects::ProjectView,
+        crate::projects::MemberView,
+        crate::projects::CreateProjectRequest,
+        crate::projects::UpdateProjectRequest,
+        crate::projects::ChangeMemberRoleRequest,
+    ))
 )]
 pub struct ApiDoc;
 

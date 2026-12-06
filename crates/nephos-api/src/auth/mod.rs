@@ -66,10 +66,11 @@ pub use authz::{
 };
 pub use bootstrap::{Bootstrap, bootstrap_admin};
 pub use error::{Error, ErrorView};
+pub use login::LOGIN_PATH;
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use login::{__path_change_password, __path_login, __path_logout, __path_me};
 pub use login::{change_password, login, logout, me};
-pub use password::GeneratedPassword;
+pub use password::{GeneratedPassword, hash};
 
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};
@@ -158,7 +159,10 @@ impl FromRequestParts<AppState> for Caller {
 /// session) simply reaches its route anonymously; the route decides whether
 /// that is allowed. Resolving the caller here keeps the database lookup in
 /// one place and lets [`Caller`] be a plain extractor.
-async fn resolve_caller(
+///
+/// Made [`pub(crate)`] so feature routers (such as [`crate::projects`]) can
+/// resolve the caller for their own routes, the same way [`auth::router`] does.
+pub(crate) async fn resolve_caller(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,

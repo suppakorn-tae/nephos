@@ -58,6 +58,10 @@ pub enum Error {
     /// The username is already taken.
     #[error("the username {0:?} is already taken")]
     UsernameTaken(String),
+    /// The request conflicts with the current state (for example a name is
+    /// already taken).
+    #[error("{0}")]
+    Conflict(&'static str),
     /// No user has this id.
     #[error("no user has this id")]
     NotFound,
@@ -76,7 +80,7 @@ impl Error {
             Self::Unauthorized | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::AccountDisabled => StatusCode::FORBIDDEN,
             Self::TooManyAttempts { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::LastAdmin | Self::UsernameTaken(_) => StatusCode::CONFLICT,
+            Self::LastAdmin | Self::UsernameTaken(_) | Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::InvalidUsername | Self::WeakPassword { .. } => StatusCode::UNPROCESSABLE_ENTITY,
