@@ -359,6 +359,283 @@ async fn vmid_floor_below_10000_is_refused() {
 }
 
 #[tokio::test]
+async fn orphan_vmid_reaper_takes_back_only_unreferenced_aged_vmids() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    // Three VMIDs: one referenced by a VM row, one an aged orphan, one a
+    // fresh orphan (younger than the grace period).
+    let referenced = allocate_vmid(&pool, VmidPurpose::Vm, DEFAULT_VMID_MIN)
+        .await
+        .expect("referenced");
+    let old_orphan = allocate_vmid(&pool, VmidPurpose::Gateway, DEFAULT_VMID_MIN)
+        .await
+        .expect("old orphan");
+    let fresh_orphan = allocate_vmid(&pool, VmidPurpose::Cache, DEFAULT_VMID_MIN)
+        .await
+        .expect("fresh orphan");
+    // Age the first two past the grace period; keep the third fresh.
+    sqlx::query(
+        "update vmids set allocated_at = now() - interval '2 hours' where vmid in ($1, $2)",
+    )
+    .bind(referenced)
+    .bind(old_orphan)
+    .execute(&pool)
+    .await
+    .expect("age");
+    // A VM row references the first VMID (foreign keys off on this pool).
+    insert_vm(&pool, Uuid::now_v7(), referenced).await;
+
+    let reaped = reap_orphan_vmid(&pool, 60).await.expect("reap");
+    assert_eq!(reaped, 1, "only the aged unreferenced VMID is reaped");
+
+    let rows: Vec<i32> = sqlx::query_scalar("select vmid from vmids order by vmid")
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+    assert!(
+        rows.contains(&referenced),
+        "a still-referenced VMID is never reaped"
+    );
+    assert!(
+        rows.contains(&fresh_orphan),
+        "a VMID younger than the grace period is kept"
+    );
+    assert!(!rows.contains(&old_orphan), "the aged orphan is gone");
+
+    // A second pass reaps nothing.
+    assert_eq!(
+        reap_orphan_vmid(&pool, 60).await.expect("reap again"),
+        0,
+        "the reaper is a no-op once the orphans are gone"
+    );
+    // A negative grace period is refused before touching the database.
+    assert!(matches!(
+        reap_orphan_vmid(&pool, -1).await,
+        Err(Error::InvalidVmidGrace(m)) if m == -1
+    ));
+}
+
+#[tokio::test]
+async fn subnet_at_picks_the_requested_block_or_fails_clearly() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let project = Uuid::now_v7();
+    let a = resource(&pool, project, "subnet", "a").await;
+    let want: Ipv4Net = "172.16.10.0/24".parse().expect("net");
+    let got = allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(a, 1, "va"), want)
+        .await
+        .expect("at");
+    assert_eq!(
+        got.to_string(),
+        "172.16.10.0/24",
+        "the requested block, not the lowest free one"
+    );
+
+    // A retry for the same subnet returns the held block.
+    let again = allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(a, 1, "va"), want)
+        .await
+        .expect("retry");
+    assert_eq!(again, got);
+
+    // The same /24 for another subnet is a clear error, not a race.
+    let b = resource(&pool, project, "subnet", "b").await;
+    assert!(matches!(
+        allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(b, 2, "vb"), want).await,
+        Err(Error::SubnetTaken(cidr)) if cidr == "172.16.10.0/24"
+    ));
+
+    // The lowest-free allocation is untouched: it still takes .4.
+    let c = resource(&pool, project, "subnet", "c").await;
+    let lowest = allocate_subnet(&pool, DEFAULT_VPC_RANGE, &new_subnet(c, 3, "vc"))
+        .await
+        .expect("lowest");
+    assert_eq!(lowest.to_string(), "172.16.4.0/24");
+
+    // Releasing the block lets another subnet take exactly that one.
+    assert!(release_subnet(&pool, a).await.expect("release"));
+    let d = resource(&pool, project, "subnet", "d").await;
+    let reused = allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(d, 4, "vd"), want)
+        .await
+        .expect("reused");
+    assert_eq!(reused.to_string(), "172.16.10.0/24");
+}
+
+#[tokio::test]
+async fn subnet_at_rejects_reserved_out_of_range_and_wrong_prefix_blocks() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let id = Uuid::now_v7();
+    let reserved: Ipv4Net = "172.16.0.0/24".parse().expect("net");
+    assert!(matches!(
+        allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(id, 1, "v"), reserved).await,
+        Err(Error::SubnetReserved(o)) if o == 0
+    ));
+    let outside: Ipv4Net = "10.0.0.0/24".parse().expect("net");
+    assert!(matches!(
+        allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(id, 1, "v"), outside).await,
+        Err(Error::SubnetOutsideRange(_, _))
+    ));
+    let too_wide: Ipv4Net = "172.16.0.0/16".parse().expect("net");
+    assert!(matches!(
+        allocate_subnet_at(&pool, DEFAULT_VPC_RANGE, &new_subnet(id, 1, "v"), too_wide).await,
+        Err(Error::InvalidSubnet(_))
+    ));
+    let too_narrow: Ipv4Net = "172.16.0.0/25".parse().expect("net");
+    assert!(matches!(
+        allocate_subnet_at(
+            &pool,
+            DEFAULT_VPC_RANGE,
+            &new_subnet(id, 1, "v"),
+            too_narrow
+        )
+        .await,
+        Err(Error::InvalidSubnet(_))
+    ));
+}
+
+#[tokio::test]
+async fn vni_and_vnet_id_conflicts_are_typed_errors() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let project = Uuid::now_v7();
+    let a = resource(&pool, project, "subnet", "a").await;
+    let first = NewSubnet {
+        id: a,
+        vpc_id: Uuid::now_v7(),
+        vni: 2000,
+        vnet_id: "vnetx",
+    };
+    allocate_subnet(&pool, DEFAULT_VPC_RANGE, &first)
+        .await
+        .expect("first");
+
+    let b = resource(&pool, project, "subnet", "b").await;
+    let same_vni = NewSubnet {
+        id: b,
+        vpc_id: Uuid::now_v7(),
+        vni: 2000,
+        vnet_id: "vny",
+    };
+    assert!(matches!(
+        allocate_subnet(&pool, DEFAULT_VPC_RANGE, &same_vni).await,
+        Err(Error::VniTaken(vni)) if vni == 2000
+    ));
+
+    let c = resource(&pool, project, "subnet", "c").await;
+    let same_vnet = NewSubnet {
+        id: c,
+        vpc_id: Uuid::now_v7(),
+        vni: 2001,
+        vnet_id: "vnetx",
+    };
+    assert!(matches!(
+        allocate_subnet(&pool, DEFAULT_VPC_RANGE, &same_vnet).await,
+        Err(Error::VnetIdTaken(v)) if v == "vnetx"
+    ));
+}
+
+#[tokio::test]
+async fn pool_reuse_picks_the_lowest_free_and_never_duplicates() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let project = Uuid::now_v7();
+    let pool_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into ip_pools (id, name, subnet, range_start, range_end, gateway) \
+         values ($1, 'lab', '10.10.40.0/24', '10.10.40.100', '10.10.40.107', '10.10.40.1')",
+    )
+    .bind(pool_id)
+    .execute(&pool)
+    .await
+    .expect("pool");
+
+    let first = resource(&pool, project, "ip", "first").await;
+    assert_eq!(
+        allocate_pool_address(&pool, pool_id, first)
+            .await
+            .expect("first"),
+        Ipv4Addr::new(10, 10, 40, 100)
+    );
+    let second = resource(&pool, project, "ip", "second").await;
+    assert_eq!(
+        allocate_pool_address(&pool, pool_id, second)
+            .await
+            .expect("second"),
+        Ipv4Addr::new(10, 10, 40, 101)
+    );
+    // Free the second one: the lowest free address is .101 again.
+    assert!(release_pool_address(&pool, second).await.expect("release"));
+    let third = resource(&pool, project, "ip", "third").await;
+    assert_eq!(
+        allocate_pool_address(&pool, pool_id, third)
+            .await
+            .expect("third"),
+        Ipv4Addr::new(10, 10, 40, 101),
+        "the freed address is reused"
+    );
+
+    // Six concurrent allocations fill the pool exactly once: no address is
+    // handed out twice, and nothing is left but exhaustion.
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..6 {
+        let pool = pool.clone();
+        tasks.spawn(async move {
+            let ip = resource(&pool, project, "ip", &format!("c{n}")).await;
+            allocate_pool_address(&pool, pool_id, ip).await
+        });
+    }
+    let mut got = BTreeSet::new();
+    while let Some(done) = tasks.join_next().await {
+        assert!(
+            got.insert(done.expect("task").expect("allocate")),
+            "duplicate"
+        );
+    }
+    let want: BTreeSet<Ipv4Addr> = (102..108).map(|d| Ipv4Addr::new(10, 10, 40, d)).collect();
+    assert_eq!(got, want, "the six free addresses, each exactly once");
+
+    let extra = resource(&pool, project, "ip", "extra").await;
+    assert!(matches!(
+        allocate_pool_address(&pool, pool_id, extra).await,
+        Err(Error::Exhausted(_))
+    ));
+}
+
+#[tokio::test]
+async fn address_map_shows_an_unnamed_subnet_as_used_not_free() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    // A subnet row without its resources row (only possible with foreign-key
+    // checks off): the /24 must not be offered as free.
+    sqlx::query(
+        "insert into subnets (id, vpc_id, cidr, vni, vnet_id) \
+         values ($1, $2, '172.16.9.0/24', 3000, 'vnetx')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .expect("orphan subnet");
+    let map = address_map(&pool, DEFAULT_VPC_RANGE).await.expect("map");
+    assert!(matches!(
+        &map[9].state,
+        SubnetState::Used { project, subnet }
+            if project.is_empty() && subnet.is_empty()
+    ));
+    assert_eq!(
+        map[10].state,
+        SubnetState::Free,
+        "the neighbouring /24s are unaffected"
+    );
+}
+
+#[tokio::test]
 async fn release_vmid_is_refused_while_a_vm_references_it() {
     let Some((test, replica)) = setup().await else {
         return;

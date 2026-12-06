@@ -13,6 +13,11 @@
 //!
 //! The caller creates the owning `resources` row (and the subtype's other
 //! parents) first, as the foreign keys require.
+//!
+//! The one exception to "allocation is an insert" is [`reap_orphan_vmid`],
+//! which deletes `vmids` rows that nothing references anymore and that are
+//! older than a grace period: it is how a VMID leaked by a crash between
+//! `allocate_vmid` and the caller's insert comes back.
 
 mod error;
 
@@ -30,6 +35,9 @@ pub const DEFAULT_VPC_RANGE: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(172, 16
 pub const RESERVED_SUBNETS: u8 = 4;
 /// The first VMID Nephos hands out unless `proxmox_connections.vmid_min` says otherwise.
 pub const DEFAULT_VMID_MIN: i32 = 10_000;
+/// How long an unreferenced VMID survives before [`reap_orphan_vmid`] takes
+/// it back, so a caller still writing its own row is not cut off.
+pub const VMID_REAPER_GRACE_MINUTES: i32 = 10;
 
 /// Retries after losing a race. 20 writers need at most 19; this leaves room.
 const MAX_ATTEMPTS: usize = 512;
@@ -88,6 +96,13 @@ fn check_range(range: Ipv4Net) -> Result<()> {
     }
 }
 
+/// An IPv4 address as a number: the sort order of `u32` is the numeric
+/// order of addresses, which is what the /24 arithmetic below needs.
+fn ipv4_u32(a: Ipv4Addr) -> u32 {
+    let [a, b, c, d] = a.octets();
+    (u32::from(a) << 24) | (u32::from(b) << 16) | (u32::from(c) << 8) | u32::from(d)
+}
+
 /// Whether `e` is a lost race: a unique violation (23505) or an exclusion
 /// violation (23P01) on `constraint_part`.
 fn lost_race(e: &sqlx::Error, constraint_part: &str) -> bool {
@@ -132,6 +147,12 @@ pub async fn allocate_subnet(
             Ok(None) => return Err(Error::Exhausted("subnets")),
             // Another worker took the /24 (cidr) or this same subnet (id) first.
             Err(e) if lost_race(&e, "cidr") || lost_race(&e, "pkey") => {}
+            // A caller-supplied VNI or vnet_id is already in use: not a race,
+            // so report it instead of retrying.
+            Err(e) if lost_race(&e, "vni") => return Err(Error::VniTaken(new.vni)),
+            Err(e) if lost_race(&e, "vnet_id") => {
+                return Err(Error::VnetIdTaken(new.vnet_id.to_owned()));
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -154,6 +175,80 @@ fn v4(net: IpNet) -> Result<Ipv4Net> {
     }
 }
 
+/// Allocates one specific free /24 of `range` to a new subnet (NET-10),
+/// instead of the lowest free one: the address map offers every free /24
+/// and the caller picks one. `want` must be a /24 inside `range` and not
+/// one of the reserved first four. Returns the existing /24 if `new.id`
+/// already has one (a retry), the requested /24 if it is free, and
+/// [`Error::SubnetTaken`] if another subnet holds it.
+pub async fn allocate_subnet_at(
+    pool: &PgPool,
+    range: Ipv4Net,
+    new: &NewSubnet<'_>,
+    want: Ipv4Net,
+) -> Result<Ipv4Net> {
+    check_range(range)?;
+    if want.prefix_len() != 24 || want.network() != want.addr() {
+        return Err(Error::InvalidSubnet(want.to_string()));
+    }
+    let lo = ipv4_u32(range.network());
+    let w = ipv4_u32(want.network());
+    if w < lo || w > lo + ((1u32 << (32 - range.prefix_len())) - 1) {
+        return Err(Error::SubnetOutsideRange(
+            want.to_string(),
+            range.to_string(),
+        ));
+    }
+    // For an aligned /24 of a /16, (w - lo) / 256 is the offset of the
+    // third octet from the range's, in 0..=255.
+    let octet = u8::try_from((w - lo) / 256)
+        .map_err(|_| Error::SubnetOutsideRange(want.to_string(), range.to_string()))?;
+    if octet < RESERVED_SUBNETS {
+        return Err(Error::SubnetReserved(octet));
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        if let Some(cidr) = subnet_of(pool, new.id).await? {
+            return Ok(cidr);
+        }
+        let inserted = sqlx::query_scalar::<_, IpNet>(
+            "insert into subnets (id, vpc_id, cidr, vni, vnet_id) \
+             select $1, $2, $3::cidr, $4, $5 \
+               where not exists (select 1 from subnets s where s.cidr = $3::cidr) \
+              returning cidr",
+        )
+        .bind(new.id)
+        .bind(new.vpc_id)
+        .bind(IpNet::V4(want))
+        .bind(new.vni)
+        .bind(new.vnet_id)
+        .fetch_optional(pool)
+        .await;
+        match inserted {
+            Ok(Some(cidr)) => return v4(cidr),
+            // The /24 or this same subnet appeared under us: the recheck
+            // returns the held /24, or the /24 is reported as taken.
+            Ok(None) => {
+                if let Some(cidr) = subnet_of(pool, new.id).await? {
+                    return Ok(cidr);
+                }
+                return Err(Error::SubnetTaken(want.to_string()));
+            }
+            // Another worker took the requested /24 first: not retried,
+            // because the /24 stays taken.
+            Err(e) if lost_race(&e, "cidr") => return Err(Error::SubnetTaken(want.to_string())),
+            // Another worker wrote this same subnet first (same id).
+            Err(e) if lost_race(&e, "pkey") => {}
+            // A caller-supplied VNI or vnet_id is already in use: not a race.
+            Err(e) if lost_race(&e, "vni") => return Err(Error::VniTaken(new.vni)),
+            Err(e) if lost_race(&e, "vnet_id") => {
+                return Err(Error::VnetIdTaken(new.vnet_id.to_owned()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Contended("subnets"))
+}
+
 /// Frees a subnet's /24. Returns whether a row was removed.
 pub async fn release_subnet(pool: &PgPool, subnet_id: Uuid) -> Result<bool> {
     let done = sqlx::query("delete from subnets where id = $1")
@@ -167,8 +262,8 @@ pub async fn release_subnet(pool: &PgPool, subnet_id: Uuid) -> Result<bool> {
 /// used (project and subnet names).
 pub async fn address_map(pool: &PgPool, range: Ipv4Net) -> Result<Vec<MapEntry>> {
     check_range(range)?;
-    let rows: Vec<(i32, Option<String>, Option<String>)> = sqlx::query_as(
-        "select n, p.name, r.name \
+    let rows: Vec<(i32, bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "select n, s.cidr is not null, p.name, r.name \
            from generate_series(0, 255) as n \
            left join subnets s on s.cidr = set_masklen(network($1::cidr)::inet + n * 256, 24)::cidr \
            left join resources r on r.id = s.id \
@@ -180,15 +275,20 @@ pub async fn address_map(pool: &PgPool, range: Ipv4Net) -> Result<Vec<MapEntry>>
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(n, project, subnet)| {
+        .map(|(n, held, project, subnet)| {
             let octet = u8::try_from(n).unwrap_or(u8::MAX);
             let state = if octet < RESERVED_SUBNETS {
                 SubnetState::Reserved
-            } else {
-                match (project, subnet) {
-                    (Some(project), Some(subnet)) => SubnetState::Used { project, subnet },
-                    _ => SubnetState::Free,
+            } else if held {
+                // A subnet row exists but the name joins are empty (only
+                // possible with foreign-key checks off): show the /24 as
+                // used with empty names, never as free.
+                SubnetState::Used {
+                    project: project.unwrap_or_default(),
+                    subnet: subnet.unwrap_or_default(),
                 }
+            } else {
+                SubnetState::Free
             };
             MapEntry { octet, state }
         })
@@ -307,10 +407,55 @@ pub async fn release_vmid(pool: &PgPool, vmid: i32) -> Result<bool> {
     Ok(done.rows_affected() > 0)
 }
 
+/// Whether `e` is a foreign-key violation (23001 restrict or 23503): the
+/// backstop for the reaper when a reference lands mid-statement.
+fn lost_fk(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|d| matches!(d.code().as_deref(), Some("23001" | "23503")))
+}
+
+/// Takes back leaked VMIDs: no `virtual_machines`, `vpc_gateways`,
+/// `image_builds` or `host_image_cache` row references them, and their
+/// `allocated_at` is at least `grace_minutes` in the past, so a caller that
+/// just allocated one and is about to write its own row is not cut off
+/// (a crash between the two leaks one integer, and with no owner column this
+/// is the only way it comes back). Referenced VMIDs are never touched — the
+/// `on delete restrict` foreign keys refuse such a delete as a backstop.
+/// Returns how many VMIDs were reaped.
+pub async fn reap_orphan_vmid(pool: &PgPool, grace_minutes: i32) -> Result<u64> {
+    if grace_minutes < 0 {
+        return Err(Error::InvalidVmidGrace(grace_minutes));
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        let done = sqlx::query(
+            "delete from vmids v \
+             where v.allocated_at < now() - make_interval(mins => $1) \
+               and not exists (select 1 from virtual_machines m where m.vmid = v.vmid) \
+               and not exists (select 1 from vpc_gateways g where g.ct_vmid = v.vmid) \
+               and not exists (select 1 from image_builds b where b.template_vmid = v.vmid) \
+               and not exists (select 1 from host_image_cache c where c.template_vmid = v.vmid)",
+        )
+        .bind(grace_minutes)
+        .execute(pool)
+        .await;
+        match done {
+            Ok(rows) => return Ok(rows.rows_affected()),
+            // A referencing row committed between the row-level check and
+            // the delete; the statement re-checks every row, so retrying is
+            // safe.
+            Err(e) if lost_fk(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Contended("orphan vmids"))
+}
+
 /// Allocates the lowest free address of pool `pool_id`'s range, minus its
 /// exclusions, to the IP resource `ip_id` (IP-01). The address stays with
 /// the resource until it is deleted (IP-04). Returns the existing address if
-/// `ip_id` already has one.
+/// `ip_id` already has one. The picker looks only at the held and excluded
+/// addresses, not every address of the range, so it stays fast for large
+/// pools.
 pub async fn allocate_pool_address(pool: &PgPool, pool_id: Uuid, ip_id: Uuid) -> Result<Ipv4Addr> {
     for _ in 0..MAX_ATTEMPTS {
         let current: Option<IpNet> =
@@ -322,16 +467,42 @@ pub async fn allocate_pool_address(pool: &PgPool, pool_id: Uuid, ip_id: Uuid) ->
             return host_v4(ip.addr());
         }
         let inserted = sqlx::query_scalar::<_, IpNet>(
-            "insert into pseudo_public_ips (id, pool_id, address) \
-             select $1, p.id, set_masklen(p.range_start + n, 32) \
-               from ip_pools p, generate_series(0, p.range_end - p.range_start) as n \
-              where p.id = $2 and p.enabled \
-                and not exists (select 1 from pseudo_public_ips i \
-                                 where i.address = set_masklen(p.range_start + n, 32)) \
-                and not exists (select 1 from ip_pool_exclusions x \
-                                 where x.pool_id = p.id and x.address = set_masklen(p.range_start + n, 32)) \
-              order by n limit 1 \
-             returning address",
+            "with bounds as ( \
+                 select p.id, p.range_start, p.range_end \
+                   from ip_pools p \
+                  where p.id = $2 and p.enabled \
+             ), \
+              taken as ( \
+                 select b.id, i.address \
+                   from bounds b join pseudo_public_ips i \
+                    on i.address between b.range_start and b.range_end \
+                 union \
+                 select b.id, x.address \
+                   from bounds b join ip_pool_exclusions x \
+                    on x.pool_id = b.id and x.address between b.range_start and b.range_end \
+             ), \
+              runs as ( \
+                 select t.id, t.address, \
+                    lead(t.address) over (partition by t.id order by t.address) as nxt \
+                   from taken t \
+             ), \
+              free as ( \
+                 select b.id, \
+                    case \
+                      when not exists (select 1 from taken t \
+                                        where t.id = b.id and t.address = b.range_start) \
+                        then b.range_start \
+                      else (select min(r.address + 1) from runs r \
+                              where r.id = b.id and (r.nxt is null or r.nxt - r.address > 1) \
+                                and r.address + 1 <= b.range_end) \
+                    end as address \
+                   from bounds b \
+             ) \
+             insert into pseudo_public_ips (id, pool_id, address) \
+             select $1, f.id, f.address \
+               from free f \
+              where f.address is not null \
+              returning address",
         )
         .bind(ip_id)
         .bind(pool_id)
