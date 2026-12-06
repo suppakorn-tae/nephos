@@ -68,6 +68,8 @@ The requirements say *what* Nephos does; this document says *how* it is built. T
 
 ## State and the resource model
 
+**Superseded in detail by the database design v0.1 (accepted 6 Dec 2026).** The full schema (68 tables) is in [database/schema.md](database/schema.md) and `migrations/0001_init.sql`. Where the sketches below differ, the database design wins: kind-specific columns live in one typed subtype table per kind (DB-01), not in `spec`/`status` JSON.
+
 ### One resource table, typed allocations beside it
 
 Every resource is one row with a *spec* (what the user wants) and a *status* (what is true). Values that must never collide (addresses, VMIDs, /24s) are *not* kept in JSON. They live in small typed tables where a unique index rules out a double allocation, even when two workers race.
