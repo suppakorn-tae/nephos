@@ -47,8 +47,8 @@ pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Database, TestDatabase};
     use super::*;
+    use crate::{Database, TestDatabase};
 
     async fn fresh() -> Option<(TestDatabase, Database)> {
         let test = crate::testdb::TestDatabase::new().await.ok()?;
