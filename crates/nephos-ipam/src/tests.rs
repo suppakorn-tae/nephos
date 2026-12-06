@@ -376,12 +376,16 @@ async fn release_vmid_is_refused_while_a_vm_references_it() {
     // inserted on the replica pool; the restrict key on vmids still applies.
     let vm = insert_vm(&replica, Uuid::now_v7(), vmid).await;
     match release_vmid(&strict, vmid).await {
-        Err(Error::Sql(e)) => assert_eq!(
-            e.as_database_error()
-                .and_then(|d| d.code().map(|c| c.to_string())),
-            Some("23503".to_string()),
-            "restrict foreign key"
-        ),
+        // 23001 (restrict_violation) or 23503 (foreign_key_violation), by server version.
+        Err(Error::Sql(e)) => {
+            let code = e
+                .as_database_error()
+                .and_then(|d| d.code().map(|c| c.to_string()));
+            assert!(
+                matches!(code.as_deref(), Some("23001" | "23503")),
+                "restrict foreign key, got {code:?}"
+            );
+        }
         other => panic!("expected a foreign key violation, got {other:?}"),
     }
     sqlx::query("delete from virtual_machines where id = $1")
