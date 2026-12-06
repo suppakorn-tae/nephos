@@ -16,10 +16,12 @@ mod error;
 pub mod events;
 pub mod hosts;
 pub mod secrets;
+mod settings;
 mod testdb;
 pub mod users;
 
 pub use error::{Error, Result};
+pub use settings::{default_cpu_type, get_setting, set_setting};
 pub use testdb::TestDatabase;
 
 use std::str::FromStr;

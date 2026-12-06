@@ -1556,11 +1556,11 @@ Single-use 15-minute tokens for nephos-node join (AD-03).
 
 ### `settings`
 
-Admin settings without their own table: VPC range, reserved /24s, disk thresholds, project-creation policy (ARC-05).
+Admin settings without their own table: VPC range, reserved /24s, disk thresholds, project-creation policy (ARC-05), default VM CPU type (VM-11).
 
 | Column | Type | Null | Key | Default | Notes |
 |---|---|---|---|---|---|
-| `key` | `text` |  | PK |  | network.vpc_range |
+| `key` | `text` |  | PK |  | `compute.default_cpu_type`, `network.vpc_range` |
 | `value` | `jsonb` |  |  |  |  |
 | `updated_by` | `uuid` | yes | FK |  |  |
 | `updated_at` | `timestamptz` |  |  | `now()` |  |

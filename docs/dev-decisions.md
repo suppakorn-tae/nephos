@@ -2,6 +2,7 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+<<<<<<< Updated upstream
 ## 2026-12-06 — Proxmox token: read-only Sys.Audit on / (issue #11, decided by Tae)
 
 - **Exception to ISO-02**: the Nephos API token may hold read-only `Sys.Audit` on `/`. It is needed because PVE 9.3 answers `GET /version` only with it. The token has no write privilege outside pool `nephos`; every change still goes through the `pve-client` guards.
@@ -14,6 +15,10 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 ## 2026-12-06 — colours
 
 - **Palette**: follow the hi-fi design (Foundations and Dark theme pages). Interactive accent is `#3D4FE0` (dark `#8C9BFF`), not `#3b82f6`; neutrals, surfaces, borders and status colours are the hi-fi values. Only the light warning foreground is darkened (`#7A5A00`, the drawing's `#F1C21B` fails AA). The logo gradient stays out of the interface.
+
+## 2026-12-06 — default CPU type is admin-settable
+
+- **Default VM CPU type**: `x86-64-v3` remains the fallback, but the admin can change the default via the `compute.default_cpu_type` setting (`settings` table, key → JSON). VM creation reads the setting and falls back to `x86-64-v3` when unset (VM-11). The per-VM `host` CPU override is unchanged: `host` passes the real CPU through and pins the VM to matching hosts.
 
 ## 2026-12-06 — development setup
 

@@ -282,7 +282,7 @@ The design is cluster-wide from the start, so a third or fourth forge needs no r
 | VPCs       | EVPN zones span every node; a compute-only node needs MGMT and the VXLAN underlay, not VLAN 40 or 98                               |
 | Exit nodes | two stay enough (node-1, node-2); more can join the VRRP group later                                                             |
 | Images     | templates already live on the NAS; each new node keeps its own small cache (IMG-21)                                                |
-| CPU type   | VMs default to `x86-64-v3`, so they can move between different CPUs; *host CPU* VMs stay on matching hosts (VM-11)                 |
+| CPU type   | VMs default to `x86-64-v3`, so they can move between different CPUs; the admin can change the default via the `compute.default_cpu_type` setting; *host CPU* VMs stay on matching hosts (VM-11)                 |
 
 **Pressure points as it grows.**
 
