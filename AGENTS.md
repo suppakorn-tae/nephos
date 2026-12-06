@@ -86,7 +86,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Build components on **React Aria Components**. Never use the browser's `alert`, `confirm`, `prompt` or a native `<select>`; use our own dialogs, menus and toasts.
 - WCAG 2.2 AA, keyboard first, visible focus, contrast checked. Light, dark and system themes.
 - Wording: say **Virtual Machines**, never "VM", in the UI. Sizes in binary units (MiB, GiB). Times shown in the user's zone, stored in UTC.
-- Brand: accent `#3b82f6`, gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio.html` (same content as the `.drawio`). No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
+- Brand: accent `#3D4FE0` (dark `#8C9BFF`), logo gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio.html` (same content as the `.drawio`). No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
 - The dashboard reads data only through the public API (ARC-01).
 
 **Tests**

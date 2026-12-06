@@ -1,22 +1,22 @@
 /*
  * Component-level tokens that the global theme (src/app/globals.css) does not
  * carry: filled-button colours and the status palette. Values are the hi-fi
- * Foundations page; the light foregrounds are darkened a little from the
- * drawing so every pair clears WCAG 2.2 AA (4.5:1 text). Same names in light and
+ * Foundations page; the light warning foreground is darkened from the
+ * drawing's #F1C21B so it clears WCAG 2.2 AA (4.5:1 text); the rest are as drawn. Same names in light and
  * dark, like the global tokens. Used as `bg-(--ui-btn)` / `text-(color:--ui-success)`.
  */
 :root {
-  --ui-btn: #2563eb;
-  --ui-btn-hover: #1d4ed8;
+  --ui-btn: #3d4fe0;
+  --ui-btn-hover: #3040c8;
   --ui-btn-fg: #ffffff;
   --ui-danger-btn: #da1e28;
   --ui-danger-btn-hover: #b81921;
 
-  --ui-success: #0e6027;
-  --ui-success-bg: #def1e6;
+  --ui-success: #198038;
+  --ui-success-bg: #defbe6;
   --ui-warning: #7a5a00;
   --ui-warning-bg: #fcf4d6;
-  --ui-danger: #c4141d;
+  --ui-danger: #da1e28;
   --ui-danger-bg: #fff1f1;
   --ui-info: #0043ce;
   --ui-info-bg: #edf5ff;

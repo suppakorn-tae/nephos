@@ -36,13 +36,13 @@
   --text-2: #343a3f;
   --text-muted: #5d646d;
 
-  /* Interactivity. `--accent` is the brand blue (and its gradient below);
-     `--accent-text` is the darker, AA-contrast text/link companion. */
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --accent-soft: #eff6ff;
-  --accent-text: #1d4ed8;
-  --focus: #2563eb;
+  /* Interactivity: hi-fi accent #3D4FE0 (6.2:1 on white, so it is also the
+     text/link colour and the focus ring). Dark uses the lighter #8C9BFF. */
+  --accent: #3d4fe0;
+  --accent-hover: #3040c8;
+  --accent-soft: #e6e9fc;
+  --accent-text: #3d4fe0;
+  --focus: #3d4fe0;
 
   /* Brand gradient (logo / decorative rules only, never small text). */
   --gradient-from: #3b9cf6;
@@ -70,11 +70,11 @@
   --text-muted: #9ba3b5;
 
   /* Interactivity */
-  --accent: #3b82f6;
-  --accent-hover: #60a5fa;
+  --accent: #8c9bff;
+  --accent-hover: #a4b0ff;
   --accent-soft: #232c52;
-  --accent-text: #93c5fd;
-  --focus: #60a5fa;
+  --accent-text: #8c9bff;
+  --focus: #a4b0ff;
 
   /* Brand gradient */
   --gradient-from: #3b9cf6;
