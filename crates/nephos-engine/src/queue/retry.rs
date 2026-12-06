@@ -8,21 +8,23 @@ use super::{Error, Result};
 
 /// How often a job is retried and how long the queue waits between attempts.
 ///
-/// The delay doubles per attempt and stops growing at `max_delay`. A jitter
-/// shorter than `base` is added, derived from the job's UUID, so jobs that
-/// failed together (a restart, a network blip) do not retry together while the
-/// same job always waits the same time — a retried [`fail`](super::Queue::fail)
-/// is therefore reproducible.
+/// The delay doubles per attempt; the total, jitter included, never exceeds
+/// `max_delay`. A jitter shorter than `base` is mixed in, derived from the
+/// job's UUID, so jobs that failed together (a restart, a network blip) do not
+/// retry together while the same job always waits the same time — a retried
+/// [`fail`](super::Queue::fail) is therefore reproducible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     max_attempts: i32,
     base: Duration,
+    /// The longest wait between two attempts; [`Self::delay`] never exceeds
+    /// it, jitter included.
     max_delay: Duration,
 }
 
 impl RetryPolicy {
     /// A policy with at most `max_attempts` attempts, waiting `base`, `2 ×
-    /// base`, … up to `max_delay` between them.
+    /// base`, … up to `max_delay` between them (jitter included).
     pub fn new(max_attempts: i32, base: Duration, max_delay: Duration) -> Result<Self> {
         if max_attempts < 1 {
             return Err(Error::RetryPolicy("max_attempts must be at least 1"));
@@ -47,7 +49,7 @@ impl RetryPolicy {
         self.base
     }
 
-    /// The longest delay between two attempts.
+    /// The longest delay between two attempts, jitter included.
     pub fn max_delay(&self) -> Duration {
         self.max_delay
     }
@@ -55,14 +57,15 @@ impl RetryPolicy {
     /// The wait before attempt number `attempts` (`1` = the first retry).
     ///
     /// Attempts beyond 31 are treated as 31 so the exponent cannot overflow;
-    /// the cap applies long before that.
+    /// the cap applies long before that. The total, jitter included, never
+    /// exceeds [`max_delay`](Self::max_delay).
     #[must_use]
     pub fn delay(&self, job_id: Uuid, attempts: i32) -> Duration {
         let shift = attempts.saturating_sub(1).clamp(0, 31) as u32;
         let grown = self.base.saturating_mul(1u32 << shift);
         grown
-            .min(self.max_delay)
             .saturating_add(self.jitter(job_id))
+            .min(self.max_delay)
     }
 
     /// Up to `base` of jitter, deterministic per job.
@@ -114,11 +117,29 @@ mod tests {
     }
 
     #[test]
-    fn delay_is_capped() {
-        let id = Uuid::now_v7();
-        let capped = policy().delay(id, 40);
-        assert!(capped >= Duration::from_secs(1));
-        assert!(capped < Duration::from_millis(1100));
+    fn delay_is_capped_including_jitter() {
+        let policy = policy();
+        let max = policy.max_delay();
+        // Every jitter (derived from the job id) and every attempt count stays
+        // within the cap: the jitter is folded under `max_delay`, not added
+        // on top of it.
+        for seed in 0..=64u128 {
+            let id = Uuid::from_u128(seed);
+            for attempts in 1..=40 {
+                let delay = policy.delay(id, attempts);
+                assert!(
+                    delay <= max,
+                    "seed {seed}, attempt {attempts}: {delay:?} exceeds {max:?}"
+                );
+            }
+        }
+        // Once the doubling has hit the cap, the wait is exactly the cap, no
+        // matter which jitter the job id carries.
+        let id = Uuid::from_u128(1);
+        assert_eq!(policy.delay(id, 40), max);
+        assert_eq!(policy.delay(id, 100), max);
+        // The same job and attempt always get the same wait.
+        assert_eq!(policy.delay(id, 40), policy.delay(id, 40));
     }
 
     #[test]
