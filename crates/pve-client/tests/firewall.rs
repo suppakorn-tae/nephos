@@ -446,12 +446,14 @@ async fn cluster_firewall_switch_touches_only_enable() {
     )
     .on("PUT", "/cluster/firewall/options", Value::Null);
     let c = f.client();
-    assert!(c.set_cluster_firewall_enabled(true).await.unwrap());
-    assert!(!c.set_cluster_firewall_enabled(true).await.unwrap());
+    assert!(c.enable_cluster_firewall().await.unwrap());
+    assert!(!c.enable_cluster_firewall().await.unwrap());
     let m = f.mutations();
     assert_eq!(m.len(), 1);
     let b = form(&m[0]);
     assert_eq!(b.keys().collect::<Vec<_>>(), ["digest", "enable"]);
+    // it can only ever switch the firewall on
+    assert_eq!(b["enable"], "1");
     let o = c.cluster_firewall_options().await.unwrap();
     assert!(o.enable);
     assert_eq!(o.policy_in.as_deref(), Some("DROP"));
@@ -514,4 +516,78 @@ async fn vnet_firewall_is_limited_to_owned_vnets_in_owned_zones() {
     assert!(!c.ensure_vnet_firewall_rule("nxvnet1", &fwd).await.unwrap());
     assert!(c.delete_vnet_firewall_rule("nxvnet1", "f1").await.unwrap());
     assert!(!c.delete_vnet_firewall_rule("nxvnet1", "f1").await.unwrap());
+}
+
+#[tokio::test]
+async fn deleting_an_ipset_removes_entries_nephos_cannot_parse() {
+    let f = Fake::start().await;
+    f.on_seq(
+        "GET",
+        "/cluster/firewall/ipset",
+        vec![json!([{"name": "nx-office"}]), json!([])],
+    )
+    .on(
+        "GET",
+        "/cluster/firewall/ipset/nx-office",
+        json!([
+            {"cidr": "10.0.0.0/24"},
+            {"cidr": "fe80::/10"},
+            {"cidr": "dc/alias1"},
+            {"cidr": "10.0.0.1&x=1"}
+        ]),
+    )
+    .on(
+        "DELETE",
+        "/cluster/firewall/ipset/nx-office/10.0.0.0%2F24",
+        Value::Null,
+    )
+    .on(
+        "DELETE",
+        "/cluster/firewall/ipset/nx-office/fe80::%2F10",
+        Value::Null,
+    )
+    .on(
+        "DELETE",
+        "/cluster/firewall/ipset/nx-office/dc%2Falias1",
+        Value::Null,
+    )
+    .on(
+        "DELETE",
+        "/cluster/firewall/ipset/nx-office/10.0.0.1&x=1",
+        Value::Null,
+    )
+    .on("DELETE", "/cluster/firewall/ipset/nx-office", Value::Null);
+    let c = f.client();
+    assert!(c.delete_ipset("nx-office").await.unwrap());
+    let paths: Vec<String> = f.mutations().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/cluster/firewall/ipset/nx-office/10.0.0.0%2F24",
+            "/cluster/firewall/ipset/nx-office/fe80::%2F10",
+            "/cluster/firewall/ipset/nx-office/dc%2Falias1",
+            "/cluster/firewall/ipset/nx-office/10.0.0.1&x=1",
+            "/cluster/firewall/ipset/nx-office",
+        ]
+    );
+    // a second run finds nothing
+    assert!(!c.delete_ipset("nx-office").await.unwrap());
+    assert_eq!(f.mutations().len(), 5);
+}
+
+#[tokio::test]
+async fn an_unaddressable_ipset_entry_stops_the_delete_without_deleting_the_set() {
+    let f = Fake::start().await;
+    f.on(
+        "GET",
+        "/cluster/firewall/ipset",
+        json!([{"name": "nx-office"}]),
+    )
+    .on(
+        "GET",
+        "/cluster/firewall/ipset/nx-office",
+        json!([{"cidr": ".."}]),
+    );
+    assert!(f.client().delete_ipset("nx-office").await.is_err());
+    assert!(f.mutations().is_empty());
 }

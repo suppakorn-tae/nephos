@@ -387,9 +387,14 @@ impl PveClient {
 
     // ---- subnets -----------------------------------------------------------
 
-    /// Subnets of a Nephos VNet.
+    /// Subnets of a Nephos VNet. The VNet is re-read first: it must exist and
+    /// sit in a Nephos zone.
     pub async fn list_subnets(&self, vnet: &str) -> Result<Vec<Subnet>> {
-        names::owned_vnet(vnet)?;
+        self.require_vnet(vnet).await?;
+        self.subnets_of(vnet).await
+    }
+
+    async fn subnets_of(&self, vnet: &str) -> Result<Vec<Subnet>> {
         self.get(&["cluster", "sdn", "vnets", vnet, "subnets"], &[])
             .await
     }
@@ -398,7 +403,7 @@ impl PveClient {
     pub async fn ensure_subnet(&self, spec: &SubnetSpec) -> Result<bool> {
         spec.validate()?;
         self.require_vnet(&spec.vnet).await?;
-        let existing = self.list_subnets(&spec.vnet).await?;
+        let existing = self.subnets_of(&spec.vnet).await?;
         if existing.iter().any(|s| s.cidr == spec.cidr) {
             return Ok(false);
         }
@@ -421,8 +426,13 @@ impl PveClient {
     pub async fn delete_subnet(&self, vnet: &str, cidr: &str) -> Result<bool> {
         names::owned_vnet(vnet)?;
         names::network(cidr)?;
+        // a VNet that is gone has no subnets (retry-safe); one in a foreign
+        // zone is refused
+        if self.find_owned_vnet(vnet).await?.is_none() {
+            return Ok(false);
+        }
         let Some(found) = self
-            .list_subnets(vnet)
+            .subnets_of(vnet)
             .await?
             .into_iter()
             .find(|s| s.cidr == cidr)
@@ -441,20 +451,27 @@ impl PveClient {
         Ok(true)
     }
 
-    /// A Nephos VNet in a Nephos zone must exist before anything hangs off it.
-    pub(crate) async fn require_vnet(&self, vnet: &str) -> Result<Vnet> {
+    /// A Nephos VNet in a Nephos zone, re-read. `None` when it does not exist;
+    /// a VNet in a foreign zone is refused.
+    pub(crate) async fn find_owned_vnet(&self, vnet: &str) -> Result<Option<Vnet>> {
         names::owned_vnet(vnet)?;
-        let found = self.all_vnets().await?.into_iter().find(|v| v.id == vnet);
-        match found {
-            Some(v) if names::is_zone(&v.zone) => Ok(v),
+        match self.all_vnets().await?.into_iter().find(|v| v.id == vnet) {
+            Some(v) if names::is_zone(&v.zone) => Ok(Some(v)),
             Some(v) => Err(GuardViolation::NotOwned {
                 kind: "vnet",
                 id: vnet.to_owned(),
                 why: format!("it sits in zone `{}`, which is not a Nephos zone", v.zone),
             }
             .into()),
-            None => Err(Error::Config(format!("vnet `{vnet}` does not exist"))),
+            None => Ok(None),
         }
+    }
+
+    /// Like [`Self::find_owned_vnet`], but a missing VNet is an error.
+    pub(crate) async fn require_vnet(&self, vnet: &str) -> Result<Vnet> {
+        self.find_owned_vnet(vnet)
+            .await?
+            .ok_or_else(|| Error::Config(format!("vnet `{vnet}` does not exist")))
     }
 
     // ---- apply -------------------------------------------------------------

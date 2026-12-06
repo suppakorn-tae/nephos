@@ -189,13 +189,14 @@ impl PveClient {
         self.get(&["cluster", "firewall", "options"], &[]).await
     }
 
-    /// Switch the *cluster-wide* firewall on or off. This also controls every
-    /// node's host firewall, so only the installer or the engine's setup step
-    /// should call it. Policies and other cluster options are deliberately not
-    /// settable here. `true` when it changed.
-    pub async fn set_cluster_firewall_enabled(&self, enable: bool) -> Result<bool> {
+    /// Switch the *cluster-wide* firewall on. This also controls every node's
+    /// host firewall, so only the installer or the engine's setup step should
+    /// call it. There is deliberately no way to switch it off, and policies and
+    /// other cluster options are not settable (decided on #24: widen only when a
+    /// feature needs it). `true` when it changed.
+    pub async fn enable_cluster_firewall(&self) -> Result<bool> {
         let mut f = Form::new();
-        f.put("enable", flag(enable));
+        f.put("enable", flag(true));
         self.set_options_at(&["cluster", "firewall", "options"], &f)
             .await
     }

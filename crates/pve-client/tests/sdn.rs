@@ -378,3 +378,43 @@ async fn apply_returns_the_task_and_can_be_repeated() {
     assert_eq!(f.mutations().len(), 2);
     assert!(f.mutations().iter().all(|r| r.body.is_empty()));
 }
+
+#[tokio::test]
+async fn subnet_calls_on_a_vnet_in_a_foreign_zone_are_refused() {
+    let f = Fake::start().await;
+    f.on(
+        "GET",
+        "/cluster/sdn/vnets",
+        json!([vnet_json("nxvnet1", "home", 5)]),
+    )
+    // would match if the code ever got that far
+    .on(
+        "GET",
+        "/cluster/sdn/vnets/nxvnet1/subnets",
+        json!([{"id": "home-172.16.1.0-24", "cidr": "172.16.1.0/24"}]),
+    )
+    .on(
+        "DELETE",
+        "/cluster/sdn/vnets/nxvnet1/subnets/home-172.16.1.0-24",
+        Value::Null,
+    );
+    let c = f.client();
+    not_owned(c.list_subnets("nxvnet1").await.unwrap_err());
+    not_owned(
+        c.delete_subnet("nxvnet1", "172.16.1.0/24")
+            .await
+            .unwrap_err(),
+    );
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+    // the subnet list itself was never read
+    assert!(f.requests().iter().all(|r| !r.path.ends_with("/subnets")));
+}
+
+#[tokio::test]
+async fn deleting_a_subnet_of_a_missing_vnet_is_a_no_op() {
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/sdn/vnets", json!([]));
+    let c = f.client();
+    assert!(!c.delete_subnet("nxvnet1", "172.16.1.0/24").await.unwrap());
+    assert!(f.mutations().is_empty());
+}

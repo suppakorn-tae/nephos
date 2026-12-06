@@ -188,8 +188,10 @@ impl PveClient {
         if !self.all_ipsets().await?.iter().any(|s| s.name == name) {
             return Ok(false);
         }
+        // entries an admin added may be IPv6 or aliases that Nephos cannot
+        // parse: delete each by the exact string Proxmox stores
         for e in self.ipset_entries(name).await? {
-            self.delete_ipset_entry(name, &e.cidr).await?;
+            self.send_ipset_entry_delete(name, &e.cidr).await?;
         }
         self.send(
             Method::DELETE,
@@ -257,15 +259,32 @@ impl PveClient {
         {
             return Ok(false);
         }
-        // the `/` in a CIDR is percent-encoded by the path builder
+        self.send_ipset_entry_delete(name, cidr).await?;
+        Ok(true)
+    }
+
+    /// `DELETE` one entry by its stored string. The path builder
+    /// percent-encodes it (`/` becomes `%2F`), so it cannot add path segments;
+    /// strings that could not be one segment are refused.
+    async fn send_ipset_entry_delete(&self, name: &str, stored: &str) -> Result<()> {
+        let ok = !stored.is_empty()
+            && stored.len() <= 255
+            && !matches!(stored, "." | "..")
+            && stored.bytes().all(|b| (0x21..0x7f).contains(&b));
+        if !ok {
+            return Err(Error::Decode(format!(
+                "ip set `{name}` has an entry that cannot be addressed: `{}`",
+                stored.escape_debug()
+            )));
+        }
         self.send(
             Method::DELETE,
-            &["cluster", "firewall", "ipset", name, cidr],
+            &["cluster", "firewall", "ipset", name, stored],
             &[],
             &[],
         )
         .await?;
-        Ok(true)
+        Ok(())
     }
 }
 
