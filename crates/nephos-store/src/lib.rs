@@ -1,5 +1,5 @@
-//! PostgreSQL access (sqlx): the connection pool, embedded migrations and
-//! the test database harness.
+//! PostgreSQL access (sqlx): the connection pool, embedded migrations, the
+//! test database harness and the encrypted [`secrets`] store.
 //!
 //! Migrations live in the repository-root `migrations/` directory (shared
 //! with the `migrations` CI job) and are embedded at compile time, so a
@@ -7,9 +7,12 @@
 //! with `TimeZone=UTC` (DB-05 / AD-11).
 //!
 //! Repository functions for later issues live in this crate, next to the
-//! queries they serve; `src/secrets` is out of scope here (issue #12).
+//! queries they serve. [`secrets`] (NFR-02, DB-09) is the first one: it
+//! encrypts values with a key from `NEPHOS_MASTER_KEY_FILE` before they reach
+//! the `secrets` table.
 
 mod error;
+pub mod secrets;
 mod testdb;
 
 pub use error::{Error, Result};
