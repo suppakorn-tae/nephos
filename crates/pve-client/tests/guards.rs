@@ -170,14 +170,37 @@ async fn config_change_cannot_remove_the_tag() {
 }
 
 #[tokio::test]
-async fn config_keys_cannot_smuggle_path_or_form_syntax() {
+async fn config_keys_cannot_smuggle_control_parameters() {
     let f = world().await;
-    let r = f
-        .client()
-        .set_vm_config(10001, &VmConfigUpdate::new().set("cores=1&delete", 1))
-        .await;
-    assert!(matches!(r, Err(Error::Config(_))), "{r:?}");
-    assert!(f.mutations().is_empty());
+    let c = f.client();
+    let updates = [
+        VmConfigUpdate::new().set("cores=1&delete", 1),
+        // Proxmox's own "delete these keys" parameter would drop the tag
+        VmConfigUpdate::new().set("delete", "tags"),
+        VmConfigUpdate::new().set("delete", "tags,cores"),
+        VmConfigUpdate::new().set("Delete", "tags"),
+        VmConfigUpdate::new().set("revert", "tags"),
+        VmConfigUpdate::new().set("digest", "x"),
+        VmConfigUpdate::new().set("skiplock", 1),
+        VmConfigUpdate::new().set("force", 1),
+        VmConfigUpdate::new().set("background_delay", 1),
+        VmConfigUpdate::new().set("node", "node-2"),
+        VmConfigUpdate::new().set("vmid", 100),
+        VmConfigUpdate::new().set("pool", "other"),
+        VmConfigUpdate::new().set("a/b", 1),
+        VmConfigUpdate::new().set("", 1),
+        VmConfigUpdate::new().delete("tags,cores"),
+        VmConfigUpdate::new().delete("delete"),
+        VmConfigUpdate::new().delete("cores&delete=tags"),
+    ];
+    for update in &updates {
+        let r = c.set_vm_config(10001, update).await;
+        assert!(
+            matches!(r, Err(Error::Config(_) | Error::Guard(_))),
+            "{update:?}: {r:?}"
+        );
+    }
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
 }
 
 #[tokio::test]

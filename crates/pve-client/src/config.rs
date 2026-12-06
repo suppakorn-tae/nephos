@@ -83,6 +83,11 @@ impl Config {
                 "base URL must be http(s)://host[:port]".into(),
             ));
         }
+        if base_url.scheme() == "http" && !is_loopback(&base_url) {
+            return Err(Error::Config(
+                "http:// is only allowed for loopback hosts; use https://".into(),
+            ));
+        }
         if !valid_token_id(&token_id) {
             return Err(Error::Config(
                 "token ID must look like user@realm!name".into(),
@@ -97,6 +102,15 @@ impl Config {
             request_timeout: Duration::from_secs(30),
             task_poll_interval: Duration::from_secs(1),
         })
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -248,6 +262,10 @@ mod tests {
     #[test]
     fn config_validates_inputs_and_hides_the_secret() {
         assert!(Config::new("ftp://x", "nephos@pve!panel", "s").is_err());
+        assert!(Config::new("http://node-1:8006", "nephos@pve!panel", "s").is_err());
+        assert!(Config::new("http://10.0.0.1:8006", "nephos@pve!panel", "s").is_err());
+        assert!(Config::new("http://127.0.0.1:8006", "nephos@pve!panel", "s").is_ok());
+        assert!(Config::new("http://[::1]:8006", "nephos@pve!panel", "s").is_ok());
         assert!(Config::new("https://node-1:8006", "nephos", "s").is_err());
         assert!(Config::new("https://node-1:8006", "nephos@pve!pa=nel", "s").is_err());
         let cfg = Config::new("https://node-1:8006", "nephos@pve!panel", "super-secret").unwrap();

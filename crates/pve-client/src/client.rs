@@ -90,7 +90,9 @@ impl PveClient {
             .timeout(config.request_timeout)
             .user_agent("nephos-pve-client")
             // never send the token to another host
-            .redirect(redirect::Policy::none());
+            .redirect(redirect::Policy::none())
+            // never route the token through a proxy from the environment
+            .no_proxy();
         match &config.trust {
             TlsTrust::System => {}
             TlsTrust::CaPem(pem) => {
@@ -309,7 +311,7 @@ impl PveClient {
             return Err(tag_removal().into());
         }
         for key in update.set.keys().chain(&update.delete) {
-            if !valid_name(key) {
+            if !valid_config_key(key) {
                 return Err(Error::Config(format!("invalid config key `{key}`")));
             }
         }
@@ -336,6 +338,12 @@ impl PveClient {
     }
 
     async fn put_config(&self, vm: &Vm, update: &VmConfigUpdate) -> Result<()> {
+        // `digest` makes Proxmox refuse the write when the config changed since
+        // our guard read, so the tag check cannot be raced.
+        let digest = match vm.config.get("digest") {
+            Some(Value::String(d)) => Some(d.clone()),
+            _ => None,
+        };
         let mut form: Vec<(&str, String)> = update
             .set
             .iter()
@@ -346,6 +354,9 @@ impl PveClient {
         }
         if form.is_empty() {
             return Ok(());
+        }
+        if let Some(d) = digest {
+            form.push(("digest", d));
         }
         self.send(
             Method::PUT,
@@ -496,6 +507,32 @@ impl PveClient {
             .map(Value::take)
             .unwrap_or(Value::Null))
     }
+}
+
+/// Parameters of `PUT /config` that are not config keys. They must never be
+/// settable as keys: `delete` would drop the Nephos tag behind the guard's back.
+const CONTROL_PARAMS: &[&str] = &[
+    "delete",
+    "revert",
+    "digest",
+    "skiplock",
+    "force",
+    "background_delay",
+    "node",
+    "vmid",
+    "pool",
+    "current",
+    "snapshot",
+];
+
+/// A plain config key: lower-case letters, digits and `_`, not a control parameter.
+fn valid_config_key(key: &str) -> bool {
+    key.len() <= 64
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !CONTROL_PARAMS.contains(&key)
 }
 
 fn upid_from(data: &Value) -> Result<Upid> {

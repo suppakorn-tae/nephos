@@ -285,3 +285,31 @@ async fn wait_task_reports_failure_warnings_and_timeout() {
         .unwrap_err();
     assert!(matches!(e, Error::TaskTimeout { .. }), "{e:?}");
 }
+
+#[tokio::test]
+async fn config_writes_carry_the_digest_from_the_guard_read() {
+    let f = Fake::start().await;
+    f.vm(10001, TAG, true).pool(&[10001]);
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/config",
+        json!({"tags": "nephos-managed", "digest": "abc123"}),
+    );
+    f.on("PUT", "/nodes/node-1/qemu/10001/config", json!(null));
+    let c = f.client();
+    c.add_vm_tag(10001, "x").await.unwrap();
+    c.set_vm_config(10001, &VmConfigUpdate::new().set("cores", 2))
+        .await
+        .unwrap();
+    for put in f.mutations() {
+        assert!(put.body.contains("digest=abc123"), "{}", put.body);
+    }
+}
+
+#[test]
+fn plain_http_is_only_allowed_on_loopback() {
+    use pve_client::Config;
+    assert!(Config::new("http://node-1.example.com:8006", "nephos@pve!panel", "s").is_err());
+    assert!(Config::new("http://127.0.0.1:8006", "nephos@pve!panel", "s").is_ok());
+    assert!(Config::new("https://node-1.example.com:8006", "nephos@pve!panel", "s").is_ok());
+}
