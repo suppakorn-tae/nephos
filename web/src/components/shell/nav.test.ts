@@ -1,3 +1,4 @@
+// Tests the sidebar navigation: service grouping, owned and disabled kinds, unique hrefs, active links.
 import { describe, expect, it } from 'vitest';
 import { STATIC_KINDS, type KindEntry } from './kinds';
 import { allNavItems, buildNav, buildServiceGroups, isActivePath } from './nav';
