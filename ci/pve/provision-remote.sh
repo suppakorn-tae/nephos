@@ -12,11 +12,15 @@ TEMPLATE_VMID=10000
 STORAGE=local-lvm
 
 # What the Nephos token may do (ISO-02): manage VMs and read the pool, on the pool and on the one
-# storage where VM disks are allocated. Nothing on /, no Sys.*, nothing on other VMs.
+# storage where VM disks are allocated (plus read-only Sys.Audit, see below). Nothing on other VMs.
 PRIVS='Pool.Audit,Pool.Allocate,VM.Allocate,VM.Audit,VM.Clone,VM.PowerMgmt,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,Datastore.Audit,Datastore.AllocateSpace'
 
 pvesh get "/pools/$POOL" >/dev/null 2>&1 || pvesh create /pools --poolid "$POOL" >&2
 pveum role add "$ROLE" --privs "$PRIVS" >&2 2>/dev/null || pveum role modify "$ROLE" --privs "$PRIVS" >&2
+# Proxmox 9.3 answers GET /version (which pve-client calls) only with Sys.Audit on "/". That is
+# read-only node information, not access to any VM; kept as its own role so it stays visible.
+AUDIT_ROLE=NephosNodeAudit
+pveum role add "$AUDIT_ROLE" --privs Sys.Audit >&2 2>/dev/null || pveum role modify "$AUDIT_ROLE" --privs Sys.Audit >&2
 pveum user add "$USERID" --comment 'Nephos contract tests' >&2 2>/dev/null || true
 pveum user token remove "$USERID" "$TOKEN" >&2 2>/dev/null || true
 SECRET=$(pveum user token add "$USERID" "$TOKEN" --privsep 1 --output-format json | perl -MJSON -0777 -ne 'print decode_json($_)->{value}')
@@ -24,6 +28,8 @@ for path in "/pool/$POOL" "/storage/$STORAGE"; do
   pveum acl modify "$path" --roles "$ROLE" --users "$USERID" >&2
   pveum acl modify "$path" --roles "$ROLE" --tokens "$USERID!$TOKEN" >&2
 done
+pveum acl modify / --roles "$AUDIT_ROLE" --users "$USERID" >&2
+pveum acl modify / --roles "$AUDIT_ROLE" --tokens "$USERID!$TOKEN" >&2
 
 # A tiny tagged template in the pool. Nested KVM is not available inside the nested VM, so the
 # guests run under software emulation (kvm=0); an empty 1 GiB disk is enough for clone/start/stop.
