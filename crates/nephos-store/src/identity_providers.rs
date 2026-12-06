@@ -412,10 +412,12 @@ mod tests {
     async fn create_test_user(pool: &sqlx::PgPool) -> Uuid {
         use crate::users::NewUser;
         let hash = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$9pXZ0m9K2q3r3H0hH1n2cQ3v0kZ1n3o5Q7s9u1w3y5A8";
+        let short = Uuid::now_v7().simple().to_string();
+        let username = format!("oidc-{}", &short[..8]);
         let user = crate::users::create(
             pool,
             &NewUser {
-                username: format!("oidc-test-user-{}", Uuid::now_v7().simple()),
+                username,
                 first_name: "OIDC".to_owned(),
                 last_name: "Test".to_owned(),
                 email: None,
