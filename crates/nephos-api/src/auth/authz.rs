@@ -227,7 +227,6 @@ mod tests {
     use axum::http::{Method, StatusCode};
     use axum::middleware::from_fn_with_state;
     use axum::response::{IntoResponse, Response};
-    use axum::routing::get;
     use nephos_store::users::{NewUser, User, create};
     use nephos_store::{Database, TestDatabase};
     use time::OffsetDateTime;
@@ -515,7 +514,7 @@ mod tests {
 
     fn guarded_app(state: AppState) -> Router<()> {
         Router::new()
-            .route("/project", get(ok_handler))
+            .route("/project", axum::routing::any(ok_handler))
             .layer(from_fn_with_state(state, guard_project_creation))
     }
 
