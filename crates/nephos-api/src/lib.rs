@@ -4,6 +4,7 @@
 //! OpenAPI document the dashboard's client is generated from. `nephos serve`
 //! mounts [`router`]; `nephos openapi` prints [`openapi`].
 
+pub mod auth;
 pub mod config;
 pub mod health;
 pub mod openapi;
@@ -26,6 +27,7 @@ pub use openapi::{ApiDoc, openapi};
 pub struct AppState {
     db: Database,
     events: EventBus,
+    auth: auth::AuthState,
 }
 
 impl AppState {
@@ -33,7 +35,11 @@ impl AppState {
     /// AD-04) in state the router can share.
     pub fn new(db: Database) -> Self {
         let events = EventBus::new(db.pool().clone());
-        Self { db, events }
+        Self {
+            db,
+            events,
+            auth: auth::AuthState::new(),
+        }
     }
 
     /// The database handle.
@@ -45,16 +51,24 @@ impl AppState {
     pub fn events(&self) -> &EventBus {
         &self.events
     }
+
+    /// The auth state behind sign-in and sessions (AUTH-01).
+    pub fn auth(&self) -> &auth::AuthState {
+        &self.auth
+    }
 }
 
 /// Builds the API router.
 ///
 /// `GET /healthz` answers without touching the state; `GET /readyz` checks
-/// the database. Later issues add their routes here.
+/// the database. The auth routes ([`auth::router`]) resolve the session
+/// cookie for every request, so a route that needs a caller only has to take
+/// [`auth::Caller`]. Later issues add their routes here.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route(health::HEALTHZ_PATH, get(health::healthz))
         .route(health::READYZ_PATH, get(health::readyz))
         .route(sse::EVENTS_PATH, get(sse::events))
+        .merge(auth::router(state.clone()))
         .with_state(state)
 }

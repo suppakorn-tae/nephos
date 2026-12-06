@@ -4,6 +4,158 @@
  */
 
 export interface paths {
+    "/api/admin/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/users` — every user, ordered by username. */
+        get: operations["list_users"];
+        put?: never;
+        /**
+         * `POST /api/admin/users` — create a local account.
+         * @description The server generates the first password and returns it once; the account
+         *     must change it at the next sign-in.
+         */
+        post: operations["create_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/users/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * `PATCH /api/admin/users/{id}` — edit names, the admin flag or the disabled
+         *     flag.
+         * @description Disabling a user ends their sessions. Disabling or demoting the last
+         *     enabled admin is refused with `409` (AUTH-04).
+         */
+        patch: operations["update_user"];
+        trace?: never;
+    };
+    "/api/admin/users/{id}/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/admin/users/{id}/password` — reset a user's password.
+         * @description The server generates a new password and returns it once; every session of
+         *     the user ends and the account must change the password at the next
+         *     sign-in.
+         */
+        post: operations["reset_password"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/auth/login` — sign in with a local password.
+         * @description On success the answer sets the `__Host-nephos` session cookie (host-only,
+         *     `Secure`, `HttpOnly`, `SameSite=Strict`, EP-08) with a fresh random token
+         *     and returns the user. A session cookie the request already carried is
+         *     replaced, so a token planted before sign-in is useless (session fixation).
+         *
+         *     Failed attempts are rate limited per username and per (username, client
+         *     address); over the limit the answer is `429` with `Retry-After`.
+         */
+        post: operations["login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/auth/logout` — end the session and clear the cookie.
+         * @description Always answers `204`, also when there was no live session: signing out
+         *     twice is harmless.
+         */
+        post: operations["logout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/auth/me` — the signed-in user. */
+        get: operations["me"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/auth/password` — change your own password.
+         * @description The current password must be given, the new one must satisfy the policy,
+         *     and every other session of the user is ended; the session that makes the
+         *     change stays signed in. `must_change` is cleared.
+         */
+        post: operations["change_password"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -74,12 +226,119 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Body of `POST /api/auth/password`. */
+        ChangePasswordRequest: {
+            /** @description The password in use now. */
+            current: string;
+            /** @description The new password. */
+            new: string;
+        };
+        /** @description Body of `POST /api/admin/users`. */
+        CreateUserRequest: {
+            /** @description Contact address; optional, never used to link a login. */
+            email?: string | null;
+            /** @description First name. */
+            first_name: string;
+            /** @description Whether the new user is an administrator. */
+            is_admin?: boolean;
+            /** @description Last name. */
+            last_name: string;
+            /**
+             * @description The username: 2-32 characters, lower-case letters, digits, `.`, `_`
+             *     or `-`; upper-case letters and surrounding spaces are folded to the
+             *     canonical form.
+             */
+            username: string;
+        };
+        /** @description Answer of `POST /api/admin/users`: the user and the one-time password. */
+        CreatedUser: {
+            /**
+             * @description The generated password, shown once. The user must change it at the
+             *     next sign-in.
+             */
+            password: string;
+            /** @description The new user. */
+            user: components["schemas"]["UserView"];
+        };
+        /** @description The JSON body of an error answer; every failing route returns this shape. */
+        ErrorView: {
+            /** @description What went wrong and what to do about it. */
+            error: string;
+        };
+        /** @description Body of `POST /api/auth/login`. */
+        LoginRequest: {
+            /** @description The password. */
+            password: string;
+            /** @description The username; case and surrounding spaces do not matter. */
+            username: string;
+        };
         /** @description Body of `GET /readyz`. */
         Ready: {
             /** @description `"ok"`, or what failed and what to do about it. */
             database: string;
             /** @description `"ready"` when every dependency is reachable, otherwise `"not ready"`. */
             status: string;
+        };
+        /** @description Answer of `POST /api/admin/users/{id}/password`. */
+        ResetPasswordResponse: {
+            /**
+             * @description The new password, shown once. The user must change it at the next
+             *     sign-in.
+             */
+            password: string;
+        };
+        /**
+         * @description Body of `PATCH /api/admin/users/{id}`; every field is optional and only
+         *     the fields given change.
+         */
+        UpdateUserRequest: {
+            /** @description Whether the account is disabled. */
+            disabled?: boolean | null;
+            /** @description New first name. */
+            first_name?: string | null;
+            /** @description Whether the user is an administrator. */
+            is_admin?: boolean | null;
+            /** @description New last name. */
+            last_name?: string | null;
+        };
+        /**
+         * @description A user as the API returns it.
+         *
+         *     This is the contract the dashboard and the CLI read
+         *     (`openapi/nephos.json`); `password` never appears here.
+         */
+        UserView: {
+            /**
+             * Format: date-time
+             * @description When the account was created (UTC).
+             */
+            created_at: string;
+            /** @description Whether the account is disabled. */
+            disabled: boolean;
+            /** @description Contact address, if any; never used to link a login. */
+            email?: string | null;
+            /** @description First name. */
+            first_name: string;
+            /** @description Whether the account has a local password. */
+            has_password: boolean;
+            /**
+             * Format: uuid
+             * @description Permanent UUIDv7 id (AUTH-07).
+             */
+            id: string;
+            /** @description Whether the user is an administrator. */
+            is_admin: boolean;
+            /**
+             * Format: date-time
+             * @description Last successful sign-in (UTC), if any.
+             */
+            last_login_at?: string | null;
+            /** @description Last name. */
+            last_name: string;
+            /** @description Whether the user must change the password at the next sign-in. */
+            must_change: boolean;
+            /** @description Unique, lower-case username. */
+            username: string;
         };
     };
     responses: never;
@@ -90,6 +349,391 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateUserRequest"];
+            };
+        };
+        responses: {
+            /** @description The user and their one-time password */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedUser"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The username is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The username is outside the rule */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    update_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateUserRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description The request changes nothing or a name is empty */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No user has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The last enabled admin cannot be disabled or demoted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    reset_password: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new one-time password */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetPasswordResponse"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No user has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoginRequest"];
+            };
+        };
+        responses: {
+            /** @description Signed in; the answer sets the session cookie */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description The username or password is wrong */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The account is disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Too many failed attempts; see Retry-After */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    logout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed out; the answer clears the session cookie */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The database is not reachable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The signed-in user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    change_password: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangePasswordRequest"];
+            };
+        };
+        responses: {
+            /** @description The password is changed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in, or the current password is wrong */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The new password is outside the policy */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     events: {
         parameters: {
             query?: {

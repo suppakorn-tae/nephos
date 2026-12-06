@@ -10,6 +10,461 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/api/admin/users": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/users` — every user, ordered by username.",
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "description": "Every user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/UserView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/users` — create a local account.",
+        "description": "The server generates the first password and returns it once; the account\nmust change it at the next sign-in.",
+        "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The user and their one-time password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedUser"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The username is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The username is outside the rule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}": {
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`PATCH /api/admin/users/{id}` — edit names, the admin flag or the disabled\nflag.",
+        "description": "Disabling a user ends their sessions. Disabling or demoting the last\nenabled admin is refused with `409` (AUTH-04).",
+        "operationId": "update_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request changes nothing or a name is empty",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No user has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The last enabled admin cannot be disabled or demoted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}/password": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/users/{id}/password` — reset a user's password.",
+        "description": "The server generates a new password and returns it once; every session of\nthe user ends and the account must change the password at the next\nsign-in.",
+        "operationId": "reset_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The new one-time password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetPasswordResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No user has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/auth/login` — sign in with a local password.",
+        "description": "On success the answer sets the `__Host-nephos` session cookie (host-only,\n`Secure`, `HttpOnly`, `SameSite=Strict`, EP-08) with a fresh random token\nand returns the user. A session cookie the request already carried is\nreplaced, so a token planted before sign-in is useless (session fixation).\n\nFailed attempts are rate limited per username and per (username, client\naddress); over the limit the answer is `429` with `Retry-After`.",
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in; the answer sets the session cookie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The username or password is wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The account is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed attempts; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/auth/logout` — end the session and clear the cookie.",
+        "description": "Always answers `204`, also when there was no live session: signing out\ntwice is harmless.",
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Signed out; the answer clears the session cookie"
+          },
+          "500": {
+            "description": "The database is not reachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /api/auth/me` — the signed-in user.",
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "description": "The signed-in user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/password": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/auth/password` — change your own password.",
+        "description": "The current password must be given, the new one must satisfy the policy,\nand every other session of the user is ended; the session that makes the\nchange stays signed in. `must_change` is cleared.",
+        "operationId": "change_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The password is changed"
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in, or the current password is wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The new password is outside the policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/events": {
       "get": {
         "tags": [
@@ -116,6 +571,107 @@
   },
   "components": {
     "schemas": {
+      "ChangePasswordRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/auth/password`.",
+        "required": [
+          "current",
+          "new"
+        ],
+        "properties": {
+          "current": {
+            "type": "string",
+            "description": "The password in use now."
+          },
+          "new": {
+            "type": "string",
+            "description": "The new password."
+          }
+        }
+      },
+      "CreateUserRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/users`.",
+        "required": [
+          "username",
+          "first_name",
+          "last_name"
+        ],
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Contact address; optional, never used to link a login."
+          },
+          "first_name": {
+            "type": "string",
+            "description": "First name."
+          },
+          "is_admin": {
+            "type": "boolean",
+            "description": "Whether the new user is an administrator."
+          },
+          "last_name": {
+            "type": "string",
+            "description": "Last name."
+          },
+          "username": {
+            "type": "string",
+            "description": "The username: 2-32 characters, lower-case letters, digits, `.`, `_`\nor `-`; upper-case letters and surrounding spaces are folded to the\ncanonical form."
+          }
+        }
+      },
+      "CreatedUser": {
+        "type": "object",
+        "description": "Answer of `POST /api/admin/users`: the user and the one-time password.",
+        "required": [
+          "user",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "The generated password, shown once. The user must change it at the\nnext sign-in."
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserView",
+            "description": "The new user."
+          }
+        }
+      },
+      "ErrorView": {
+        "type": "object",
+        "description": "The JSON body of an error answer; every failing route returns this shape.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "What went wrong and what to do about it."
+          }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/auth/login`.",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "The password."
+          },
+          "username": {
+            "type": "string",
+            "description": "The username; case and surrounding spaces do not matter."
+          }
+        }
+      },
       "Ready": {
         "type": "object",
         "description": "Body of `GET /readyz`.",
@@ -131,6 +687,123 @@
           "status": {
             "type": "string",
             "description": "`\"ready\"` when every dependency is reachable, otherwise `\"not ready\"`."
+          }
+        }
+      },
+      "ResetPasswordResponse": {
+        "type": "object",
+        "description": "Answer of `POST /api/admin/users/{id}/password`.",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "The new password, shown once. The user must change it at the next\nsign-in."
+          }
+        }
+      },
+      "UpdateUserRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/admin/users/{id}`; every field is optional and only\nthe fields given change.",
+        "properties": {
+          "disabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the account is disabled."
+          },
+          "first_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New first name."
+          },
+          "is_admin": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the user is an administrator."
+          },
+          "last_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New last name."
+          }
+        }
+      },
+      "UserView": {
+        "type": "object",
+        "description": "A user as the API returns it.\n\nThis is the contract the dashboard and the CLI read\n(`openapi/nephos.json`); `password` never appears here.",
+        "required": [
+          "id",
+          "username",
+          "first_name",
+          "last_name",
+          "is_admin",
+          "disabled",
+          "has_password",
+          "must_change",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the account was created (UTC)."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether the account is disabled."
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Contact address, if any; never used to link a login."
+          },
+          "first_name": {
+            "type": "string",
+            "description": "First name."
+          },
+          "has_password": {
+            "type": "boolean",
+            "description": "Whether the account has a local password."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent UUIDv7 id (AUTH-07)."
+          },
+          "is_admin": {
+            "type": "boolean",
+            "description": "Whether the user is an administrator."
+          },
+          "last_login_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last successful sign-in (UTC), if any."
+          },
+          "last_name": {
+            "type": "string",
+            "description": "Last name."
+          },
+          "must_change": {
+            "type": "boolean",
+            "description": "Whether the user must change the password at the next sign-in."
+          },
+          "username": {
+            "type": "string",
+            "description": "Unique, lower-case username."
           }
         }
       }

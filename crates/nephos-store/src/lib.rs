@@ -17,6 +17,7 @@ pub mod events;
 pub mod hosts;
 pub mod secrets;
 mod testdb;
+pub mod users;
 
 pub use error::{Error, Result};
 pub use testdb::TestDatabase;
