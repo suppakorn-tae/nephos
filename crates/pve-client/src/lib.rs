@@ -13,14 +13,24 @@
 mod client;
 mod config;
 mod error;
+mod firewall;
 mod guard;
+mod sdn;
 mod task;
 mod types;
 
 pub use client::{CloneRequest, PveClient, VmConfigUpdate};
 pub use config::{Config, Secret, TlsTrust};
 pub use error::{Error, GuardViolation, Result};
+pub use firewall::{
+    FirewallOptions, IpSet, IpSetEntry, IpSetEntrySpec, LogLevel, Policy, Rule, RuleAction,
+    RuleKind, RuleSpec, SecurityGroup, VmFirewallOptions, VnetFirewallOptions,
+};
 pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
+pub use sdn::{
+    GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, VNI_MAX, Vnet,
+    VnetSpec, Zone, ZoneSpec,
+};
 pub use task::Upid;
 pub use types::{
     ClusterNode, ClusterStatus, NodeInfo, Pool, PoolMember, PowerState, TaskStatus, Version, Vm,

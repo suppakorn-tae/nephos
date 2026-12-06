@@ -38,6 +38,17 @@ pub enum GuardViolation {
         /// The tag that must stay.
         tag: String,
     },
+    /// An SDN or firewall object is not a Nephos object (wrong ID prefix, or an
+    /// existing object that is not what Nephos creates).
+    #[error("{kind} `{id}` is not a Nephos object: {why}")]
+    NotOwned {
+        /// What kind of object (`zone`, `vnet`, `security group`, ...).
+        kind: &'static str,
+        /// The refused ID.
+        id: String,
+        /// The rule it broke.
+        why: String,
+    },
 }
 
 /// An error from the Proxmox client.

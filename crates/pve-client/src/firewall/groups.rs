@@ -1,0 +1,279 @@
+//! Cluster security groups (FW-02) and IP sets. Nephos only touches groups and
+//! IP sets whose name carries its prefix; everything else in the cluster
+//! firewall is invisible to it.
+
+use reqwest::Method;
+use serde::Deserialize;
+
+use super::rule::{Rule, RuleScope, RuleSpec};
+use crate::client::PveClient;
+use crate::error::{Error, Result};
+use crate::sdn::names::{self, Form, flex_bool};
+
+/// A security group as Proxmox lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SecurityGroup {
+    /// Group name (`ng<short-id>`).
+    pub group: String,
+    /// Its comment.
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// An IP set as Proxmox lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct IpSet {
+    /// IP set name.
+    pub name: String,
+    /// Its comment.
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// An entry to put in an IP set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpSetEntrySpec {
+    /// `a.b.c.d` or `a.b.c.d/n`.
+    pub cidr: String,
+    /// Exclude this address instead of matching it.
+    pub nomatch: bool,
+    /// Readable text (printable ASCII, at most 255).
+    pub comment: Option<String>,
+}
+
+/// An IP set entry as Proxmox lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct IpSetEntry {
+    /// The address or network.
+    pub cidr: String,
+    /// Whether it is an exclusion.
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub nomatch: bool,
+    /// Its comment.
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+impl PveClient {
+    // ---- security groups ---------------------------------------------------
+
+    async fn all_groups(&self) -> Result<Vec<SecurityGroup>> {
+        self.get(&["cluster", "firewall", "groups"], &[]).await
+    }
+
+    /// The Nephos security groups (foreign groups are dropped).
+    pub async fn list_security_groups(&self) -> Result<Vec<SecurityGroup>> {
+        Ok(self
+            .all_groups()
+            .await?
+            .into_iter()
+            .filter(|g| names::is_group(&g.group))
+            .collect())
+    }
+
+    /// Create a Nephos security group. `false` when it already exists.
+    pub async fn ensure_security_group(&self, group: &str, comment: Option<&str>) -> Result<bool> {
+        names::owned_group(group)?;
+        if let Some(c) = comment {
+            names::text("comment", c, 255)?;
+        }
+        if self.all_groups().await?.iter().any(|g| g.group == group) {
+            return Ok(false);
+        }
+        let mut f = Form::new();
+        f.put("group", group).put_opt("comment", comment);
+        self.send(
+            Method::POST,
+            &["cluster", "firewall", "groups"],
+            &[],
+            f.as_slice(),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Delete a Nephos security group and its rules. `false` when it is gone.
+    /// Proxmox refuses while a VM rule still refers to it.
+    pub async fn delete_security_group(&self, group: &str) -> Result<bool> {
+        names::owned_group(group)?;
+        if !self.all_groups().await?.iter().any(|g| g.group == group) {
+            return Ok(false);
+        }
+        self.flush_rules_at(&["cluster", "firewall", "groups", group])
+            .await?;
+        self.send(
+            Method::DELETE,
+            &["cluster", "firewall", "groups", group],
+            &[],
+            &[],
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Rules of a Nephos security group, in order.
+    pub async fn group_rules(&self, group: &str) -> Result<Vec<Rule>> {
+        names::owned_group(group)?;
+        self.rules_at(&["cluster", "firewall", "groups", group])
+            .await
+    }
+
+    /// Create or update one rule of a Nephos security group. `true` when
+    /// something was sent. The group must exist.
+    pub async fn ensure_group_rule(&self, group: &str, rule: &RuleSpec) -> Result<bool> {
+        names::owned_group(group)?;
+        rule.validate(RuleScope::Group)?;
+        if !self.all_groups().await?.iter().any(|g| g.group == group) {
+            return Err(Error::Config(format!(
+                "security group `{group}` does not exist"
+            )));
+        }
+        self.ensure_rule_at(&["cluster", "firewall", "groups", group], rule)
+            .await
+    }
+
+    /// Delete a rule of a Nephos security group by its Nephos ID. `false` when
+    /// it, or the group, is already gone.
+    pub async fn delete_group_rule(&self, group: &str, id: &str) -> Result<bool> {
+        names::owned_group(group)?;
+        check_rule_id(id)?;
+        if !self.all_groups().await?.iter().any(|g| g.group == group) {
+            return Ok(false);
+        }
+        self.delete_rule_at(&["cluster", "firewall", "groups", group], id)
+            .await
+    }
+
+    // ---- IP sets -------------------------------------------------------------
+
+    async fn all_ipsets(&self) -> Result<Vec<IpSet>> {
+        self.get(&["cluster", "firewall", "ipset"], &[]).await
+    }
+
+    /// The Nephos IP sets (foreign sets are dropped).
+    pub async fn list_ipsets(&self) -> Result<Vec<IpSet>> {
+        Ok(self
+            .all_ipsets()
+            .await?
+            .into_iter()
+            .filter(|s| names::is_ipset(&s.name))
+            .collect())
+    }
+
+    /// Create a Nephos IP set. `false` when it already exists.
+    pub async fn ensure_ipset(&self, name: &str, comment: Option<&str>) -> Result<bool> {
+        names::owned_ipset(name)?;
+        if let Some(c) = comment {
+            names::text("comment", c, 255)?;
+        }
+        if self.all_ipsets().await?.iter().any(|s| s.name == name) {
+            return Ok(false);
+        }
+        let mut f = Form::new();
+        f.put("name", name).put_opt("comment", comment);
+        self.send(
+            Method::POST,
+            &["cluster", "firewall", "ipset"],
+            &[],
+            f.as_slice(),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Delete a Nephos IP set and its entries. `false` when it is gone. Proxmox
+    /// refuses while a rule still refers to it.
+    pub async fn delete_ipset(&self, name: &str) -> Result<bool> {
+        names::owned_ipset(name)?;
+        if !self.all_ipsets().await?.iter().any(|s| s.name == name) {
+            return Ok(false);
+        }
+        for e in self.ipset_entries(name).await? {
+            self.delete_ipset_entry(name, &e.cidr).await?;
+        }
+        self.send(
+            Method::DELETE,
+            &["cluster", "firewall", "ipset", name],
+            &[],
+            &[],
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Entries of a Nephos IP set.
+    pub async fn ipset_entries(&self, name: &str) -> Result<Vec<IpSetEntry>> {
+        names::owned_ipset(name)?;
+        self.get(&["cluster", "firewall", "ipset", name], &[]).await
+    }
+
+    /// Add an entry to a Nephos IP set. `false` when the address is already in
+    /// it. The IP set must exist.
+    pub async fn ensure_ipset_entry(&self, name: &str, entry: &IpSetEntrySpec) -> Result<bool> {
+        names::owned_ipset(name)?;
+        names::ipv4_or_cidr(&entry.cidr)?;
+        if let Some(c) = &entry.comment {
+            names::text("comment", c, 255)?;
+        }
+        if !self.all_ipsets().await?.iter().any(|s| s.name == name) {
+            return Err(Error::Config(format!("ip set `{name}` does not exist")));
+        }
+        if self
+            .ipset_entries(name)
+            .await?
+            .iter()
+            .any(|e| e.cidr == entry.cidr)
+        {
+            return Ok(false);
+        }
+        let mut f = Form::new();
+        f.put("cidr", &entry.cidr)
+            .put_opt("comment", entry.comment.as_deref());
+        if entry.nomatch {
+            f.put("nomatch", "1");
+        }
+        self.send(
+            Method::POST,
+            &["cluster", "firewall", "ipset", name],
+            &[],
+            f.as_slice(),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Remove an entry from a Nephos IP set. `false` when it, or the set, is gone.
+    pub async fn delete_ipset_entry(&self, name: &str, cidr: &str) -> Result<bool> {
+        names::owned_ipset(name)?;
+        names::ipv4_or_cidr(cidr)?;
+        if !self.all_ipsets().await?.iter().any(|s| s.name == name) {
+            return Ok(false);
+        }
+        if !self
+            .ipset_entries(name)
+            .await?
+            .iter()
+            .any(|e| e.cidr == cidr)
+        {
+            return Ok(false);
+        }
+        // the `/` in a CIDR is percent-encoded by the path builder
+        self.send(
+            Method::DELETE,
+            &["cluster", "firewall", "ipset", name, cidr],
+            &[],
+            &[],
+        )
+        .await?;
+        Ok(true)
+    }
+}
+
+/// A rule ID in a delete call.
+pub(super) fn check_rule_id(id: &str) -> Result<()> {
+    if crate::guard::valid_name(id) {
+        Ok(())
+    } else {
+        Err(Error::Config(format!("invalid rule ID `{id}`")))
+    }
+}

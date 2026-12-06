@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-06 — SDN and firewall ownership (provisional, issue #24)
+
+- **Ownership rule**: `pve-client` touches only SDN zones and VNets whose ID starts with `nx` (6 free characters of Proxmox's 8), security groups starting with `ng` (architecture), IP sets starting with `nx`, and firewall rules whose comment is `nephos:<id>`. Checked before any request, listings drop everything else, and existing objects are re-read before a change (zone must be `evpn`, VNet must sit in an owned zone). The prefixes are constants, not configuration.
+- **Cluster firewall switch**: `pve-client` can read the cluster firewall options and set only `enable`; policies and other cluster options are not exposed. The engine/installer decides when to call it, because it also turns on every node's host firewall.
+- Both are the recommended options of the `needs-decision` questions on #24; Tae's answer replaces this entry.
+
 ## 2026-12-06 — colours
 
 - **Palette**: follow the hi-fi design (Foundations and Dark theme pages). Interactive accent is `#3D4FE0` (dark `#8C9BFF`), not `#3b82f6`; neutrals, surfaces, borders and status colours are the hi-fi values. Only the light warning foreground is darkened (`#7A5A00`, the drawing's `#F1C21B` fails AA). The logo gradient stays out of the interface.
