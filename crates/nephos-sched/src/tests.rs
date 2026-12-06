@@ -1,0 +1,321 @@
+//! Table-driven tests for placement.
+
+use super::*;
+
+const GIB: i64 = 1 << 30;
+
+fn id(n: u128) -> Uuid {
+    Uuid::from_u128(n)
+}
+
+const CLASS: u128 = 1000;
+
+fn storage(n: u128, class: u128, total_gib: i64, used_gib: i64) -> StorageCandidate {
+    StorageCandidate {
+        id: id(n),
+        class_id: Some(id(class)),
+        total_bytes: Some(total_gib * GIB),
+        used_bytes: Some(used_gib * GIB),
+    }
+}
+
+/// 16 threads, ratio 1.5 (24 vCPUs), 32 GiB with a 4 GiB reserve, one 1000 GiB
+/// storage at 10 % use, nothing placed.
+fn host(n: u128) -> Candidate {
+    Candidate {
+        id: id(n),
+        cpu_threads: 16,
+        cpu_overcommit_ratio: 1.5,
+        memory_mib: 32768,
+        memory_reserve_mib: 4096,
+        maintenance: false,
+        used_vcpu: 0,
+        used_memory_mib: 0,
+        storages: vec![storage(n * 10, CLASS, 1000, 100)],
+    }
+}
+
+fn req() -> Request {
+    Request {
+        vcpu: 2,
+        memory_mib: 4096,
+        disk_bytes: 20 * GIB,
+        storage_class: id(CLASS),
+        pinned_host: None,
+    }
+}
+
+fn run(hosts: &[Candidate], r: &Request) -> Result<Placement, PlacementError> {
+    place(hosts, r, Thresholds::default())
+}
+
+fn reason_of(res: Result<Placement, PlacementError>) -> Reason {
+    match res {
+        Err(PlacementError::NoCapacity(mut v)) if v.len() == 1 => v.remove(0).1,
+        other => panic!("expected one refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn most_free_memory_wins() {
+    let mut a = host(1);
+    a.used_memory_mib = 10000;
+    let mut b = host(2);
+    b.used_memory_mib = 2000;
+    let mut c = host(3);
+    c.used_memory_mib = 6000;
+    let p = run(&[a, b, c], &req()).unwrap();
+    assert_eq!(p.host_id, id(2));
+    assert_eq!(p.storage_id, id(20));
+}
+
+#[test]
+fn memory_tie_goes_to_the_lower_id_in_any_order() {
+    for hosts in [[host(5), host(3)], [host(3), host(5)]] {
+        assert_eq!(run(&hosts, &req()).unwrap().host_id, id(3));
+    }
+}
+
+#[test]
+fn reserve_counts_against_free_memory() {
+    let mut big_reserve = host(1);
+    big_reserve.memory_reserve_mib = 8192; // 24 GiB free
+    let small_reserve = host(2); // 28 GiB free
+    assert_eq!(
+        run(&[big_reserve, small_reserve], &req()).unwrap().host_id,
+        id(2)
+    );
+}
+
+#[test]
+fn table_of_refusals() {
+    type Tweak = fn(&mut Candidate, &mut Request);
+    let cases: Vec<(&str, Tweak, Reason)> = vec![
+        (
+            "maintenance",
+            |h, _| h.maintenance = true,
+            Reason::Maintenance,
+        ),
+        (
+            "vcpu above threads even when overcommit would allow",
+            |_, r| r.vcpu = 17,
+            Reason::VcpuAboveThreads {
+                requested: 17,
+                threads: 16,
+            },
+        ),
+        (
+            "vcpu capacity used up",
+            |h, _| h.used_vcpu = 23,
+            Reason::VcpuCapacity {
+                requested: 2,
+                free: 1,
+            },
+        ),
+        (
+            "vcpu over capacity already",
+            |h, _| h.used_vcpu = 30,
+            Reason::VcpuCapacity {
+                requested: 2,
+                free: 0,
+            },
+        ),
+        (
+            "memory exceeds free",
+            |h, _| h.used_memory_mib = 26000,
+            Reason::Memory {
+                requested_mib: 4096,
+                free_mib: 2672,
+            },
+        ),
+        (
+            "memory above whole host",
+            |_, r| r.memory_mib = 40000,
+            Reason::Memory {
+                requested_mib: 40000,
+                free_mib: 28672,
+            },
+        ),
+        (
+            "no storage of the class",
+            |_, r| r.storage_class = id(999),
+            Reason::NoStorageOfClass,
+        ),
+        (
+            "storage not observed yet",
+            |h, _| h.storages[0].total_bytes = None,
+            Reason::NoStorageOfClass,
+        ),
+        (
+            "storage not used by Nephos",
+            |h, _| h.storages[0].class_id = None,
+            Reason::NoStorageOfClass,
+        ),
+        (
+            "storage would pass 80 %",
+            |h, _| h.storages[0].used_bytes = Some(790 * GIB),
+            Reason::StorageFull { refuse_percent: 80 },
+        ),
+    ];
+    for (name, tweak, want) in cases {
+        let (mut h, mut r) = (host(1), req());
+        tweak(&mut h, &mut r);
+        assert_eq!(reason_of(run(&[h], &r)), want, "{name}");
+    }
+}
+
+#[test]
+fn boundaries_are_inclusive() {
+    // Exactly full vCPU capacity (24), exactly full memory, exactly 80 % storage.
+    let mut h = host(1);
+    h.used_vcpu = 22;
+    h.used_memory_mib = 28672 - 4096;
+    h.storages[0].used_bytes = Some(780 * GIB);
+    assert!(run(&[h.clone()], &req()).is_ok());
+    // One more of each is refused.
+    let mut r = req();
+    r.vcpu = 3;
+    assert!(run(&[h.clone()], &r).is_err());
+    let mut r = req();
+    r.memory_mib += 1;
+    assert!(run(&[h.clone()], &r).is_err());
+    let mut r = req();
+    r.disk_bytes += 1;
+    assert!(run(&[h], &r).is_err());
+}
+
+#[test]
+fn vcpu_capacity_follows_the_per_host_ratio() {
+    let mut h = host(1);
+    h.cpu_overcommit_ratio = 1.0;
+    h.used_vcpu = 15;
+    let mut r = req();
+    r.vcpu = 2;
+    assert!(run(&[h.clone()], &r).is_err());
+    h.cpu_overcommit_ratio = 2.0; // 32
+    assert!(run(&[h], &r).is_ok());
+}
+
+#[test]
+fn full_hosts_are_skipped_not_fatal() {
+    let mut a = host(1);
+    a.maintenance = true;
+    let mut b = host(2);
+    b.used_memory_mib = 27000; // most free memory would be a, but only c fits
+    let c = host(3);
+    assert_eq!(run(&[a, b, c], &req()).unwrap().host_id, id(3));
+}
+
+#[test]
+fn no_capacity_lists_every_host_in_order() {
+    let mut a = host(1);
+    a.maintenance = true;
+    let mut b = host(2);
+    b.used_vcpu = 24;
+    match run(&[a, b], &req()) {
+        Err(PlacementError::NoCapacity(v)) => {
+            assert_eq!(v.len(), 2);
+            assert_eq!(v[0], (id(1), Reason::Maintenance));
+            assert!(matches!(v[1].1, Reason::VcpuCapacity { .. }));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        run(&[], &req()),
+        Err(PlacementError::NoCapacity(Vec::new()))
+    );
+}
+
+#[test]
+fn pinned_host_overrides_free_memory_choice() {
+    let mut a = host(1);
+    a.used_memory_mib = 20000; // less free than b, but pinned
+    let b = host(2);
+    let mut r = req();
+    r.pinned_host = Some(id(1));
+    assert_eq!(run(&[a, b], &r).unwrap().host_id, id(1));
+}
+
+#[test]
+fn pinned_host_still_has_to_fit() {
+    let mut a = host(1);
+    a.used_memory_mib = 27000;
+    let b = host(2);
+    let mut r = req();
+    r.pinned_host = Some(id(1));
+    assert!(matches!(
+        reason_of(run(&[a, b.clone()], &r)),
+        Reason::Memory { .. }
+    ));
+    // Maintenance blocks a pinned host too.
+    let mut m = host(3);
+    m.maintenance = true;
+    r.pinned_host = Some(id(3));
+    assert_eq!(reason_of(run(&[m, b], &r)), Reason::Maintenance);
+}
+
+#[test]
+fn pinned_unknown_host() {
+    let mut r = req();
+    r.pinned_host = Some(id(77));
+    assert_eq!(run(&[host(1)], &r), Err(PlacementError::UnknownHost));
+}
+
+#[test]
+fn storage_choice_prefers_most_free_after_and_lowest_id_on_tie() {
+    let mut h = host(1);
+    h.storages = vec![
+        storage(30, CLASS, 1000, 300),
+        storage(20, CLASS, 1000, 100),
+        storage(25, CLASS, 1000, 100),
+        storage(10, 2000, 5000, 0), // other class, ignored
+    ];
+    assert_eq!(run(&[h], &req()).unwrap().storage_id, id(20));
+}
+
+#[test]
+fn full_storage_is_skipped_when_another_of_the_class_fits() {
+    let mut h = host(1);
+    h.storages = vec![storage(10, CLASS, 1000, 795), storage(20, CLASS, 1000, 500)];
+    assert_eq!(run(&[h], &req()).unwrap().storage_id, id(20));
+}
+
+#[test]
+fn thresholds_are_settings() {
+    let mut h = host(1);
+    h.storages[0].used_bytes = Some(500 * GIB);
+    let strict = Thresholds {
+        refuse_percent: 50,
+        warn_percent: 60,
+    };
+    assert!(place(&[h.clone()], &req(), strict).is_err());
+    assert!(place(&[h], &req(), Thresholds::default()).is_ok());
+}
+
+#[test]
+fn storage_level_against_thresholds() {
+    let t = Thresholds::default();
+    for (used, want) in [
+        (0, StorageLevel::Ok),
+        (800, StorageLevel::Ok),
+        (801, StorageLevel::Refusing),
+        (850, StorageLevel::Refusing),
+        (851, StorageLevel::Warning),
+        (1000, StorageLevel::Warning),
+    ] {
+        let s = StorageCandidate {
+            id: id(1),
+            class_id: Some(id(CLASS)),
+            total_bytes: Some(1000),
+            used_bytes: Some(used),
+        };
+        assert_eq!(storage_level(&s, t), want, "used {used}");
+    }
+    let unseen = StorageCandidate {
+        id: id(1),
+        class_id: None,
+        total_bytes: None,
+        used_bytes: None,
+    };
+    assert_eq!(storage_level(&unseen, t), StorageLevel::Refusing);
+}

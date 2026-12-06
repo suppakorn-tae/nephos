@@ -1394,6 +1394,10 @@ version = "0.0.0"
 [[package]]
 name = "nephos-sched"
 version = "0.0.0"
+dependencies = [
+ "thiserror",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-store"
@@ -1401,6 +1405,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
+ "nephos-sched",
  "serde",
  "serde_json",
  "sqlx",

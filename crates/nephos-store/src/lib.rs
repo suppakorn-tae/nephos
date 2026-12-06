@@ -14,6 +14,7 @@
 pub mod audit;
 mod error;
 pub mod events;
+pub mod hosts;
 pub mod secrets;
 mod testdb;
 
