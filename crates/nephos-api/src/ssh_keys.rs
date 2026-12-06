@@ -394,8 +394,10 @@ mod tests {
 
     /// A fresh signed-in user and their session token.
     async fn signed_in(server: &TestServer, base_username: &str) -> (users::User, String) {
-        let suffix = rand::random::<u64>();
-        let username = format!("{base_username}-{suffix:x}");
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let username = format!("{base_username}-{pid}-{counter}");
         let user = create_user(&server.state, &username, false).await;
         let token = sign_in(server, &username, "correct horse battery").await;
         (user, token)
