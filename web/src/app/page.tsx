@@ -11,7 +11,7 @@ export default function HomePage() {
   return (
     <main className="flex min-h-dvh flex-col items-center justify-center gap-10 px-6 py-16">
       <section className="flex w-full max-w-md flex-col overflow-hidden border border-border bg-layer">
-        {/* Brand gradient #3b9cf6 → #5b5ff0, as a decorative rule. */}
+        {/* Logo gradient #3b9cf6 → #5b5ff0, as a decorative rule only. */}
         <div
           aria-hidden="true"
           className="h-1 w-full bg-linear-to-r from-gradient-from to-gradient-to"

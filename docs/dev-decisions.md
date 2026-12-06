@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-06 — colours
+
+- **Palette**: follow the hi-fi design (Foundations and Dark theme pages). Interactive accent is `#3D4FE0` (dark `#8C9BFF`), not `#3b82f6`; neutrals, surfaces, borders and status colours are the hi-fi values. Only the light warning foreground is darkened (`#7A5A00`, the drawing's `#F1C21B` fails AA). The logo gradient stays out of the interface.
+
 ## 2026-12-06 — development setup
 
 - **Positioning**: Nephos is an *on-premise cloud* on Proxmox (was "private cloud"), built primarily for home labs.

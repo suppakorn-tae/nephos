@@ -39,8 +39,9 @@ Design tokens are CSS variables on `:root` and `[data-theme='dark']` in
 | `--accent-text`      | `text-accent-text`         |
 | `--gradient-from/to` | `from-gradient-from`       |
 
-Accent is `#3b82f6`; the brand gradient is `#3b9cf6 → #5b5ff0`. Accent-coloured
-text uses `--accent-text`, the AA-contrast companion. Type is IBM Plex Sans and
+Accent is the hi-fi `#3D4FE0` (dark theme `#8C9BFF`); the logo gradient
+`#3b9cf6 → #5b5ff0` is not used in the interface. Accent-coloured text uses
+`--accent-text`. Type is IBM Plex Sans and
 IBM Plex Mono via `next/font`.
 
 ## Components
