@@ -13,7 +13,8 @@ This repo is public. Never commit real home-lab details (hostnames, domains, pub
 | Requirements (IDs like `VM-01`, `NET-04`) and phases | [docs/requirements.md](docs/requirements.md) |
 | Architecture (decisions `AD-xx`, risks `R-xx`) | [docs/architecture.md](docs/architecture.md) |
 | Database design (`DB-xx`) and full schema | [docs/database/design.md](docs/database/design.md), [docs/database/schema.md](docs/database/schema.md) |
-| UI: wireframes, hi-fi screens, user flow | `docs/ux/*.drawio` (open with draw.io) |
+| UI: hi-fi screens | `docs/ux/nephos-ui-hifi.drawio.html`: open in a browser, no draw.io needed. 10 pages: Principles, Foundations, Iconography, Global, Compute, Storage, Networking, Access/observability/project, Administration, Dark theme |
+| UI: wireframes, user flow, editable hi-fi | `docs/ux/*.drawio` (open with draw.io) |
 | Decisions made during development | [docs/dev-decisions.md](docs/dev-decisions.md) |
 
 Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and golden images (ADD-07) are out of scope.
@@ -85,7 +86,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Build components on **React Aria Components**. Never use the browser's `alert`, `confirm`, `prompt` or a native `<select>`; use our own dialogs, menus and toasts.
 - WCAG 2.2 AA, keyboard first, visible focus, contrast checked. Light, dark and system themes.
 - Wording: say **Virtual Machines**, never "VM", in the UI. Sizes in binary units (MiB, GiB). Times shown in the user's zone, stored in UTC.
-- Brand: accent `#3b82f6`, gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio`. No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
+- Brand: accent `#3b82f6`, gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio.html` (same content as the `.drawio`). No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
 - The dashboard reads data only through the public API (ARC-01).
 
 **Tests**
