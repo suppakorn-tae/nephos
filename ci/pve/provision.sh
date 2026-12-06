@@ -18,6 +18,7 @@ PVE_CONTRACT_TOKEN_SECRET=${SECRET}
 PVE_CONTRACT_FINGERPRINT=${FINGERPRINT}
 PVE_CONTRACT_TEMPLATE_VMID=10000
 PVE_CONTRACT_NEW_VMID=19000
+PVE_CONTRACT_SDN_CONTROLLER=evpn1
 ENV
 log "provisioned; contract variables in $ENV_FILE (source it, or 'set -a; . file; set +a')"
 if [ -n "${GITHUB_ENV:-}" ]; then cat "$ENV_FILE" >>"$GITHUB_ENV"; fi

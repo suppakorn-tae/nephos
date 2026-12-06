@@ -2,6 +2,15 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-06 — Proxmox token: read-only Sys.Audit on / (issue #11, decided by Tae)
+
+- **Exception to ISO-02**: the Nephos API token may hold read-only `Sys.Audit` on `/`. It is needed because PVE 9.3 answers `GET /version` only with it. The token has no write privilege outside pool `nephos`; every change still goes through the `pve-client` guards.
+
+## 2026-12-06 — SDN and firewall ownership (issue #24, decided by Tae)
+
+- **Ownership rule**: `pve-client` touches only SDN zones and VNets whose ID starts with `nx` (6 free characters of Proxmox's 8), security groups starting with `ng` (architecture), IP sets starting with `nx`, and firewall rules whose comment is `nephos:<id>`. Checked before any request, listings drop everything else, and existing objects are re-read before a change (zone must be `evpn`, VNet must sit in an owned zone, also for subnet calls). The prefixes are fixed constants, not configuration.
+- **Cluster firewall**: "as needed". `pve-client` can read the cluster firewall options and only switch the firewall **on** (`enable_cluster_firewall`); there is no way to switch it off, and policies and other cluster options are not exposed. Widen it later only when a feature needs it. The engine/installer decides when to call it, because it also turns on every node's host firewall.
+
 ## 2026-12-06 — colours
 
 - **Palette**: follow the hi-fi design (Foundations and Dark theme pages). Interactive accent is `#3D4FE0` (dark `#8C9BFF`), not `#3b82f6`; neutrals, surfaces, borders and status colours are the hi-fi values. Only the light warning foreground is darkened (`#7A5A00`, the drawing's `#F1C21B` fails AA). The logo gradient stays out of the interface.

@@ -221,7 +221,7 @@ impl PveClient {
         }))
     }
 
-    async fn require_vm(&self, vmid: u32) -> Result<Vm> {
+    pub(crate) async fn require_vm(&self, vmid: u32) -> Result<Vm> {
         self.find_vm(vmid).await?.ok_or_else(|| {
             GuardViolation::NotInPool {
                 vmid,
@@ -465,12 +465,16 @@ impl PveClient {
 
     // ---- transport (private: nothing outside this module can skip the guard) --
 
-    async fn get<T: DeserializeOwned>(&self, path: &[&str], query: &[(&str, String)]) -> Result<T> {
+    pub(crate) async fn get<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<T> {
         let data = self.send(Method::GET, path, query, &[]).await?;
         serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()))
     }
 
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: Method,
         path: &[&str],
