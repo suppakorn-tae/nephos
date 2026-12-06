@@ -1418,6 +1418,15 @@ dependencies = [
 [[package]]
 name = "nephos-engine"
 version = "0.0.0"
+dependencies = [
+ "nephos-store",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-ipam"
