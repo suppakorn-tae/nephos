@@ -93,6 +93,8 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Unit tests next to the code. Proxmox contract tests run against a nested PVE 9 in CI (`pve-contract` workflow, label `needs-pve`).
 - Never run anything against the real home-lab hosts (node-1, node-2) from CI or from an agent. Spikes on real hosts are done by Tae, step by step.
 
+**Files**: every new source file starts with a one-line comment saying what it does (Rust: `//!`).
+
 **Commits and PR titles**: [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/). Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `ci`, `revert`; scope = crate or area (optional); subject starts lower-case, no trailing period. PRs are squash-merged and the **PR title becomes the commit on `main`**, so the required `pr-title` check fails any PR whose title doesn't follow this. Breaking changes: `feat(api)!: …`.
 
 ## Labels

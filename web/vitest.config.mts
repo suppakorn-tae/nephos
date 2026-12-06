@@ -1,3 +1,5 @@
+// Vitest test runner settings.
+
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({

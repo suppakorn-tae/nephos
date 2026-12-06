@@ -1,3 +1,5 @@
+// Control for picking the theme (light, dark or system).
+
 'use client';
 
 import { Radio, RadioGroup } from 'react-aria-components';

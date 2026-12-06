@@ -1,3 +1,5 @@
+// React context that holds the chosen theme and keeps the page in sync with it.
+
 'use client';
 
 import {

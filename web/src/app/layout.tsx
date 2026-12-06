@@ -1,3 +1,5 @@
+// Root layout: fonts, theme setup and the page shell shared by every route.
+
 import type { Metadata } from 'next';
 import { IBM_Plex_Mono, IBM_Plex_Sans } from 'next/font/google';
 import type { ReactNode } from 'react';

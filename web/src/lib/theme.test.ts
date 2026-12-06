@@ -1,3 +1,5 @@
+// Tests for the theme preference model and the pre-paint script.
+
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {

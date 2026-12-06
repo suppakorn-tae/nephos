@@ -1,3 +1,5 @@
+// Home page.
+
 import { ThemeSwitcher } from '@/components/theme-switcher';
 
 /**
