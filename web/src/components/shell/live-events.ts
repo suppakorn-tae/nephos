@@ -10,8 +10,12 @@ export interface LiveEvent {
   data: unknown;
 }
 
-/** `connecting` before the first answer, `live` while the stream is open, `paused` after a failure. */
-export type LiveStatus = 'connecting' | 'live' | 'paused';
+/**
+ * `connecting` before the first answer, `live` while the stream is open,
+ * `paused` after a failure, `unauthenticated` when the stream answers 401
+ * (the visitor is not signed in).
+ */
+export type LiveStatus = 'connecting' | 'live' | 'paused' | 'unauthenticated';
 
 /** The part of `EventSource` this module uses, so tests can pass a fake. */
 export interface EventSourceLike {
@@ -26,6 +30,18 @@ export interface EventSourceLike {
 const CLOSED = 2;
 
 const EVENT_TYPES: readonly LiveEventType[] = ['resource', 'operation', 'step', 'resync'];
+
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/**
+ * The stream URL. The API parses `project` as a UUID and rejects anything
+ * else, so the parameter is only appended for a UUID (project ids are UUIDv7).
+ */
+export function eventsUrl(path: string, project?: string | null): string {
+  return project && isUuid(project) ? `${path}?project=${encodeURIComponent(project)}` : path;
+}
 
 export interface ConnectOptions {
   url: string;
@@ -48,6 +64,23 @@ function parseData(raw: string): unknown {
 }
 
 /**
+ * A `CLOSED` `EventSource` means the server answered an HTTP error, but the
+ * `error` event does not say which one. A same-origin `fetch` of the same
+ * URL reads the status; the (never-ending SSE) body is dropped at once.
+ * Returns `null` when the answer cannot be read (no fetch, network down).
+ */
+async function probeStreamStatus(url: string): Promise<number | null> {
+  if (typeof fetch === 'undefined') return null;
+  try {
+    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    void response.body?.cancel().catch(() => {});
+    return response.status;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Opens the event stream and keeps it open; returns a function that closes it.
  *
  * - While the browser is retrying by itself (`readyState` CONNECTING) it resends
@@ -56,6 +89,10 @@ function parseData(raw: string): unknown {
  *   we open a new `EventSource` after an exponential backoff. A new object
  *   cannot send `Last-Event-ID`, so once it opens we emit a synthetic `resync`
  *   and the readers refetch what they show.
+ * - When the stream answers 401 (the visitor is not signed in), the backoff is
+ *   cancelled and the status becomes `unauthenticated`: the same request
+ *   cannot heal, and the shell must not show a permanent "paused" notice for
+ *   it. The stream reconnects the next time the page (re)mounts it.
  * - Nothing is logged: a down API is a state, not an error.
  */
 export function connectLiveEvents(options: ConnectOptions): () => void {
@@ -82,6 +119,8 @@ export function connectLiveEvents(options: ConnectOptions): () => void {
   let source: EventSourceLike | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
+  /** Bumped on every `open()`; lets a late 401 probe ignore superseded attempts. */
+  let epoch = 0;
   let stopped = false;
   let needsResync = false;
   let status: LiveStatus = 'connecting';
@@ -92,7 +131,14 @@ export function connectLiveEvents(options: ConnectOptions): () => void {
     onStatus(next);
   };
 
+  const scheduleRetry = () => {
+    const base = Math.min(maxDelayMs, initialDelayMs * 2 ** attempt);
+    attempt += 1;
+    timer = setTimeout(open, Math.round(base * (0.8 + 0.4 * random())));
+  };
+
   const open = () => {
+    epoch += 1;
     timer = null;
     const current = factory(url);
     source = current;
@@ -121,9 +167,18 @@ export function connectLiveEvents(options: ConnectOptions): () => void {
       current.close();
       source = null;
       needsResync = true;
-      const base = Math.min(maxDelayMs, initialDelayMs * 2 ** attempt);
-      attempt += 1;
-      timer = setTimeout(open, Math.round(base * (0.8 + 0.4 * random())));
+      scheduleRetry();
+      // The server answered an HTTP error. If it was a 401 the visitor is not
+      // signed in and no amount of retrying will change the answer: cancel
+      // the backoff and report `unauthenticated` instead of a permanent
+      // `paused`.
+      const myEpoch = epoch;
+      void probeStreamStatus(url).then((answer) => {
+        if (stopped || epoch !== myEpoch || timer === null || answer !== 401) return;
+        clearTimeout(timer);
+        timer = null;
+        setStatus('unauthenticated');
+      });
     };
   };
 

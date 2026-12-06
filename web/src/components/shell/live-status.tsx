@@ -7,8 +7,9 @@ import { useLiveStatus } from './live-events-provider';
 
 /**
  * The region is always in the page so screen readers announce the change; it
- * is empty while updates flow. Shown only after a failure, never while the
- * first connection is still being made.
+ * is empty while updates flow. Shown only after a failure: never while the
+ * first connection is still being made, and never for `unauthenticated` —
+ * a visitor who is simply not signed in should not get a permanent notice.
  */
 export function LiveStatus() {
   const status = useLiveStatus();

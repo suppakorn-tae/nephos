@@ -22,11 +22,13 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: navigation.push, refresh: navigation.refresh }),
 }));
 
+// Project ids are UUIDs (AD-09); the stream only accepts a UUID `project`.
 const PROJECTS: Project[] = [
-  { id: 'p-ml', name: 'ml' },
-  { id: 'p-web', name: 'web' },
-  { id: 'p-lab', name: 'lab' },
+  { id: '01953e66-7a14-7088-9a3c-2f4b6d8e0a12', name: 'ml' },
+  { id: '01953e66-7a14-7088-9a3c-2f4b6d8e0a2b', name: 'web' },
+  { id: '01953e66-7a14-7088-9a3c-2f4b6d8e0a3c', name: 'lab' },
 ];
+const [ML, WEB, LAB] = PROJECTS.map((p) => p.id);
 const USER: ShellUser = { name: 'Tae Krabtong', email: 'tae@example.com', isAdmin: true };
 
 function renderShell(props: { user?: ShellUser; initialProjectId?: string } = {}) {
@@ -151,7 +153,7 @@ describe('sidebar', () => {
 describe('project switcher', () => {
   it('opens with the keyboard, filters as you type and switches the project', async () => {
     const user = userEvent.setup();
-    renderShell({ initialProjectId: 'p-ml' });
+    renderShell({ initialProjectId: ML });
     const trigger = screen.getByRole('button', { name: 'Project: ml' });
     trigger.focus();
     await user.keyboard('{Enter}');
@@ -172,7 +174,7 @@ describe('project switcher', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Switch project' })).toBeNull());
     expect(screen.getByRole('button', { name: 'Project: web' })).toBeTruthy();
-    expect(document.cookie).toContain('nephos-project=p-web');
+    expect(document.cookie).toContain(`nephos-project=${WEB}`);
     expect(navigation.refresh).toHaveBeenCalledOnce();
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Project: web' })));
   });
@@ -192,11 +194,11 @@ describe('project switcher', () => {
 
   it('connects the live stream for the chosen project and reconnects on a switch', async () => {
     const user = userEvent.setup();
-    renderShell({ initialProjectId: 'p-ml' });
-    expect(FakeEventSource.last.url).toBe('/api/events?project=p-ml');
+    renderShell({ initialProjectId: ML });
+    expect(FakeEventSource.last.url).toBe(`/api/events?project=${ML}`);
     await user.click(screen.getByRole('button', { name: 'Project: ml' }));
     await user.click(await screen.findByRole('option', { name: 'lab' }));
-    await waitFor(() => expect(FakeEventSource.last.url).toBe('/api/events?project=p-lab'));
+    await waitFor(() => expect(FakeEventSource.last.url).toBe(`/api/events?project=${LAB}`));
     expect(FakeEventSource.instances[0]?.closed).toBe(true);
   });
 });
@@ -305,6 +307,16 @@ describe('live updates', () => {
   it('does not show the notice before the first connection answers', () => {
     renderShell();
     expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('omits the project parameter when the project id is not a UUID', () => {
+    // The placeholder project list ships id `default`; the API rejects that.
+    render(
+      <LiveEventsProvider project="default" createEventSource={(url) => new FakeEventSource(url)}>
+        null
+      </LiveEventsProvider>,
+    );
+    expect(FakeEventSource.last.url).toBe('/api/events');
   });
 
   it('hands events to children', () => {
