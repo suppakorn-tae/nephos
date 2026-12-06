@@ -88,6 +88,11 @@ async fn subnet_allocation_is_idempotent_and_release_frees_the_block() {
         return;
     };
     let project = Uuid::now_v7();
+    sqlx::query("insert into projects (id, name) values ($1, 'proj')")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .expect("project");
     let a = resource(&pool, project, "subnet", "a").await;
     let b = resource(&pool, project, "subnet", "b").await;
     let first = allocate_subnet(&pool, DEFAULT_VPC_RANGE, &new_subnet(a, 1, "va"))
