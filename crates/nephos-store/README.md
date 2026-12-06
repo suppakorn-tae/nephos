@@ -1,9 +1,59 @@
 # nephos-store
 
 PostgreSQL access for the Nephos server (sqlx): a connection pool, the
-embedded migrations, and the test database harness. Repository functions for
-later issues live in this crate, next to the queries they serve. `src/secrets`
-(secret encryption) is a separate issue (#12).
+embedded migrations, the test database harness, and the encrypted secrets
+store. Repository functions for later issues live in this crate, next to the
+queries they serve.
+
+## Secrets
+
+`nephos_store::secrets` stores secret values in the `secrets` table as
+XChaCha20-Poly1305 ciphertext (NFR-02, DB-09, ARC-10). The data keys come from
+the file named by **`NEPHOS_MASTER_KEY_FILE`** (`/etc/nephos/master.key` by
+default in the server config), never from the database or its backups.
+
+```rust
+use nephos_store::secrets::SecretStore;
+
+let store = SecretStore::from_env()?;          // or from_file(&config.master_key_file)
+let id = store.put(db.pool(), "pve_token", b"s3cr3t").await?;
+let value = store.get(db.pool(), id).await?;   // Plaintext, redacting Debug
+assert_eq!(value.expose(), b"s3cr3t");
+store.replace(db.pool(), id, b"rotated").await?; // re-encrypt under the active key
+store.delete(db.pool(), id).await?;             // idempotent
+```
+
+- **Key file format, version 1.** JSON with the active key id and one or more
+  32-byte keys in standard padded base64; more than one key per file so
+  rotation is a reload, not a re-encryption of every row:
+
+  ```json
+  {
+    "version": 1,
+    "active_key_id": "2026-01",
+    "keys": {
+      "2026-01": "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=",
+      "2023-06": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }
+  }
+  ```
+
+  Unknown fields, an unsupported `version`, bad base64, a key that is not 32
+  bytes, and an `active_key_id` that is missing from `keys` are all rejected
+  when the keys are loaded. The file is the only copy of the platform's
+  secrets: keep it outside the database backups, mode `0600`.
+- **Rotation.** New writes use `active_key_id`; reads pick the key by the
+  row's `key_id`, so old rows stay readable. `get` + `replace` moves a row to
+  the active key and stamps `rotated_at`; remove an old key once no row
+  references it.
+- **AAD.** The row's `purpose` is the associated data, so a ciphertext cannot
+  be moved to a different purpose (and changing `purpose` makes the row
+  undecryptable).
+- **Never leaks.** `Plaintext` has a redacting `Debug` and no `Display`, the
+  key handle's `Debug` only lists key ids, key material and plaintext are
+  zeroized on drop, and errors name ids but never values.
+- **Tests.** The unit tests use the [test database harness](#test-database-harness)
+  and skip with a printed reason when no Postgres is reachable.
 
 ## Migrations
 
