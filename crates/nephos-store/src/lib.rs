@@ -15,6 +15,7 @@ pub mod audit;
 mod error;
 pub mod events;
 pub mod hosts;
+pub mod identity_providers;
 pub mod projects;
 pub mod secrets;
 mod settings;

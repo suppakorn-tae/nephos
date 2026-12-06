@@ -15,6 +15,7 @@ use axum::Router;
 use axum::routing::get;
 use nephos_store::Database;
 use nephos_store::events::EventBus;
+use nephos_store::secrets::SecretStore;
 
 pub use config::{Config, ConfigError, Role};
 pub use openapi::{ApiDoc, openapi};
@@ -29,6 +30,13 @@ pub struct AppState {
     db: Database,
     events: EventBus,
     auth: auth::AuthState,
+    /// How users reach the panel (`NEPHOS_PUBLIC_URL`); used for OIDC
+    /// redirect URIs. `None` on a fresh install.
+    public_url: Option<String>,
+    /// The encrypted secrets store (NFR-02). `None` when no master key file
+    /// is configured; OIDC providers that need a client secret then cannot be
+    /// created or used.
+    secrets: Option<SecretStore>,
 }
 
 impl AppState {
@@ -40,6 +48,8 @@ impl AppState {
             db,
             events,
             auth: auth::AuthState::new(),
+            public_url: std::env::var("NEPHOS_PUBLIC_URL").ok(),
+            secrets: SecretStore::from_env().ok(),
         }
     }
 
@@ -56,6 +66,17 @@ impl AppState {
     /// The auth state behind sign-in and sessions (AUTH-01).
     pub fn auth(&self) -> &auth::AuthState {
         &self.auth
+    }
+
+    /// How users reach the panel (`NEPHOS_PUBLIC_URL`), used for OIDC
+    /// redirect URIs. `None` on a fresh install.
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
+    /// The encrypted secrets store, if a master key file is configured.
+    pub fn secrets(&self) -> Option<&SecretStore> {
+        self.secrets.as_ref()
     }
 }
 

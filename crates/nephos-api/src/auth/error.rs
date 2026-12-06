@@ -141,6 +141,21 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+impl From<nephos_store::identity_providers::Error> for Error {
+    fn from(error: nephos_store::identity_providers::Error) -> Self {
+        match error {
+            nephos_store::identity_providers::Error::NotFound(_) => Self::NotFound,
+            nephos_store::identity_providers::Error::ProviderInUse(_) => {
+                Self::Conflict("the provider is still in use by linked accounts")
+            }
+            nephos_store::identity_providers::Error::IdentityExists => {
+                Self::Conflict("the identity link already exists")
+            }
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +177,10 @@ mod tests {
         assert_eq!(
             Error::Internal("x".to_owned()).status(),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            Error::Conflict("the provider is still in use").status(),
+            StatusCode::CONFLICT
         );
     }
 

@@ -39,6 +39,12 @@ use utoipa::OpenApi;
         crate::projects::add_member,
         crate::projects::change_member_role,
         crate::projects::remove_member,
+        crate::auth::oidc::list_providers,
+        crate::auth::oidc::create_provider,
+        crate::auth::oidc::update_provider,
+        crate::auth::oidc::delete_provider,
+        crate::auth::oidc::authorize,
+        crate::auth::oidc::callback,
     ),
     components(schemas(
         crate::health::Ready,
@@ -47,6 +53,7 @@ use utoipa::OpenApi;
         crate::projects::CreateProjectRequest,
         crate::projects::UpdateProjectRequest,
         crate::projects::ChangeMemberRoleRequest,
+        crate::auth::oidc::ProviderView,
     ))
 )]
 pub struct ApiDoc;
