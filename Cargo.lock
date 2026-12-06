@@ -1074,6 +1074,12 @@ version = "0.0.0"
 [[package]]
 name = "nephos-proto"
 version = "0.0.0"
+dependencies = [
+ "nephos-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "nephos-prov-addon"
