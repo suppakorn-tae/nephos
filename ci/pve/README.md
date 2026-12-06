@@ -70,4 +70,20 @@ VM exists only on your machine). Variables: `PVE_WORK` (default `~/pve-nested`),
 
 ## Timings
 
-TIMINGS_PLACEHOLDER
+Measured on `ubuntu-latest` (4 vCPU, 16 GB, KVM), first runs of PR #116:
+
+| Run | Whole job | Of which |
+|---|---|---|
+| Cold (no cached disk) | about 6 min | QEMU/apt 0.5, tests build 1, ISO download + checksum + prepare + unattended install **3.7**, cache save 0.3, boot + provision 0.6, tests 0.1 |
+| Warm (disk from cache) | about 2.7 min | cache restore 0.6, boot + provision 0.5, tests built from rust-cache 0.6, tests 0.1 |
+
+Targets from the issue: cold < 25 min, warm < 10 min. A pull request can only read caches of its
+own branch and of `main`, so the first run after a change to `lib.sh`, `answer.toml` or `install.sh`
+is cold until the nightly (or a merge) has saved the new image on `main`.
+
+## Findings that shaped the setup
+
+- Proxmox 9.3 answers `GET /version` only with `Sys.Audit` on `/`, so the token gets that one
+  read-only privilege in a separate role (`NephosNodeAudit`), on top of the pool and storage role.
+  ISO-02 says "permissions on its pool only"; the product decision on this (use a different call, or
+  accept `Sys.Audit`) is for the `pve-client` owner and Tae.

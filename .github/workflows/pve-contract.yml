@@ -10,7 +10,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: pve-contract-${{ github.event.pull_request.number || github.ref }}
+  # A new push replaces the running test. An unrelated label (hotspot-gate adds some) must not
+  # cancel it, so such events get a group of their own.
+  group: pve-contract-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'needs-pve' && github.run_id || '' }}
   cancel-in-progress: true
 
 permissions:
