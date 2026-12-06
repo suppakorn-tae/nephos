@@ -164,6 +164,23 @@ async fn sdn_zone_vnet_subnet() {
     assert!(!c.ensure_subnet(&subnet).await.unwrap());
     apply(&c).await;
     apply(&c).await;
+
+    // the VPC firewall of the VNet (FW-01): options and one forward rule
+    let opts = VnetFirewallOptions {
+        enable: Some(true),
+        policy_forward: Some(Policy::Drop),
+        ..Default::default()
+    };
+    assert!(c.set_vnet_firewall_options(&vnet.id, &opts).await.unwrap());
+    assert!(!c.set_vnet_firewall_options(&vnet.id, &opts).await.unwrap());
+    let mut fwd = RuleSpec::new("ct1", RuleKind::Forward, RuleAction::Accept);
+    fwd.proto = Some("tcp".into());
+    fwd.dport = Some("443".into());
+    assert!(c.ensure_vnet_firewall_rule(&vnet.id, &fwd).await.unwrap());
+    assert!(!c.ensure_vnet_firewall_rule(&vnet.id, &fwd).await.unwrap());
+    assert!(c.delete_vnet_firewall_rule(&vnet.id, "ct1").await.unwrap());
+    assert!(!c.delete_vnet_firewall_rule(&vnet.id, "ct1").await.unwrap());
+
     assert!(
         c.list_zones()
             .await
