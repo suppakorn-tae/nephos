@@ -70,8 +70,8 @@ impl DataKey {
     /// cipher copies into itself when the cipher is dropped.
     pub(crate) fn cipher(&self) -> XChaCha20Poly1305 {
         // `new` copies the key into the cipher, which zeroizes its own copy on
-        // drop (the `zeroize` feature of `chacha20poly1305`); clear the stack
-        // copy as well.
+        // drop (the `zeroize` feature of `chacha20poly1305`); the `Key` copy
+        // built here is cleared right after.
         let mut key = Key::from(*self.0);
         let cipher = XChaCha20Poly1305::new(&key);
         key.zeroize();
@@ -138,8 +138,13 @@ impl MasterKeys {
     /// touching the filesystem and so a caller that gets the key material
     /// from somewhere else (systemd credentials, a KMS) can still use it.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        let mut file: KeyFile = serde_json::from_slice(bytes)
-            .map_err(|e| Error::MasterKeyFileMalformed(e.to_string()))?;
+        // Keep only the parse position: `serde_json`'s own message quotes the
+        // offending value, which in a mistyped file can be the key itself.
+        let mut file: KeyFile =
+            serde_json::from_slice(bytes).map_err(|e| Error::MasterKeyFileMalformed {
+                line: e.line(),
+                column: e.column(),
+            })?;
         if file.version != KEY_FILE_VERSION {
             return Err(Error::MasterKeyFileVersion(file.version));
         }
@@ -150,11 +155,12 @@ impl MasterKeys {
         let mut keys = BTreeMap::new();
         for (key_id, encoded) in std::mem::take(&mut file.keys) {
             let mut encoded = encoded;
+            // The decoder's own error names the offending symbol's byte, so
+            // only the key id is kept.
             let decoded = BASE64
                 .decode(encoded.as_bytes())
-                .map_err(|source| Error::KeyNotBase64 {
+                .map_err(|_| Error::KeyNotBase64 {
                     key_id: key_id.clone(),
-                    source,
                 });
             // The base64 form is as sensitive as the key itself; clear it
             // whether or not decoding succeeded.
@@ -245,12 +251,12 @@ mod tests {
     fn rejects_malformed_json_and_unknown_fields() {
         assert!(matches!(
             MasterKeys::from_json(b"not json"),
-            Err(Error::MasterKeyFileMalformed(_))
+            Err(Error::MasterKeyFileMalformed { .. })
         ));
         let json = r#"{"version": 1, "active_key_id": "k1", "keys": {}, "extra": true}"#;
         assert!(matches!(
             MasterKeys::from_json(json.as_bytes()),
-            Err(Error::MasterKeyFileMalformed(_))
+            Err(Error::MasterKeyFileMalformed { .. })
         ));
     }
 
@@ -280,7 +286,7 @@ mod tests {
         let json = r#"{"version": 1, "active_key_id": "k1", "keys": {"k1": "not base64!!"}}"#;
         assert!(matches!(
             MasterKeys::from_json(json.as_bytes()),
-            Err(Error::KeyNotBase64 { key_id, .. }) if key_id == "k1"
+            Err(Error::KeyNotBase64 { key_id }) if key_id == "k1"
         ));
 
         // 16 bytes, not 32.
@@ -303,6 +309,57 @@ mod tests {
             }
             other => panic!("expected a read error, got {other:?}"),
         }
+    }
+
+    /// A base64 data key pasted into the wrong JSON field must not reach the
+    /// error: `serde_json`'s own message quotes the offending value, so the
+    /// loader keeps only the parse position.
+    #[test]
+    fn a_key_pasted_into_the_wrong_field_is_not_echoed() {
+        let pasted = encode(&[0xAB; KEY_LEN]);
+        for json in [
+            // A bare key where the `keys` map belongs (a realistic typo).
+            format!(r#"{{"version": 1, "active_key_id": "k1", "keys": "{pasted}"}}"#),
+            // A bare key where the format version belongs.
+            format!(r#"{{"version": "{pasted}", "active_key_id": "k1", "keys": {{}}}}"#),
+        ] {
+            let err = MasterKeys::from_json(json.as_bytes()).expect_err("must not parse");
+            assert!(matches!(err, Error::MasterKeyFileMalformed { .. }));
+            let rendered = format!("{err} / {err:?}");
+            assert!(!rendered.contains(&pasted), "the key is echoed: {rendered}");
+            assert!(
+                !rendered.contains("oq6u"),
+                "a key fragment is echoed: {rendered}"
+            );
+            assert!(
+                !rendered.contains("q6ur"),
+                "a key prefix is echoed: {rendered}"
+            );
+            assert!(
+                !rendered.contains("171"),
+                "raw key bytes are echoed: {rendered}"
+            );
+        }
+    }
+
+    /// The base64 decoder's message names the offending symbol's byte value
+    /// (`Invalid symbol 33, offset 43`), so the loader must not forward it.
+    #[test]
+    fn a_bad_base64_key_value_is_not_echoed() {
+        let pasted = encode(&[0xAB; KEY_LEN]);
+        // Same key, last symbol replaced: the raw decoder error would print
+        // the symbol's byte value (33 for `!`).
+        let bad = format!("{}!", &pasted[..KEY_LEN + 11]);
+        let json = format!(r#"{{"version": 1, "active_key_id": "k1", "keys": {{"k1": "{bad}"}}}}"#);
+        let err = MasterKeys::from_json(json.as_bytes()).expect_err("bad base64");
+        assert_eq!(err.to_string(), r#"master key "k1" is not valid base64"#);
+        let rendered = format!("{err} / {err:?}");
+        assert!(!rendered.contains(&bad), "the key is echoed: {rendered}");
+        assert!(
+            !rendered.contains("Invalid symbol"),
+            "the decoder message leaked: {rendered}"
+        );
+        assert!(!rendered.contains("33"), "a key byte is echoed: {rendered}");
     }
 
     #[test]

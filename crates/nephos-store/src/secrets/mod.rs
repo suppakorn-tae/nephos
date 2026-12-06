@@ -81,8 +81,10 @@
 //! `Display`, so a stray `{:?}` in a log line prints
 //! `Plaintext(<redacted>)`, never the value. Both are zeroized when dropped,
 //! and the errors in this module name key ids and secret ids but never keys or
-//! values. The ciphertext itself is certified (AEAD) and is safe to log, but
-//! there is no reason to.
+//! values; a malformed key file reports only the parse position, because
+//! `serde_json`'s own message would quote the offending value (which in a
+//! mistyped file can be the key itself). The ciphertext itself is certified
+//! (AEAD) and is safe to log, but there is no reason to.
 //!
 //! # Database access
 //!
@@ -90,6 +92,26 @@
 //! the caller owns the pool and its configuration. [`SecretStore::replace`]
 //! runs in its own transaction (`SELECT … FOR UPDATE` + `UPDATE`) so a
 //! concurrent delete cannot leave a half-updated row.
+//!
+//! # Residual risks
+//!
+//! These are deliberate boundaries of the design, not bugs:
+//!
+//! - **The AAD is the `purpose` only, not the row id.** A ciphertext can be
+//!   bound to a purpose but not to one specific row: someone with write access
+//!   to the database can move a ciphertext (with its nonce) onto another row
+//!   that has the same purpose, and it will still decrypt. Write access to the
+//!   database already exposes every ciphertext, so this is not a new trust
+//!   boundary — but it is why `purpose` values should stay coarse and
+//!   meaningful, and why the database must be protected like the rest of the
+//!   platform.
+//! - **The key file is the only copy of the data keys.** There is no escrow
+//!   and no backup: losing the file (or every copy of it) loses every stored
+//!   secret, and the database backups cannot recover them. Back the file up
+//!   out of band if the secrets matter.
+//! - Rotation is not automatic: a row moves to the active key when it is
+//!   written through [`SecretStore::replace`], so an old key can only be
+//!   removed once every row has been re-encrypted.
 
 mod error;
 mod keys;

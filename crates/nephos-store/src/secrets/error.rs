@@ -26,8 +26,16 @@ pub enum Error {
     },
 
     /// The master key file is not valid JSON in the version 1 format.
-    #[error("master key file is not valid JSON (version 1 format): {0}")]
-    MasterKeyFileMalformed(String),
+    ///
+    /// Only the parse position is kept: `serde_json`'s own message quotes the
+    /// offending value, which in a mistyped file can be the key itself.
+    #[error("master key file is not valid JSON (version 1 format) at line {line}, column {column}")]
+    MasterKeyFileMalformed {
+        /// 1-based line of the first parse error.
+        line: usize,
+        /// 1-based column of the first parse error.
+        column: usize,
+    },
 
     /// The master key file declares a format version this build cannot use.
     #[error("master key file version {0} is not supported (this build reads version 1)")]
@@ -38,12 +46,13 @@ pub enum Error {
     NoActiveKey,
 
     /// A key value is not valid standard base64.
-    #[error("master key {key_id:?} is not valid base64: {source}")]
+    ///
+    /// The decoder's own message names the offending symbol's byte value, so
+    /// only the key id is kept.
+    #[error("master key {key_id:?} is not valid base64")]
     KeyNotBase64 {
-        /// The key id the bad value belongs to.
+        /// The key id the bad value belongs to (never the key).
         key_id: String,
-        /// The base64 decoding error.
-        source: base64::DecodeError,
     },
 
     /// A key does not decode to a 256-bit value.

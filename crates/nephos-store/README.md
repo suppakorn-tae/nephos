@@ -51,7 +51,14 @@ store.delete(db.pool(), id).await?;             // idempotent
   undecryptable).
 - **Never leaks.** `Plaintext` has a redacting `Debug` and no `Display`, the
   key handle's `Debug` only lists key ids, key material and plaintext are
-  zeroized on drop, and errors name ids but never values.
+  zeroized on drop, and errors name ids but never values (a malformed key file
+  reports only the parse position, never the offending value).
+- **Residual risks.** The AAD is the `purpose` only, not the row id: someone
+  with write access to the database can move a ciphertext (with its nonce)
+  onto another row with the same purpose and it still decrypts — DB write
+  access already exposes every ciphertext, so this is a documented boundary,
+  not a new one. And the key file is the **only** copy of the data keys: there
+  is no escrow or backup, so losing it loses every stored secret.
 - **Tests.** The unit tests use the [test database harness](#test-database-harness)
   and skip with a printed reason when no Postgres is reachable.
 
