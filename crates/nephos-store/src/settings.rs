@@ -47,19 +47,20 @@ pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::{Database, TestDatabase};
     use super::*;
-    use crate::testdb::TestDatabase;
 
-    async fn fresh() -> Option<crate::Database> {
-        let test = TestDatabase::new().await.ok()?;
+    async fn fresh() -> Option<(TestDatabase, Database)> {
+        let test = crate::testdb::TestDatabase::new().await.ok()?;
         let db = crate::Database::connect(test.url()).await.ok()?;
-        // `test` must outlive `db`; both drop at end of scope, `db` first.
-        Some(db)
+        // `test` must outlive `db`: dropping it drops the database (see
+        // testdb docs). Bind it to `_test` so it lives to the end of the test.
+        Some((test, db))
     }
 
     #[tokio::test]
     async fn absent_setting_is_none() {
-        let Some(db) = fresh().await else {
+        let Some((_test, db)) = fresh().await else {
             return;
         };
         assert_eq!(
@@ -72,7 +73,7 @@ mod tests {
 
     #[tokio::test]
     async fn setting_reads_back_what_was_written() {
-        let Some(db) = fresh().await else {
+        let Some((_test, db)) = fresh().await else {
             return;
         };
         set_setting(db.pool(), "compute.default_cpu_type", "\"host\"")
@@ -88,7 +89,7 @@ mod tests {
 
     #[tokio::test]
     async fn overwrite_replaces_the_value() {
-        let Some(db) = fresh().await else {
+        let Some((_test, db)) = fresh().await else {
             return;
         };
         set_setting(db.pool(), "compute.default_cpu_type", "\"host\"")
@@ -107,7 +108,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_cpu_type_falls_back_to_x86_64_v3() {
-        let Some(db) = fresh().await else {
+        let Some((_test, db)) = fresh().await else {
             return;
         };
         assert_eq!(
