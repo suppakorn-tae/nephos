@@ -14,16 +14,16 @@ pub enum GuardViolation {
         /// First VMID Nephos may touch.
         min: u32,
     },
-    /// The VM is not in the Nephos pool (or does not exist).
-    #[error("VM {vmid} is not in pool `{pool}`")]
+    /// The guest is not in the Nephos pool (or does not exist).
+    #[error("guest {vmid} is not in pool `{pool}`")]
     NotInPool {
         /// The refused VMID.
         vmid: u32,
         /// The Nephos pool.
         pool: String,
     },
-    /// The VM does not carry the Nephos tag.
-    #[error("VM {vmid} does not carry tag `{tag}`")]
+    /// The guest does not carry the Nephos tag.
+    #[error("guest {vmid} does not carry tag `{tag}`")]
     MissingTag {
         /// The refused VMID.
         vmid: u32,

@@ -51,6 +51,9 @@ async fn handler(
         .strip_prefix("/api2/json")
         .unwrap_or(uri.path())
         .to_owned();
+    // Proxmox routes on the decoded path (`local:iso/x.iso` arrives as
+    // `local%3Aiso%2Fx.iso`). Routes may be registered either way.
+    let decoded = percent_decode(&path);
     s.log.lock().unwrap().push(Req {
         method: method.clone(),
         path: path.clone(),
@@ -63,7 +66,11 @@ async fn handler(
             .to_owned(),
     });
     let mut routes = s.routes.lock().unwrap();
-    match routes.get_mut(&(method.to_string(), path.clone())) {
+    let mut key = (method.to_string(), path.clone());
+    if !routes.contains_key(&key) {
+        key.1 = decoded;
+    }
+    match routes.get_mut(&key) {
         Some(answers) => {
             // the last answer sticks
             let (status, body) = if answers.len() > 1 {
@@ -139,13 +146,40 @@ impl Fake {
         self
     }
 
+    /// Add a container's config and status answers. Pool membership is set with
+    /// `pool_of`/`pool_mixed`.
+    pub fn lxc(&self, vmid: u32, tags: Option<&str>, running: bool) -> &Self {
+        let mut config = json!({"hostname": format!("ct-{vmid}"), "cores": 1});
+        if let Some(t) = tags {
+            config["tags"] = json!(t);
+        }
+        self.on("GET", &format!("/nodes/node-1/lxc/{vmid}/config"), config);
+        self.on(
+            "GET",
+            &format!("/nodes/node-1/lxc/{vmid}/status/current"),
+            json!({"status": if running {"running"} else {"stopped"}}),
+        );
+        self
+    }
+
     /// Set the Nephos pool's VM members.
     pub fn pool(&self, vmids: &[u32]) -> &Self {
-        let members: Vec<Value> = vmids
+        self.pool_of("qemu", vmids)
+    }
+
+    /// Set the pool's members of one kind (`qemu`, `lxc`).
+    pub fn pool_of(&self, kind: &str, vmids: &[u32]) -> &Self {
+        let members: Vec<(&str, u32)> = vmids.iter().map(|v| (kind, *v)).collect();
+        self.pool_mixed(&members)
+    }
+
+    /// Set the pool's members as `(kind, vmid)` pairs.
+    pub fn pool_mixed(&self, members: &[(&str, u32)]) -> &Self {
+        let members: Vec<Value> = members
             .iter()
-            .map(
-                |v| json!({"id": format!("qemu/{v}"), "type": "qemu", "vmid": v, "node": "node-1"}),
-            )
+            .map(|(kind, vmid)| {
+                json!({"id": format!("{kind}/{vmid}"), "type": kind, "vmid": vmid, "node": "node-1"})
+            })
             .collect();
         self.on("GET", "/pools/nephos", json!({"members": members}))
     }
@@ -160,5 +194,33 @@ impl Fake {
             .into_iter()
             .filter(|r| r.method != Method::GET)
             .collect()
+    }
+}
+
+/// Percent-decode a URL path, as the Proxmox HTTP server does before routing.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
+        {
+            out.push(high << 4 | low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(byte: Option<&u8>) -> Option<u8> {
+    match byte? {
+        b'0'..=b'9' => Some(byte? - b'0'),
+        b'a'..=b'f' => Some(byte? - b'a' + 10),
+        b'A'..=b'F' => Some(byte? - b'A' + 10),
+        _ => None,
     }
 }

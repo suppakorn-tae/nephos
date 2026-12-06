@@ -18,7 +18,7 @@ use crate::guard::{Guard, parse_tags, valid_name, valid_tag};
 use crate::task::Upid;
 use crate::types::{
     ClusterNode, ClusterStatus, ClusterStatusEntry, NodeInfo, Pool, PowerState, ResourceEntry,
-    TaskStatus, Version, Vm, VmStatus, VmSummary,
+    RrdConsolidation, RrdPoint, RrdTimeframe, TaskStatus, Version, Vm, VmStatus, VmSummary,
 };
 
 /// A change to a VM's config. Keys are Proxmox config keys (`cores`, `memory`,
@@ -156,7 +156,12 @@ impl PveClient {
 
     /// The Nephos pool and its VM members, read fresh.
     pub async fn pool(&self) -> Result<Pool> {
-        self.get(&["pools", self.guard.pool()], &[("type", "qemu".into())])
+        self.pool_members("qemu").await
+    }
+
+    /// The Nephos pool filtered to one member kind (`qemu`, `lxc`, `storage`).
+    async fn pool_members(&self, kind: &str) -> Result<Pool> {
+        self.get(&["pools", self.guard.pool()], &[("type", kind.to_owned())])
             .await
     }
 
@@ -192,12 +197,23 @@ impl PveClient {
     /// which is what a retried delete wants to see. A VM that is in the pool but
     /// lacks the tag is an error, not `None`.
     pub async fn find_vm(&self, vmid: u32) -> Result<Option<Vm>> {
+        Ok(self.find_guest(GuestKind::Vm, vmid).await?.map(Vm::from))
+    }
+
+    /// Read one guest (VM or container) through the guard: the VMID range first,
+    /// then a fresh pool read for node and membership, then a fresh config read
+    /// for the tag. Every VM and container call goes through here or
+    /// [`Self::require_guest`] (ISO-01/02), so no caller can skip a check.
+    ///
+    /// `Ok(None)` means "not a member of the Nephos pool", which is what a
+    /// retried delete wants to see. A member without the tag is an error.
+    pub(crate) async fn find_guest(&self, kind: GuestKind, vmid: u32) -> Result<Option<Guest>> {
         self.guard.check_vmid(vmid)?;
-        let pool = self.pool().await?;
+        let pool = self.pool_members(kind.api()).await?;
         let Some(node) = pool
             .members
             .iter()
-            .find(|m| m.kind == "qemu" && m.vmid == Some(vmid))
+            .find(|m| m.kind == kind.api() && m.vmid == Some(vmid))
             .map(|m| m.node.clone())
         else {
             return Ok(None);
@@ -206,14 +222,17 @@ impl PveClient {
             .filter(|n| valid_name(n))
             .ok_or_else(|| Error::Decode(format!("pool member {vmid} has no valid node")))?;
         let config: BTreeMap<String, Value> = self
-            .get(&["nodes", &node, "qemu", &vmid.to_string(), "config"], &[])
+            .get(
+                &["nodes", &node, kind.api(), &vmid.to_string(), "config"],
+                &[],
+            )
             .await?;
         let tags = match config.get("tags") {
             Some(Value::String(t)) => t.clone(),
             _ => String::new(),
         };
         self.guard.check_tag(vmid, &tags)?;
-        Ok(Some(Vm {
+        Ok(Some(Guest {
             vmid,
             node,
             tags,
@@ -221,8 +240,8 @@ impl PveClient {
         }))
     }
 
-    pub(crate) async fn require_vm(&self, vmid: u32) -> Result<Vm> {
-        self.find_vm(vmid).await?.ok_or_else(|| {
+    pub(crate) async fn require_guest(&self, kind: GuestKind, vmid: u32) -> Result<Guest> {
+        self.find_guest(kind, vmid).await?.ok_or_else(|| {
             GuardViolation::NotInPool {
                 vmid,
                 pool: self.guard.pool().to_owned(),
@@ -231,19 +250,54 @@ impl PveClient {
         })
     }
 
+    pub(crate) async fn require_vm(&self, vmid: u32) -> Result<Vm> {
+        Ok(self.require_guest(GuestKind::Vm, vmid).await?.into())
+    }
+
     /// Power state and lock of a Nephos VM.
     pub async fn vm_status(&self, vmid: u32) -> Result<VmStatus> {
         let vm = self.require_vm(vmid).await?;
         self.status_of(&vm).await
     }
 
+    /// RRD statistics of a Nephos VM (MON-01): CPU, memory, disk and network
+    /// samples for one time frame. Points Proxmox has no value for are `None`.
+    pub async fn vm_rrddata(
+        &self,
+        vmid: u32,
+        timeframe: RrdTimeframe,
+        cf: Option<RrdConsolidation>,
+    ) -> Result<Vec<RrdPoint>> {
+        let vm = self.require_vm(vmid).await?;
+        let mut query = vec![("timeframe", timeframe.as_str().to_owned())];
+        if let Some(cf) = cf {
+            query.push(("cf", cf.as_str().to_owned()));
+        }
+        self.get(
+            &["nodes", &vm.node, "qemu", &vm.vmid.to_string(), "rrddata"],
+            &query,
+        )
+        .await
+    }
+
     async fn status_of(&self, vm: &Vm) -> Result<VmStatus> {
+        self.guest_status(GuestKind::Vm, &vm.node, vm.vmid).await
+    }
+
+    /// `GET .../{kind}/{vmid}/status/current`, after the caller went through the
+    /// guard.
+    pub(crate) async fn guest_status(
+        &self,
+        kind: GuestKind,
+        node: &str,
+        vmid: u32,
+    ) -> Result<VmStatus> {
         self.get(
             &[
                 "nodes",
-                &vm.node,
-                "qemu",
-                &vm.vmid.to_string(),
+                node,
+                kind.api(),
+                &vmid.to_string(),
                 "status",
                 "current",
             ],
@@ -463,7 +517,8 @@ impl PveClient {
         }
     }
 
-    // ---- transport (private: nothing outside this module can skip the guard) --
+    // ---- transport (crate-private: no caller outside this crate can skip the
+    // guard, and the sibling modules use the same request path) --------------
 
     pub(crate) async fn get<T: DeserializeOwned>(
         &self,
@@ -511,6 +566,68 @@ impl PveClient {
             .map(Value::take)
             .unwrap_or(Value::Null))
     }
+
+    /// Like [`Self::send`], with form keys built at run time (`net0`, ...).
+    pub(crate) async fn send_owned(
+        &self,
+        method: Method,
+        path: &[&str],
+        form: &[(String, String)],
+    ) -> Result<Value> {
+        let form: Vec<(&str, String)> = form.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        self.send(method, path, &[], &form).await
+    }
+
+    /// A request with a form body, deserialised into `T`.
+    pub(crate) async fn send_form<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &[&str],
+        form: &[(&str, String)],
+    ) -> Result<T> {
+        let data = self.send(method, path, &[], form).await?;
+        serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()))
+    }
+}
+
+/// Which Proxmox guest kind a guarded call is about. The pool, config and
+/// status paths differ only in this segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuestKind {
+    /// A virtual machine (`/qemu`).
+    Vm,
+    /// A container (`/lxc`).
+    Lxc,
+}
+
+impl GuestKind {
+    /// The Proxmox API path segment.
+    pub(crate) fn api(self) -> &'static str {
+        match self {
+            Self::Vm => "qemu",
+            Self::Lxc => "lxc",
+        }
+    }
+}
+
+/// A guest that passed the guard, with its config as read just now.
+#[derive(Debug, Clone)]
+pub(crate) struct Guest {
+    pub(crate) vmid: u32,
+    pub(crate) node: String,
+    pub(crate) tags: String,
+    pub(crate) config: BTreeMap<String, Value>,
+}
+
+impl From<Guest> for Vm {
+    fn from(g: Guest) -> Self {
+        Self {
+            vmid: g.vmid,
+            node: g.node,
+            tags: g.tags,
+            config: g.config,
+        }
+    }
 }
 
 /// Parameters of `PUT /config` that are not config keys. They must never be
@@ -539,7 +656,7 @@ fn valid_config_key(key: &str) -> bool {
         && !CONTROL_PARAMS.contains(&key)
 }
 
-fn upid_from(data: &Value) -> Result<Upid> {
+pub(crate) fn upid_from(data: &Value) -> Result<Upid> {
     match data.as_str() {
         Some(s) => Upid::parse(s),
         None => Err(Error::Decode("expected a task ID (UPID)".into())),

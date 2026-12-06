@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 /// Proxmox sends booleans as `0`/`1`, `true`/`false` or strings.
-fn flexible_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+pub(crate) fn flexible_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(match Value::deserialize(d)? {
         Value::Bool(b) => b,
         Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
@@ -225,4 +225,89 @@ pub struct TaskStatus {
     /// `OK`, `WARNINGS: n` or an error text once stopped.
     #[serde(default)]
     pub exitstatus: Option<String>,
+}
+
+/// How far back `rrddata` goes (MON-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrdTimeframe {
+    /// The last hour.
+    Hour,
+    /// The last day.
+    Day,
+    /// The last week.
+    Week,
+    /// The last month.
+    Month,
+    /// The last year.
+    Year,
+}
+
+impl RrdTimeframe {
+    /// The value Proxmox expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+}
+
+/// RRD consolidation function: average over the bucket, or its maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrdConsolidation {
+    /// Average (Proxmox's default).
+    Average,
+    /// Maximum.
+    Max,
+}
+
+impl RrdConsolidation {
+    /// The value Proxmox expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Average => "AVERAGE",
+            Self::Max => "MAX",
+        }
+    }
+}
+
+/// One sample of `GET .../rrddata` (MON-01). Values Proxmox does not report for
+/// this sample are `None`; chart code skips those points.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RrdPoint {
+    /// Sample time, Unix seconds (UTC).
+    pub time: i64,
+    /// CPU in use, 0.0 to 1.0.
+    #[serde(default)]
+    pub cpu: Option<f64>,
+    /// Memory in use, bytes.
+    #[serde(default)]
+    pub mem: Option<f64>,
+    /// Memory assigned, bytes.
+    #[serde(default)]
+    pub maxmem: Option<f64>,
+    /// Disk in use, bytes.
+    #[serde(default)]
+    pub disk: Option<f64>,
+    /// Disk assigned, bytes.
+    #[serde(default)]
+    pub maxdisk: Option<f64>,
+    /// Network in, bytes/s over the bucket.
+    #[serde(default)]
+    pub netin: Option<f64>,
+    /// Network out, bytes/s over the bucket.
+    #[serde(default)]
+    pub netout: Option<f64>,
+    /// Disk read, bytes/s over the bucket.
+    #[serde(default)]
+    pub diskread: Option<f64>,
+    /// Disk write, bytes/s over the bucket.
+    #[serde(default)]
+    pub diskwrite: Option<f64>,
+    /// Guest uptime, seconds.
+    #[serde(default)]
+    pub uptime: Option<f64>,
 }
