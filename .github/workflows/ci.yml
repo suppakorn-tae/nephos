@@ -70,7 +70,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: OpenAPI document is up to date
-        if: hashFiles('openapi/nephos.json') != ''
         run: |
           cargo run --locked -q -p nephos -- openapi > /tmp/nephos.json
           diff -u openapi/nephos.json /tmp/nephos.json
@@ -130,6 +129,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - name: Generated API client is up to date
+        run: |
+          pnpm run gen:api
+          git diff --exit-code -- src/api
       - run: pnpm run lint
       - run: pnpm run typecheck
       - run: pnpm run --if-present test

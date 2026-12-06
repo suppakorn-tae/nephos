@@ -79,6 +79,24 @@ pub struct EventsQuery {
 /// `step`) and a JSON `data` body. A client that reconnects with
 /// `Last-Event-ID` first receives what it missed. A `resync` event means the
 /// client fell behind and must refetch what it shows.
+#[utoipa::path(
+    get,
+    path = "/api/events",
+    tag = "events",
+    params(
+        ("project" = Option<String>, Query, format = Uuid,
+            description = "Only events of this project; it must be one the viewer can see."),
+        ("Last-Event-ID" = Option<i64>, Header,
+            description = "The ID of the last event the client received; a reconnecting client first receives what it missed.")
+    ),
+    responses(
+        (status = 200, description = "A Server-Sent Events stream: `id` is the outbox ID, `event` is `resource`, `operation`, `step` or `resync`, and `data` is a JSON body",
+            content_type = "text/event-stream", body = String),
+        (status = 401, description = "The request carries no sign-in"),
+        (status = 403, description = "The viewer cannot see the requested project"),
+        (status = 503, description = "The event bus or the database is not reachable")
+    )
+)]
 pub async fn events(
     State(state): State<AppState>,
     visibility: Option<Extension<Visibility>>,
