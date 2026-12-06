@@ -9,11 +9,11 @@
 //! Every route requires a live session ([`Caller`] answers `401` otherwise) and keys are
 //! always scoped by the caller's user id, so only the owner can manage them.
 
-use rand::random;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
+use rand::random;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
