@@ -542,7 +542,7 @@ mod tests {
         .await
         .expect("create");
 
-        let user_id = Uuid::now_v7();
+        let user_id = create_test_user(pool).await;
         let identity = create_identity(pool, user_id, provider.id, "sub-123")
             .await
             .expect("create identity");
