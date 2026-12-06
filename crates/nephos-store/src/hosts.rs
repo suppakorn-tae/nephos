@@ -351,10 +351,12 @@ mod tests {
         // an empty table the planner may pick a seq scan, so disable it to
         // prove the covering index exists and is usable for this query.
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        for setting in [
+            "SET LOCAL enable_seqscan = off",
+            "SET LOCAL enable_bitmapscan = off",
+        ] {
+            sqlx::query(setting).execute(&mut *tx).await.unwrap();
+        }
         let plan: Vec<(String,)> = sqlx::query_as(
             "EXPLAIN SELECT host_id, sum(vcpu), sum(memory_mib) FROM virtual_machines \
              WHERE host_id IS NOT NULL GROUP BY host_id",
