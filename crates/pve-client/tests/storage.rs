@@ -53,12 +53,11 @@ async fn download_url_sends_the_checksum_and_is_retry_safe() {
     let req = DownloadUrlRequest::new(
         "node-1",
         "backup-nfs",
-        "https://example.com/ubuntu-24.04.qcow2",
+        "https://203.0.113.10/ubuntu-24.04.qcow2",
         StorageContent::Import,
         "ubuntu-24.04.qcow2",
         sha256(),
-    )
-    .with_allowed_host("example.com");
+    );
     let upid = f
         .client()
         .download_url(&req)
@@ -73,7 +72,7 @@ async fn download_url_sends_the_checksum_and_is_retry_safe() {
         "checksum-algorithm=sha256",
         "checksum=",
         "verify-certificates=1",
-        "url=https%3A%2F%2Fexample.com%2Fubuntu-24.04.qcow2",
+        "url=https%3A%2F%2F203.0.113.10%2Fubuntu-24.04.qcow2",
     ] {
         assert!(post.body.contains(want), "{}", post.body);
     }
@@ -122,17 +121,22 @@ async fn download_url_refuses_local_private_and_node_hosts() {
     // Every one of these must be refused by the SSRF guard (IMG-07) before any
     // request leaves the process: loopback, link-local (the cloud-metadata
     // address), every RFC1918 / ULA range, `localhost`, and the node's own
-    // name (which the guard matches before DNS). The `::ffff:` entries are
-    // the same addresses re-encoded as IPv4-mapped IPv6 literals — a re-
-    // encoding must not dodge the guard.
+    // name (which the guard matches before DNS). The `::ffff:` and `::`
+    // entries are the same addresses re-encoded as IPv4-mapped and
+    // (deprecated) IPv4-compatible IPv6 literals — a re-encoding must not
+    // dodge the guard.
     for url in [
         "http://127.0.0.1/x.qcow2",
         "http://[::1]/x.qcow2",
         "http://[::ffff:127.0.0.1]/x.qcow2",
+        "http://[::127.0.0.1]/x.qcow2",
         "http://169.254.169.254/latest/meta-data",
         "http://[::ffff:a9fe:a9fe]/latest/meta-data",
+        "http://[::a9fe:a9fe]/latest/meta-data",
         "http://10.0.0.5/x.qcow2",
         "http://[::ffff:10.0.0.5]/x.qcow2",
+        "http://[::a00:5]/x.qcow2",
+        "http://0.0.0.1/x.qcow2",
         "http://192.168.1.10/x.qcow2",
         "http://172.16.0.3/x.qcow2",
         "http://[fd00::5]/x.qcow2",
@@ -193,6 +197,19 @@ async fn download_url_allowlist_exempts_a_trusted_private_mirror() {
     let post = &f.mutations()[0];
     assert!(post.body.contains("url=http%3A%2F%2F10.0.0.5%2Fx.qcow2"));
     assert!(post.body.contains("checksum="));
+
+    // the bare (bracket-free) form of an IPv6 literal matches too — that is
+    // the form the refusal message prints
+    let ok6 = DownloadUrlRequest::new(
+        "node-1",
+        "backup-nfs",
+        "http://[::ffff:10.0.0.5]/x.qcow2",
+        StorageContent::Import,
+        "x.qcow2",
+        sha256(),
+    )
+    .with_allowed_host("::ffff:a00:5");
+    assert!(f.client().download_url(&ok6).await.unwrap().is_some());
 }
 
 #[tokio::test]

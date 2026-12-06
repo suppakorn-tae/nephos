@@ -253,10 +253,13 @@ impl DownloadUrlRequest {
             return Ok(());
         };
         let host_name = host.to_string();
-        let allowlisted = self
-            .allow_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host_name));
+        // `Host`'s Display wraps an IPv6 literal in brackets, but the refusal
+        // messages (and a natural allowlist entry) use the bare form, so
+        // match both spellings.
+        let bare = host_name.trim_start_matches('[').trim_end_matches(']');
+        let allowlisted = self.allow_hosts.iter().any(|allowed| {
+            allowed.eq_ignore_ascii_case(&host_name) || allowed.eq_ignore_ascii_case(bare)
+        });
         match host {
             url::Host::Domain(domain) => {
                 if domain.eq_ignore_ascii_case("localhost")
@@ -303,26 +306,44 @@ fn refused_address(ip: &std::net::IpAddr, allowlisted: bool) -> bool {
     is_forbidden_address(ip) || (!allowlisted && is_private_address(ip))
 }
 
-/// `ip` with the IPv4-mapped IPv6 form (`::ffff:a.b.c.d`) normalized to plain
-/// IPv4 first, so the range checks below cannot be dodged by re-encoding.
+/// `ip` with an embedded IPv4 address normalized to plain IPv4, so the range
+/// checks below cannot be dodged by re-encoding. Covers both spellings:
+/// `::ffff:a.b.c.d` (mapped) and the deprecated `::a.b.c.d` (compatible).
 fn as_plain_ip(ip: &std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(*ip),
-        other => *other,
+    if let std::net::IpAddr::V6(v6) = ip {
+        let s = v6.segments();
+        if s[0..5].iter().all(|&g| g == 0) && matches!(s[5], 0 | 0xffff) {
+            return std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                (s[6] >> 8) as u8,
+                (s[6] & 0xff) as u8,
+                (s[7] >> 8) as u8,
+                (s[7] & 0xff) as u8,
+            ));
+        }
     }
+    *ip
 }
 
 /// The addresses a `download-url` must never fetch, even when allowlisted:
-/// loopback, link-local (including the cloud-metadata address) and the
-/// otherwise unreachable.
+/// loopback, link-local (including the cloud-metadata address), `0.0.0.0/8`
+/// (which routes to local scope on the node) and the otherwise unreachable.
 fn is_forbidden_address(ip: &std::net::IpAddr) -> bool {
+    // Raw v6 specials first: folding `::1` as `::0.0.0.1` must not turn the
+    // v6 loopback into the (non-forbidden) 0.0.0.1.
+    if let std::net::IpAddr::V6(v6) = ip {
+        if v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified() {
+            return true;
+        }
+    }
     match as_plain_ip(ip) {
-        std::net::IpAddr::V4(ip) => {
-            ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.octets().first() == Some(&0)
+                || v4.is_unspecified()
+                || v4.is_broadcast()
         }
-        std::net::IpAddr::V6(ip) => {
-            ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified()
-        }
+        std::net::IpAddr::V6(_) => false,
     }
 }
 
@@ -544,17 +565,17 @@ mod tests {
     fn download_requests_reject_bad_urls_and_names() {
         let sum = Checksum::new(ChecksumAlgorithm::Sha256, &"ab".repeat(32)).unwrap();
         let base = || {
+            // TEST-NET-3: a documentation address that is neither local nor
+            // private, so the SSRF guard accepts it without any lookup —
+            // this test stays hermetic.
             DownloadUrlRequest::new(
                 "node-1",
                 "backup-nfs",
-                "https://example.com/ubuntu.qcow2",
+                "https://203.0.113.10/ubuntu.qcow2",
                 StorageContent::Import,
                 "ubuntu.qcow2",
                 sum.clone(),
             )
-            // allowlisted: this test is hermetic and must not depend on
-            // resolving example.com
-            .with_allowed_host("example.com")
         };
         assert!(base().validate().is_ok());
         assert_eq!(
