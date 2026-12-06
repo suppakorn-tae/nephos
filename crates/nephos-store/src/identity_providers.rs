@@ -127,6 +127,12 @@ fn identity_fields() -> String {
     "i.id, i.user_id, i.provider_id, i.subject, i.linked_at, i.last_login_at".to_owned()
 }
 
+/// The columns returned by INSERT ... RETURNING: bare names, no `i` alias
+/// (there is no `AS i` on the INSERT statement).
+fn identity_return_fields() -> String {
+    "id, user_id, provider_id, subject, linked_at, last_login_at".to_owned()
+}
+
 /// One provider by id, or `None`.
 ///
 /// The SQL is static (only column names) — audited as safe.
@@ -330,7 +336,7 @@ pub async fn create_identity(
         "insert into user_identities (user_id, provider_id, subject) \
          values ($1, $2, $3) \
          returning {}",
-        identity_fields()
+        identity_return_fields()
     ));
     let identity = sqlx::query_as::<_, UserIdentity>(sql)
         .bind(user_id)
