@@ -38,6 +38,16 @@ pveum role add "$SDN_ROLE" --privs 'SDN.Allocate,SDN.Audit,SDN.Use' >&2 2>/dev/n
 pveum acl modify /sdn --roles "$SDN_ROLE" --users "$USERID" >&2
 pveum acl modify /sdn --roles "$SDN_ROLE" --tokens "$USERID!$TOKEN" >&2
 
+# FIXTURE ONLY, PENDING A DECISION (issue #24): Proxmox answers 403 "Permission check failed (/,
+# Sys.Modify)" when the token creates a cluster security group or IP set, so the contract test of
+# those calls needs Sys.Modify on "/". That is broader than ISO-02 allows and is NOT what the
+# product token gets until Tae decides (alternatives: per-VM rules only, or a second credential).
+# Remove this block, and the test `firewall_groups_and_ipsets`, if the answer is no.
+FW_ROLE=NephosClusterFirewallFixture
+pveum role add "$FW_ROLE" --privs 'Sys.Modify' >&2 2>/dev/null || pveum role modify "$FW_ROLE" --privs 'Sys.Modify' >&2
+pveum acl modify / --roles "$FW_ROLE" --users "$USERID" >&2
+pveum acl modify / --roles "$FW_ROLE" --tokens "$USERID!$TOKEN" >&2
+
 # EVPN needs FRR on the node and one EVPN controller that every zone refers to. Nephos never creates
 # the controller (it is shared); the installer does, so the fixture does the same: fixed private ASN,
 # peers = this node's own address (a one-node cluster).

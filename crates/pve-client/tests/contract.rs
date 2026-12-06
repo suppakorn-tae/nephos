@@ -222,11 +222,52 @@ async fn sdn_and_firewall_refuse_foreign_ids_before_proxmox_is_asked() {
     }
 }
 
-/// Security group with a rule (create, update through the digest, delete), an
-/// IP set with a CIDR entry (the `/` travels as `%2F`), and a rule and options
-/// on the template VM through the VM guard. Each step is repeated.
+/// A rule and options on the template VM through the VM guard, with the
+/// token's normal privileges (`VM.Config.Network`). Each step is repeated.
 #[tokio::test]
-async fn firewall_groups_ipsets_and_vm_rules() {
+async fn vm_firewall_rules_and_options() {
+    let c = client();
+    let template = vmid("PVE_CONTRACT_TEMPLATE_VMID");
+    c.delete_vm_firewall_rule(template, "ct2").await.unwrap();
+
+    let mut rule = RuleSpec::new("ct2", RuleKind::In, RuleAction::Accept);
+    rule.proto = Some("tcp".into());
+    rule.dport = Some("22".into());
+    assert!(c.ensure_vm_firewall_rule(template, &rule).await.unwrap());
+    assert!(!c.ensure_vm_firewall_rule(template, &rule).await.unwrap());
+    rule.dport = Some("2222".into());
+    assert!(c.ensure_vm_firewall_rule(template, &rule).await.unwrap());
+    assert!(!c.ensure_vm_firewall_rule(template, &rule).await.unwrap());
+    let rules = c.vm_firewall_rules(template).await.unwrap();
+    let ours: Vec<_> = rules
+        .iter()
+        .filter(|r| r.id.as_deref() == Some("ct2"))
+        .collect();
+    assert_eq!(ours.len(), 1);
+    assert_eq!(ours[0].fields["dport"], "2222");
+
+    let opts = VmFirewallOptions {
+        enable: Some(true),
+        policy_in: Some(Policy::Drop),
+        ..Default::default()
+    };
+    assert!(c.set_vm_firewall_options(template, &opts).await.unwrap());
+    assert!(!c.set_vm_firewall_options(template, &opts).await.unwrap());
+    let off = VmFirewallOptions {
+        enable: Some(false),
+        ..Default::default()
+    };
+    c.set_vm_firewall_options(template, &off).await.unwrap();
+    assert!(c.delete_vm_firewall_rule(template, "ct2").await.unwrap());
+    assert!(!c.delete_vm_firewall_rule(template, "ct2").await.unwrap());
+}
+
+/// Cluster security group with a rule (create, update through the digest,
+/// delete), an IP set with a CIDR entry (the `/` travels as `%2F`), and a VM
+/// rule that refers to the group. Needs `Sys.Modify` on `/`, see
+/// `ci/pve/provision-remote.sh`. Each step is repeated.
+#[tokio::test]
+async fn firewall_groups_and_ipsets() {
     let c = client();
     let (group, set) = ("ngcttest", "nx-cttest");
     let template = vmid("PVE_CONTRACT_TEMPLATE_VMID");
@@ -299,18 +340,6 @@ async fn firewall_groups_ipsets_and_vm_rules() {
             .iter()
             .any(|r| r.id.as_deref() == Some("ct1"))
     );
-    let opts = VmFirewallOptions {
-        enable: Some(true),
-        policy_in: Some(Policy::Drop),
-        ..Default::default()
-    };
-    assert!(c.set_vm_firewall_options(template, &opts).await.unwrap());
-    assert!(!c.set_vm_firewall_options(template, &opts).await.unwrap());
-    let off = VmFirewallOptions {
-        enable: Some(false),
-        ..Default::default()
-    };
-    c.set_vm_firewall_options(template, &off).await.unwrap();
     assert!(c.delete_vm_firewall_rule(template, "ct1").await.unwrap());
     assert!(!c.delete_vm_firewall_rule(template, "ct1").await.unwrap());
 
