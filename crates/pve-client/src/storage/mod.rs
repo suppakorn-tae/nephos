@@ -139,11 +139,14 @@ impl Checksum {
 /// A `download-url` request (IMG-06): the file at `url` lands on `storage`
 /// under `filename` in the `content` directory.
 ///
-/// The source is guarded against SSRF: loopback, link-local and private
-/// addresses are refused, as is the node's own name, so `download-url` cannot
-/// be pointed at the cluster itself or at other tenants' networks (IMG-07).
-/// A private mirror an admin explicitly trusts can be allowlisted per request
-/// with [`DownloadUrlRequest::with_allowed_host`].
+/// The source is guarded against SSRF (IMG-07): loopback, link-local and
+/// private addresses are refused, as are the node's own name and
+/// `localhost`, so `download-url` cannot be pointed at the cluster itself or
+/// at other tenants' networks. A private mirror an admin explicitly trusts
+/// can be allowlisted per request with
+/// [`DownloadUrlRequest::with_allowed_host`]; the allowlist exempts the
+/// private ranges only — loopback, link-local and the node's own name are
+/// always refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadUrlRequest {
     /// Node whose storage is written.
@@ -160,8 +163,9 @@ pub struct DownloadUrlRequest {
     pub checksum: Checksum,
     /// Whether Proxmox verifies the source's TLS certificate. On by default.
     pub verify_tls: bool,
-    /// Hosts exempt from the local-address guard, set by an admin for a
-    /// trusted private mirror. Empty by default: nothing is exempt.
+    /// Hosts exempt from the private-range check, set by an admin for a
+    /// trusted private mirror. Empty by default: nothing is exempt. Loopback,
+    /// link-local, the node's own name and `localhost` are never exempt.
     allow_hosts: Vec<String>,
 }
 
@@ -194,9 +198,10 @@ impl DownloadUrlRequest {
         self
     }
 
-    /// Exempt `host` (an IP or a name) from the local-address guard. Only an
+    /// Exempt `host` (an IP or a name) from the private-range check. Only an
     /// admin-configured private mirror should ever need this; the checksum is
-    /// still mandatory.
+    /// still mandatory. Loopback, link-local, the node's own name,
+    /// `localhost` and unresolvable names are never exempt.
     pub fn with_allowed_host(mut self, host: impl Into<String>) -> Self {
         self.allow_hosts.push(host.into());
         self
@@ -235,23 +240,23 @@ impl DownloadUrlRequest {
     }
 
     /// The SSRF guard (IMG-07): a `download-url` fetch is executed by the
-    /// Proxmox node, so its source must never be the node itself, loopback,
-    /// link-local or a private range. Hostnames are resolved and refused when
-    /// any answer is local (DNS rebinding); an unresolvable name is refused
-    /// too, the node could not fetch it either way. An admin-allowlisted host
-    /// (see [`DownloadUrlRequest::with_allowed_host`]) is exempt.
+    /// Proxmox node, so its source must never be the node itself, loopback or
+    /// link-local — and not a private range unless the admin allowlisted the
+    /// host for a trusted private mirror ([`DownloadUrlRequest::with_allowed_host`]).
+    /// Hostnames are resolved and refused when any answer is refused on its
+    /// own (DNS rebinding); an unresolvable name is refused too, the node
+    /// could not fetch it either way. Allowlisting a host exempts it from the
+    /// private-range check only: loopback, link-local, the node's own name,
+    /// `localhost` and unresolvable names are always refused.
     fn guard_download_host(&self, url: &Url) -> Result<()> {
         let Some(host) = url.host() else {
             return Ok(());
         };
         let host_name = host.to_string();
-        if self
+        let allowlisted = self
             .allow_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host_name))
-        {
-            return Ok(());
-        }
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host_name));
         match host {
             url::Host::Domain(domain) => {
                 if domain.eq_ignore_ascii_case("localhost")
@@ -268,7 +273,10 @@ impl DownloadUrlRequest {
                         Error::Config(format!("download URL host `{domain}` does not resolve"))
                     })?
                     .collect();
-                if addrs.iter().any(|addr| is_local_address(&addr.ip())) {
+                if addrs
+                    .iter()
+                    .any(|addr| refused_address(&addr.ip(), allowlisted))
+                {
                     return Err(Error::Config(format!(
                         "download URL host `{domain}` resolves to a local address (IMG-07)"
                     )));
@@ -276,23 +284,70 @@ impl DownloadUrlRequest {
             }
             url::Host::Ipv4(ip) => {
                 let ip: std::net::IpAddr = ip.into();
-                if is_local_address(&ip) {
-                    return Err(Error::Config(format!(
-                        "download URL host `{ip}` is a local address (IMG-07); allowlist it for a trusted private mirror"
-                    )));
-                }
+                return check_literal(&ip, allowlisted);
             }
             url::Host::Ipv6(ip) => {
                 let ip: std::net::IpAddr = ip.into();
-                if is_local_address(&ip) {
-                    return Err(Error::Config(format!(
-                        "download URL host `{ip}` is a local address (IMG-07); allowlist it for a trusted private mirror"
-                    )));
-                }
+                return check_literal(&ip, allowlisted);
             }
         }
         Ok(())
     }
+}
+
+/// The SSRF decision for one address: loopback, link-local and the otherwise
+/// unreachable are refused outright (an allowlist entry cannot override them),
+/// and private ranges (RFC1918 / ULA) are refused unless the host was
+/// allowlisted by an admin for a trusted private mirror.
+fn refused_address(ip: &std::net::IpAddr, allowlisted: bool) -> bool {
+    is_forbidden_address(ip) || (!allowlisted && is_private_address(ip))
+}
+
+/// `ip` with the IPv4-mapped IPv6 form (`::ffff:a.b.c.d`) normalized to plain
+/// IPv4 first, so the range checks below cannot be dodged by re-encoding.
+fn as_plain_ip(ip: &std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(*ip),
+        other => *other,
+    }
+}
+
+/// The addresses a `download-url` must never fetch, even when allowlisted:
+/// loopback, link-local (including the cloud-metadata address) and the
+/// otherwise unreachable.
+fn is_forbidden_address(ip: &std::net::IpAddr) -> bool {
+    match as_plain_ip(ip) {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified()
+        }
+    }
+}
+
+/// The private ranges: refused by default, exempted by the admin allowlist.
+fn is_private_address(ip: &std::net::IpAddr) -> bool {
+    match as_plain_ip(ip) {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
+/// The literal-address arm of the SSRF guard, with a message that says
+/// whether the host could be allowlisted.
+fn check_literal(ip: &std::net::IpAddr, allowlisted: bool) -> Result<()> {
+    if is_forbidden_address(ip) {
+        return Err(Error::Config(format!(
+            "download URL host `{ip}` must not be loopback, link-local or otherwise local (IMG-07)"
+        )));
+    }
+    if !allowlisted && is_private_address(ip) {
+        return Err(Error::Config(format!(
+            "download URL host `{ip}` is a private address (IMG-07); allowlist it for a trusted private mirror"
+        )));
+    }
+    Ok(())
 }
 
 /// The content directories Nephos itself writes — exactly the
@@ -303,26 +358,6 @@ const NEPHOS_WRITTEN_CONTENT: [StorageContent; 3] = [
     StorageContent::VzTmpl,
     StorageContent::Import,
 ];
-
-/// Whether `ip` is loopback, link-local, private or otherwise unreachable from
-/// the outside (the addresses `download-url` must never be pointed at).
-fn is_local_address(ip: &std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ip) => {
-            ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_private()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-        }
-        std::net::IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unicast_link_local()
-                || ip.is_unique_local()
-                || ip.is_unspecified()
-        }
-    }
-}
 
 /// One volume from `GET /nodes/{node}/storage/{storage}/content`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -517,6 +552,9 @@ mod tests {
                 "ubuntu.qcow2",
                 sum.clone(),
             )
+            // allowlisted: this test is hermetic and must not depend on
+            // resolving example.com
+            .with_allowed_host("example.com")
         };
         assert!(base().validate().is_ok());
         assert_eq!(

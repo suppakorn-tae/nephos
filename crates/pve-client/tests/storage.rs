@@ -122,17 +122,23 @@ async fn download_url_refuses_local_private_and_node_hosts() {
     // Every one of these must be refused by the SSRF guard (IMG-07) before any
     // request leaves the process: loopback, link-local (the cloud-metadata
     // address), every RFC1918 / ULA range, `localhost`, and the node's own
-    // name (which the guard matches before DNS).
+    // name (which the guard matches before DNS). The `::ffff:` entries are
+    // the same addresses re-encoded as IPv4-mapped IPv6 literals — a re-
+    // encoding must not dodge the guard.
     for url in [
         "http://127.0.0.1/x.qcow2",
         "http://[::1]/x.qcow2",
+        "http://[::ffff:127.0.0.1]/x.qcow2",
         "http://169.254.169.254/latest/meta-data",
+        "http://[::ffff:a9fe:a9fe]/latest/meta-data",
         "http://10.0.0.5/x.qcow2",
+        "http://[::ffff:10.0.0.5]/x.qcow2",
         "http://192.168.1.10/x.qcow2",
         "http://172.16.0.3/x.qcow2",
         "http://[fd00::5]/x.qcow2",
         "http://localhost/x.qcow2",
         "http://node-1/x.qcow2",
+        "http://missing.invalid/x.qcow2",
     ] {
         let req = DownloadUrlRequest::new(
             "node-1",
@@ -187,6 +193,45 @@ async fn download_url_allowlist_exempts_a_trusted_private_mirror() {
     let post = &f.mutations()[0];
     assert!(post.body.contains("url=http%3A%2F%2F10.0.0.5%2Fx.qcow2"));
     assert!(post.body.contains("checksum="));
+}
+
+#[tokio::test]
+async fn allowlist_does_not_exempt_loopback_localhost_or_the_node() {
+    let f = Fake::start().await;
+    // The allowlist exempts the private ranges only: loopback (in either
+    // encoding), link-local, `localhost` and the node's own name are refused
+    // even when allowlisted, and an allowlisted name that does not resolve
+    // is refused too (the node could not fetch it either way).
+    // The allowlist is matched against the URL's host string, so the
+    // IPv4-mapped cases allowlist the (compressed) IPv6 form — and are still
+    // refused: loopback and link-local are never exempt.
+    for (url, allowed) in [
+        ("http://127.0.0.1/x.qcow2", "127.0.0.1"),
+        ("http://[::ffff:127.0.0.1]/x.qcow2", "::ffff:7f00:1"),
+        ("http://169.254.169.254/latest/meta-data", "169.254.169.254"),
+        (
+            "http://[::ffff:a9fe:a9fe]/latest/meta-data",
+            "::ffff:a9fe:a9fe",
+        ),
+        ("http://localhost/x.qcow2", "localhost"),
+        ("http://node-1/x.qcow2", "node-1"),
+        ("http://missing.invalid/x.qcow2", "missing.invalid"),
+    ] {
+        let req = DownloadUrlRequest::new(
+            "node-1",
+            "backup-nfs",
+            url,
+            StorageContent::Import,
+            "x.qcow2",
+            sha256(),
+        )
+        .with_allowed_host(allowed);
+        assert!(
+            matches!(f.client().download_url(&req).await, Err(Error::Config(_))),
+            "must refuse {url} even when {allowed} is allowlisted"
+        );
+    }
+    assert!(f.requests().is_empty(), "guard must send nothing");
 }
 
 #[tokio::test]
