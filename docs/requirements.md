@@ -359,7 +359,7 @@ Two different jobs. A **VPC gateway** lives *inside* one VPC and runs that VPC�
 
 ### Reaching the panel: private by default
 
-Nephos is a private cloud, so the panel is private too. `cloud.example.com` resolves to a private address that only the home LAN and the tailnet can reach. The internet never sees the panel; only apps that users publish go public, through their project’s tunnel.
+Nephos is an on-premise cloud, so the panel is private too. `cloud.example.com` resolves to a private address that only the home LAN and the tailnet can reach. The internet never sees the panel; only apps that users publish go public, through their project’s tunnel.
 
 |       |                                                                                                                                                                                 |          |
 |:------|:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------|

@@ -1,6 +1,6 @@
 # Working on Nephos (agents and humans)
 
-Nephos is a private cloud on Proxmox VE 9: projects, VPCs, one-click Virtual Machines.
+Nephos is an on-premise cloud on Proxmox VE 9: projects, VPCs, one-click Virtual Machines.
 Several coding agents work on this repo **at the same time**. These rules keep them out of each other's way.
 Tae (`@suppakorn-tae`) owns the product decisions.
 
@@ -13,7 +13,8 @@ This repo is public. Never commit real home-lab details (hostnames, domains, pub
 | Requirements (IDs like `VM-01`, `NET-04`) and phases | [docs/requirements.md](docs/requirements.md) |
 | Architecture (decisions `AD-xx`, risks `R-xx`) | [docs/architecture.md](docs/architecture.md) |
 | Database design (`DB-xx`) and full schema | [docs/database/design.md](docs/database/design.md), [docs/database/schema.md](docs/database/schema.md) |
-| UI: wireframes, hi-fi screens, user flow | `docs/ux/*.drawio` (open with draw.io) |
+| UI: hi-fi screens | `docs/ux/nephos-ui-hifi.drawio.html`: open in a browser, no draw.io needed. 10 pages: Principles, Foundations, Iconography, Global, Compute, Storage, Networking, Access/observability/project, Administration, Dark theme |
+| UI: wireframes, user flow, editable hi-fi | `docs/ux/*.drawio` (open with draw.io) |
 | Decisions made during development | [docs/dev-decisions.md](docs/dev-decisions.md) |
 
 Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and golden images (ADD-07) are out of scope.
@@ -58,7 +59,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 ### Hotspot review
 
 1. The author finishes, CI is green, and the PR description lists **what contract changed and who is affected**.
-2. A **different** agent reviews: correctness, retry safety (every step twice = same result), migration safety, isolation guards, security, and whether dependent code still builds.
+2. A **different** agent reviews. The author may spawn a fresh reviewer agent for this, as long as it starts without the author's context (it gets only the PR number and these rules) and reaches its own verdict. It checks: correctness, retry safety (every step twice = same result), migration safety, isolation guards, security, and whether dependent code still builds.
 3. The reviewer either requests changes in a review comment, or adds label **`review:passed`**.
 4. Any new push removes `review:passed` automatically, so the next review covers the new code.
 5. With `review:passed` and green CI, auto-merge completes.
@@ -85,14 +86,14 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Build components on **React Aria Components**. Never use the browser's `alert`, `confirm`, `prompt` or a native `<select>`; use our own dialogs, menus and toasts.
 - WCAG 2.2 AA, keyboard first, visible focus, contrast checked. Light, dark and system themes.
 - Wording: say **Virtual Machines**, never "VM", in the UI. Sizes in binary units (MiB, GiB). Times shown in the user's zone, stored in UTC.
-- Brand: accent `#3b82f6`, gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio`. No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
+- Brand: accent `#3b82f6`, gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio.html` (same content as the `.drawio`). No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
 - The dashboard reads data only through the public API (ARC-01).
 
 **Tests**
 - Unit tests next to the code. Proxmox contract tests run against a nested PVE 9 in CI (`pve-contract` workflow, label `needs-pve`).
 - Never run anything against the real home-lab hosts (node-1, node-2) from CI or from an agent. Spikes on real hosts are done by Tae, step by step.
 
-**Commits**: Conventional Commits (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `ci`), scope = crate or area.
+**Commits**: [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `ci`), scope = crate or area.
 
 ## Labels
 

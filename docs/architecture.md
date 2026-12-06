@@ -68,6 +68,8 @@ The requirements say *what* Nephos does; this document says *how* it is built. T
 
 ## State and the resource model
 
+**Superseded in detail by the database design v0.1 (accepted 6 Dec 2026).** The full schema (68 tables) is in [database/schema.md](database/schema.md) and `migrations/0001_init.sql`. Where the sketches below differ, the database design wins: kind-specific columns live in one typed subtype table per kind (DB-01), not in `spec`/`status` JSON.
+
 ### One resource table, typed allocations beside it
 
 Every resource is one row with a *spec* (what the user wants) and a *status* (what is true). Values that must never collide (addresses, VMIDs, /24s) are *not* kept in JSON. They live in small typed tables where a unique index rules out a double allocation, even when two workers race.
@@ -441,6 +443,7 @@ Proxmox, Cloudflare, Tailscale, OIDC providers, IP pools, VPC range, image sourc
 | AD-11  | UTC everywhere, local time only in the dashboard                                                                  | one rule for storage, API and logs; zone from profile or `NEPHOS_DEFAULT_TZ`                          |
 | AD-12  | VPC VMs use MTU 1450, set by the gateway’s DHCP                                                                   | room for VXLAN’s 50 bytes without touching switch or host MTU                                         |
 | AD-13  | Storage classes and per-storage disk capacity in placement                                                        | several disks per node; thin pools never run full (STO-09, CAP-07)                                    |
+| AD-14 | Rust for the server and the host agent | resource efficiency: Nephos is built primarily for home labs, where every megabyte must justify its existence; one small native binary per role, no garbage collector |
 
 ## Risks and spikes
 

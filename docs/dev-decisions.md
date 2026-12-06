@@ -4,11 +4,17 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 
 ## 2026-12-06 — development setup
 
+- **Positioning**: Nephos is an *on-premise cloud* on Proxmox (was "private cloud"), built primarily for home labs.
+- **Commits**: Conventional Commits 1.0.0.
+- **Why Rust**: resource efficiency; every megabyte must justify its existence on home-lab hosts.
+
 - **Repository**: one public monorepo `suppakorn-tae/nephos`, public from day 1. Home-lab deployment values stay out of it (later a private deploy repo).
 - **Licence**: PolyForm Shield 1.0.0 (source-available, not OSI open source).
 - **Docs in repo**: Markdown generated from the LaTeX; LaTeX on Tae's Mac stays the formal copy. Home-lab specifics stay out of this public repo (no network proposal, no PDFs); docs use example values (`node-1`, `example.com`).
 - **Scope**: phases 1–4 of the requirements. Golden images (ADD-07), object storage and functions are out.
 - **Coordination**: GitHub Project "Nephos" (board), one issue = one PR = one agent, milestones = phases.
+- **Branch rules**: `main` accepts changes only through PRs with green `ci-ok` and `hotspot-gate`; no bypass, no force pushes, no required up-to-date branch (agents rebase when they conflict).
+- **Hotspot reviewer**: may be a reviewer agent spawned by the author, if it starts without the author's context.
 - **Merging**: normal PRs squash-merge on green CI (auto-merge). Hotspot PRs (contracts: schema, OpenAPI, agent protocol, core types/Provider trait, engine, IPAM, Proxmox guards, host agent, auth/secrets, build/CI) also need a review by a different agent (`review:passed`), enforced by `hotspot-gate`.
 - **Phase order**: later-phase work may start when it is independent; each issue lists its blockers.
 - **Proxmox tests**: nested Proxmox VE 9 inside GitHub-hosted runners (KVM), no self-hosted runner (public repo: fork PRs must never reach the lab). Real-cluster checks by hand before releases.
