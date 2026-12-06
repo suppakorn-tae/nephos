@@ -14,6 +14,7 @@ import {
 } from 'react';
 import {
   connectLiveEvents,
+  eventsUrl,
   type EventSourceLike,
   type LiveEvent,
   type LiveStatus,
@@ -29,7 +30,10 @@ interface LiveEventsContextValue {
 const LiveEventsContext = createContext<LiveEventsContextValue | null>(null);
 
 export interface LiveEventsProviderProps {
-  /** Only events of this project (`/api/events?project=`). Reconnects when it changes. */
+  /**
+   * Only events of this project (`/api/events?project=`); the parameter is
+   * sent only when the id is a UUID, as the API requires. Reconnects on change.
+   */
   project?: string | undefined;
   /** Same-origin path of the stream; Caddy routes `/api` to the server. */
   path?: string;
@@ -51,7 +55,7 @@ export function LiveEventsProvider({
 }: LiveEventsProviderProps) {
   const [status, setStatus] = useState<LiveStatus>('connecting');
   const listeners = useRef(new Set<LiveEventListener>());
-  const url = project ? `${path}?project=${encodeURIComponent(project)}` : path;
+  const url = eventsUrl(path, project);
 
   useEffect(() => {
     const options = {
