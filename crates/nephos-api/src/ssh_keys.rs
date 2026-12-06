@@ -9,6 +9,7 @@
 //! Every route requires a live session ([`Caller`] answers `401` otherwise) and keys are
 //! always scoped by the caller's user id, so only the owner can manage them.
 
+use rand::random;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -394,9 +395,8 @@ mod tests {
 
     /// A fresh signed-in user and their session token.
     async fn signed_in(server: &TestServer, base_username: &str) -> (users::User, String) {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let username = format!("{base_username}-{counter}");
+        let suffix = rand::random::<u64>();
+        let username = format!("{base_username}-{suffix:x}");
         let user = create_user(&server.state, &username, false).await;
         let token = sign_in(server, &username, "correct horse battery").await;
         (user, token)
