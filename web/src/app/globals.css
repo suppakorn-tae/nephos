@@ -10,7 +10,7 @@
 /*
  * Nephos design tokens, from docs/ux/nephos-ui-hifi.drawio.html (Foundations
  * page) and the brand rules in AGENTS.md. Light and dark are a token swap: the
- * same names, different values. `@theme inline` below maps them to Tailwind
+ * same names, different values. `@theme` below maps them to Tailwind
  * utilities (`bg-layer`, `text-fg-muted`, `border-border`, `from-gradient-from`).
  */
 :root {

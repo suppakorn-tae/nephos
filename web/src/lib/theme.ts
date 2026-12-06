@@ -55,11 +55,22 @@ export function applyTheme(
   return resolved;
 }
 
-/** Read the saved preference. Never throws: private mode falls back to System. */
+/**
+ * Resolve `window.localStorage`. Reading the property itself can throw a
+ * SecurityError in browsers that block storage (private mode, cookies off),
+ * so the access happens inside the `try`.
+ */
+function getLocalStorage(): Storage | null {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the saved preference. Never throws: blocked storage falls back to System. */
 export function readStoredPreference(
-  storage: Pick<Storage, 'getItem'> | null = typeof window === 'undefined'
-    ? null
-    : window.localStorage,
+  storage: Pick<Storage, 'getItem'> | null = getLocalStorage(),
 ): ThemePreference {
   if (!storage) return 'system';
   try {
@@ -72,14 +83,12 @@ export function readStoredPreference(
 /** Persist the preference. Never throws: a failed write only affects the next visit. */
 export function writeStoredPreference(
   preference: ThemePreference,
-  storage: Pick<Storage, 'setItem'> | null = typeof window === 'undefined'
-    ? null
-    : window.localStorage,
+  storage: Pick<Storage, 'setItem'> | null = getLocalStorage(),
 ): void {
   try {
     storage?.setItem(THEME_STORAGE_KEY, preference);
   } catch {
-    // Private mode or a full quota: the choice still applies on this page.
+    // Blocked storage or a full quota: the choice still applies on this page.
   }
 }
 

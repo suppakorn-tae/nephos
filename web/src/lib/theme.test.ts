@@ -104,3 +104,26 @@ describe('THEME_INIT_SCRIPT', () => {
     expect(run(null, true, true)).toBe('dark');
   });
 });
+
+describe('blocked storage access', () => {
+  it('falls back to System and never throws when window.localStorage is blocked', () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      get() {
+        throw new Error('SecurityError: storage is blocked');
+      },
+    });
+
+    try {
+      expect(readStoredPreference()).toBe('system');
+      expect(() => writeStoredPreference('dark')).not.toThrow();
+    } finally {
+      if (original) {
+        Object.defineProperty(globalThis, 'window', original);
+      } else {
+        Reflect.deleteProperty(globalThis, 'window');
+      }
+    }
+  });
+});
