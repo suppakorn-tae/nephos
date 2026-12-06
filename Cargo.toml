@@ -32,6 +32,56 @@ rust-version = "1.97"
 license-file = "LICENSE.md"
 repository = "https://github.com/suppakorn-tae/nephos"
 
+# Shared dependency versions. Crates use `name.workspace = true`.
+# Adding or upgrading an entry here is a hotspot change (root Cargo.toml).
+[workspace.dependencies]
+# workspace crates
+nephos-core = { path = "crates/nephos-core" }
+nephos-proto = { path = "crates/nephos-proto" }
+nephos-store = { path = "crates/nephos-store" }
+nephos-api = { path = "crates/nephos-api" }
+nephos-engine = { path = "crates/nephos-engine" }
+nephos-ipam = { path = "crates/nephos-ipam" }
+nephos-sched = { path = "crates/nephos-sched" }
+pve-client = { path = "crates/pve-client" }
+cf-client = { path = "crates/cf-client" }
+ts-client = { path = "crates/ts-client" }
+# runtime and web
+tokio = { version = "1.54", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["trace", "request-id", "timeout", "cors"] }
+hyper = "1"
+tokio-tungstenite = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+url = { version = "2", features = ["serde"] }
+# data
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "uuid", "time", "json", "ipnet"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1.29", features = ["v7", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+ipnet = { version = "2", features = ["serde"] }
+# API docs
+utoipa = { version = "6", features = ["uuid", "time", "axum_extras"] }
+utoipa-axum = "0.3"
+# security
+argon2 = "0.6"
+openidconnect = "4"
+chacha20poly1305 = "0.11"
+rand = "0.10"
+totp-rs = "6"
+ssh-key = { version = "0.7", features = ["ed25519"] }
+# errors, logs, cli
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
