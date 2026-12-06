@@ -3,42 +3,73 @@
 //!
 //! # The compatibility rule
 //!
-//! The version is a pair, `major.minor`. Every message starts with
-//! [`protocol_version`](DesiredHostConfig::protocol_version), so both sides can
-//! decide before they look at anything else.
+//! The version is a pair, `major.minor`. Every message starts with a
+//! `protocol_version` object, `{"major": 1, "minor": 0}`, and that envelope has
+//! the same shape in every version: it is what lets a receiver find out what it
+//! is looking at before decoding anything else (see
+//! [`peek_protocol_version`](crate::peek_protocol_version)).
 //!
-//! 1. **`major` must match.** It names a protocol generation. A receiver that
-//!    does not know the major never tries to interpret the message: it answers
-//!    with [`MessageRejected`](crate::MessageRejected) and
-//!    [`RejectReason::UnknownMajor`](crate::RejectReason::UnknownMajor) — the
-//!    panel does this for a report, the agent for a config. Majors change only
-//!    for changes that cannot be ignored (a field's meaning changes, a field
-//!    becomes required, a value type changes).
-//! 2. **A newer `minor` is accepted, not rejected.** A minor bump may only add
-//!    optional fields, new values of an existing enum, or new optional
-//!    sections; it never changes what an existing field means. Receivers ignore
-//!    fields they do not know, so a message from a newer peer still decodes —
-//!    that is what makes rolling upgrades safe (NFR-01: running VMs do not
-//!    depend on the panel being in step).
+//! 1. **`major` must match.** A different major names an incompatible generation
+//!    and is never interpreted. The receiver answers
+//!    [`MessageRejected`](crate::MessageRejected) with
+//!    [`RejectReason::UnknownMajor`](crate::RejectReason::UnknownMajor): the panel
+//!    does this for a report, the agent for a config. Bump the major for anything
+//!    a receiver cannot ignore — a field's meaning changes, a field becomes
+//!    required, a value's type changes.
+//! 2. **A `minor` bump may only change what a receiver can degrade safely.**
+//!    Decoding is all-or-nothing: serde fails the whole body on one value it does
+//!    not know, so "additive" is defined by these three cases:
+//!    - **Optional fields** — older receivers ignore them. Safe.
+//!    - **New values of the report-side enums** —
+//!      [`ApplyOutcome`](crate::ApplyOutcome), [`Severity`](crate::Severity),
+//!      [`ConfigSection`](crate::ConfigSection), [`VrrpState`](crate::VrrpState)
+//!      and [`RejectReason`](crate::RejectReason) each have an
+//!      `Unknown` fallback, so a newer-minor report still decodes and its known
+//!      facts (applied version, ARP results, gateway health) survive. Safe.
+//!    - **Anything a receiver must act on** — in particular a new
+//!      [`NatRule`](crate::NatRule) kind — is **not** minor-compatible: an agent cannot apply a rule it does
+//!      not understand, and silently dropping it would be worse, so the config
+//!      fails to decode and is refused with
+//!      [`RejectReason::UnsupportedMinor`](crate::RejectReason::UnsupportedMinor)
+//!      (rule 4) instead of being half-applied. Adding such a value needs the
+//!      roll-out order below, exactly like a major bump.
 //! 3. **A receiver only acts on what it implements.** An agent must not apply a
-//!    [`DesiredHostConfig`](crate::DesiredHostConfig) that asks for a newer
-//!    minor than it implements: it leaves the previous config in place and
-//!    reports `outcome: rejected`, the refused config `version`, and a message
-//!    naming both versions — never a guess at what a new field might mean. Use
+//!    [`DesiredHostConfig`](crate::DesiredHostConfig) written in a newer minor
+//!    than it implements: it leaves the previous config in place and reports
+//!    `outcome: rejected`, the refused config `version`, and a message naming
+//!    both versions — never a guess at what a new field means. Use
 //!    [`DesiredHostConfig::check_supported_by`](crate::DesiredHostConfig::check_supported_by)
 //!    for exactly this check. A report is a fact, not a request, so the panel
-//!    accepts a newer-minor report and ignores the parts it does not know.
-//! 4. **Nothing is guessed.** If a message claims a major this build knows but
-//!    still does not decode — a new kind of NAT rule, say — the receiver
-//!    refuses it: [`RejectReason::UnsupportedMinor`](crate::RejectReason::UnsupportedMinor)
-//!    when the message also claims a newer minor,
-//!    [`RejectReason::Malformed`](crate::RejectReason::Malformed) otherwise.
-//!    Read `protocol_version` from the raw body first, then decode, so a
-//!    decode failure can still be answered with the right reason.
+//!    **does** accept a newer-minor report and uses the parts it knows
+//!    ([`AgentReport::check_supported_by`](crate::AgentReport::check_supported_by)).
+//! 4. **Nothing is guessed.** A body that cannot be decoded is refused, never
+//!    half-applied: [`RejectReason::UnsupportedMinor`](crate::RejectReason::UnsupportedMinor)
+//!    when it claims a newer
+//!    minor, [`RejectReason::Malformed`](crate::RejectReason::Malformed) otherwise.
+//!    Read `protocol_version` from
+//!    the raw body first and then decode — [`decode`](crate::decode) does exactly
+//!    that and answers with the right [`MessageRejected`](crate::MessageRejected).
+//!    A body with no readable envelope cannot be classified and is `Malformed`
+//!    ([`ProtocolVersion::UNKNOWN`] is the version reported for it). A **missing
+//!    required field is always a decode error**, never read as "empty", so an
+//!    absent section cannot silently mean "delete everything".
 //!
-//! A minor bump therefore needs no coordination; a major bump needs both sides
-//! upgraded, and the panel is expected to stop handing config to an agent whose
-//! major it no longer speaks rather than let it refuse forever.
+//! # Rolling out a version
+//!
+//! The rule keeps *running VMs* safe (NFR-01) but it does not make every change
+//! order-free:
+//!
+//! - **Report-side change** (new report fields or new report enum values): deploy
+//!   the **panel first**. It accepts and uses a newer-minor report, and the old
+//!   fields it understands keep arriving.
+//! - **Config-side change** (a new optional config field): deploy the **agents
+//!   first**. Until they are upgraded, an old agent refuses the newer-minor
+//!   config and keeps its last applied revision: nothing breaks, but the change
+//!   does not land. A panel that starts writing the new minor before the agents
+//!   are upgraded therefore stalls them, so the panel must keep writing the old
+//!   minor until then (or the agents must be upgraded before it).
+//! - **A new [`NatRule`](crate::NatRule) kind, or a major bump**: both ends together. The panel
+//!   must not send a config to an agent whose major it no longer speaks.
 //!
 //! ```rust
 //! use nephos_proto::{Compatibility, ProtocolVersion, PROTOCOL_VERSION};
@@ -51,7 +82,8 @@
 //!     PROTOCOL_VERSION.accepts(ProtocolVersion::new(1, 0))?,
 //!     Compatibility::Exact
 //! );
-//! // The same major, a newer minor: decodes, but do not act on what you do not know.
+//! // The same major, a newer minor: decodes only where rule 2 allows it, and
+//! // must not be acted on until this build implements it.
 //! assert_eq!(
 //!     PROTOCOL_VERSION.accepts(ProtocolVersion::new(1, 4))?,
 //!     Compatibility::PeerNewer
@@ -66,8 +98,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ProtocolError, Result};
 
 /// The protocol version this build implements. Bump [`ProtocolVersion::minor`]
-/// for additive changes only; bump [`ProtocolVersion::major`] for anything a
-/// receiver cannot ignore (see the module docs and `README.md`).
+/// only for changes rule 2 allows (optional fields, report-side enum values);
+/// bump [`ProtocolVersion::major`] for anything a receiver cannot ignore. See
+/// the module docs and `README.md`.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
 
 /// A wire-format version, `major.minor`.
@@ -78,7 +111,7 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
 pub struct ProtocolVersion {
     /// The protocol generation. Must match on both sides.
     pub major: u16,
-    /// Additive revision within the generation; a newer minor must be accepted.
+    /// Revision within the generation; only rule-2 changes may bump it.
     pub minor: u16,
 }
 
@@ -88,8 +121,14 @@ impl ProtocolVersion {
         Self { major, minor }
     }
 
-    /// True when `self` is the same major as `other` and a newer minor: the
-    /// fields `other` adds are unknown here and must be ignored, not guessed at.
+    /// The version reported in a [`MessageRejected`](crate::MessageRejected) when
+    /// the body carried no readable envelope at all. Never a real version: real
+    /// majors start at 1, so this cannot be confused with one.
+    pub const UNKNOWN: Self = Self::new(0, 0);
+
+    /// True when `self` is the same major as `other` and a newer minor: `other`
+    /// may carry fields or report-side values unknown here, so only the parts
+    /// this build knows may be used.
     pub const fn is_newer_than(self, other: Self) -> bool {
         self.major == other.major && self.minor > other.minor
     }
@@ -97,12 +136,15 @@ impl ProtocolVersion {
     /// Applies the compatibility rule: `self` is the version this endpoint
     /// implements, `peer` the version stamped on a message it received.
     ///
-    /// Fails only when the majors differ. A newer or older minor is fine: a
-    /// minor bump is additive, so the message still decodes (rule 2 in the
-    /// module docs) — but only [`Compatibility::Exact`] and
-    /// [`Compatibility::PeerOlder`] mean every field is understood, and
-    /// [`Compatibility::PeerNewer`] means the caller must not *act* on it
-    /// (rule 3; see [`DesiredHostConfig::check_supported_by`](crate::DesiredHostConfig::check_supported_by)).
+    /// Fails only when the majors differ: a minor bump never changes what an
+    /// existing field means, so this check is about *version*, not about whether
+    /// the body decodes (rule 2: a newer-minor report decodes; a config using a
+    /// [`NatRule`](crate::NatRule) kind this build does not know does not, and is
+    /// refused by [`decode`](crate::decode) with `UnsupportedMinor`). Only
+    /// [`Compatibility::Exact`] and [`Compatibility::PeerOlder`] mean every field
+    /// is understood; [`Compatibility::PeerNewer`] means the caller must not
+    /// *act* on what it does not implement (rule 3; see
+    /// [`DesiredHostConfig::check_supported_by`](crate::DesiredHostConfig::check_supported_by)).
     pub const fn accepts(self, peer: Self) -> Result<Compatibility> {
         if self.major != peer.major {
             return Err(ProtocolError::MajorMismatch {
@@ -143,15 +185,15 @@ pub enum Compatibility {
     /// Same major, the peer's minor is older: it will ignore fields it does not
     /// know, so a message written here still reaches it.
     PeerOlder,
-    /// Same major, the peer's minor is newer: the message decodes, but the
-    /// fields added after this build's minor are unknown and must not be acted
-    /// on.
+    /// Same major, the peer's minor is newer: the message decodes (rule 2 kept
+    /// it degradable), but fields and report-side values added after this
+    /// build's minor are unknown and must not be acted on.
     PeerNewer,
 }
 
 impl Compatibility {
-    /// True when the peer's message may carry fields this build does not know;
-    /// a receiver must then only act on what it implements (rule 3).
+    /// True when the peer's message may carry fields or values this build does
+    /// not know; a receiver must then only act on what it implements (rule 3).
     pub const fn peer_is_newer(self) -> bool {
         matches!(self, Self::PeerNewer)
     }
@@ -196,7 +238,10 @@ mod tests {
     }
 
     #[test]
-    fn default_is_the_version_this_build_implements() {
+    fn unknown_is_not_a_real_version() {
+        assert_eq!(ProtocolVersion::UNKNOWN, ProtocolVersion::new(0, 0));
+        assert!(ProtocolVersion::UNKNOWN.accepts(PROTOCOL_VERSION).is_err());
+        assert_eq!(PROTOCOL_VERSION.to_string(), "1.0");
         assert_eq!(ProtocolVersion::default(), PROTOCOL_VERSION);
     }
 }

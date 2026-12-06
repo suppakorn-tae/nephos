@@ -16,7 +16,7 @@ use nephos_core::ResourceId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
-use crate::version::ProtocolVersion;
+use crate::version::{Compatibility, ProtocolVersion};
 
 /// What the agent did with the last [`DesiredHostConfig`](crate::DesiredHostConfig).
 ///
@@ -34,6 +34,11 @@ pub enum ApplyOutcome {
     /// version it does not implement, or a config it could not decode). The
     /// previous config stays in place.
     Rejected,
+    /// Something this build does not know reported: a newer agent added an
+    /// outcome in a minor bump (rule 2). Receive-only — never written by a
+    /// conforming sender; the rest of the report is still usable.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Which part of the config an [`ApplyMessage`] is about, so the panel can point
@@ -53,6 +58,10 @@ pub enum ConfigSection {
     Gateways,
     /// [`arp_probes`](crate::DesiredHostConfig::arp_probes).
     ArpProbes,
+    /// A section a newer agent added in a minor bump (rule 2). Receive-only;
+    /// the message text is kept.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How bad an [`ApplyMessage`] is.
@@ -63,6 +72,10 @@ pub enum Severity {
     Error,
     /// That part is in place, but something is off (e.g. a probe answering late).
     Warning,
+    /// A level a newer agent added in a minor bump (rule 2). Receive-only; treat
+    /// it as a warning and keep the text.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One error or warning from the last reconcile, tied to its section and, when
@@ -103,6 +116,10 @@ pub enum VrrpState {
     Backup,
     /// keepalived cannot see a peer; neither node is a trustworthy master.
     Fault,
+    /// A state a newer agent added in a minor bump (rule 2), e.g. `INIT`.
+    /// Receive-only: the instance name and held addresses are still usable.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The result of probing one pseudo-public address (IP-06).
@@ -167,6 +184,15 @@ pub struct AgentReport {
 }
 
 impl AgentReport {
+    /// The panel's side of rule 3: a report is a fact, so a newer minor is
+    /// **accepted** and the parts this build knows are used — only a different
+    /// major is refused. [`decode`](crate::decode) already applies rule 1, so
+    /// this is the optional extra check that also tells the caller whether
+    /// unknown fields may be present in the report.
+    pub fn check_supported_by(&self, supported: ProtocolVersion) -> Result<Compatibility> {
+        supported.accepts(self.protocol_version)
+    }
+
     /// Checks that the report makes sense on its own: a rejected config must name
     /// the version it refused, an applied one must not, and every message and
     /// hostname must say something. Whether the facts are *true* is the agent's
@@ -177,15 +203,22 @@ impl AgentReport {
                 field: "agent_version",
             });
         }
-        if self.outcome == ApplyOutcome::Rejected && self.refused_version.is_none() {
-            return Err(ProtocolError::Inconsistent(
-                "outcome is rejected but refused_version is missing",
-            ));
-        }
-        if self.outcome != ApplyOutcome::Rejected && self.refused_version.is_some() {
-            return Err(ProtocolError::Inconsistent(
-                "refused_version is set but outcome is not rejected",
-            ));
+        match self.outcome {
+            ApplyOutcome::Rejected if self.refused_version.is_none() => {
+                return Err(ProtocolError::Inconsistent(
+                    "outcome is rejected but refused_version is missing",
+                ));
+            }
+            ApplyOutcome::Applied | ApplyOutcome::PartiallyApplied
+                if self.refused_version.is_some() =>
+            {
+                return Err(ProtocolError::Inconsistent(
+                    "refused_version is set but outcome is not rejected",
+                ));
+            }
+            // ApplyOutcome::Unknown comes from a newer agent: this build cannot
+            // police what it does not know, and the rest of the report stands.
+            _ => {}
         }
         for message in &self.messages {
             if message.message.trim().is_empty() {
@@ -255,6 +288,51 @@ mod tests {
             Err(ProtocolError::Empty {
                 field: "apply message"
             })
+        ));
+    }
+
+    #[test]
+    fn a_report_with_values_only_a_newer_agent_knows_still_decodes() {
+        // Rule 2: the report-side enums have Unknown fallbacks, so the known
+        // facts survive instead of the whole report being lost.
+        let value = serde_json::json!({
+            "protocol_version": { "major": 1, "minor": 4 },
+            "host_id": "01936f8a-0000-7000-8000-000000000001",
+            "agent_version": "0.0.0",
+            "applied_version": 7,
+            "outcome": "deferred",
+            "refused_version": null,
+            "messages": [{ "section": "firewall", "severity": "critical",
+                           "resource_id": null, "message": "a newer section" }],
+            "keepalived": [{ "instance": "vrrp-pool", "state": "INIT",
+                             "held_addresses": ["10.10.40.101"] }],
+            "arp_probes": [],
+            "gateways": []
+        });
+        let report: AgentReport = serde_json::from_value(value).expect("forward compatible");
+
+        assert_eq!(report.outcome, ApplyOutcome::Unknown);
+        assert_eq!(report.applied_version, 7);
+        assert_eq!(report.messages[0].section, ConfigSection::Unknown);
+        assert_eq!(report.messages[0].severity, Severity::Unknown);
+        assert_eq!(report.keepalived[0].state, VrrpState::Unknown);
+        // The known facts are still there.
+        assert_eq!(report.keepalived[0].held_addresses.len(), 1);
+        report.validate().expect("a newer-minor report is valid");
+    }
+
+    #[test]
+    fn the_panel_accepts_a_newer_minor_report_but_a_different_major() {
+        let mut report = report(ApplyOutcome::Applied, None);
+        report.protocol_version = ProtocolVersion::new(1, 4);
+        assert_eq!(
+            report.check_supported_by(PROTOCOL_VERSION),
+            Ok(Compatibility::PeerNewer)
+        );
+        report.protocol_version = ProtocolVersion::new(2, 0);
+        assert!(matches!(
+            report.check_supported_by(PROTOCOL_VERSION),
+            Err(ProtocolError::MajorMismatch { .. })
         ));
     }
 

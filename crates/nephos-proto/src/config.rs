@@ -16,7 +16,7 @@ use nephos_core::ResourceId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
-use crate::version::ProtocolVersion;
+use crate::version::{Compatibility, ProtocolVersion};
 
 /// The MTU every VPC VM gets from its gateway's DHCP option 26 (AD-12), and
 /// the MTU the VRF egress routes carry: VXLAN costs 50 bytes and the switch and
@@ -97,19 +97,24 @@ impl DesiredHostConfig {
     /// whose protocol version it implements (same major, minor not newer). Use
     /// this right after decoding a config, before touching the host.
     ///
-    /// The agent answers a refusal with an [`AgentReport`](crate::AgentReport)
-    /// whose `outcome` is [`Rejected`](crate::ApplyOutcome::Rejected),
-    /// `refused_version` is this config's [`version`](Self::version), and a
+    /// Returns the [`Compatibility`] when the config may be applied
+    /// ([`Exact`](Compatibility::Exact) or [`PeerOlder`](Compatibility::PeerOlder)).
+    /// A config from a newer minor decodes (rule 2) but is refused here: the
+    /// agent answers with an [`AgentReport`](crate::AgentReport) whose `outcome`
+    /// is [`Rejected`](crate::ApplyOutcome::Rejected), `refused_version` is this
+    /// config's [`version`](Self::version), and a
     /// [`ConfigSection::Protocol`](crate::ConfigSection::Protocol) error naming
-    /// both versions.
-    pub fn check_supported_by(&self, supported: ProtocolVersion) -> Result<()> {
-        if supported.accepts(self.protocol_version)?.peer_is_newer() {
+    /// both versions. See the deployment note in the crate docs: a panel must
+    /// keep writing the old minor until the agents are upgraded.
+    pub fn check_supported_by(&self, supported: ProtocolVersion) -> Result<Compatibility> {
+        let compatibility = supported.accepts(self.protocol_version)?;
+        if compatibility.peer_is_newer() {
             return Err(ProtocolError::UnsupportedVersion {
                 needed: self.protocol_version,
                 supported,
             });
         }
-        Ok(())
+        Ok(compatibility)
     }
 }
 
@@ -117,6 +122,10 @@ impl DesiredHostConfig {
 ///
 /// One rule per pseudo-public address (IP-03) and one per NAT-ing subnet
 /// (NET-07); both exit nodes receive the same list (AD-03).
+///
+/// Hairpin is not a per-rule choice: IP-07 makes traffic from inside a VPC
+/// hairpin on the exit node for *every* pseudo-public address, so the agent
+/// derives those rules instead of receiving a switch for them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NatRule {
@@ -158,9 +167,6 @@ pub struct OneToOneNat {
     /// The interface carrying the pool's VLAN, e.g. `vmbr0.40`. Per rule because
     /// more than one pool may exist on different VLANs (IP-05).
     pub public_interface: String,
-    /// Also rewrite traffic that arrives *from* a VPC, so a VM can reach another
-    /// VPC's pseudo-public address without leaving the host (IP-07).
-    pub hairpin: bool,
 }
 
 impl OneToOneNat {
@@ -336,8 +342,9 @@ impl GatewayConfig {
 pub struct DhcpReservation {
     /// The VM the reservation is for (`virtual_machines.id`), for error reporting.
     pub vm_id: ResourceId,
-    /// The NIC's MAC address, lower-case `aa:bb:cc:dd:ee:ff`. A string because
-    /// `std` has no MAC type and the docs only need the textual form dnsmasq writes.
+    /// The NIC's MAC address, six hex groups `aa:bb:cc:dd:ee:ff`. A string
+    /// because `std` has no MAC type and the docs only need dnsmasq's textual
+    /// form; it is compared case-insensitively and written lower-case.
     pub mac_address: String,
     /// The address the VM gets (NET-03); inside the VPC's subnet.
     pub address: Ipv4Addr,
@@ -428,7 +435,8 @@ fn require_range(field: &'static str, value: i64, min: i64, max: i64) -> Result<
     Ok(())
 }
 
-/// A MAC address as dnsmasq writes it: six two-digit hex groups, `:` separated.
+/// A MAC address as dnsmasq takes it: six two-digit hex groups, `:` separated,
+/// case-insensitive (it is written lower-case).
 fn require_mac(value: &str) -> Result<()> {
     let groups: Vec<&str> = value.split(':').collect();
     let shaped = groups.len() == 6
@@ -466,7 +474,6 @@ mod tests {
             private_address: Ipv4Addr::new(172, 16, 7, 5),
             vrf_id: 7,
             public_interface: "vmbr0.40".to_owned(),
-            hairpin: true,
         }
     }
 
@@ -659,17 +666,20 @@ mod tests {
             config.check_supported_by(PROTOCOL_VERSION),
             Err(ProtocolError::UnsupportedVersion { .. })
         ));
-        // Same version, or an older one, is fine.
-        assert!(
-            config
-                .check_supported_by(ProtocolVersion::new(1, 2))
-                .is_ok()
+        // Same version, or a newer agent, is fine, and says how compatible it is.
+        assert_eq!(
+            config.check_supported_by(ProtocolVersion::new(1, 2)),
+            Ok(Compatibility::Exact)
         );
-        assert!(
-            config
-                .check_supported_by(ProtocolVersion::new(1, 3))
-                .is_ok()
+        assert_eq!(
+            config.check_supported_by(ProtocolVersion::new(1, 3)),
+            Ok(Compatibility::PeerOlder)
         );
+        // An agent older than the config refuses it.
+        assert!(matches!(
+            config.check_supported_by(ProtocolVersion::new(1, 1)),
+            Err(ProtocolError::UnsupportedVersion { .. })
+        ));
         // A different major is never interpreted.
         assert!(matches!(
             config.check_supported_by(ProtocolVersion::new(2, 0)),

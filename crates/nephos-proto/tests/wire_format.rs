@@ -4,9 +4,11 @@
 //! There is no JSON-Schema crate in this workspace, so instead of generating a
 //! schema these tests pin the exact JSON each message produces (field names,
 //! order and value shapes are the contract), prove every message round-trips,
-//! and prove the forward-compatibility rule the crate documents: unknown fields
-//! are ignored, a newer minor still decodes, and a different major is refused
-//! before anything else is read.
+//! and prove the compatibility rule the crate documents — starting from raw
+//! bytes, exactly as the panel and the agent receive them: unknown fields are
+//! ignored, report-side enum values a newer peer added still decode, a newer
+//! minor config decodes but is refused for apply, and a different major or a
+//! missing version envelope is refused before anything else is read.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -42,7 +44,6 @@ fn config() -> DesiredHostConfig {
                 private_address: Ipv4Addr::new(172, 16, 7, 5),
                 vrf_id: 7,
                 public_interface: "vmbr0.40".to_owned(),
-                hairpin: true,
             }),
             NatRule::EgressSnat(EgressSnat {
                 vpc_id: id(4),
@@ -225,8 +226,7 @@ const CONFIG_JSON: &str = r#"{
       "public_address": "10.10.40.101",
       "private_address": "172.16.7.5",
       "vrf_id": 7,
-      "public_interface": "vmbr0.40",
-      "hairpin": true
+      "public_interface": "vmbr0.40"
     },
     {
       "type": "egress_snat",
@@ -485,10 +485,13 @@ fn unknown_fields_in_a_newer_report_are_ignored() {
 #[test]
 fn a_newer_minor_config_decodes_but_is_not_applied() {
     // Rule 3: decoding is not permission to act. An agent refuses config written
-    // in a minor it does not implement and reports both versions.
+    // in a minor it does not implement, and reports both versions.
     let mut value: serde_json::Value = serde_json::from_str(CONFIG_JSON).expect("JSON");
     value["protocol_version"]["minor"] = 4.into();
-    let config: DesiredHostConfig = serde_json::from_value(value).expect("decodes");
+    let body = serde_json::to_vec(&value).expect("bytes");
+
+    let config: DesiredHostConfig = decode(&body, PROTOCOL_VERSION).expect("decodes");
+    assert_eq!(config.protocol_version, ProtocolVersion::new(1, 4));
 
     let error = config
         .check_supported_by(PROTOCOL_VERSION)
@@ -503,15 +506,13 @@ fn a_newer_minor_config_decodes_but_is_not_applied() {
 
     // An agent at the config's minor, or ahead of it, applies the config; one
     // behind it does not.
-    assert!(
-        config
-            .check_supported_by(ProtocolVersion::new(1, 4))
-            .is_ok()
+    assert_eq!(
+        config.check_supported_by(ProtocolVersion::new(1, 4)),
+        Ok(Compatibility::Exact)
     );
-    assert!(
-        config
-            .check_supported_by(ProtocolVersion::new(1, 5))
-            .is_ok()
+    assert_eq!(
+        config.check_supported_by(ProtocolVersion::new(1, 5)),
+        Ok(Compatibility::PeerOlder)
     );
     assert!(
         config
@@ -521,61 +522,101 @@ fn a_newer_minor_config_decodes_but_is_not_applied() {
 }
 
 #[test]
-fn a_newer_minor_report_is_accepted_by_the_panel() {
-    // Rule 3, other direction: a report is a fact; the panel takes what it knows.
+fn a_newer_minor_report_with_unknown_values_still_decodes() {
+    // Rule 2, report side: a newer agent may add enum values. The report must
+    // decode and keep every fact this build knows, instead of being lost whole.
     let mut value: serde_json::Value = serde_json::from_str(REPORT_JSON).expect("JSON");
     value["protocol_version"]["minor"] = 4.into();
-    let report: AgentReport = serde_json::from_value(value).expect("decodes");
+    value["outcome"] = "deferred".into();
+    value["messages"][0]["section"] = "firewall".into();
+    value["messages"][0]["severity"] = "critical".into();
+    value["keepalived"][0]["state"] = "INIT".into();
+    let body = serde_json::to_vec(&value).expect("bytes");
 
+    let report: AgentReport = decode(&body, PROTOCOL_VERSION).expect("forward compatible");
+
+    // The values this build does not know are marked Unknown, never guessed.
+    assert_eq!(report.outcome, ApplyOutcome::Unknown);
+    assert_eq!(report.messages[0].section, ConfigSection::Unknown);
+    assert_eq!(report.messages[0].severity, Severity::Unknown);
+    assert_eq!(report.keepalived[0].state, VrrpState::Unknown);
+    // Everything this build does know is still there.
+    assert_eq!(report.applied_version, 7);
+    assert_eq!(report.keepalived[0].instance, "vrrp-pool");
+    assert_eq!(report.keepalived[0].held_addresses.len(), 1);
+    assert_eq!(report.arp_probes[0].address.to_string(), "10.10.40.101");
+    assert_eq!(report.gateways[0].gateway_id, id(6));
+    assert_eq!(report.messages[0].message, "dnsmasq did not start");
+
+    report.validate().expect("a newer-minor report is valid");
     assert_eq!(
-        PROTOCOL_VERSION.accepts(report.protocol_version),
+        report.check_supported_by(PROTOCOL_VERSION),
         Ok(Compatibility::PeerNewer)
     );
-    report.validate().expect("valid report");
 }
 
 #[test]
 fn a_different_major_is_refused_before_decoding() {
-    // Rules 1 and 4: read protocol_version off the raw body first, then decide.
-    let mut value: serde_json::Value = serde_json::from_str(REPORT_JSON).expect("JSON");
-    value["protocol_version"] = serde_json::json!({ "major": 2, "minor": 0 });
-    let received: ProtocolVersion =
-        serde_json::from_value(value["protocol_version"].clone()).expect("version");
+    // Rule 1: the body is not even decoded; the answer names the unknown major.
+    let body = br#"{
+      "protocol_version": { "major": 2, "minor": 0 },
+      "host_id": "01936f8a-0000-7000-8000-000000000001",
+      "agent_version": "0.0.0", "applied_version": 7, "outcome": "applied",
+      "refused_version": null, "messages": [], "keepalived": [],
+      "arp_probes": [], "gateways": []
+    }"#;
 
-    assert!(matches!(
-        PROTOCOL_VERSION.accepts(received),
-        Err(ProtocolError::MajorMismatch {
-            supported: 1,
-            received: 2
-        })
-    ));
-    assert_eq!(
-        classify_decode_failure(PROTOCOL_VERSION, received),
-        RejectReason::UnknownMajor
-    );
+    let rejected = decode::<AgentReport>(body, PROTOCOL_VERSION).expect_err("unknown major");
+    assert_eq!(rejected.reason, RejectReason::UnknownMajor);
+    assert_eq!(rejected.received_version, ProtocolVersion::new(2, 0));
+    assert_eq!(rejected.protocol_version, PROTOCOL_VERSION);
+    rejected.validate().expect("a valid rejection");
+
+    // The same for the config direction.
+    let rejected = decode::<DesiredHostConfig>(body, PROTOCOL_VERSION).expect_err("unknown major");
+    assert_eq!(rejected.reason, RejectReason::UnknownMajor);
+}
+
+#[test]
+fn a_body_without_a_version_envelope_is_malformed() {
+    // Rule 4: nothing can be classified without an envelope, so say "malformed"
+    // and report ProtocolVersion::UNKNOWN rather than inventing a version.
+    let bodies: [&[u8]; 5] = [
+        br#"{"host_id": "01936f8a-0000-7000-8000-000000000001"}"#,
+        br#"{"protocol_version": {"major": 1}}"#,
+        br#"{"protocol_version": "1.0"}"#,
+        br#"not json at all"#,
+        br#"[]"#,
+    ];
+    for body in bodies {
+        let rejected = decode::<AgentReport>(body, PROTOCOL_VERSION).expect_err("cannot decode");
+        assert_eq!(rejected.reason, RejectReason::Malformed);
+        assert_eq!(rejected.received_version, ProtocolVersion::UNKNOWN);
+        rejected.validate().expect("a valid rejection");
+        assert!(peek_protocol_version(body).is_err());
+    }
 }
 
 #[test]
 fn a_rule_kind_this_build_does_not_know_is_refused_not_guessed() {
-    // Rule 4: a newer minor may add an enum value; that fails to decode, and the
-    // documented answer is UnsupportedMinor, never "skip the rule".
+    // Rule 2/4, config side: a new NatRule kind is not degradable — an agent must
+    // not skip a rule it cannot apply, so the whole config is refused.
     let mut value: serde_json::Value = serde_json::from_str(CONFIG_JSON).expect("JSON");
     value["protocol_version"]["minor"] = 1.into();
     value["nat_rules"][0]["type"] = "port_forward".into();
+    let body = serde_json::to_vec(&value).expect("bytes");
 
-    assert!(
-        serde_json::from_value::<DesiredHostConfig>(value).is_err(),
-        "an unknown rule kind must not decode into something the agent would apply"
-    );
-    assert_eq!(
-        classify_decode_failure(PROTOCOL_VERSION, ProtocolVersion::new(1, 1)),
-        RejectReason::UnsupportedMinor
-    );
+    let rejected = decode::<DesiredHostConfig>(&body, PROTOCOL_VERSION).expect_err("refused");
+    assert_eq!(rejected.reason, RejectReason::UnsupportedMinor);
+    assert_eq!(rejected.received_version, ProtocolVersion::new(1, 1));
+    rejected.validate().expect("a valid rejection");
+
     // The same breakage in a minor this build implements is malformed, not "new".
-    assert_eq!(
-        classify_decode_failure(PROTOCOL_VERSION, PROTOCOL_VERSION),
-        RejectReason::Malformed
-    );
+    let mut value: serde_json::Value = serde_json::from_str(CONFIG_JSON).expect("JSON");
+    value["nat_rules"][0]["type"] = "port_forward".into();
+    let body = serde_json::to_vec(&value).expect("bytes");
+    let rejected = decode::<DesiredHostConfig>(&body, PROTOCOL_VERSION).expect_err("refused");
+    assert_eq!(rejected.reason, RejectReason::Malformed);
 }
 
 #[test]
@@ -586,51 +627,104 @@ fn a_missing_required_field_is_a_decode_error() {
         .as_object_mut()
         .expect("object")
         .remove("keepalived_instances");
-    assert!(serde_json::from_value::<DesiredHostConfig>(value).is_err());
+    let body = serde_json::to_vec(&value).expect("bytes");
+    let rejected = decode::<DesiredHostConfig>(&body, PROTOCOL_VERSION).expect_err("refused");
+    assert_eq!(rejected.reason, RejectReason::Malformed);
 
     let mut report: serde_json::Value = serde_json::from_str(REJECTED_REPORT_JSON).expect("JSON");
     report.as_object_mut().expect("object").remove("outcome");
-    assert!(serde_json::from_value::<AgentReport>(report).is_err());
+    let body = serde_json::to_vec(&report).expect("bytes");
+    assert!(decode::<AgentReport>(&body, PROTOCOL_VERSION).is_err());
+}
+
+/// The string wire value of a unit enum variant.
+fn wire_value<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value).expect("serialize") {
+        serde_json::Value::String(text) => text,
+        other => panic!("expected a string wire value, got {other}"),
+    }
 }
 
 #[test]
-fn every_rejection_reason_has_a_stable_wire_value() {
+fn every_enum_variant_has_a_stable_wire_value() {
+    // `Unknown` is receive-only: it is what a *newer* peer's value decodes to, so
+    // its wire value documents what a buggy sender would emit. Everything else is
+    // a real value either side may send.
     for (reason, wire) in [
         (RejectReason::UnknownMajor, "unknown_major"),
         (RejectReason::UnsupportedMinor, "unsupported_minor"),
         (RejectReason::Malformed, "malformed"),
+        (RejectReason::Unknown, "unknown"),
     ] {
-        assert_eq!(
-            serde_json::to_value(reason).expect("serialize"),
-            serde_json::Value::String(wire.to_owned())
-        );
+        assert_eq!(wire_value(&reason), wire, "RejectReason");
     }
-}
 
-#[test]
-fn every_outcome_and_section_has_a_stable_wire_value() {
     for (outcome, wire) in [
         (ApplyOutcome::Applied, "applied"),
         (ApplyOutcome::PartiallyApplied, "partially_applied"),
         (ApplyOutcome::Rejected, "rejected"),
+        (ApplyOutcome::Unknown, "unknown"),
     ] {
-        assert_eq!(
-            serde_json::to_value(outcome).expect("serialize"),
-            serde_json::Value::String(wire.to_owned())
-        );
+        assert_eq!(wire_value(&outcome), wire, "ApplyOutcome");
     }
+
+    for (severity, wire) in [
+        (Severity::Error, "error"),
+        (Severity::Warning, "warning"),
+        (Severity::Unknown, "unknown"),
+    ] {
+        assert_eq!(wire_value(&severity), wire, "Severity");
+    }
+
     for (state, wire) in [
         (VrrpState::Master, "MASTER"),
         (VrrpState::Backup, "BACKUP"),
         (VrrpState::Fault, "FAULT"),
+        (VrrpState::Unknown, "UNKNOWN"),
     ] {
-        assert_eq!(
-            serde_json::to_value(state).expect("serialize"),
-            serde_json::Value::String(wire.to_owned())
-        );
+        assert_eq!(wire_value(&state), wire, "VrrpState");
     }
+
+    for (section, wire) in [
+        (ConfigSection::Protocol, "protocol"),
+        (ConfigSection::NatRules, "nat_rules"),
+        (ConfigSection::VrfRoutes, "vrf_routes"),
+        (ConfigSection::Keepalived, "keepalived"),
+        (ConfigSection::Gateways, "gateways"),
+        (ConfigSection::ArpProbes, "arp_probes"),
+        (ConfigSection::Unknown, "unknown"),
+    ] {
+        assert_eq!(wire_value(&section), wire, "ConfigSection");
+    }
+
+    // The two NatRule shapes are tagged by `type`.
+    let config = config();
+    for (rule, wire) in [
+        (&config.nat_rules[0], "one_to_one"),
+        (&config.nat_rules[1], "egress_snat"),
+    ] {
+        let value = serde_json::to_value(rule).expect("serialize");
+        assert_eq!(value["type"], wire, "NatRule tag");
+    }
+}
+
+#[test]
+fn decode_reports_the_versions_it_saw() {
+    let body = serde_json::to_vec(&report()).expect("bytes");
+    let config_body = serde_json::to_vec(&config()).expect("bytes");
+
     assert_eq!(
-        serde_json::to_value(ConfigSection::Protocol).expect("serialize"),
-        serde_json::Value::String("protocol".to_owned())
+        peek_protocol_version(&body).expect("envelope"),
+        PROTOCOL_VERSION
     );
+    assert_eq!(
+        peek_protocol_version(&config_body).expect("envelope"),
+        PROTOCOL_VERSION
+    );
+
+    // The full receive path accepts both of this build's own messages.
+    let report: AgentReport = decode(&body, PROTOCOL_VERSION).expect("report");
+    assert_eq!(report, self::report());
+    let config: DesiredHostConfig = decode(&config_body, PROTOCOL_VERSION).expect("config");
+    assert_eq!(config, self::config());
 }

@@ -78,6 +78,11 @@ pub enum ProtocolError {
         /// The address that was rejected.
         value: Ipv4Addr,
     },
+    /// The body did not carry a usable version envelope. The body cannot be
+    /// decoded and cannot even be given a version, so the answer is
+    /// [`Malformed`](crate::RejectReason::Malformed).
+    #[error("cannot read the version envelope: {0}")]
+    NoVersion(String),
     /// A message contradicts its own fields (a rejection whose reason does not
     /// match its versions, a report whose outcome and refused version disagree).
     #[error("{0}")]
