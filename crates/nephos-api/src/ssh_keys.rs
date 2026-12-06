@@ -392,7 +392,6 @@ mod tests {
         value.to_owned()
     }
 
-    /// A fresh signed-in user and their session token.
     async fn signed_in(server: &TestServer, base_username: &str) -> (users::User, String) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
