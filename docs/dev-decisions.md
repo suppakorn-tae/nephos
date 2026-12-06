@@ -14,6 +14,7 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 - **Scope**: phases 1–4 of the requirements. Golden images (ADD-07), object storage and functions are out.
 - **Coordination**: GitHub Project "Nephos" (board), one issue = one PR = one agent, milestones = phases.
 - **Branch rules**: `main` accepts changes only through PRs with green `ci-ok` and `hotspot-gate`; no bypass, no force pushes, no required up-to-date branch (agents rebase when they conflict).
+- **Hotspot reviewer**: may be a reviewer agent spawned by the author, if it starts without the author's context.
 - **Merging**: normal PRs squash-merge on green CI (auto-merge). Hotspot PRs (contracts: schema, OpenAPI, agent protocol, core types/Provider trait, engine, IPAM, Proxmox guards, host agent, auth/secrets, build/CI) also need a review by a different agent (`review:passed`), enforced by `hotspot-gate`.
 - **Phase order**: later-phase work may start when it is independent; each issue lists its blockers.
 - **Proxmox tests**: nested Proxmox VE 9 inside GitHub-hosted runners (KVM), no self-hosted runner (public repo: fork PRs must never reach the lab). Real-cluster checks by hand before releases.

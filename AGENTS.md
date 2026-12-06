@@ -59,7 +59,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 ### Hotspot review
 
 1. The author finishes, CI is green, and the PR description lists **what contract changed and who is affected**.
-2. A **different** agent reviews: correctness, retry safety (every step twice = same result), migration safety, isolation guards, security, and whether dependent code still builds.
+2. A **different** agent reviews. The author may spawn a fresh reviewer agent for this, as long as it starts without the author's context (it gets only the PR number and these rules) and reaches its own verdict. It checks: correctness, retry safety (every step twice = same result), migration safety, isolation guards, security, and whether dependent code still builds.
 3. The reviewer either requests changes in a review comment, or adds label **`review:passed`**.
 4. Any new push removes `review:passed` automatically, so the next review covers the new code.
 5. With `review:passed` and green CI, auto-merge completes.
