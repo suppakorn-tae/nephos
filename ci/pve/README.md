@@ -33,6 +33,11 @@ It is not part of the required `ci-ok` check. Add the label `needs-pve` to a PR 
    The role has VM, pool and datastore privileges on `/pool/nephos` and `/storage/local-lvm` only
    (ISO-02). It writes the `PVE_CONTRACT_*` variables the tests read (see
    `crates/pve-client/tests/contract.rs`) to `$GITHUB_ENV` and `~/pve-nested/contract.env`.
+   For SDN it also installs FRR if missing, creates the shared EVPN controller `evpn1` (ASN 65000,
+   peer = the node itself) and gives the token `SDN.Allocate/Audit/Use` on `/sdn` (role `NephosSdn`).
+   The role `NephosClusterFirewallFixture` (`Sys.Modify` on `/`) exists **for the test only**: Proxmox
+   refuses to create cluster security groups and IP sets without it, which ISO-02 does not allow the
+   product token; see issue #24.
 5. **Test**: `cargo test -p pve-client --features contract --test contract`.
 
 The nested guests cannot use KVM (the runner is itself a VM), so the template sets `kvm=0`; it has
