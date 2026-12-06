@@ -1,6 +1,6 @@
 # Working on Nephos (agents and humans)
 
-Nephos is a private cloud on Proxmox VE 9: projects, VPCs, one-click Virtual Machines.
+Nephos is an on-premise cloud on Proxmox VE 9: projects, VPCs, one-click Virtual Machines.
 Several coding agents work on this repo **at the same time**. These rules keep them out of each other's way.
 Tae (`@suppakorn-tae`) owns the product decisions.
 
@@ -93,7 +93,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Unit tests next to the code. Proxmox contract tests run against a nested PVE 9 in CI (`pve-contract` workflow, label `needs-pve`).
 - Never run anything against the real home-lab hosts (node-1, node-2) from CI or from an agent. Spikes on real hosts are done by Tae, step by step.
 
-**Commits**: Conventional Commits (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `ci`), scope = crate or area.
+**Commits**: [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `ci`), scope = crate or area.
 
 ## Labels
 

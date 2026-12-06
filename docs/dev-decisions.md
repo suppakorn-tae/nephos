@@ -4,6 +4,10 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 
 ## 2026-12-06 — development setup
 
+- **Positioning**: Nephos is an *on-premise cloud* on Proxmox (was "private cloud"), built primarily for home labs.
+- **Commits**: Conventional Commits 1.0.0.
+- **Why Rust**: resource efficiency; every megabyte must justify its existence on home-lab hosts.
+
 - **Repository**: one public monorepo `suppakorn-tae/nephos`, public from day 1. Home-lab deployment values stay out of it (later a private deploy repo).
 - **Licence**: PolyForm Shield 1.0.0 (source-available, not OSI open source).
 - **Docs in repo**: Markdown generated from the LaTeX; LaTeX on Tae's Mac stays the formal copy. Home-lab specifics stay out of this public repo (no network proposal, no PDFs); docs use example values (`node-1`, `example.com`).
