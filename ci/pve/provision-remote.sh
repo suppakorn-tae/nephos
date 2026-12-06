@@ -31,6 +31,26 @@ done
 pveum acl modify / --roles "$AUDIT_ROLE" --users "$USERID" >&2
 pveum acl modify / --roles "$AUDIT_ROLE" --tokens "$USERID!$TOKEN" >&2
 
+# SDN (NET-01, NET-06): the token manages zones, VNets and subnets and applies the cluster SDN.
+# That is `SDN.*` on `/sdn` only, a separate role so it stays visible.
+SDN_ROLE=NephosSdn
+pveum role add "$SDN_ROLE" --privs 'SDN.Allocate,SDN.Audit,SDN.Use' >&2 2>/dev/null || pveum role modify "$SDN_ROLE" --privs 'SDN.Allocate,SDN.Audit,SDN.Use' >&2
+pveum acl modify /sdn --roles "$SDN_ROLE" --users "$USERID" >&2
+pveum acl modify /sdn --roles "$SDN_ROLE" --tokens "$USERID!$TOKEN" >&2
+
+# EVPN needs FRR on the node and one EVPN controller that every zone refers to. Nephos never creates
+# the controller (it is shared); the installer does, so the fixture does the same: fixed private ASN,
+# peers = this node's own address (a one-node cluster).
+if ! dpkg -s frr >/dev/null 2>&1; then
+  # the enterprise repository answers 401 without a subscription; the Debian ones are enough
+  apt-get update -q >&2 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q frr frr-pythontools >&2
+fi
+NODE_IP=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1)
+if ! pvesh get /cluster/sdn/controllers/evpn1 >/dev/null 2>&1; then
+  pvesh create /cluster/sdn/controllers --controller evpn1 --type evpn --asn 65000 --peers "$NODE_IP" >&2
+fi
+
 # A tiny tagged template in the pool. Nested KVM is not available inside the nested VM, so the
 # guests run under software emulation (kvm=0); an empty 1 GiB disk is enough for clone/start/stop.
 if ! qm status "$TEMPLATE_VMID" >/dev/null 2>&1; then
