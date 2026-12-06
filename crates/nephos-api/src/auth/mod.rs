@@ -1,0 +1,250 @@
+//! Local accounts, sign-in and browser sessions (AUTH-01, AUTH-04, AUTH-07,
+//! EP-08).
+//!
+//! This module is the request side of the identity tables in
+//! [`nephos_store::users`]:
+//!
+//! - `POST /api/auth/login` checks a username and an argon2id password,
+//!   throttles failures, starts a session and sets the `__Host-nephos`
+//!   cookie;
+//! - `POST /api/auth/logout` deletes the session and clears the cookie;
+//! - `GET /api/auth/me` returns the signed-in user;
+//! - `POST /api/auth/password` lets a person change their own password;
+//! - `GET|POST /api/admin/users`, `PATCH /api/admin/users/{id}` and
+//!   `POST /api/admin/users/{id}/password` are the administrator's user
+//!   management (create with a one-time password, disable, reset).
+//!
+//! # The request identity
+//!
+//! One middleware runs in front of every route in [`router`]: when the
+//! request carries a live session cookie it resolves the user and puts a
+//! [`Caller`] into the request extensions. A route that needs a caller takes
+//! [`Caller`] as an extractor and therefore answers `401` without one;
+//! nothing has to remember to check. The same middleware also inserts
+//! [`Visibility`](crate::sse::Visibility) for the event stream, so the live
+//! feed shows a signed-in person exactly their projects (and every event to
+//! an admin).
+//!
+//! Authorisation by project role is issue #17; this module only answers
+//! "who is calling" and "is an administrator".
+//!
+//! # Security notes
+//!
+//! - Passwords are never stored, logged or echoed; only argon2id PHC strings
+//!   reach the database (see [`password`]).
+//! - Sessions are stored as the SHA-256 of a 256-bit random token, and the
+//!   token only exists in the browser cookie (see [`session`]).
+//! - A wrong username costs a dummy argon2 verification, so response times do
+//!   not reveal which accounts exist.
+//! - A disabled account is only reported as such *after* the password
+//!   checked out, so the message is useful without confirming accounts to
+//!   strangers.
+//! - Errors carry a message and a status only; internal details go to the log
+//!   (see [`error`]).
+
+mod admin;
+mod bootstrap;
+mod error;
+mod login;
+mod password;
+mod rate_limit;
+mod session;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
+pub use admin::{__path_create_user, __path_list_users, __path_reset_password, __path_update_user};
+pub use admin::{create_user, list_users, reset_password, update_user};
+pub use bootstrap::{Bootstrap, bootstrap_admin};
+pub use error::{Error, ErrorView};
+#[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
+pub use login::{__path_change_password, __path_login, __path_logout, __path_me};
+pub use login::{change_password, login, logout, me};
+pub use password::GeneratedPassword;
+
+use axum::Router;
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, patch, post};
+use nephos_store::users::User;
+use serde::Serialize;
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::sse::Visibility;
+
+/// The auth routes, sharing the caller resolution described in the module
+/// documentation.
+pub fn router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route(login::LOGIN_PATH, post(login::login))
+        .route(login::LOGOUT_PATH, post(login::logout))
+        .route(login::ME_PATH, get(login::me))
+        .route(login::PASSWORD_PATH, post(login::change_password))
+        .route(
+            admin::USERS_PATH,
+            get(admin::list_users).post(admin::create_user),
+        )
+        .route(admin::USER_PATH, patch(admin::update_user))
+        .route(admin::USER_PASSWORD_PATH, post(admin::reset_password))
+        .layer(middleware::from_fn_with_state(state, resolve_caller))
+}
+
+/// The signed-in person behind a request.
+///
+/// Inserted into the request extensions by [`resolve_caller`]; a route that
+/// takes it as an extractor refuses an anonymous request with `401`.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    /// The user, with their admin flag and credential state.
+    pub user: User,
+    /// The SHA-256 of this request's session token, so a password change or a
+    /// sign-out can leave this session alone and end the others.
+    pub session_token_hash: Vec<u8>,
+}
+
+impl Caller {
+    /// The permanent user id (AUTH-07).
+    pub fn id(&self) -> Uuid {
+        self.user.id
+    }
+
+    /// Whether the caller is an administrator (ACC-02).
+    pub fn is_admin(&self) -> bool {
+        self.user.is_admin
+    }
+
+    /// Refuses the request unless the caller is an administrator.
+    pub fn require_admin(&self) -> Result<(), Error> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = Error;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Caller>()
+            .cloned()
+            .ok_or(Error::Unauthorized)
+    }
+}
+
+/// Resolves the session cookie, if any, before the route runs.
+///
+/// A request without a cookie (or with one that no longer names a live
+/// session) simply reaches its route anonymously; the route decides whether
+/// that is allowed. Resolving the caller here keeps the database lookup in
+/// one place and lets [`Caller`] be a plain extractor.
+async fn resolve_caller(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if let Some(caller) = session::caller(&state, request.headers()).await {
+        let visibility = visibility_for(&caller.user);
+        let extensions = request.extensions_mut();
+        extensions.insert(visibility);
+        extensions.insert(caller);
+    }
+    next.run(request).await
+}
+
+/// What a signed-in person may see on the event stream (UX-06).
+///
+/// Project membership arrives with issue #17; until then a signed-in person
+/// sees the platform's own (project-less) events, which carry no project
+/// data, and an administrator sees everything. A stream that cannot ask (no
+/// caller) still fails closed in the handler.
+fn visibility_for(user: &User) -> Visibility {
+    let visibility = Visibility::projects(Vec::new());
+    if user.is_admin {
+        visibility.with_platform_events()
+    } else {
+        visibility
+    }
+}
+
+/// A user as the API returns it.
+///
+/// This is the contract the dashboard and the CLI read
+/// (`openapi/nephos.json`); `password` never appears here.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct UserView {
+    /// Permanent UUIDv7 id (AUTH-07).
+    pub id: Uuid,
+    /// Unique, lower-case username.
+    pub username: String,
+    /// First name.
+    pub first_name: String,
+    /// Last name.
+    pub last_name: String,
+    /// Contact address, if any; never used to link a login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Whether the user is an administrator.
+    pub is_admin: bool,
+    /// Whether the account is disabled.
+    pub disabled: bool,
+    /// Whether the account has a local password.
+    pub has_password: bool,
+    /// Whether the user must change the password at the next sign-in.
+    pub must_change: bool,
+    /// Last successful sign-in (UTC), if any.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_login_at: Option<OffsetDateTime>,
+    /// When the account was created (UTC).
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+impl From<&User> for UserView {
+    fn from(user: &User) -> Self {
+        Self {
+            id: user.id,
+            username: user.username.clone(),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            email: user.email.clone(),
+            is_admin: user.is_admin,
+            disabled: user.disabled,
+            has_password: user.has_password,
+            must_change: user.must_change,
+            last_login_at: user.last_login_at,
+            created_at: user.created_at,
+        }
+    }
+}
+
+/// The per-process auth state: today only the sign-in rate limiter.
+#[derive(Clone, Debug, Default)]
+pub struct AuthState {
+    limiter: rate_limit::LoginLimiter,
+}
+
+impl AuthState {
+    /// The state a freshly started server begins with.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The sign-in limiter.
+    pub(crate) fn limiter(&self) -> &rate_limit::LoginLimiter {
+        &self.limiter
+    }
+}

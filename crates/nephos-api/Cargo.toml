@@ -8,14 +8,22 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+argon2 = { workspace = true }
 axum = { workspace = true }
+axum-extra = { workspace = true }
+base64 = "0.22"
 futures = { workspace = true }
 nephos-store = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
+sha2 = "0.11"
 sqlx = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true }
+tracing = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }
+zeroize = "1"
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -19,7 +19,19 @@ use utoipa::OpenApi;
             url = "https://polyformproject.org/licenses/shield/1.0.0"
         )
     ),
-    paths(crate::health::healthz, crate::health::readyz, crate::sse::events),
+    paths(
+        crate::health::healthz,
+        crate::health::readyz,
+        crate::sse::events,
+        crate::auth::login,
+        crate::auth::logout,
+        crate::auth::me,
+        crate::auth::change_password,
+        crate::auth::list_users,
+        crate::auth::create_user,
+        crate::auth::update_user,
+        crate::auth::reset_password
+    ),
     components(schemas(crate::health::Ready))
 )]
 pub struct ApiDoc;

@@ -71,6 +71,26 @@ async fn serve() -> anyhow::Result<()> {
 
     match config.role {
         Role::All | Role::Api => {
+            // AUTH-01: on the very first start there is nobody who can sign
+            // in, so an administrator is created from NEPHOS_BOOTSTRAP_ADMIN
+            // and its password is printed here, once. Does nothing once an
+            // admin exists.
+            if let Some(bootstrap) =
+                nephos_api::auth::bootstrap_admin(db.pool(), config.bootstrap_admin.as_deref())
+                    .await
+                    .context("create the first administrator from NEPHOS_BOOTSTRAP_ADMIN")?
+            {
+                println!(
+                    "NEPHOS_BOOTSTRAP_ADMIN: created the first administrator {:?}.",
+                    bootstrap.username
+                );
+                println!("One-time password: {}", bootstrap.password.expose());
+                println!(
+                    "This password is not stored and will not be shown again; \
+                     unset NEPHOS_BOOTSTRAP_ADMIN now."
+                );
+            }
+
             let listener = TcpListener::bind(config.listen)
                 .await
                 .with_context(|| format!("bind {} (from NEPHOS_LISTEN)", config.listen))?;
