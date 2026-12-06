@@ -1,9 +1,11 @@
 name: hotspot-gate
 
-# Runs on pull_request_target so it can edit labels on PRs from forks.
-# It never checks out or runs the PR's code: it only reads the list of changed files.
+# Plain pull_request (GitHub blocks pull_request_target on public repos by default).
+# It never checks out the PR's code: it only reads the list of changed files.
+# On fork PRs the token is read-only, so labels can't be edited there; the gate still
+# fails a hotspot PR until a maintainer adds `review:passed`.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
@@ -49,8 +51,8 @@ jobs:
             const hits = paths.filter(p => HOTSPOTS.some(re => re.test(p)));
             const labels = new Set(pr.labels.map(l => l.name));
 
-            const addLabel = async (name) => { if (!labels.has(name)) { await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [name] }); labels.add(name); } };
-            const removeLabel = async (name) => { if (labels.has(name)) { await github.rest.issues.removeLabel({ owner, repo, issue_number, name }).catch(() => {}); labels.delete(name); } };
+            const addLabel = async (name) => { if (!labels.has(name)) { await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [name] }).catch(e => core.warning(`could not add ${name}: ${e.message}`)); labels.add(name); } };
+            const removeLabel = async (name) => { if (labels.has(name)) { await github.rest.issues.removeLabel({ owner, repo, issue_number, name }).catch(e => core.warning(`could not remove ${name}: ${e.message}`)); labels.delete(name); } };
 
             // A new push invalidates an earlier review.
             if (context.payload.action === 'synchronize') await removeLabel('review:passed');
