@@ -330,10 +330,10 @@ fn as_plain_ip(ip: &std::net::IpAddr) -> std::net::IpAddr {
 fn is_forbidden_address(ip: &std::net::IpAddr) -> bool {
     // Raw v6 specials first: folding `::1` as `::0.0.0.1` must not turn the
     // v6 loopback into the (non-forbidden) 0.0.0.1.
-    if let std::net::IpAddr::V6(v6) = ip {
-        if v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified() {
-            return true;
-        }
+    if let std::net::IpAddr::V6(v6) = ip
+        && (v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified())
+    {
+        return true;
     }
     match as_plain_ip(ip) {
         std::net::IpAddr::V4(v4) => {
