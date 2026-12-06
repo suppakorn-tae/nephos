@@ -1,0 +1,116 @@
+import type { SVGProps } from 'react';
+
+/** Small 16 px line icons (currentColor). Decorative: always `aria-hidden`. */
+function Icon({ children, ...props }: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      {...props}
+    >
+      {children}
+    </svg>
+  );
+}
+
+export const ChevronDownIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="m4 6 4 4 4-4" />
+  </Icon>
+);
+export const ChevronUpIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="m4 10 4-4 4 4" />
+  </Icon>
+);
+export const CheckIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="m3.5 8.5 3 3 6-7" />
+  </Icon>
+);
+export const CloseIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="m4 4 8 8M12 4l-8 8" />
+  </Icon>
+);
+export const MoreIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p} fill="currentColor" stroke="none">
+    <circle cx="8" cy="3.5" r="1.25" />
+    <circle cx="8" cy="8" r="1.25" />
+    <circle cx="8" cy="12.5" r="1.25" />
+  </Icon>
+);
+export const PlusIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M8 3v10M3 8h10" />
+  </Icon>
+);
+export const MinusIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M3 8h10" />
+  </Icon>
+);
+
+/** Spinner arc; only ever shown inside a button that is working, or a "starting" status. */
+export const SpinnerIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon
+    {...p}
+    className={`motion-safe:animate-[ui-spin_0.9s_linear_infinite] ${p.className ?? ''}`}
+  >
+    <path d="M8 2a6 6 0 1 0 6 6" />
+  </Icon>
+);
+
+/* Status shapes: differ by form, not only colour (WCAG 1.4.1). */
+export const StatusCheckIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p} stroke="none" fill="currentColor">
+    <circle cx="8" cy="8" r="7" />
+    <path
+      d="m4.8 8.2 2.1 2.1 4.3-4.6"
+      stroke="var(--ui-status-glyph, #fff)"
+      strokeWidth={1.6}
+      fill="none"
+    />
+  </Icon>
+);
+export const StatusHollowIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <circle cx="8" cy="8" r="6" />
+  </Icon>
+);
+export const StatusWarningIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p} stroke="none" fill="currentColor">
+    <path d="M8 1.5 15 14H1z" />
+    <path
+      d="M8 6v4M8 11.7v.1"
+      stroke="var(--ui-status-glyph, #fff)"
+      strokeWidth={1.6}
+      fill="none"
+    />
+  </Icon>
+);
+export const StatusCrossIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p} stroke="none" fill="currentColor">
+    <circle cx="8" cy="8" r="7" />
+    <path
+      d="m5.5 5.5 5 5M10.5 5.5l-5 5"
+      stroke="var(--ui-status-glyph, #fff)"
+      strokeWidth={1.6}
+      fill="none"
+    />
+  </Icon>
+);
+export const StatusDisabledIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <circle cx="8" cy="8" r="6" />
+    <path d="M4 12 12 4" />
+  </Icon>
+);

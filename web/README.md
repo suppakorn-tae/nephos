@@ -11,7 +11,7 @@ pnpm install --frozen-lockfile
 pnpm dev        # dev server on http://localhost:3000
 pnpm lint       # ESLint flat config, including the no-native-controls rule
 pnpm typecheck  # tsc --noEmit, TypeScript strict
-pnpm test       # Vitest (pure unit tests, no DOM environment)
+pnpm test       # Vitest: pure helpers in Node, component tests in jsdom with axe
 pnpm build      # next build, output: 'standalone'
 ```
 
@@ -42,3 +42,14 @@ Design tokens are CSS variables on `:root` and `[data-theme='dark']` in
 Accent is `#3b82f6`; the brand gradient is `#3b9cf6 → #5b5ff0`. Accent-coloured
 text uses `--accent-text`, the AA-contrast companion. Type is IBM Plex Sans and
 IBM Plex Mono via `next/font`.
+
+## Components
+
+`src/components/ui` is the component kit on React Aria Components (Button,
+IconButton, Dialog/ConfirmDialog, Menu, Select/ComboBox, Toast, DataTable, Tabs,
+TextField/NumberField/Slider, Badge/StatusBadge, StepProgress, Skeleton, Time).
+Import from `@/components/ui`. Status and filled-button colours live in
+`src/components/ui/tokens.css`. Every component has a Vitest + axe test next to
+it. `src/lib/format` has the binary-unit (MiB/GiB) and UTC to user-zone
+formatters. Run `pnpm dev` and open `/dev/components` (dev only, 404 in
+production) to review everything in light and dark.
