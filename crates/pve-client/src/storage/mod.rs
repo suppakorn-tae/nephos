@@ -262,13 +262,12 @@ impl DownloadUrlRequest {
                     )));
                 }
                 let port = url.port().unwrap_or(80);
-                let addrs: Vec<std::net::SocketAddr> =
-                    (domain, port)
-                        .to_socket_addrs()
-                        .map_err(|_| {
-                            Error::Config(format!("download URL host `{domain}` does not resolve"))
-                        })?
-                        .collect();
+                let addrs: Vec<std::net::SocketAddr> = (domain, port)
+                    .to_socket_addrs()
+                    .map_err(|_| {
+                        Error::Config(format!("download URL host `{domain}` does not resolve"))
+                    })?
+                    .collect();
                 if addrs.iter().any(|addr| is_local_address(&addr.ip())) {
                     return Err(Error::Config(format!(
                         "download URL host `{domain}` resolves to a local address (IMG-07)"
