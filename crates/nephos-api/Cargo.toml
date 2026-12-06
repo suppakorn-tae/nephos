@@ -8,6 +8,16 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+axum = { workspace = true }
+nephos-store = { workspace = true }
+serde = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+utoipa = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 
 [lints]
 workspace = true

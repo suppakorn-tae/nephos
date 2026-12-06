@@ -8,6 +8,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+nephos-api = { workspace = true }
+nephos-store = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
