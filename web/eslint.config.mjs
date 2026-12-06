@@ -1,3 +1,5 @@
+// ESLint setup: Next.js rules plus the Nephos no-native-controls rule.
+
 import { defineConfig, globalIgnores } from 'eslint/config';
 import nextVitals from 'eslint-config-next/core-web-vitals';
 import nextTypescript from 'eslint-config-next/typescript';

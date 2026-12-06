@@ -1,3 +1,5 @@
+// Tests for the no-native-controls ESLint rule.
+
 import { RuleTester } from 'eslint';
 import { describe, it } from 'vitest';
 import noNativeControls from './no-native-controls.mjs';

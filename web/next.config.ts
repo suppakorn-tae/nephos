@@ -1,3 +1,5 @@
+// Next.js build and runtime settings.
+
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
