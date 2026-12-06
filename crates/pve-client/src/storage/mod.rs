@@ -12,6 +12,8 @@
 
 mod templates;
 
+use std::net::ToSocketAddrs;
+
 use serde::Deserialize;
 use url::Url;
 
@@ -136,6 +138,12 @@ impl Checksum {
 
 /// A `download-url` request (IMG-06): the file at `url` lands on `storage`
 /// under `filename` in the `content` directory.
+///
+/// The source is guarded against SSRF: loopback, link-local and private
+/// addresses are refused, as is the node's own name, so `download-url` cannot
+/// be pointed at the cluster itself or at other tenants' networks (IMG-07).
+/// A private mirror an admin explicitly trusts can be allowlisted per request
+/// with [`DownloadUrlRequest::with_allowed_host`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadUrlRequest {
     /// Node whose storage is written.
@@ -152,6 +160,9 @@ pub struct DownloadUrlRequest {
     pub checksum: Checksum,
     /// Whether Proxmox verifies the source's TLS certificate. On by default.
     pub verify_tls: bool,
+    /// Hosts exempt from the local-address guard, set by an admin for a
+    /// trusted private mirror. Empty by default: nothing is exempt.
+    allow_hosts: Vec<String>,
 }
 
 impl DownloadUrlRequest {
@@ -172,6 +183,7 @@ impl DownloadUrlRequest {
             filename: filename.into(),
             checksum,
             verify_tls: true,
+            allow_hosts: Vec::new(),
         }
     }
 
@@ -179,6 +191,14 @@ impl DownloadUrlRequest {
     /// that cannot be fixed; the checksum still protects the content.
     pub fn without_tls_verify(mut self) -> Self {
         self.verify_tls = false;
+        self
+    }
+
+    /// Exempt `host` (an IP or a name) from the local-address guard. Only an
+    /// admin-configured private mirror should ever need this; the checksum is
+    /// still mandatory.
+    pub fn with_allowed_host(mut self, host: impl Into<String>) -> Self {
+        self.allow_hosts.push(host.into());
         self
     }
 
@@ -210,7 +230,98 @@ impl DownloadUrlRequest {
                 self.content.as_str()
             )));
         }
+        self.guard_download_host(&parsed)?;
         Ok(())
+    }
+
+    /// The SSRF guard (IMG-07): a `download-url` fetch is executed by the
+    /// Proxmox node, so its source must never be the node itself, loopback,
+    /// link-local or a private range. Hostnames are resolved and refused when
+    /// any answer is local (DNS rebinding); an unresolvable name is refused
+    /// too, the node could not fetch it either way. An admin-allowlisted host
+    /// (see [`DownloadUrlRequest::with_allowed_host`]) is exempt.
+    fn guard_download_host(&self, url: &Url) -> Result<()> {
+        let Some(host) = url.host() else {
+            return Ok(());
+        };
+        let host_name = host.to_string();
+        if self
+            .allow_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host_name))
+        {
+            return Ok(());
+        }
+        match host {
+            url::Host::Domain(domain) => {
+                if domain.eq_ignore_ascii_case("localhost")
+                    || domain.eq_ignore_ascii_case(&self.node)
+                {
+                    return Err(Error::Config(format!(
+                        "download URL host `{domain}` must not be the node itself or localhost (IMG-07)"
+                    )));
+                }
+                let port = url.port().unwrap_or(80);
+                let addrs: Vec<std::net::SocketAddr> =
+                    (domain, port)
+                        .to_socket_addrs()
+                        .map_err(|_| {
+                            Error::Config(format!("download URL host `{domain}` does not resolve"))
+                        })?
+                        .collect();
+                if addrs.iter().any(|addr| is_local_address(&addr.ip())) {
+                    return Err(Error::Config(format!(
+                        "download URL host `{domain}` resolves to a local address (IMG-07)"
+                    )));
+                }
+            }
+            url::Host::Ipv4(ip) => {
+                let ip: std::net::IpAddr = ip.into();
+                if is_local_address(&ip) {
+                    return Err(Error::Config(format!(
+                        "download URL host `{ip}` is a local address (IMG-07); allowlist it for a trusted private mirror"
+                    )));
+                }
+            }
+            url::Host::Ipv6(ip) => {
+                let ip: std::net::IpAddr = ip.into();
+                if is_local_address(&ip) {
+                    return Err(Error::Config(format!(
+                        "download URL host `{ip}` is a local address (IMG-07); allowlist it for a trusted private mirror"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The content directories Nephos itself writes — exactly the
+/// [`StorageContent`] directories `download_url` can create (IMG-06); only
+/// volumes under these may be deleted (IMG-10).
+const NEPHOS_WRITTEN_CONTENT: [StorageContent; 3] = [
+    StorageContent::Iso,
+    StorageContent::VzTmpl,
+    StorageContent::Import,
+];
+
+/// Whether `ip` is loopback, link-local, private or otherwise unreachable from
+/// the outside (the addresses `download-url` must never be pointed at).
+fn is_local_address(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_private()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || ip.is_unspecified()
+        }
     }
 }
 
@@ -294,7 +405,10 @@ impl PveClient {
     /// Delete one volume from a storage (for example a failed or superseded
     /// image build, IMG-10). Retry-safe: `None` when the volume is already gone.
     ///
-    /// The volume ID must belong to `storage`; nothing else can be addressed.
+    /// The volume ID must belong to `storage` and live in a directory Nephos
+    /// itself writes (one of the [`StorageContent`] directories, `import/`,
+    /// `iso/` or `vztmpl/`), so backups, snippets and volumes created by
+    /// someone else are never deleted.
     pub async fn delete_volume(
         &self,
         node: &str,
@@ -303,9 +417,14 @@ impl PveClient {
     ) -> Result<Option<Upid>> {
         valid_storage(node, "node")?;
         valid_storage(storage, "storage")?;
-        if !valid_volume_id(volid) || !volid.starts_with(&format!("{storage}:")) {
+        if !valid_volume_id(volid)
+            || !volid.starts_with(&format!("{storage}:"))
+            || !NEPHOS_WRITTEN_CONTENT.iter().any(|content| {
+                volid[storage.len() + 1..].starts_with(&format!("{}/", content.as_str()))
+            })
+        {
             return Err(Error::Config(format!(
-                "`{volid}` is not a valid volume on storage `{storage}`"
+                "`{volid}` is not a Nephos-managed volume on storage `{storage}`"
             )));
         }
         if !self

@@ -10,7 +10,10 @@
 //! Steps are safe to retry (ARC-03): `start`, `stop`, `shutdown`, `delete`,
 //! `clone`, `create_lxc`, `download_url` and `make_template` return `None`
 //! instead of a task when there is nothing left to do. Long operations return a
-//! [`Upid`]; store it, then [`PveClient::wait_task`].
+//! [`Upid`]; store it, then [`PveClient::wait_task`]. One call is *not* in the
+//! retry-safe set: [`PveClient::agent_exec`] starts a command in the guest, so
+//! a caller that retries must checkpoint the returned agent PID and poll
+//! [`PveClient::agent_exec_status`] with it instead of re-submitting.
 //!
 //! Besides VMs the client covers storage content and image import (IMG-06,
 //! [`PveClient::download_url`]), LXC containers for the VPC gateway (NET-11),

@@ -372,13 +372,17 @@ async fn storage_download_url_verifies_the_checksum() {
         env_opt("PVE_CONTRACT_NODE"),
         env_opt("PVE_CONTRACT_IMPORT_STORAGE"),
     ) else {
-        eprintln!("skip: set PVE_CONTRACT_NODE and PVE_CONTRACT_IMPORT_STORAGE");
+        eprintln!(
+            "skip: set PVE_CONTRACT_NODE and PVE_CONTRACT_IMPORT_STORAGE (CI fixture: issue #131)"
+        );
         return;
     };
     if env_opt("PVE_CONTRACT_IMPORT_URL").is_none()
         || env_opt("PVE_CONTRACT_IMPORT_SHA256").is_none()
     {
-        eprintln!("skip: set PVE_CONTRACT_IMPORT_URL and PVE_CONTRACT_IMPORT_SHA256");
+        eprintln!(
+            "skip: set PVE_CONTRACT_IMPORT_URL and PVE_CONTRACT_IMPORT_SHA256 (CI fixture: issue #131)"
+        );
         return;
     }
     let c = client();
@@ -467,7 +471,7 @@ async fn guest_agent_ping_and_exec() {
         v.parse()
             .unwrap_or_else(|_| panic!("PVE_CONTRACT_AGENT_VMID must be a VMID"))
     }) else {
-        eprintln!("skip: set PVE_CONTRACT_AGENT_VMID to a free VMID");
+        eprintln!("skip: set PVE_CONTRACT_AGENT_VMID to a free VMID (CI fixture: issue #131)");
         return;
     };
     let c = client();

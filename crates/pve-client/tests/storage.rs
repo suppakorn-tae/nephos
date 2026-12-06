@@ -57,7 +57,8 @@ async fn download_url_sends_the_checksum_and_is_retry_safe() {
         StorageContent::Import,
         "ubuntu-24.04.qcow2",
         sha256(),
-    );
+    )
+    .with_allowed_host("example.com");
     let upid = f
         .client()
         .download_url(&req)
@@ -116,6 +117,79 @@ async fn download_url_refuses_before_any_request() {
 }
 
 #[tokio::test]
+async fn download_url_refuses_local_private_and_node_hosts() {
+    let f = Fake::start().await;
+    // Every one of these must be refused by the SSRF guard (IMG-07) before any
+    // request leaves the process: loopback, link-local (the cloud-metadata
+    // address), every RFC1918 / ULA range, `localhost`, and the node's own
+    // name (which the guard matches before DNS).
+    for url in [
+        "http://127.0.0.1/x.qcow2",
+        "http://[::1]/x.qcow2",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.5/x.qcow2",
+        "http://192.168.1.10/x.qcow2",
+        "http://172.16.0.3/x.qcow2",
+        "http://[fd00::5]/x.qcow2",
+        "http://localhost/x.qcow2",
+        "http://node-1/x.qcow2",
+    ] {
+        let req = DownloadUrlRequest::new(
+            "node-1",
+            "backup-nfs",
+            url,
+            StorageContent::Import,
+            "x.qcow2",
+            sha256(),
+        );
+        assert!(
+            matches!(f.client().download_url(&req).await, Err(Error::Config(_))),
+            "must refuse {url}"
+        );
+    }
+    assert!(f.requests().is_empty(), "guard must send nothing");
+}
+
+#[tokio::test]
+async fn download_url_allowlist_exempts_a_trusted_private_mirror() {
+    let f = Fake::start().await;
+    f.on("GET", "/nodes/node-1/storage/backup-nfs/content", json!([]));
+    f.on(
+        "POST",
+        "/nodes/node-1/storage/backup-nfs/download-url",
+        json!(UPID),
+    );
+    // The same private address is refused without an allowlist entry…
+    let refused = DownloadUrlRequest::new(
+        "node-1",
+        "backup-nfs",
+        "http://10.0.0.5/x.qcow2",
+        StorageContent::Import,
+        "x.qcow2",
+        sha256(),
+    );
+    assert!(matches!(
+        f.client().download_url(&refused).await,
+        Err(Error::Config(_))
+    ));
+    // …and accepted once an admin allowlists the host. The checksum is still
+    // enforced.
+    let ok = DownloadUrlRequest::new(
+        "node-1",
+        "backup-nfs",
+        "http://10.0.0.5/x.qcow2",
+        StorageContent::Import,
+        "x.qcow2",
+        sha256(),
+    )
+    .with_allowed_host("10.0.0.5");
+    assert!(f.client().download_url(&ok).await.unwrap().is_some());
+    let post = &f.mutations()[0];
+    assert!(post.body.contains("url=http%3A%2F%2F10.0.0.5%2Fx.qcow2"));
+    assert!(post.body.contains("checksum="));
+}
+
+#[tokio::test]
 async fn delete_volume_is_retry_safe_and_storage_bound() {
     let f = Fake::start().await;
     let volid = "backup-nfs:import/old.qcow2";
@@ -145,10 +219,27 @@ async fn delete_volume_is_retry_safe_and_storage_bound() {
     assert!(matches!(refused, Err(Error::Config(_))));
     assert_eq!(f.mutations().len(), 1);
 
+    // a directory Nephos never writes (backups) is refused on its own storage
+    let refused = c
+        .delete_volume("node-1", "backup-nfs", "backup-nfs:backup/x.dump")
+        .await;
+    assert!(matches!(refused, Err(Error::Config(_))));
+    assert_eq!(f.mutations().len(), 1);
+
     // already gone: no delete, a retry is a no-op
     f.on("GET", "/nodes/node-1/storage/backup-nfs/content", json!([]));
     assert_eq!(
         c.delete_volume("node-1", "backup-nfs", volid)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.mutations().len(), 1);
+
+    // vztmpl is a Nephos-written directory (LXC templates, IMG-06): the guard
+    // lets it through, and the missing volume is a no-op like any retry
+    assert_eq!(
+        c.delete_volume("node-1", "backup-nfs", "backup-nfs:vztmpl/gateway.tar.zst")
             .await
             .unwrap(),
         None

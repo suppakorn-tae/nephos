@@ -181,6 +181,11 @@ impl PveClient {
 
     /// Start a command in the guest and return its agent PID. Poll
     /// [`Self::agent_exec_status`] for the result.
+    ///
+    /// Not retry-safe on its own (ARC-03): calling it twice starts the command
+    /// twice. The engine or provider must checkpoint the returned PID before
+    /// the step completes and, on retry, poll [`Self::agent_exec_status`] with
+    /// the stored PID instead of re-submitting the exec.
     pub async fn agent_exec(&self, vmid: u32, exec: &AgentExec) -> Result<u64> {
         exec.validate()?;
         let vm = self.require_guest(GuestKind::Vm, vmid).await?;
