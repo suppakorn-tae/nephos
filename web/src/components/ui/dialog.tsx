@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useId, useState, type FormEvent, type ReactNode } from 'react';
 import {
   Dialog as AriaDialog,
   DialogTrigger,
@@ -110,8 +110,16 @@ export function ConfirmDialog({
   confirmName,
   onConfirm,
 }: ConfirmDialogProps) {
+  // Lifted here so the overlay can refuse Esc and outside clicks while onConfirm runs.
+  const [pending, setPending] = useState(false);
   return (
-    <Modal isOpen={isOpen} onOpenChange={onOpenChange} size="sm">
+    <Modal
+      isOpen={isOpen}
+      onOpenChange={onOpenChange}
+      size="sm"
+      isDismissable={!pending}
+      isKeyboardDismissDisabled={pending}
+    >
       <ConfirmBody
         title={title}
         description={description}
@@ -120,6 +128,7 @@ export function ConfirmDialog({
         tone={tone}
         confirmName={confirmName}
         onConfirm={onConfirm}
+        onPendingChange={setPending}
         onClose={() => onOpenChange(false)}
       />
     </Modal>
@@ -134,19 +143,23 @@ function ConfirmBody({
   tone,
   confirmName,
   onConfirm,
+  onPendingChange,
   onClose,
 }: Pick<
   ConfirmDialogProps,
   'title' | 'description' | 'confirmLabel' | 'tone' | 'confirmName' | 'onConfirm'
-> & {
-  cancelLabel: string;
-  onClose: () => void;
-}) {
+> & { cancelLabel: string; onPendingChange: (pending: boolean) => void; onClose: () => void }) {
   // Mounted only while open, so the typed text resets on every open.
   const [typed, setTyped] = useState('');
-  const [pending, setPending] = useState(false);
+  const [pending, setPendingState] = useState(false);
+  const formId = useId();
   const [failed, setFailed] = useState<string | null>(null);
-  const matches = confirmName === undefined || typed === confirmName;
+  // An empty name would enable Confirm at once, so it never counts as a match.
+  const matches = confirmName === undefined || (confirmName !== '' && typed === confirmName);
+  function setPending(value: boolean) {
+    setPendingState(value);
+    onPendingChange(value);
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -155,6 +168,7 @@ function ConfirmBody({
     setFailed(null);
     try {
       await onConfirm();
+      setPending(false);
       onClose();
     } catch (error) {
       // Say what happened and keep the dialog open so the person can retry.
@@ -176,7 +190,7 @@ function ConfirmBody({
           <Button
             variant={tone === 'danger' ? 'danger' : 'primary'}
             type="submit"
-            form="nephos-confirm-form"
+            form={formId}
             isDisabled={!matches}
             isPending={pending}
           >
@@ -185,7 +199,7 @@ function ConfirmBody({
         </>
       }
     >
-      <form id="nephos-confirm-form" onSubmit={submit} className="flex flex-col gap-4">
+      <form id={formId} onSubmit={submit} className="flex flex-col gap-4">
         <div>{description}</div>
         {confirmName !== undefined ? (
           <TextField
