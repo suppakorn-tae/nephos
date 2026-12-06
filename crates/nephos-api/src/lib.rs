@@ -10,6 +10,7 @@ pub mod health;
 pub mod openapi;
 pub mod projects;
 pub mod sse;
+pub mod ssh_keys;
 
 use axum::Router;
 use axum::routing::get;
@@ -93,5 +94,6 @@ pub fn router(state: AppState) -> Router {
         .route(sse::EVENTS_PATH, get(sse::events))
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
+        .merge(ssh_keys::router(state.clone()))
         .with_state(state)
 }
