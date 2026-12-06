@@ -1,0 +1,364 @@
+//! End-to-end tests of the project routes through the real router and a real
+//! database.
+//!
+//! Each test starts its own server over a fresh database and returns early
+//! when no test PostgreSQL is reachable (the harness prints why).
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use nephos_store::users::{self, NewUser};
+use nephos_store::{Database, TestDatabase};
+use serde_json::{Value, json};
+use sqlx;
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::{LOGIN_PATH, hash};
+
+/// A running API router with its own fresh, migrated database.
+struct TestServer {
+    app: Router,
+    state: AppState,
+    _database: TestDatabase,
+}
+
+impl TestServer {
+    async fn start() -> Option<Self> {
+        let database = TestDatabase::new().await.ok()?;
+        let db = Database::connect(database.url()).await.ok()?;
+        let state = AppState::new(db);
+        let app = crate::router(state.clone());
+        Some(Self {
+            app,
+            state,
+            _database: database,
+        })
+    }
+
+    fn pool(&self) -> &sqlx::PgPool {
+        self.state.db().pool()
+    }
+
+    async fn send(&self, request: Request<Body>) -> TestResponse {
+        let response = self.app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        TestResponse {
+            status,
+            headers,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+}
+
+struct TestResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+}
+
+impl TestResponse {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).expect("a JSON body")
+    }
+
+    fn set_cookie(&self) -> Option<String> {
+        self.headers
+            .get(header::SET_COOKIE)?
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
+const COOKIE: &str = "__Host-nephos";
+
+fn request(method: Method, path: &str, body: Option<&Value>, token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header(header::COOKIE, format!("{COOKIE}={token}"));
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(value).expect("a JSON body"))
+        }
+        None => Body::empty(),
+    };
+    builder.body(body).expect("a request")
+}
+
+async fn post_json(
+    server: &TestServer,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+) -> TestResponse {
+    server
+        .send(request(Method::POST, path, Some(&body), token))
+        .await
+}
+
+async fn get_json(server: &TestServer, path: &str, token: Option<&str>) -> TestResponse {
+    server.send(request(Method::GET, path, None, token)).await
+}
+
+async fn patch_json(
+    server: &TestServer,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+) -> TestResponse {
+    server
+        .send(request(Method::PATCH, path, Some(&body), token))
+        .await
+}
+
+async fn delete_json(server: &TestServer, path: &str, token: Option<&str>) -> TestResponse {
+    server
+        .send(request(Method::DELETE, path, None, token))
+        .await
+}
+
+async fn create_user(state: &AppState, username: &str, is_admin: bool) -> users::User {
+    let password_hash = hash("correct horse battery").expect("hash a password");
+    users::create(
+        state.db().pool(),
+        &NewUser {
+            username: username.to_owned(),
+            first_name: "Test".to_owned(),
+            last_name: "Person".to_owned(),
+            email: Some(format!("{username}@example.com")),
+            is_admin,
+            password_hash: Some(password_hash),
+            must_change: false,
+        },
+    )
+    .await
+    .expect("create user")
+}
+
+async fn sign_in(server: &TestServer, username: &str, password: &str) -> String {
+    let response = post_json(
+        server,
+        LOGIN_PATH,
+        json!({ "username": username, "password": password }),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let cookie = response.set_cookie().expect("a session cookie");
+    let pair = cookie.split(';').next().expect("a cookie pair");
+    let (_, value) = pair.split_once('=').expect("a cookie value");
+    value.to_owned()
+}
+
+/// A fresh signed-in user and their session token.
+async fn signed_in(server: &TestServer, username: &str, is_admin: bool) -> (users::User, String) {
+    let user = create_user(&server.state, username, is_admin).await;
+    let token = sign_in(server, username, "correct horse battery").await;
+    (user, token)
+}
+
+#[tokio::test]
+async fn create_and_list_projects() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_user, token) = signed_in(&server, "tae", false).await;
+
+    // An empty name is generated (Oracle-style).
+    let response = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text);
+    let project = response.json();
+    let name = project["name"].as_str().expect("a name").to_owned();
+    assert!(!name.is_empty());
+    let id: Uuid = project["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid");
+
+    // Listing shows it.
+    let list = get_json(&server, "/api/projects", Some(&token)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    let names: Vec<Value> = list.json().as_array().expect("an array").to_vec();
+    assert!(
+        names.iter().any(|p| p["id"] == id.to_string()),
+        "created project listed: {}",
+        list.text
+    );
+
+    // Getting it works.
+    let get = get_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
+    assert_eq!(get.status, StatusCode::OK, "{}", get.text);
+    assert_eq!(get.json()["name"], name);
+}
+
+#[tokio::test]
+async fn rename_and_soft_delete() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_user, token) = signed_in(&server, "tae", false).await;
+
+    let response = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "alpha" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text);
+    let id: Uuid = response.json()["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid");
+
+    // Rename.
+    let renamed = patch_json(
+        &server,
+        &format!("/api/projects/{id}"),
+        json!({ "name": "beta" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text);
+    assert_eq!(renamed.json()["name"], "beta");
+
+    // Illegal name refused.
+    let bad = patch_json(
+        &server,
+        &format!("/api/projects/{id}"),
+        json!({ "name": "Bad" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text);
+
+    // Delete marks deleting_at and hides it.
+    let deleted = delete_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
+    let gone = get_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
+
+    // A missing project is not found.
+    let missing = delete_json(
+        &server,
+        &format!("/api/projects/{}", Uuid::now_v7()),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text);
+}
+
+#[tokio::test]
+async fn members_add_change_remove() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (owner, token) = signed_in(&server, "owner", false).await;
+    let (member, _) = signed_in(&server, "member", false).await;
+    let (_viewer, _) = signed_in(&server, "viewer", false).await;
+
+    let response = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "demo" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text);
+    let id: Uuid = response.json()["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid");
+
+    // Owner adds a member.
+    let added = post_json(
+        &server,
+        &format!("/api/projects/{id}/members/{}", member.id),
+        json!({ "role": "member" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text);
+    assert_eq!(added.json()["role"], "member");
+
+    // Non-owner cannot add a member (viewer).
+    let (viewer_user, viewer_token) = signed_in(&server, "viewer2", false).await;
+    // make viewer2 a member first
+    sqlx::query("insert into project_members (project_id, user_id, role, added_by) values ($1, $2, 'viewer'::project_role, $3)")
+        .bind(id)
+        .bind(viewer_user.id)
+        .bind(owner.id)
+        .execute(server.pool())
+        .await
+        .expect("add viewer member");
+    // A target user that exists but is not a member of the project.
+    let (target, _) = signed_in(&server, "target", false).await;
+    let refused = post_json(
+        &server,
+        &format!("/api/projects/{id}/members/{}", target.id),
+        json!({ "role": "member" }),
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+
+    // Change role to viewer.
+    let changed = patch_json(
+        &server,
+        &format!("/api/projects/{id}/members/{}", member.id),
+        json!({ "role": "viewer" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text);
+    assert_eq!(changed.json()["role"], "viewer");
+
+    // Remove.
+    let removed = delete_json(
+        &server,
+        &format!("/api/projects/{id}/members/{}", member.id),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text);
+}
+
+#[tokio::test]
+async fn non_member_receives_404() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_user, token) = signed_in(&server, "nobody", false).await;
+
+    let id = Uuid::now_v7();
+    let get = get_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
+    assert_eq!(get.status, StatusCode::NOT_FOUND, "{}", get.text);
+}
+
+#[tokio::test]
+async fn unauthenticated_is_401() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let post = post_json(&server, "/api/projects", json!({ "name": "x" }), None).await;
+    assert_eq!(post.status, StatusCode::UNAUTHORIZED, "{}", post.text);
+    let get = get_json(&server, "/api/projects", None).await;
+    assert_eq!(get.status, StatusCode::UNAUTHORIZED, "{}", get.text);
+}

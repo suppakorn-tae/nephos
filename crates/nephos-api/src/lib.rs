@@ -8,6 +8,7 @@ pub mod auth;
 pub mod config;
 pub mod health;
 pub mod openapi;
+pub mod projects;
 pub mod sse;
 
 use axum::Router;
@@ -70,5 +71,6 @@ pub fn router(state: AppState) -> Router {
         .route(health::READYZ_PATH, get(health::readyz))
         .route(sse::EVENTS_PATH, get(sse::events))
         .merge(auth::router(state.clone()))
+        .merge(projects::router(state.clone()))
         .with_state(state)
 }
