@@ -78,6 +78,13 @@ describe('time formatting (UTC to the user zone)', () => {
     expect(zoneLabel('Europe/London', '2026-12-01T12:00:00Z')).toBe('GMT');
   });
 
+  it('promotes to the next unit when rounding reaches 1024', () => {
+    expect(formatBytes(1048575)).toBe('1 MiB');
+    expect(formatBytes(1024 ** 3 - 1)).toBe('1 GiB');
+    expect(formatBytes(1023.96)).toBe('1 KiB');
+    expect(formatBytes(1048575, { unit: 'KiB' })).toBe('1,024 KiB');
+  });
+
   it('defaults to Asia/Bangkok and survives bad input', () => {
     expect(formatDateTime(instant)).toBe('21:31 GMT+7');
     expect(formatDateTime('nope')).toBe('-');

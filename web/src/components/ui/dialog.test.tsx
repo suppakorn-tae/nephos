@@ -110,4 +110,55 @@ describe('ConfirmDialog', () => {
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
+
+  it('never enables Confirm for an empty confirmName', async () => {
+    const user = userEvent.setup();
+    render(<Harness confirmName="" />);
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    const confirm = await screen.findByRole('button', { name: 'Delete Virtual Machine' });
+    expect(confirm.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('ignores Escape and outside clicks while onConfirm is pending', async () => {
+    const user = userEvent.setup();
+    let finish: () => void = () => {};
+    const onConfirm = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<Harness onConfirm={onConfirm} />);
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(await screen.findByRole('button', { name: 'Delete Virtual Machine' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    await user.keyboard('{Escape}');
+    await user.click(document.body);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    finish();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('gives each dialog its own form id', async () => {
+    render(
+      <>
+        <ConfirmDialog
+          isOpen
+          onOpenChange={() => {}}
+          title="A"
+          description="a"
+          confirmLabel="Do A"
+          onConfirm={() => {}}
+        />
+        <ConfirmDialog
+          isOpen
+          onOpenChange={() => {}}
+          title="B"
+          description="b"
+          confirmLabel="Do B"
+          onConfirm={() => {}}
+        />
+      </>,
+    );
+    const a = (await screen.findByRole('button', { name: 'Do A', hidden: true })).getAttribute('form');
+    const b = screen.getByRole('button', { name: 'Do B', hidden: true }).getAttribute('form');
+    expect(a).toBeTruthy();
+    expect(a).not.toBe(b);
+    expect(a).not.toBe('nephos-confirm-form');
+  });
 });

@@ -1,7 +1,8 @@
 /**
  * Times are stored and sent in UTC (RFC 3339 with `Z`, UX-08) and shown in the
- * person's time zone. The default zone is `NEPHOS_DEFAULT_TZ` (UX-09), which
- * falls back to `Asia/Bangkok`; a user's profile zone overrides it.
+ * person's time zone. `NEPHOS_DEFAULT_TZ` (UX-09) is the server's setting; this
+ * module does not read it. Callers pass the zone, and `FALLBACK_TIME_ZONE`
+ * (`Asia/Bangkok`) applies when none is given.
  */
 export const FALLBACK_TIME_ZONE = 'Asia/Bangkok';
 

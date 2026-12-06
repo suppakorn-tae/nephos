@@ -28,10 +28,17 @@ export function formatBytes(bytes: number, options: FormatBytesOptions = {}): st
   if (!unit) {
     while (index < BINARY_UNITS.length - 1 && bytes >= STEP ** (index + 1)) index += 1;
   }
-  const value = bytes / STEP ** index;
-  const text = new Intl.NumberFormat(locale, {
-    maximumFractionDigits: index === 0 ? 0 : maxFractionDigits,
-  }).format(value);
+  const digits = () => (index === 0 ? 0 : maxFractionDigits);
+  let value = bytes / STEP ** index;
+  if (!unit) {
+    // Rounding can reach 1024 (1048575 B -> "1,024 KiB"); promote to the next unit.
+    const factor = 10 ** digits();
+    while (index < BINARY_UNITS.length - 1 && Math.round(value * factor) / factor >= STEP) {
+      index += 1;
+      value = bytes / STEP ** index;
+    }
+  }
+  const text = new Intl.NumberFormat(locale, { maximumFractionDigits: digits() }).format(value);
   return `${text} ${BINARY_UNITS[index]}`;
 }
 
