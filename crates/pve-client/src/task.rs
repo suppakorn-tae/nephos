@@ -1,0 +1,88 @@
+//! Proxmox task IDs (UPIDs).
+
+use std::fmt;
+
+use crate::error::{Error, Result};
+use crate::guard::valid_name;
+
+/// A Proxmox task ID: `UPID:<node>:<pid>:<pstart>:<starttime>:<type>:<id>:<user>:`.
+///
+/// Store it before waiting (ARC-03): after a crash, wait on the same task
+/// instead of starting another.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Upid {
+    raw: String,
+    node: String,
+}
+
+impl Upid {
+    /// Parse and validate a UPID string.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let bad = || Error::InvalidUpid(raw.to_owned());
+        let parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() < 8 || parts[0] != "UPID" || !valid_name(parts[1]) {
+            return Err(bad());
+        }
+        // pid, pstart and starttime are hex numbers
+        if !parts[2..5]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(bad());
+        }
+        if raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err(bad());
+        }
+        Ok(Self {
+            raw: raw.to_owned(),
+            node: parts[1].to_owned(),
+        })
+    }
+
+    /// The node the task runs on.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// The task ID as Proxmox writes it.
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl fmt::Display for Upid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:10001:nephos@pve!panel:";
+
+    #[test]
+    fn parses_node_and_roundtrips() {
+        let u = Upid::parse(GOOD).unwrap();
+        assert_eq!(u.node(), "node-1");
+        assert_eq!(u.to_string(), GOOD);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        for bad in [
+            "",
+            "UPID:",
+            "UPID:node-1:zz:00:00:qmstart:1:u@pve:",
+            "UPID:../x:1:2:3:qmstart:1:u@pve:",
+            "TASK:node-1:1:2:3:qmstart:1:u@pve:",
+            "UPID:node-1:1:2:3:qmstart:1/2:u@pve:",
+        ] {
+            assert!(Upid::parse(bad).is_err(), "{bad}");
+        }
+    }
+}
