@@ -27,7 +27,7 @@ describe('Menu', () => {
     await user.keyboard('{ArrowDown}{Enter}');
     expect(onAction.mock.calls[0]?.[0]).toBe('move');
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
-    expect(document.activeElement).toBe(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
 
   it('closes with Escape', async () => {
