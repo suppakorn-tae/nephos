@@ -3,9 +3,14 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  resolve: {
+    alias: { '@': new URL('./src', import.meta.url).pathname },
+  },
   test: {
-    // Pure helpers only for now: no DOM environment means a fast, empty setup.
+    // Pure helpers run in Node. Component tests opt in with a
+    // `// @vitest-environment jsdom` docblock on the first line.
     environment: 'node',
     include: ['src/**/*.test.{ts,tsx}', 'eslint/**/*.test.mjs'],
+    setupFiles: ['./vitest.setup.ts'],
   },
 });

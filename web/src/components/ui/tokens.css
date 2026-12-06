@@ -1,0 +1,57 @@
+/*
+ * Component-level tokens that the global theme (src/app/globals.css) does not
+ * carry: filled-button colours and the status palette. Values are the hi-fi
+ * Foundations page; the light foregrounds are darkened a little from the
+ * drawing so every pair clears WCAG 2.2 AA (4.5:1 text). Same names in light and
+ * dark, like the global tokens. Used as `bg-(--ui-btn)` / `text-(color:--ui-success)`.
+ */
+:root {
+  --ui-btn: #2563eb;
+  --ui-btn-hover: #1d4ed8;
+  --ui-btn-fg: #ffffff;
+  --ui-danger-btn: #da1e28;
+  --ui-danger-btn-hover: #b81921;
+
+  --ui-success: #0e6027;
+  --ui-success-bg: #def1e6;
+  --ui-warning: #7a5a00;
+  --ui-warning-bg: #fcf4d6;
+  --ui-danger: #c4141d;
+  --ui-danger-bg: #fff1f1;
+  --ui-info: #0043ce;
+  --ui-info-bg: #edf5ff;
+  --ui-neutral: #343a3f;
+  --ui-neutral-bg: #e8ebf0;
+
+  --ui-overlay: rgb(11 16 32 / 0.55);
+  --ui-shadow: 0 8px 24px rgb(11 16 32 / 0.16);
+}
+
+[data-theme='dark'] {
+  --ui-success: #42be65;
+  --ui-success-bg: #0f2a1a;
+  --ui-warning: #f1c21b;
+  --ui-warning-bg: #2d2610;
+  --ui-danger: #fa4d56;
+  --ui-danger-bg: #2d1216;
+  --ui-info: #78a9ff;
+  --ui-info-bg: #13213f;
+  --ui-neutral: #c9ced8;
+  --ui-neutral-bg: #252e48;
+
+  --ui-overlay: rgb(0 0 0 / 0.6);
+  --ui-shadow: 0 8px 24px rgb(0 0 0 / 0.5);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes ui-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes ui-pulse {
+    50% {
+      opacity: 0.5;
+    }
+  }
+}
