@@ -1445,7 +1445,8 @@ Append-only record of every operation and admin change (NFR-04). No FKs on targe
 - **PK** `(id)`
 - **FK** `(actor_id) -> users(id)` — on delete set null
 - **Check** `outcome in ('ok', 'failed', 'denied')`
-- **Trigger** `audit_append_only` (`BEFORE UPDATE OR DELETE`) — — UPDATE refused except the FK `actor_id -> users(id) ON DELETE SET NULL` bookkeeping (only `actor_id` set to null); DELETE only for rows older than `settings['audit.retention_months']` (retention off by default, NFR-04)
+- **Trigger** `audit_append_only` (`BEFORE UPDATE OR DELETE`) — — UPDATE allowed only for the FK `actor_id -> users(id) ON DELETE SET NULL` bookkeeping (only `actor_id` set to null); DELETE only through the retention job, for rows older than `settings['audit.retention_months']` — while the setting is absent, JSON null, below one month, or not a whole number of months, every DELETE is refused (NFR-04)
+- **Trigger** `audit_append_only_truncate` (`BEFORE TRUNCATE`, statement level) — TRUNCATE refused (NFR-04): row triggers do not fire on TRUNCATE
 - **BRIN index** `using brin (at)` — — time-range scans; tiny on append-only data
 - **Index** `(target_id, at desc)` — — history of one resource
 - **Index** `(actor_id)` — — FK: joins, and delete checks on users

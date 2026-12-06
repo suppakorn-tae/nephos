@@ -357,4 +357,91 @@ mod tests {
                 .expect("row survives the user deletion");
         assert_eq!(actor_id, None, "actor_id was set to null by the FK");
     }
+
+    #[tokio::test]
+    async fn null_retention_setting_refuses_every_delete() {
+        let Ok(test) = TestDatabase::new().await else {
+            eprintln!("no test Postgres");
+            return;
+        };
+        let db = Database::connect(test.url()).await.expect("connect");
+
+        // The setting row exists, but its value is JSON null: the "setting
+        // absent" check passes, and the cast yields SQL NULL without raising.
+        // The trigger must fail closed, not silently allow the delete.
+        sqlx::query(
+            "INSERT INTO settings (key, value) \
+             VALUES ('audit.retention_months', 'null'::jsonb)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("insert JSON-null retention");
+
+        let id = record(db.pool(), &entry("vm.create", Uuid::now_v7()))
+            .await
+            .expect("insert works");
+
+        let err = sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect_err("DELETE must fail");
+        let code = err
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert!(
+            matches!(code.as_deref(), Some("42501")),
+            "refused with the insufficient-privilege errcode: {err}"
+        );
+        assert!(
+            err.to_string().contains("retention is off"),
+            "the refusal names the rule: {err}"
+        );
+
+        // The row survived.
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log WHERE id = $1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .expect("count");
+        assert_eq!(count, 1, "the row is still there");
+    }
+
+    #[tokio::test]
+    async fn truncate_is_refused() {
+        let Ok(test) = TestDatabase::new().await else {
+            eprintln!("no test Postgres");
+            return;
+        };
+        let db = Database::connect(test.url()).await.expect("connect");
+
+        let id = record(db.pool(), &entry("vm.create", Uuid::now_v7()))
+            .await
+            .expect("insert works");
+
+        // Row triggers do not fire on TRUNCATE; the statement-level guard does.
+        let err = sqlx::query("TRUNCATE audit_log")
+            .execute(db.pool())
+            .await
+            .expect_err("TRUNCATE must fail");
+        let code = err
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert!(
+            matches!(code.as_deref(), Some("42501")),
+            "refused with the insufficient-privilege errcode: {err}"
+        );
+        assert!(
+            err.to_string().contains("TRUNCATE is refused"),
+            "the refusal names the rule: {err}"
+        );
+
+        // The row survived.
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log WHERE id = $1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .expect("count");
+        assert_eq!(count, 1, "the row is still there");
+    }
 }
