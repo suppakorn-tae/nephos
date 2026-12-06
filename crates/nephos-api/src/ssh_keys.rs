@@ -393,9 +393,10 @@ mod tests {
     }
 
     /// A fresh signed-in user and their session token.
-    async fn signed_in(server: &TestServer, username: &str) -> (users::User, String) {
-        let user = create_user(&server.state, username, false).await;
-        let token = sign_in(server, username, "correct horse battery").await;
+    async fn signed_in(server: &TestServer, base_username: &str) -> (users::User, String) {
+        let username = format!("{base_username}-{}", Uuid::now_v7().simple());
+        let user = create_user(&server.state, &username, false).await;
+        let token = sign_in(server, &username, "correct horse battery").await;
         (user, token)
     }
 
