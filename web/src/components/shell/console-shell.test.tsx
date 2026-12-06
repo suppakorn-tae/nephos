@@ -259,7 +259,7 @@ describe('top bar menus', () => {
     const menu = await screen.findByRole('menu');
     expect(within(menu).getByText('tae@example.com')).toBeTruthy();
     const signOut = within(menu).getByRole('menuitem', { name: 'Sign out' });
-    expect(signOut.getAttribute('aria-disabled')).toBe('true');
+    expect(signOut.getAttribute('aria-disabled')).toBeNull();
     await expectNoA11yViolations();
   });
 });
