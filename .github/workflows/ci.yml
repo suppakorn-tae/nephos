@@ -120,6 +120,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
+        with:
+          # `defaults.run.working-directory` does not apply to actions, so point
+          # the setup at the web package to read its pinned `packageManager`.
+          package_json_file: web/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -128,7 +132,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run lint
       - run: pnpm run typecheck
-      - run: pnpm run test --if-present
+      - run: pnpm run --if-present test
       - run: pnpm run build
 
   # The one required status check. Skipped jobs count as passed.
