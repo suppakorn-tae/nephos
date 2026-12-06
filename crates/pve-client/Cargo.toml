@@ -7,7 +7,26 @@ license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Contract tests against a nested Proxmox VE 9 (run by the `pve-contract`
+# workflow). They read the target from the environment and are never run by
+# a plain `cargo test`.
+contract = []
+
 [dependencies]
+reqwest = { workspace = true, features = ["form", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

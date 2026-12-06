@@ -1,0 +1,96 @@
+//! Errors for the Proxmox client.
+
+use thiserror::Error;
+
+/// Why the guard layer refused a call. Refusals happen before any mutating
+/// request reaches Proxmox (ISO-01/02).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GuardViolation {
+    /// The VMID is below the Nephos range.
+    #[error("VMID {vmid} is below the Nephos range (>= {min})")]
+    VmidOutOfRange {
+        /// The refused VMID.
+        vmid: u32,
+        /// First VMID Nephos may touch.
+        min: u32,
+    },
+    /// The VM is not in the Nephos pool (or does not exist).
+    #[error("VM {vmid} is not in pool `{pool}`")]
+    NotInPool {
+        /// The refused VMID.
+        vmid: u32,
+        /// The Nephos pool.
+        pool: String,
+    },
+    /// The VM does not carry the Nephos tag.
+    #[error("VM {vmid} does not carry tag `{tag}`")]
+    MissingTag {
+        /// The refused VMID.
+        vmid: u32,
+        /// The tag that is required.
+        tag: String,
+    },
+    /// A config change would remove the Nephos tag from a VM.
+    #[error("config change would remove tag `{tag}` from VM {vmid}")]
+    TagRemoval {
+        /// The VM being changed.
+        vmid: u32,
+        /// The tag that must stay.
+        tag: String,
+    },
+}
+
+/// An error from the Proxmox client.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// The client configuration is invalid.
+    #[error("invalid configuration: {0}")]
+    Config(String),
+    /// The request could not be sent or the connection failed.
+    #[error("transport: {0}")]
+    Transport(#[from] reqwest::Error),
+    /// Proxmox answered with an error status.
+    #[error("proxmox returned {status}: {message}")]
+    Api {
+        /// HTTP status code.
+        status: u16,
+        /// Message from Proxmox.
+        message: String,
+    },
+    /// The response was not what the API documents.
+    #[error("unexpected response: {0}")]
+    Decode(String),
+    /// The isolation guard refused the call; nothing was sent.
+    #[error("refused by isolation guard: {0}")]
+    Guard(#[from] GuardViolation),
+    /// A string is not a valid task ID (UPID).
+    #[error("invalid task ID: {0}")]
+    InvalidUpid(String),
+    /// A Proxmox task finished with an error.
+    #[error("task {upid} failed: {exit_status}")]
+    TaskFailed {
+        /// The task.
+        upid: String,
+        /// Exit status reported by Proxmox.
+        exit_status: String,
+    },
+    /// A task did not finish in time. It may still be running: wait on the
+    /// same UPID again instead of starting a new one.
+    #[error("task {upid} still running after {secs} s")]
+    TaskTimeout {
+        /// The task.
+        upid: String,
+        /// How long we waited.
+        secs: u64,
+    },
+}
+
+impl Error {
+    /// True when Proxmox answered 404.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Error::Api { status: 404, .. })
+    }
+}
+
+/// `Result` with the client error attached.
+pub type Result<T> = std::result::Result<T, Error>;
