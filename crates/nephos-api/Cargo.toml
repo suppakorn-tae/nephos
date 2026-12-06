@@ -19,7 +19,7 @@ rand = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { workspace = true }
 sha2 = "0.11"
-ssh-key = { workspace = true }
+ssh-key = { workspace = true, features = ["ed25519"] }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
