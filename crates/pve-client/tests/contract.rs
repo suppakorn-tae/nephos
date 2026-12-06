@@ -6,23 +6,39 @@
 //! PVE_CONTRACT_TOKEN_ID=nephos@pve!panel
 //! PVE_CONTRACT_TOKEN_SECRET=<uuid>
 //! PVE_CONTRACT_FINGERPRINT=<sha256 of the nested node's certificate>
+//! PVE_CONTRACT_NODE=node-1
 //! PVE_CONTRACT_TEMPLATE_VMID=10000   # a tagged template in pool `nephos`
 //! PVE_CONTRACT_NEW_VMID=19000        # a free VMID for the lifecycle test
 //! PVE_CONTRACT_SDN_CONTROLLER=evpn1  # an existing EVPN controller (SDN test)
+//! PVE_CONTRACT_AGENT_VMID=19001      # a free VMID for the guest-agent test
+//! PVE_CONTRACT_IMPORT_STORAGE=backup-nfs
+//! PVE_CONTRACT_IMPORT_URL=https://example.com/tiny.qcow2
+//! PVE_CONTRACT_IMPORT_SHA256=<checksum of that file>
 //! cargo test -p pve-client --features contract --test contract
 //! ```
+//!
+//! The template for the agent test must have `qemu-guest-agent` installed and
+//! the VM agent enabled; the import URL must be reachable from the nested node.
 #![cfg(feature = "contract")]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pve_client::{
-    CloneRequest, Config, Error, GuardViolation, IpSetEntrySpec, Policy, PveClient, RuleAction,
-    RuleKind, RuleSpec, SubnetSpec, TlsTrust, VmConfigUpdate, VmFirewallOptions,
-    VnetFirewallOptions, VnetSpec, ZoneSpec,
+    AgentExec, Checksum, ChecksumAlgorithm, CloneRequest, Config, DownloadUrlRequest, Error,
+    GuardViolation, IpSetEntrySpec, Policy, PveClient, RuleAction, RuleKind, RuleSpec,
+    StorageContent, SubnetSpec, TlsTrust, VmConfigUpdate, VmFirewallOptions, VnetFirewallOptions,
+    VnetSpec, ZoneSpec,
 };
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("contract tests need {name}"))
+}
+
+/// An optional environment value. Tests that need extra provisioning (an
+/// import storage, a URL reachable from the nested node, a second free VMID)
+/// skip with a message until `ci/pve/provision.sh` provides it.
+fn env_opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 fn client() -> PveClient {
@@ -348,4 +364,161 @@ async fn firewall_groups_and_ipsets() {
     assert!(c.delete_ipset(set).await.unwrap());
     assert!(!c.delete_ipset(set).await.unwrap());
     c.cluster_firewall_options().await.unwrap();
+}
+
+#[tokio::test]
+async fn storage_download_url_verifies_the_checksum() {
+    let (Some(node), Some(storage)) = (
+        env_opt("PVE_CONTRACT_NODE"),
+        env_opt("PVE_CONTRACT_IMPORT_STORAGE"),
+    ) else {
+        eprintln!("skip: set PVE_CONTRACT_NODE and PVE_CONTRACT_IMPORT_STORAGE");
+        return;
+    };
+    if env_opt("PVE_CONTRACT_IMPORT_URL").is_none()
+        || env_opt("PVE_CONTRACT_IMPORT_SHA256").is_none()
+    {
+        eprintln!("skip: set PVE_CONTRACT_IMPORT_URL and PVE_CONTRACT_IMPORT_SHA256");
+        return;
+    }
+    let c = client();
+    let filename = "nephos-contract.qcow2";
+    let volid = format!("{storage}:import/{filename}");
+    let content = StorageContent::Import;
+
+    // start clean, so a previous failed run does not matter
+    if let Some(upid) = c.delete_volume(&node, &storage, &volid).await.unwrap() {
+        c.wait_task(&upid, WAIT).await.unwrap();
+    }
+
+    let req = DownloadUrlRequest::new(
+        &node,
+        &storage,
+        env("PVE_CONTRACT_IMPORT_URL"),
+        content,
+        filename,
+        Checksum::new(
+            ChecksumAlgorithm::Sha256,
+            &env("PVE_CONTRACT_IMPORT_SHA256"),
+        )
+        .unwrap(),
+    );
+    let upid = c
+        .download_url(&req)
+        .await
+        .unwrap()
+        .expect("download starts");
+    c.wait_task(&upid, WAIT).await.unwrap();
+    assert_eq!(
+        c.download_url(&req).await.unwrap(),
+        None,
+        "second download is a no-op"
+    );
+    assert!(
+        c.storage_content(&node, &storage, Some(content))
+            .await
+            .unwrap()
+            .iter()
+            .any(|v| v.volid == volid)
+    );
+
+    let upid = c
+        .delete_volume(&node, &storage, &volid)
+        .await
+        .unwrap()
+        .expect("delete");
+    c.wait_task(&upid, WAIT).await.unwrap();
+    assert_eq!(
+        c.delete_volume(&node, &storage, &volid).await.unwrap(),
+        None
+    );
+
+    // a wrong checksum fails the task (IMG-06) and leaves no volume behind
+    let bad = DownloadUrlRequest::new(
+        &node,
+        &storage,
+        env("PVE_CONTRACT_IMPORT_URL"),
+        content,
+        filename,
+        Checksum::new(ChecksumAlgorithm::Sha256, &"00".repeat(32)).unwrap(),
+    );
+    let upid = c
+        .download_url(&bad)
+        .await
+        .unwrap()
+        .expect("download starts");
+    assert!(
+        c.wait_task(&upid, WAIT).await.is_err(),
+        "a checksum mismatch must fail the task"
+    );
+    assert!(
+        !c.storage_content(&node, &storage, Some(content))
+            .await
+            .unwrap()
+            .iter()
+            .any(|v| v.volid == volid),
+        "a checksum mismatch must not keep the file"
+    );
+}
+
+#[tokio::test]
+async fn guest_agent_ping_and_exec() {
+    let Some(new) = env_opt("PVE_CONTRACT_AGENT_VMID").map(|v| {
+        v.parse()
+            .unwrap_or_else(|_| panic!("PVE_CONTRACT_AGENT_VMID must be a VMID"))
+    }) else {
+        eprintln!("skip: set PVE_CONTRACT_AGENT_VMID to a free VMID");
+        return;
+    };
+    let c = client();
+    let template = vmid("PVE_CONTRACT_TEMPLATE_VMID");
+    if let Some(upid) = c.delete_vm(new).await.unwrap() {
+        c.wait_task(&upid, WAIT).await.unwrap();
+    }
+    let req = CloneRequest {
+        source_vmid: template,
+        new_vmid: new,
+        name: Some("agent-contract".into()),
+        target_node: None,
+        storage: None,
+    };
+    let upid = c.clone_vm(&req).await.unwrap().expect("clone starts");
+    c.wait_task(&upid, WAIT).await.unwrap();
+    let upid = c.start_vm(new).await.unwrap().expect("start");
+    c.wait_task(&upid, WAIT).await.unwrap();
+
+    // the agent needs a while after boot
+    let deadline = Instant::now() + Duration::from_secs(240);
+    loop {
+        match c.agent_ping(new).await {
+            Ok(()) => break,
+            Err(e) if Instant::now() < deadline => {
+                eprintln!("waiting for the guest agent: {e}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => panic!("the guest agent never answered: {e}"),
+        }
+    }
+
+    let pid = c
+        .agent_exec(new, &AgentExec::new(["sh", "-c", "echo nephos"]))
+        .await
+        .unwrap();
+    let status = loop {
+        let status = c.agent_exec_status(new, pid).await.unwrap();
+        if status.exited {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "exec did not finish in time");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(status.exitcode, Some(0));
+    assert!(status.out_data.unwrap_or_default().contains("nephos"));
+    assert!(!c.agent_interfaces(new).await.unwrap().is_empty());
+    assert!(!c.agent_filesystems(new).await.unwrap().is_empty());
+
+    let upid = c.stop_vm(new).await.unwrap().expect("stop");
+    c.wait_task(&upid, WAIT).await.unwrap();
+    let upid = c.delete_vm(new).await.unwrap().expect("delete");
+    c.wait_task(&upid, WAIT).await.unwrap();
 }

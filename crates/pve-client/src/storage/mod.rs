@@ -1,0 +1,437 @@
+//! Storage content and image import (IMG-06).
+//!
+//! Downloads go through the Proxmox `download-url` API onto shared storage
+//! (`backup-nfs`, content type `import`) and are verified by Proxmox against
+//! the checksum we pass. Nephos always passes one: a mismatch fails the task
+//! and Proxmox removes the file, so a bad build is never used.
+//!
+//! Storage is cluster-shared and is not a VM, so the ISO-01/02 guard does not
+//! apply here. Every name that becomes a URL path segment is still validated,
+//! and a volume can only be deleted from the storage named in its own volume
+//! ID.
+
+mod templates;
+
+use serde::Deserialize;
+use url::Url;
+
+use crate::client::{PveClient, upid_from};
+use crate::error::{Error, Result};
+use crate::guard::valid_name;
+use crate::task::Upid;
+
+/// The storage content types Nephos imports (IMG-06). Proxmox accepts only
+/// these three on `download-url`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageContent {
+    /// An ISO image.
+    Iso,
+    /// A container template (`.tar`, `.tar.gz`, ...).
+    VzTmpl,
+    /// A VM disk image (`.qcow2`, `.raw`, `.vmdk`) or `.ova` (IMG-07).
+    Import,
+}
+
+impl StorageContent {
+    /// The value Proxmox expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Iso => "iso",
+            Self::VzTmpl => "vztmpl",
+            Self::Import => "import",
+        }
+    }
+
+    /// The directory Proxmox stores this content in, as used in a volume ID.
+    fn dir(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// File extensions Proxmox accepts for this content type (lower-case).
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Iso => &["iso", "img"],
+            Self::VzTmpl => &["tar", "tar.gz", "tar.xz", "tar.zst", "tar.bz2"],
+            Self::Import => &["qcow2", "raw", "vmdk", "ova"],
+        }
+    }
+}
+
+/// Checksum algorithms `download-url` supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksumAlgorithm {
+    /// MD5 (32 hex digits).
+    Md5,
+    /// SHA-1 (40).
+    Sha1,
+    /// SHA-224 (56).
+    Sha224,
+    /// SHA-256 (64).
+    Sha256,
+    /// SHA-384 (96).
+    Sha384,
+    /// SHA-512 (128).
+    Sha512,
+}
+
+impl ChecksumAlgorithm {
+    /// The value Proxmox expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Md5 => "md5",
+            Self::Sha1 => "sha1",
+            Self::Sha224 => "sha224",
+            Self::Sha256 => "sha256",
+            Self::Sha384 => "sha384",
+            Self::Sha512 => "sha512",
+        }
+    }
+
+    /// Length of the hex digest.
+    fn hex_len(self) -> usize {
+        match self {
+            Self::Md5 => 32,
+            Self::Sha1 => 40,
+            Self::Sha224 => 56,
+            Self::Sha256 => 64,
+            Self::Sha384 => 96,
+            Self::Sha512 => 128,
+        }
+    }
+}
+
+/// An expected file checksum (IMG-06). The digest is validated here so a typo
+/// fails before a download starts, not after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checksum {
+    algorithm: ChecksumAlgorithm,
+    hex: String,
+}
+
+impl Checksum {
+    /// A checksum of `hex` for `algorithm`. The digest must be exactly as long
+    /// as the algorithm's output; upper-case is accepted and stored lower-case.
+    pub fn new(algorithm: ChecksumAlgorithm, hex: &str) -> Result<Self> {
+        let hex = hex.trim().to_ascii_lowercase();
+        if hex.len() != algorithm.hex_len() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Config(format!(
+                "a {} checksum is {} hex digits",
+                algorithm.as_str(),
+                algorithm.hex_len()
+            )));
+        }
+        Ok(Self { algorithm, hex })
+    }
+
+    /// The algorithm.
+    pub fn algorithm(&self) -> ChecksumAlgorithm {
+        self.algorithm
+    }
+
+    /// The lower-case hex digest.
+    pub fn hex(&self) -> &str {
+        &self.hex
+    }
+}
+
+/// A `download-url` request (IMG-06): the file at `url` lands on `storage`
+/// under `filename` in the `content` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadUrlRequest {
+    /// Node whose storage is written.
+    pub node: String,
+    /// Storage ID, e.g. `backup-nfs`.
+    pub storage: String,
+    /// Source URL (`http` or `https`).
+    pub url: String,
+    /// What is downloaded.
+    pub content: StorageContent,
+    /// Target file name; must carry an extension for `content`.
+    pub filename: String,
+    /// Expected checksum. Always checked by Proxmox.
+    pub checksum: Checksum,
+    /// Whether Proxmox verifies the source's TLS certificate. On by default.
+    pub verify_tls: bool,
+}
+
+impl DownloadUrlRequest {
+    /// A request that verifies the source's certificate.
+    pub fn new(
+        node: impl Into<String>,
+        storage: impl Into<String>,
+        url: impl Into<String>,
+        content: StorageContent,
+        filename: impl Into<String>,
+        checksum: Checksum,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            storage: storage.into(),
+            url: url.into(),
+            content,
+            filename: filename.into(),
+            checksum,
+            verify_tls: true,
+        }
+    }
+
+    /// Accept the source's certificate without checking it. Only for a source
+    /// that cannot be fixed; the checksum still protects the content.
+    pub fn without_tls_verify(mut self) -> Self {
+        self.verify_tls = false;
+        self
+    }
+
+    /// The volume ID the download creates, e.g. `backup-nfs:import/ubuntu.qcow2`.
+    pub fn volume_id(&self) -> String {
+        format!("{}:{}/{}", self.storage, self.content.dir(), self.filename)
+    }
+
+    fn validate(&self) -> Result<()> {
+        valid_storage(&self.node, "node")?;
+        valid_storage(&self.storage, "storage")?;
+        let parsed = Url::parse(&self.url).map_err(|e| Error::Config(format!("URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(Error::Config(
+                "download URL must be a plain http(s) URL without credentials".into(),
+            ));
+        }
+        if self.url.len() > 2048 {
+            return Err(Error::Config("download URL is too long".into()));
+        }
+        if !valid_filename(&self.filename, self.content) {
+            return Err(Error::Config(format!(
+                "`{}` is not a valid {} file name",
+                self.filename,
+                self.content.as_str()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One volume from `GET /nodes/{node}/storage/{storage}/content`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct StorageVolume {
+    /// Volume ID, e.g. `backup-nfs:import/ubuntu-24.04.qcow2`.
+    pub volid: String,
+    /// `qcow2`, `raw`, `iso`, `tar.zst`, ...
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Size in bytes.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Owning VMID, for a VM disk.
+    #[serde(default)]
+    pub vmid: Option<u32>,
+    /// Content type, when Proxmox reports it.
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+impl PveClient {
+    /// List the content of a storage, optionally only one content type.
+    pub async fn storage_content(
+        &self,
+        node: &str,
+        storage: &str,
+        content: Option<StorageContent>,
+    ) -> Result<Vec<StorageVolume>> {
+        valid_storage(node, "node")?;
+        valid_storage(storage, "storage")?;
+        let query: Vec<(&str, String)> = content
+            .map(|c| vec![("content", c.as_str().to_owned())])
+            .unwrap_or_default();
+        self.get(&["nodes", node, "storage", storage, "content"], &query)
+            .await
+    }
+
+    /// Import a file with `POST .../download-url` (IMG-06).
+    ///
+    /// Retry-safe: when the target volume is already there, the download is not
+    /// started again and `None` is returned. Proxmox verifies the checksum; a
+    /// mismatch fails the task and the volume is not kept.
+    pub async fn download_url(&self, req: &DownloadUrlRequest) -> Result<Option<Upid>> {
+        req.validate()?;
+        let volume = req.volume_id();
+        if self
+            .storage_content(&req.node, &req.storage, Some(req.content))
+            .await?
+            .iter()
+            .any(|v| v.volid == volume)
+        {
+            return Ok(None);
+        }
+        let form = vec![
+            ("url", req.url.clone()),
+            ("content", req.content.as_str().to_owned()),
+            ("filename", req.filename.clone()),
+            ("checksum", req.checksum.hex().to_owned()),
+            (
+                "checksum-algorithm",
+                req.checksum.algorithm().as_str().to_owned(),
+            ),
+            (
+                "verify-certificates",
+                if req.verify_tls { "1" } else { "0" }.to_owned(),
+            ),
+        ];
+        let upid = self
+            .send(
+                reqwest::Method::POST,
+                &["nodes", &req.node, "storage", &req.storage, "download-url"],
+                &[],
+                &form,
+            )
+            .await?;
+        Ok(Some(upid_from(&upid)?))
+    }
+
+    /// Delete one volume from a storage (for example a failed or superseded
+    /// image build, IMG-10). Retry-safe: `None` when the volume is already gone.
+    ///
+    /// The volume ID must belong to `storage`; nothing else can be addressed.
+    pub async fn delete_volume(
+        &self,
+        node: &str,
+        storage: &str,
+        volid: &str,
+    ) -> Result<Option<Upid>> {
+        valid_storage(node, "node")?;
+        valid_storage(storage, "storage")?;
+        if !valid_volume_id(volid) || !volid.starts_with(&format!("{storage}:")) {
+            return Err(Error::Config(format!(
+                "`{volid}` is not a valid volume on storage `{storage}`"
+            )));
+        }
+        if !self
+            .storage_content(node, storage, None)
+            .await?
+            .iter()
+            .any(|v| v.volid == volid)
+        {
+            return Ok(None);
+        }
+        let upid = self
+            .send(
+                reqwest::Method::DELETE,
+                &["nodes", node, "storage", storage, "content", volid],
+                &[],
+                &[],
+            )
+            .await?;
+        Ok(Some(upid_from(&upid)?))
+    }
+}
+
+/// A node or storage ID: a plain name that is safe in a URL path.
+fn valid_storage(name: &str, what: &str) -> Result<()> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(Error::Config(format!("invalid {what} `{name}`")))
+    }
+}
+
+/// A file name for `download-url`: safe characters, no traversal, and an
+/// extension Proxmox accepts for the content type.
+fn valid_filename(name: &str, content: StorageContent) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '='))
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    content
+        .extensions()
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
+/// A volume ID (`storage:dir/name`) whose path has no traversal or separators
+/// that could address another storage.
+pub(crate) fn valid_volume_id(volid: &str) -> bool {
+    let Some((storage, path)) = volid.split_once(':') else {
+        return false;
+    };
+    valid_name(storage)
+        && !path.is_empty()
+        && path.len() <= 255
+        && path.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '='))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksums_are_length_checked_and_normalised() {
+        let sha = Checksum::new(ChecksumAlgorithm::Sha256, &"AB".repeat(32)).unwrap();
+        assert_eq!(sha.hex(), "ab".repeat(32));
+        assert!(Checksum::new(ChecksumAlgorithm::Sha256, &"ab".repeat(31)).is_err());
+        assert!(Checksum::new(ChecksumAlgorithm::Sha256, &"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn download_requests_reject_bad_urls_and_names() {
+        let sum = Checksum::new(ChecksumAlgorithm::Sha256, &"ab".repeat(32)).unwrap();
+        let base = || {
+            DownloadUrlRequest::new(
+                "node-1",
+                "backup-nfs",
+                "https://example.com/ubuntu.qcow2",
+                StorageContent::Import,
+                "ubuntu.qcow2",
+                sum.clone(),
+            )
+        };
+        assert!(base().validate().is_ok());
+        assert_eq!(
+            base().volume_id(),
+            "backup-nfs:import/ubuntu.qcow2".to_owned()
+        );
+        for (field, value) in [
+            ("url", "file:///etc/passwd"),
+            ("url", "https://user:pw@example.com/x.qcow2"),
+            ("filename", "x.iso"),
+            ("filename", "../x.qcow2"),
+            ("filename", "x qcow2"),
+            ("storage", "a/b"),
+            ("node", "../node"),
+        ] {
+            let mut req = base();
+            match field {
+                "url" => req.url = value.into(),
+                "filename" => req.filename = value.into(),
+                "storage" => req.storage = value.into(),
+                _ => req.node = value.into(),
+            }
+            assert!(req.validate().is_err(), "{field}={value}");
+        }
+    }
+
+    #[test]
+    fn volume_ids_cannot_address_another_storage() {
+        assert!(valid_volume_id("backup-nfs:import/x.qcow2"));
+        assert!(!valid_volume_id("backup-nfs"));
+        assert!(!valid_volume_id("backup-nfs:"));
+        assert!(!valid_volume_id("backup-nfs:../etc/passwd"));
+        assert!(!valid_volume_id("backup-nfs:import//x"));
+        assert!(!valid_volume_id("a/b:import/x"));
+    }
+}

@@ -313,3 +313,43 @@ fn plain_http_is_only_allowed_on_loopback() {
     assert!(Config::new("http://127.0.0.1:8006", "nephos@pve!panel", "s").is_ok());
     assert!(Config::new("https://node-1.example.com:8006", "nephos@pve!panel", "s").is_ok());
 }
+
+#[tokio::test]
+async fn rrddata_is_fetched_through_the_guard() {
+    let f = Fake::start().await;
+    f.vm(10001, TAG, true).pool(&[10001]);
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/rrddata",
+        json!([
+            {"time": 1700000000, "cpu": 0.25, "mem": 1048576, "maxmem": 2097152,
+             "netin": 12.5, "netout": 3.0, "diskread": 0.0, "diskwrite": 4.0, "disk": 100, "maxdisk": 200},
+            {"time": 1700000300, "cpu": 0.5, "mem": 1048576}
+        ]),
+    );
+    let points = f
+        .client()
+        .vm_rrddata(
+            10001,
+            pve_client::RrdTimeframe::Hour,
+            Some(pve_client::RrdConsolidation::Max),
+        )
+        .await
+        .unwrap();
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0].time, 1_700_000_000);
+    assert_eq!(points[0].cpu, Some(0.25));
+    assert_eq!(points[0].netout, Some(3.0));
+    assert_eq!(points[1].maxdisk, None);
+    let requests = f.requests();
+    let query = &requests.last().unwrap().query;
+    assert!(query.contains("timeframe=hour"), "{query}");
+    assert!(query.contains("cf=MAX"), "{query}");
+
+    assert!(matches!(
+        f.client()
+            .vm_rrddata(100, pve_client::RrdTimeframe::Day, None)
+            .await,
+        Err(Error::Guard(_))
+    ));
+}
