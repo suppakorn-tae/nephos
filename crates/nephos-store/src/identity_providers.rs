@@ -408,6 +408,27 @@ mod tests {
             .as_uuid()
     }
 
+    /// Creates a test user so identity FK constraints can be satisfied.
+    async fn create_test_user(pool: &sqlx::PgPool) -> Uuid {
+        use crate::users::NewUser;
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$9pXZ0m9K2q3r3H0hH1n2cQ3v0kZ1n3o5Q7s9u1w3y5A8";
+        let user = crate::users::create(
+            pool,
+            &NewUser {
+                username: format!("oidc-test-user-{}", Uuid::now_v7().simple()),
+                first_name: "OIDC".to_owned(),
+                last_name: "Test".to_owned(),
+                email: None,
+                is_admin: false,
+                password_hash: Some(hash.to_owned()),
+                must_change: false,
+            },
+        )
+        .await
+        .expect("create test user");
+        user.id
+    }
+
     fn new_provider(name: &str, issuer_url: &str) -> NewProvider {
         NewProvider {
             name: name.to_owned(),
@@ -572,7 +593,7 @@ mod tests {
         )
         .await
         .expect("create provider");
-        let user_id = Uuid::now_v7();
+        let user_id = create_test_user(pool).await;
         create_identity(pool, user_id, provider.id, "sub-123")
             .await
             .expect("create identity");
@@ -624,7 +645,7 @@ mod tests {
         )
         .await
         .expect("create provider");
-        let user_id = Uuid::now_v7();
+        let user_id = create_test_user(pool).await;
         create_identity(pool, user_id, provider.id, "sub-123")
             .await
             .expect("create identity");
