@@ -25,8 +25,11 @@
 //! feed shows a signed-in person exactly their projects (and every event to
 //! an admin).
 //!
-//! Authorisation by project role is issue #17; this module only answers
-//! "who is calling" and "is an administrator".
+//! Authorisation by project role (issue #17) lives in [`authz`]: every
+//! project handler learns the caller and their role, non-members receive
+//! `404`, `Viewer` is read-only, and administrator-only routes use
+//! [`ProjectMember::require_owner`](authz::ProjectMember::require_owner).
+//! This module answers "who is calling" and "is an administrator".
 //!
 //! # Security notes
 //!
@@ -43,6 +46,7 @@
 //!   (see [`error`]).
 
 mod admin;
+mod authz;
 mod bootstrap;
 mod error;
 mod login;
@@ -57,6 +61,9 @@ mod tests;
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use admin::{__path_create_user, __path_list_users, __path_reset_password, __path_update_user};
 pub use admin::{create_user, list_users, reset_password, update_user};
+pub use authz::{
+    ProjectMember, ProjectRole, guard_project_creation, project_member, projects_creation_open,
+};
 pub use bootstrap::{Bootstrap, bootstrap_admin};
 pub use error::{Error, ErrorView};
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
