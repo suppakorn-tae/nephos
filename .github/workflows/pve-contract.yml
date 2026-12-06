@@ -1,0 +1,119 @@
+name: pve-contract
+
+# Contract tests of pve-client against a nested Proxmox VE 9 (R-06, ISO-01/02).
+# The installed disk is cached; see ci/pve/README.md. Never touches a real host.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '17 3 * * *' # nightly on main; also keeps the cached image from expiring
+  workflow_dispatch:
+
+concurrency:
+  # A new push replaces the running test. An unrelated label (hotspot-gate adds some) must not
+  # cancel it, so such events get a group of their own.
+  group: pve-contract-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'needs-pve' && github.run_id || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # PRs run the nested Proxmox only with the label `needs-pve` or when they touch
+  # pve-client or this setup. Schedule and manual runs always run.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: f
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            pve:
+              - 'crates/pve-client/**'
+              - 'ci/pve/**'
+              - '.github/workflows/pve-contract.yml'
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: ${{ steps.f.outputs.pve }}
+          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'needs-pve') }}
+        run: |
+          run=false
+          if [ "$EVENT" != pull_request ] || [ "$PATHS" = true ] || [ "$LABELLED" = true ]; then run=true; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  contract:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM for QEMU
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install QEMU and helpers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd imagemagick
+
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the contract tests
+        run: cargo test -p pve-client --features contract --test contract --locked --no-run
+
+      # The installed disk depends on the pinned ISO and on the answer file / install scripts.
+      - name: Restore the installed Proxmox disk
+        id: disk
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/pve-nested/pve-base.qcow2
+          key: pve-base-${{ hashFiles('ci/pve/lib.sh', 'ci/pve/answer.toml', 'ci/pve/install.sh') }}
+      - name: Install Proxmox VE 9 unattended (cache miss)
+        if: steps.disk.outputs.cache-hit != 'true'
+        run: ci/pve/install.sh
+      - name: Save the installed Proxmox disk
+        if: steps.disk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/pve-nested/pve-base.qcow2
+          key: ${{ steps.disk.outputs.cache-primary-key }}
+
+      - name: Boot the nested Proxmox and provision it
+        run: |
+          ci/pve/boot.sh
+          ci/pve/provision.sh
+      - name: Contract tests
+        run: cargo test -p pve-client --features contract --test contract --locked -- --nocapture
+
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p ~/pve-nested/diag
+          . ci/pve/lib.sh
+          pve_ssh 'journalctl -b --no-pager -u pveproxy -u pvedaemon -u pve-cluster | tail -n 300; tail -n 100 /var/log/pveproxy/access.log' > ~/pve-nested/diag/pve-journal.txt 2>&1 || true
+          [ -f ~/pve-nested/install-screen.ppm ] && convert ~/pve-nested/install-screen.ppm ~/pve-nested/diag/install-screen.png || true
+          cp ~/pve-nested/*-serial.log ~/pve-nested/diag/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: pve-diagnostics
+          path: /home/runner/pve-nested/diag
+          if-no-files-found: ignore
+      - name: Stop the nested Proxmox
+        if: always()
+        run: ci/pve/stop.sh
