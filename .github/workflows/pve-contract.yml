@@ -110,7 +110,7 @@ jobs:
         if: failure()
         with:
           name: pve-diagnostics
-          path: ~/pve-nested/diag
+          path: /home/runner/pve-nested/diag
           if-no-files-found: ignore
       - name: Stop the nested Proxmox
         if: always()
