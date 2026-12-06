@@ -410,6 +410,145 @@
         }
       }
     },
+    "/api/auth/oidc/callback": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /api/auth/oidc/callback`.",
+        "description": "Validates the state and the ID token (issuer, audience, subject), then\neither resumes a linked account, creates one when the provider allows it,\nor refuses. The account is linked by `(issuer, sub)` only — e-mail is\nnever used to link accounts (AUTH-07).",
+        "operationId": "callback",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "description": "The authorization code from the provider",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "The CSRF state returned to us",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "An error returned by the provider, if any",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error_description",
+            "in": "query",
+            "description": "Human-readable description of error, if any",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Signed in; redirects to the dashboard"
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The provider is disabled or just-in-time creation is not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/oidc/{provider}/authorize": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /api/auth/oidc/{provider}/authorize`.",
+        "description": "`provider` is the provider's name or id. Generates a PKCE challenge and a\nnonce, stores them keyed by a CSRF state, and redirects to the provider's\nauthorization endpoint.",
+        "operationId": "authorize",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "The provider name or id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirects to the provider's authorization endpoint"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The provider is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No provider has this name or id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/password": {
       "post": {
         "tags": [
@@ -454,6 +593,278 @@
           },
           "422": {
             "description": "The new password is outside the policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/providers": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /api/auth/providers` — every provider, ordered by name.",
+        "operationId": "list_providers",
+        "responses": {
+          "200": {
+            "description": "Every configured provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProviderView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/auth/providers` — create a provider.",
+        "description": "The client secret is encrypted and stored (NFR-02) before the provider\nrow is created, so the row always references a real secret.",
+        "operationId": "create_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The provider was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name or issuer URL is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/providers/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`DELETE /api/auth/providers/{id}` — delete a provider.",
+        "description": "Idempotent: deleting an absent provider is a success. A provider still\nreferenced by linked identities is refused (the foreign key is `on delete\nrestrict`).",
+        "operationId": "delete_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The provider's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The provider was deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No provider has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The provider is still in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`PATCH /api/auth/providers/{id}` — edit a provider.",
+        "operationId": "update_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The provider's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request changes nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No provider has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name or issuer URL is taken",
             "content": {
               "application/json": {
                 "schema": {
@@ -1182,6 +1593,53 @@
           }
         }
       },
+      "CreateProviderRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/auth/providers`.",
+        "required": [
+          "name",
+          "issuer_url",
+          "client_id",
+          "client_secret"
+        ],
+        "properties": {
+          "auto_create_users": {
+            "type": "boolean",
+            "description": "Whether signing in may create a user on first login (AUTH-03)."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "The OAuth 2.0 client id."
+          },
+          "client_secret": {
+            "type": "string",
+            "description": "The client secret, in plaintext. It is encrypted and stored in the\nsecrets table; it is never returned again."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether signing in through this provider is allowed (AUTH-04)."
+          },
+          "groups_claim": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional claim read for the user's groups (ACC-03)."
+          },
+          "issuer_url": {
+            "type": "string",
+            "description": "The OpenID Connect issuer URL (the discovery document's host)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique, human-facing name."
+          },
+          "scopes": {
+            "type": "string",
+            "description": "Scopes to request, e.g. `openid profile email`."
+          }
+        }
+      },
       "CreateUserRequest": {
         "type": "object",
         "description": "Body of `POST /api/admin/users`.",
@@ -1335,6 +1793,69 @@
           }
         }
       },
+      "ProviderView": {
+        "type": "object",
+        "description": "A provider as the API returns it. The client secret itself is never\nincluded (NFR-02).",
+        "required": [
+          "id",
+          "name",
+          "issuer_url",
+          "client_id",
+          "client_secret_id",
+          "scopes",
+          "auto_create_users",
+          "enabled",
+          "created_at"
+        ],
+        "properties": {
+          "auto_create_users": {
+            "type": "boolean",
+            "description": "Whether just-in-time user creation is allowed."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "The OAuth 2.0 client id."
+          },
+          "client_secret_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Id of the `secrets` row holding the client secret."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the provider was created, in UTC."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether sign-ins through this provider are allowed."
+          },
+          "groups_claim": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional groups claim."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "issuer_url": {
+            "type": "string",
+            "description": "The OpenID Connect issuer URL."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique, human-facing name."
+          },
+          "scopes": {
+            "type": "string",
+            "description": "Scopes to request."
+          }
+        }
+      },
       "Ready": {
         "type": "object",
         "description": "Body of `GET /readyz`.",
@@ -1383,6 +1904,68 @@
               "null"
             ],
             "description": "New name."
+          }
+        }
+      },
+      "UpdateProviderRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/auth/providers/{id}`; every field is optional.",
+        "properties": {
+          "auto_create_users": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "New auto-create-users flag."
+          },
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New client id."
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New client secret, in plaintext. Given, it replaces the stored secret."
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "New enabled flag."
+          },
+          "groups_claim": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New groups claim."
+          },
+          "issuer_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New issuer URL."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New name."
+          },
+          "scopes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New scopes."
           }
         }
       },

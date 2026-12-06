@@ -50,6 +50,7 @@ mod authz;
 mod bootstrap;
 mod error;
 mod login;
+pub mod oidc;
 mod password;
 mod rate_limit;
 mod session;
@@ -70,6 +71,13 @@ pub use login::LOGIN_PATH;
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use login::{__path_change_password, __path_login, __path_logout, __path_me};
 pub use login::{change_password, login, logout, me};
+pub use oidc::{
+    __path_authorize, __path_callback, __path_create_provider, __path_delete_provider,
+    __path_list_providers, __path_update_provider,
+};
+pub use oidc::{
+    authorize, callback, create_provider, delete_provider, list_providers, update_provider,
+};
 pub use password::{GeneratedPassword, hash};
 
 use axum::Router;
@@ -79,8 +87,12 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use nephos_store::users::User;
+use openidconnect::{Nonce, PkceCodeVerifier};
 use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -101,6 +113,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(admin::USER_PATH, patch(admin::update_user))
         .route(admin::USER_PASSWORD_PATH, post(admin::reset_password))
+        .merge(oidc::router(state.clone()))
         .layer(middleware::from_fn_with_state(state, resolve_caller))
 }
 
@@ -242,20 +255,72 @@ impl From<&User> for UserView {
     }
 }
 
-/// The per-process auth state: today only the sign-in rate limiter.
+/// The per-process auth state: the sign-in rate limiter and in-flight OIDC
+/// authorization requests (state → PKCE verifier + nonce + provider).
 #[derive(Clone, Debug, Default)]
 pub struct AuthState {
     limiter: rate_limit::LoginLimiter,
+    pending_authorizations: Arc<Mutex<HashMap<String, PendingAuthorization>>>,
+}
+
+/// An authorization request waiting for its callback from the provider.
+#[derive(Debug)]
+pub(crate) struct PendingAuthorization {
+    pub(crate) provider_id: Uuid,
+    pub(crate) code_verifier: PkceCodeVerifier,
+    pub(crate) nonce: Nonce,
+    /// When this request expires and may be purged, in UTC.
+    pub(crate) expires_at: OffsetDateTime,
 }
 
 impl AuthState {
     /// The state a freshly started server begins with.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            limiter: rate_limit::LoginLimiter::default(),
+            pending_authorizations: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// The sign-in limiter.
     pub(crate) fn limiter(&self) -> &rate_limit::LoginLimiter {
         &self.limiter
+    }
+
+    /// Stores an in-flight authorization request keyed by its `state` value,
+    /// dropping expired entries first.
+    pub(crate) async fn store_pending_authorization(
+        &self,
+        state: String,
+        provider_id: Uuid,
+        code_verifier: PkceCodeVerifier,
+        nonce: Nonce,
+        expires_at: OffsetDateTime,
+    ) {
+        let mut map = self.pending_authorizations.lock().await;
+        map.retain(|_, pending| pending.expires_at > OffsetDateTime::now_utc());
+        map.insert(
+            state,
+            PendingAuthorization {
+                provider_id,
+                code_verifier,
+                nonce,
+                expires_at,
+            },
+        );
+    }
+
+    /// Takes and removes the in-flight authorization request for `state`,
+    /// if it has not expired.
+    pub(crate) async fn take_pending_authorization(
+        &self,
+        state: &str,
+    ) -> Option<PendingAuthorization> {
+        let mut map = self.pending_authorizations.lock().await;
+        let pending = map.remove(state)?;
+        if pending.expires_at <= OffsetDateTime::now_utc() {
+            return None;
+        }
+        Some(pending)
     }
 }

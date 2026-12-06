@@ -118,13 +118,17 @@ fn user_agent(headers: &HeaderMap) -> Option<&str> {
 
 /// Starts a session for `user_id` and returns the cookie to set.
 ///
-/// The previous session of the same request, if the caller passes its token
-/// hash, is deleted first (see the module note on session fixation).
+/// `method` is one of the `login_method` enum values; for `oidc`,
+/// `identity_id` names the linked `user_identities` row. The previous session
+/// of the same request, if the caller passes its token hash, is deleted first
+/// (see the module note on session fixation).
 pub async fn start(
     state: &AppState,
     user_id: uuid::Uuid,
     headers: &HeaderMap,
     replace: Option<&[u8]>,
+    method: &str,
+    identity_id: Option<uuid::Uuid>,
 ) -> Result<Cookie<'static>, Error> {
     if let Some(previous) = replace {
         users::delete_session(state.db().pool(), previous).await?;
@@ -140,9 +144,22 @@ pub async fn start(
             user_agent: user_agent(headers),
             expires_at,
         },
+        method,
+        identity_id,
     )
     .await?;
     Ok(cookie(token))
+}
+
+/// Starts an OIDC session for `user_id`, linked to `identity_id`.
+pub async fn start_oidc(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    headers: &HeaderMap,
+    replace: Option<&[u8]>,
+    identity_id: Option<uuid::Uuid>,
+) -> Result<Cookie<'static>, Error> {
+    start(state, user_id, headers, replace, "oidc", identity_id).await
 }
 
 /// Ends the session named by the request's cookie and returns the cookie that

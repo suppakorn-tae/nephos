@@ -109,7 +109,15 @@ pub async fn login(
 
     limiter.record_success(&username, address);
     let replace = session::cookie_hash(&jar);
-    let cookie = session::start(&state, user.id, &headers, replace.as_deref()).await?;
+    let cookie = session::start(
+        &state,
+        user.id,
+        &headers,
+        replace.as_deref(),
+        "password",
+        None,
+    )
+    .await?;
     users::record_login(pool, user.id).await?;
     let user = users::get(pool, user.id).await?;
     Ok((jar.add(cookie), Json(UserView::from(&user))))

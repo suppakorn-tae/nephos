@@ -134,6 +134,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/auth/oidc/callback`.
+         * @description Validates the state and the ID token (issuer, audience, subject), then
+         *     either resumes a linked account, creates one when the provider allows it,
+         *     or refuses. The account is linked by `(issuer, sub)` only — e-mail is
+         *     never used to link accounts (AUTH-07).
+         */
+        get: operations["callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/oidc/{provider}/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/auth/oidc/{provider}/authorize`.
+         * @description `provider` is the provider's name or id. Generates a PKCE challenge and a
+         *     nonce, stores them keyed by a CSRF state, and redirects to the provider's
+         *     authorization endpoint.
+         */
+        get: operations["authorize"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/password": {
         parameters: {
             query?: never;
@@ -154,6 +199,51 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/auth/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/auth/providers` — every provider, ordered by name. */
+        get: operations["list_providers"];
+        put?: never;
+        /**
+         * `POST /api/auth/providers` — create a provider.
+         * @description The client secret is encrypted and stored (NFR-02) before the provider
+         *     row is created, so the row always references a real secret.
+         */
+        post: operations["create_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/providers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/auth/providers/{id}` — delete a provider.
+         * @description Idempotent: deleting an absent provider is a success. A provider still
+         *     referenced by linked identities is refused (the foreign key is `on delete
+         *     restrict`).
+         */
+        delete: operations["delete_provider"];
+        options?: never;
+        head?: never;
+        /** `PATCH /api/auth/providers/{id}` — edit a provider. */
+        patch: operations["update_provider"];
         trace?: never;
     };
     "/api/events": {
@@ -326,6 +416,28 @@ export interface components {
              */
             name?: string;
         };
+        /** @description Body of `POST /api/auth/providers`. */
+        CreateProviderRequest: {
+            /** @description Whether signing in may create a user on first login (AUTH-03). */
+            auto_create_users?: boolean;
+            /** @description The OAuth 2.0 client id. */
+            client_id: string;
+            /**
+             * @description The client secret, in plaintext. It is encrypted and stored in the
+             *     secrets table; it is never returned again.
+             */
+            client_secret: string;
+            /** @description Whether signing in through this provider is allowed (AUTH-04). */
+            enabled?: boolean;
+            /** @description Optional claim read for the user's groups (ACC-03). */
+            groups_claim?: string | null;
+            /** @description The OpenID Connect issuer URL (the discovery document's host). */
+            issuer_url: string;
+            /** @description Unique, human-facing name. */
+            name: string;
+            /** @description Scopes to request, e.g. `openid profile email`. */
+            scopes?: string;
+        };
         /** @description Body of `POST /api/admin/users`. */
         CreateUserRequest: {
             /** @description Contact address; optional, never used to link a login. */
@@ -404,6 +516,41 @@ export interface components {
             /** @description Unique name. */
             name: string;
         };
+        /**
+         * @description A provider as the API returns it. The client secret itself is never
+         *     included (NFR-02).
+         */
+        ProviderView: {
+            /** @description Whether just-in-time user creation is allowed. */
+            auto_create_users: boolean;
+            /** @description The OAuth 2.0 client id. */
+            client_id: string;
+            /**
+             * Format: uuid
+             * @description Id of the `secrets` row holding the client secret.
+             */
+            client_secret_id: string;
+            /**
+             * Format: date-time
+             * @description When the provider was created, in UTC.
+             */
+            created_at: string;
+            /** @description Whether sign-ins through this provider are allowed. */
+            enabled: boolean;
+            /** @description Optional groups claim. */
+            groups_claim?: string | null;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7, AD-09).
+             */
+            id: string;
+            /** @description The OpenID Connect issuer URL. */
+            issuer_url: string;
+            /** @description Unique, human-facing name. */
+            name: string;
+            /** @description Scopes to request. */
+            scopes: string;
+        };
         /** @description Body of `GET /readyz`. */
         Ready: {
             /** @description `"ok"`, or what failed and what to do about it. */
@@ -425,6 +572,25 @@ export interface components {
             description?: string | null;
             /** @description New name. */
             name?: string | null;
+        };
+        /** @description Body of `PATCH /api/auth/providers/{id}`; every field is optional. */
+        UpdateProviderRequest: {
+            /** @description New auto-create-users flag. */
+            auto_create_users?: boolean | null;
+            /** @description New client id. */
+            client_id?: string | null;
+            /** @description New client secret, in plaintext. Given, it replaces the stored secret. */
+            client_secret?: string | null;
+            /** @description New enabled flag. */
+            enabled?: boolean | null;
+            /** @description New groups claim. */
+            groups_claim?: string | null;
+            /** @description New issuer URL. */
+            issuer_url?: string | null;
+            /** @description New name. */
+            name?: string | null;
+            /** @description New scopes. */
+            scopes?: string | null;
         };
         /**
          * @description Body of `PATCH /api/admin/users/{id}`; every field is optional and only
@@ -824,6 +990,108 @@ export interface operations {
             };
         };
     };
+    callback: {
+        parameters: {
+            query: {
+                /** @description The authorization code from the provider */
+                code: string;
+                /** @description The CSRF state returned to us */
+                state: string;
+                /** @description An error returned by the provider, if any */
+                error?: string;
+                /** @description Human-readable description of error, if any */
+                error_description?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed in; redirects to the dashboard */
+            302: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The provider is disabled or just-in-time creation is not allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    authorize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The provider name or id */
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redirects to the provider's authorization endpoint */
+            302: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The provider is disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No provider has this name or id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     change_password: {
         parameters: {
             query?: never;
@@ -864,6 +1132,233 @@ export interface operations {
             };
             /** @description The new password is outside the policy */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_providers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every configured provider */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProviderRequest"];
+            };
+        };
+        responses: {
+            /** @description The provider was created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name or issuer URL is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The provider's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The provider was deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No provider has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The provider is still in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    update_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The provider's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProviderRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated provider */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"];
+                };
+            };
+            /** @description The request changes nothing */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No provider has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name or issuer URL is taken */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

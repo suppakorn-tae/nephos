@@ -385,21 +385,32 @@ pub async fn record_login(pool: &PgPool, id: Uuid) -> Result<()> {
 
 /// Creates a session row.
 ///
+/// `method` is one of the `login_method` enum values (`password`, `oidc`,
+/// `api_token`). For `oidc`, `identity_id` names the linked `user_identities`
+/// row; for other methods it must be `None` (the schema enforces this).
+///
 /// Expired sessions are swept in the same call, so the table stays small
 /// without a separate scheduler (the schema's hourly cleanup, DB-11).
-pub async fn create_session(pool: &PgPool, new: &NewSession<'_>) -> Result<()> {
+pub async fn create_session(
+    pool: &PgPool,
+    new: &NewSession<'_>,
+    method: &str,
+    identity_id: Option<Uuid>,
+) -> Result<()> {
     if new.token_hash.len() != TOKEN_HASH_LEN {
         return Err(Error::TokenHashLength(new.token_hash.len()));
     }
     delete_expired_sessions(pool).await?;
-    let sql = "insert into sessions (token_hash, user_id, method, source_ip, user_agent, expires_at) \
-               values ($1, $2, 'password', $3::inet, $4, $5)";
+    let sql = "insert into sessions (token_hash, user_id, method, source_ip, user_agent, expires_at, identity_id) \
+               values ($1, $2, $3::login_method, $4::inet, $5, $6, $7)";
     sqlx::query(sql)
         .bind(new.token_hash)
         .bind(new.user_id)
+        .bind(method)
         .bind(new.source_ip.map(|ip| ip.to_string()))
         .bind(new.user_agent)
         .bind(new.expires_at)
+        .bind(identity_id)
         .execute(pool)
         .await?;
     Ok(())
@@ -688,6 +699,8 @@ mod tests {
                 user_agent: Some("test"),
                 expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
             },
+            "password",
+            None,
         )
         .await
         .expect("session");
@@ -739,6 +752,8 @@ mod tests {
                 user_agent: None,
                 expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
             },
+            "password",
+            None,
         )
         .await
         .expect("live session");
@@ -798,6 +813,8 @@ mod tests {
                 user_agent: None,
                 expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
             },
+            "password",
+            None,
         )
         .await
         .expect_err("short hash");
@@ -824,6 +841,8 @@ mod tests {
                     user_agent: None,
                     expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
                 },
+                "password",
+                None,
             )
             .await
             .expect("session");
