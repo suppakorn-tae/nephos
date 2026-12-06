@@ -6,10 +6,12 @@ import { Button, MenuTrigger } from 'react-aria-components';
 import { Menu, MenuItem, MenuSection, Tooltip, TooltipTrigger } from '@/components/ui';
 import { TOP_BAR_FOCUS } from './styles';
 import { initialsOf, type ShellUser } from './shell-data';
+import { signOut } from '@/app/(auth)/sign-in/actions';
 
 /**
- * Profile and Sign out are listed but disabled: sign-in and sessions are not
- * built yet. Enable them (with `href`) when the auth pages exist.
+ * Profile is not built yet (kept disabled). Sign out ends the session through
+ * the Next.js server action, which clears the `__Host-nephos` cookie and calls
+ * POST /api/auth/logout.
  */
 export function UserMenu({ user }: { user: ShellUser }) {
   return (
@@ -23,7 +25,14 @@ export function UserMenu({ user }: { user: ShellUser }) {
         </Button>
         <Tooltip>{user.name}</Tooltip>
       </TooltipTrigger>
-      <Menu disabledKeys={['profile', 'sign-out']}>
+      <Menu
+        disabledKeys={['profile']}
+        onAction={(key) => {
+          if (key === 'sign-out') {
+            signOut();
+          }
+        }}
+      >
         <MenuSection title={user.email}>
           <MenuItem id="profile">Profile</MenuItem>
           <MenuItem id="sign-out">Sign out</MenuItem>
