@@ -1,0 +1,13 @@
+[package]
+name = "nephos-store"
+description = "PostgreSQL access (sqlx): queries, transactions, LISTEN/NOTIFY. Migrations live in /migrations."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

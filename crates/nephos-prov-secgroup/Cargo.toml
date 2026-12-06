@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-secgroup"
+description = "Provider for kind secgroup: security groups and VPC firewall rules on the Proxmox firewall."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

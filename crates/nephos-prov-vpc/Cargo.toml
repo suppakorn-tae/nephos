@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-vpc"
+description = "Provider for kind vpc: EVPN zone + VRF, gateway LXC, firewall."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-vm"
+description = "Provider for kind vm: clone, configure, cloud-init, start, resize, delete."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

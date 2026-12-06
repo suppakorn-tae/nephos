@@ -1,0 +1,113 @@
+# Working on Nephos (agents and humans)
+
+Nephos is a private cloud on Proxmox VE 9: projects, VPCs, one-click Virtual Machines.
+Several coding agents work on this repo **at the same time**. These rules keep them out of each other's way.
+Tae (`@suppakorn-tae`) owns the product decisions.
+
+This repo is public. Never commit real home-lab details (hostnames, domains, public IPs, tokens, network rollout plans); use the example values already in the docs (`node-1`, `example.com`, `10.10.40.0/24`).
+
+## Read first
+
+| What | Where |
+|---|---|
+| Requirements (IDs like `VM-01`, `NET-04`) and phases | [docs/requirements.md](docs/requirements.md) |
+| Architecture (decisions `AD-xx`, risks `R-xx`) | [docs/architecture.md](docs/architecture.md) |
+| Database design (`DB-xx`) and full schema | [docs/database/design.md](docs/database/design.md), [docs/database/schema.md](docs/database/schema.md) |
+| UI: wireframes, hi-fi screens, user flow | `docs/ux/*.drawio` (open with draw.io) |
+| Decisions made during development | [docs/dev-decisions.md](docs/dev-decisions.md) |
+
+Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and golden images (ADD-07) are out of scope.
+
+## The loop
+
+1. **Pick** an issue on the [Nephos project](https://github.com/users/suppakorn-tae/projects/2): status *Todo*, no assignee, and every issue under **Blocked by** closed. Prefer the lowest phase, then `priority:high`.
+2. **Claim** it before writing code: assign it to yourself (or add label `claimed` and comment `Claimed by <agent name>`) and move it to *In Progress*. If someone claimed it first, pick another.
+3. **Work in your own git worktree** and branch: `git worktree add ../nephos-<issue> -b <issue>-<short-slug> origin/main`. Never work on `main` and never share a worktree.
+4. **Stay inside the issue's *Touches* list.** If you need a change elsewhere, especially in a hotspot, open a separate small issue/PR for it, or ask on the issue. Don't widen your PR.
+5. **Open one PR per issue**, titled in Conventional Commits form (`feat(engine): job queue with SKIP LOCKED`), body starting with `Closes #<issue>`. Keep PRs small (aim < 600 changed lines excluding generated files).
+6. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
+7. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
+8. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
+9. When it merges, the issue closes; remove your worktree.
+
+## When the docs don't decide something
+
+Don't guess on product or architecture questions. Comment on the issue with **2–4 multiple-choice options** (mark the one you recommend), add label `needs-decision`, and either work on the parts that don't depend on it or pick another issue. Tae answers on the issue. Record the answer in `docs/dev-decisions.md` in your PR.
+
+Small engineering choices inside your crate (naming, internal structure, helper crates already in the workspace) are yours. Follow the docs over this file if they disagree, and flag the conflict.
+
+## Hotspots
+
+A hotspot is a file whose change can break other agents' work, the API contract, the database, or the home-lab network. The `hotspot-gate` check labels PRs automatically when they touch:
+
+| Path | Why |
+|---|---|
+| `migrations/**` | schema is shared by everything; applied migrations are never edited |
+| `crates/nephos-core/**` | shared types, resource kinds, the `Provider` trait |
+| `crates/nephos-proto/**` | server ↔ `nephos-node` wire protocol |
+| `openapi/**` | the public API contract the dashboard is generated from |
+| `crates/nephos-engine/**` | job queue, retries, idempotency (ARC-03) |
+| `crates/nephos-ipam/**` | allocation of addresses, subnets and VMIDs |
+| `crates/pve-client/**` | the isolation guards (ISO-01/02): never touch non-Nephos VMs |
+| `crates/nephos-node/**` | changes nftables, VRF routes, keepalived on real hosts |
+| `crates/nephos-api/src/auth/**`, `crates/nephos-store/src/secrets/**` | sign-in, sessions, roles, secret encryption |
+| `Cargo.toml` (workspace root), `rust-toolchain.toml`, `web/package.json`, `.github/**`, `deploy/**`, `AGENTS.md` | build, CI, release and these rules |
+
+Lockfiles and per-crate `Cargo.toml` files are not hotspots.
+
+### Hotspot review
+
+1. The author finishes, CI is green, and the PR description lists **what contract changed and who is affected**.
+2. A **different** agent reviews: correctness, retry safety (every step twice = same result), migration safety, isolation guards, security, and whether dependent code still builds.
+3. The reviewer either requests changes in a review comment, or adds label **`review:passed`**.
+4. Any new push removes `review:passed` automatically, so the next review covers the new code.
+5. With `review:passed` and green CI, auto-merge completes.
+
+## Engineering rules
+
+**Rust** (edition 2024, toolchain in `rust-toolchain.toml`)
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` must pass.
+- No `unwrap`/`expect` outside tests and `main` start-up. Errors: `thiserror` in libraries, `anyhow` only in binaries.
+- Async: tokio. HTTP: axum. DB: sqlx (Postgres). OpenAPI: utoipa. Logs: `tracing` (JSON, UTC, operation ID in spans).
+- IDs are UUIDv7 (AD-09). Timestamps are UTC everywhere (AD-11).
+- Only `pve-client` talks to Proxmox, and only providers/engine call `pve-client` (ARC-01). Never bypass the guards.
+- Every provider step must be idempotent: running it twice gives the same result (ARC-03). Test that.
+
+**Database**
+- New migration = new file `migrations/NNNN_<what>.sql` with the next free number. If two PRs pick the same number, the later one renumbers on rebase.
+- Never edit a migration that is on `main`.
+- Keep `docs/database/schema.md` in step with the migration in the same PR.
+
+**API**
+- The OpenAPI document is generated from code into `openapi/nephos.json`; CI fails if it is stale. The dashboard's client is generated from it. Don't hand-edit either.
+
+**Web** (`web/`, Next.js App Router server, TypeScript strict, pnpm, Tailwind)
+- Build components on **React Aria Components**. Never use the browser's `alert`, `confirm`, `prompt` or a native `<select>`; use our own dialogs, menus and toasts.
+- WCAG 2.2 AA, keyboard first, visible focus, contrast checked. Light, dark and system themes.
+- Wording: say **Virtual Machines**, never "VM", in the UI. Sizes in binary units (MiB, GiB). Times shown in the user's zone, stored in UTC.
+- Brand: accent `#3b82f6`, gradient `#3b9cf6 → #5b5ff0`, logos in `docs/brand/`. Follow the hi-fi screens in `docs/ux/nephos-ui-hifi.drawio`. No "AI-slop" look: calm, console-like, like the GCP/AWS/Oracle consoles.
+- The dashboard reads data only through the public API (ARC-01).
+
+**Tests**
+- Unit tests next to the code. Proxmox contract tests run against a nested PVE 9 in CI (`pve-contract` workflow, label `needs-pve`).
+- Never run anything against the real home-lab hosts (node-1, node-2) from CI or from an agent. Spikes on real hosts are done by Tae, step by step.
+
+**Commits**: Conventional Commits (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `ci`), scope = crate or area.
+
+## Labels
+
+| Label | Meaning |
+|---|---|
+| `phase:1` … `phase:4` | delivery phase (also the milestone) |
+| `area:*` | `core`, `db`, `api`, `auth`, `engine`, `network`, `compute`, `images`, `access`, `storage`, `monitoring`, `web`, `agent`, `ci`, `docs`, `spike` |
+| `hotspot` | set by CI; needs a review agent |
+| `review:passed` | set by the reviewing agent |
+| `needs-decision` | waiting for Tae |
+| `needs-pve` | run the nested-Proxmox contract tests on this PR |
+| `claimed` | an agent is working on it |
+| `priority:high` | on the critical path |
+| `size:S/M/L` | about ≤ ½ day / 1 day / 2–3 days of agent work |
+
+## Licence
+
+PolyForm Shield 1.0.0 (source-available, see `LICENSE.md`). Don't add code or dependencies under licences that conflict with it (no AGPL/GPL code copied in; permissive dependencies are fine).

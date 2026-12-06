@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-volume"
+description = "Provider for kind volume: create, attach, detach, grow; snapshots."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

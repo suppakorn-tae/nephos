@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-addon"
+description = "Provider for add-ons: manifest catalog, version lists, install via cloud-init / guest agent."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

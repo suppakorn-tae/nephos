@@ -1,0 +1,13 @@
+[package]
+name = "nephos-node"
+description = "Host agent on each Proxmox node: nftables NAT + egress guard, VRF routes, keepalived, gateway containers."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

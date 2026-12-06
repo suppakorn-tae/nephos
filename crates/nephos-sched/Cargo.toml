@@ -1,0 +1,13 @@
+[package]
+name = "nephos-sched"
+description = "Placement: host + storage selection, CPU overcommit ratio, capacity checks."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

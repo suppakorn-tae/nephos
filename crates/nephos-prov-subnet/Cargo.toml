@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-subnet"
+description = "Provider for kind subnet: VXLAN VNet + SDN subnet."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "pve-client"
+description = "Proxmox VE 9 API client. Enforces the isolation guards (tag, pool, VMID >= 10000) on every call. Hotspot."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

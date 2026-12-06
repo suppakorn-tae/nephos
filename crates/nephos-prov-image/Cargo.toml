@@ -1,0 +1,13 @@
+[package]
+name = "nephos-prov-image"
+description = "Provider for images: release tracker, security check, download, test boot, templates."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/nephos-core",
+    "crates/nephos-proto",
+    "crates/nephos-store",
+    "crates/nephos-api",
+    "crates/nephos-engine",
+    "crates/nephos-ipam",
+    "crates/nephos-sched",
+    "crates/nephos-prov-vpc",
+    "crates/nephos-prov-subnet",
+    "crates/nephos-prov-vm",
+    "crates/nephos-prov-volume",
+    "crates/nephos-prov-ip",
+    "crates/nephos-prov-secgroup",
+    "crates/nephos-prov-route",
+    "crates/nephos-prov-tsnode",
+    "crates/nephos-prov-image",
+    "crates/nephos-prov-addon",
+    "crates/pve-client",
+    "crates/cf-client",
+    "crates/ts-client",
+    "crates/nephos-node",
+    "crates/nephos",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97"
+license-file = "LICENSE.md"
+repository = "https://github.com/suppakorn-tae/nephos"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

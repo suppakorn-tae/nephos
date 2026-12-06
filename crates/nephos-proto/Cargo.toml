@@ -1,0 +1,13 @@
+[package]
+name = "nephos-proto"
+description = "Wire types between the server and nephos-node (desired host config, reports). Hotspot."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
