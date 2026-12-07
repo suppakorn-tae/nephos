@@ -174,11 +174,15 @@ pub struct FamilyView {
     pub login_user: Option<String>,
 }
 
-impl From<(ImageRelease, bool)> for FamilyView {
-    fn from((release, is_default): (ImageRelease, bool)) -> Self {
-        Self {
+impl TryFrom<(ImageRelease, bool)> for FamilyView {
+    type Error = Error;
+
+    fn try_from((release, is_default): (ImageRelease, bool)) -> Result<Self, Self::Error> {
+        Ok(Self {
             id: release.id,
-            source_id: release.source_id.expect("a family belongs to a source"),
+            source_id: release
+                .source_id
+                .ok_or(Error::Internal("image release has no source".to_string()))?,
             distro: release.distro,
             release: release.release,
             codename: release.codename,
@@ -187,7 +191,7 @@ impl From<(ImageRelease, bool)> for FamilyView {
             offered: release.offered,
             is_default,
             login_user: release.login_user,
-        }
+        })
     }
 }
 
@@ -462,9 +466,9 @@ pub async fn list_source_releases(
         .into_iter()
         .map(|r| {
             let is_default = default_release_id == Some(r.id);
-            (r, is_default).into()
+            TryInto::<FamilyView>::try_into((r, is_default))
         })
-        .collect();
+        .collect::<Result<_, Error>>()?;
     Ok(Json(views))
 }
 
@@ -495,7 +499,7 @@ pub async fn list_families(
             .map_err(source_error)?;
         for release in releases.into_iter().filter(|r| r.offered) {
             let is_default = default_release_id == Some(release.id);
-            families.push((release, is_default).into());
+            families.push(TryInto::<FamilyView>::try_into((release, is_default))?);
         }
     }
     families.sort_by_key(|f| f.release.clone());
