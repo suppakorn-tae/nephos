@@ -11,9 +11,12 @@ TOKEN=panel
 TEMPLATE_VMID=10000
 STORAGE=local-lvm
 
-# What the Nephos token may do (ISO-02): manage VMs and read the pool, on the pool and on the one
-# storage where VM disks are allocated (plus read-only Sys.Audit, see below). Nothing on other VMs.
-PRIVS='Pool.Audit,Pool.Allocate,VM.Allocate,VM.Audit,VM.Clone,VM.PowerMgmt,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,Datastore.Audit,Datastore.AllocateSpace'
+# What the Nephos token may do (ISO-02): manage VMs and read the pool, on the pool and on the
+# storages where VM disks and fixture images live (plus read-only Sys.Audit, see below).
+# Nothing on other VMs. VM.Console is needed for console tickets (termproxy/vncproxy 403
+# without it); Datastore.Delete lets the download-url contract test remove its own imported
+# volume.
+PRIVS='Pool.Audit,Pool.Allocate,VM.Allocate,VM.Audit,VM.Clone,VM.PowerMgmt,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,Datastore.Audit,Datastore.AllocateSpace,Datastore.Delete,VM.Console'
 
 pvesh get "/pools/$POOL" >/dev/null 2>&1 || pvesh create /pools --poolid "$POOL" >&2
 pveum role add "$ROLE" --privs "$PRIVS" >&2 2>/dev/null || pveum role modify "$ROLE" --privs "$PRIVS" >&2
@@ -68,6 +71,23 @@ if ! qm status "$TEMPLATE_VMID" >/dev/null 2>&1; then
     --ostype l26 --scsihw virtio-scsi-single --scsi0 "$STORAGE:1" --pool "$POOL" --tags "$TAG" >&2
   qm template "$TEMPLATE_VMID" >&2
 fi
+# Guest-agent-enabled template for the guest-agent contract test (issue #131): --agent 1
+# opens the guest-agent channel so a clone can run qemu-guest-agent once the guest OS has it.
+qm set "$TEMPLATE_VMID" --agent 1 >&2
+# Contract-test fixtures (issue #131): an import-capable directory storage for the
+# download-url test. Proxmox fetches the fixture image itself from PVE_CONTRACT_IMPORT_URL
+# (served from this branch on GitHub); this script only has to provide the storage and the
+# datastore privileges (Datastore.AllocateSpace to import, Datastore.Delete to clean up).
+FIXTURE_STORAGE=nephos-fixtures
+FIXTURE_DIR=/var/lib/pve-fixtures
+mkdir -p "$FIXTURE_DIR"
+if ! pvesh get "/storage/$FIXTURE_STORAGE" >/dev/null 2>&1; then
+  pvesh create /storage --storage "$FIXTURE_STORAGE" --type dir --dir "$FIXTURE_DIR" \
+    --content import,images >&2
+fi
+pveum acl modify "/storage/$FIXTURE_STORAGE" --roles "$ROLE" --users "$USERID" >&2
+pveum acl modify "/storage/$FIXTURE_STORAGE" --roles "$ROLE" --tokens "$USERID!$TOKEN" >&2
+
 # leftovers of a previous failed run of the lifecycle test are removed by the test itself
 
 echo "$SECRET"
