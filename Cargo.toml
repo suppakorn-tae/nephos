@@ -40,6 +40,7 @@ nephos-core = { path = "crates/core/nephos-core" }
 nephos-proto = { path = "crates/core/nephos-proto" }
 nephos-store = { path = "crates/platform/nephos-store" }
 nephos-api = { path = "crates/platform/nephos-api" }
+nephos-prov-image = { path = "crates/providers/nephos-prov-image" }
 nephos-engine = { path = "crates/platform/nephos-engine" }
 nephos-ipam = { path = "crates/platform/nephos-ipam" }
 nephos-sched = { path = "crates/platform/nephos-sched" }

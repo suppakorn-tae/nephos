@@ -1,0 +1,7 @@
+[
+  { "version": "26.04", "codename": "platypus", "display_name": "Ubuntu 26.04 LTS", "track": "lts", "eol_standard": "2031-04-30" },
+  { "version": "24.04", "codename": "noble", "display_name": "Ubuntu 24.04 LTS", "track": "lts", "eol_standard": "2029-05-31" },
+  { "version": "22.04", "codename": "jammy", "display_name": "Ubuntu 22.04 LTS", "track": "lts", "eol_standard": "2027-04-30" },
+  { "version": "24.10", "codename": "oracular", "display_name": "Ubuntu 24.10", "track": "stable", "eol_standard": "2025-10-31" },
+  { "version": "20.04", "codename": "focal", "display_name": "Ubuntu 20.04 LTS", "track": "lts", "eol_standard": "2025-05-31" }
+]

@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod config;
 pub mod health;
+pub mod images;
 pub mod openapi;
 pub mod profile;
 pub mod projects;
@@ -95,6 +96,7 @@ pub fn router(state: AppState) -> Router {
         .route(sse::EVENTS_PATH, get(sse::events))
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
+        .merge(images::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))
         .with_state(state)

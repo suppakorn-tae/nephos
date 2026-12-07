@@ -51,6 +51,14 @@ use utoipa::OpenApi;
         crate::ssh_keys::list_ssh_keys,
         crate::ssh_keys::remove_ssh_key,
         crate::profile::update_profile,
+        crate::images::list_sources,
+        crate::images::create_source,
+        crate::images::get_source,
+        crate::images::update_source,
+        crate::images::delete_source,
+        crate::images::list_source_releases,
+        crate::images::list_families,
+        crate::images::list_builds,
     ),
     components(schemas(
         crate::health::Ready,
@@ -66,6 +74,11 @@ use utoipa::OpenApi;
         crate::profile::ProfileView,
         crate::profile::UpdateProfileRequest,
         nephos_store::users::ThemeMode,
+        crate::images::SourceView,
+        crate::images::FamilyView,
+        crate::images::BuildView,
+        crate::images::CreateSourceRequest,
+        crate::images::UpdateSourceRequest,
     ))
 )]
 pub struct ApiDoc;

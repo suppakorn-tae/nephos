@@ -1,0 +1,56 @@
+//! Images API routes (issue #37).
+//!
+//! Mounts `GET|POST /api/images/sources`, `GET|PATCH|DELETE
+//! /api/images/sources/{id}`, `GET /api/images/sources/{id}/releases`,
+//! `GET /api/images/families` and `GET /api/images/builds` on the router.
+//! Source administration is restricted to administrators; families and builds
+//! are readable by any signed-in caller.
+
+use axum::Router;
+use axum::routing::get;
+
+use crate::AppState;
+use crate::auth::resolve_caller;
+
+mod handlers;
+
+#[cfg(test)]
+mod tests;
+
+pub use handlers::{
+    __path_create_source, __path_delete_source, __path_get_source, __path_list_builds,
+    __path_list_families, __path_list_source_releases, __path_list_sources, __path_update_source,
+};
+pub use handlers::{BuildView, CreateSourceRequest, FamilyView, SourceView, UpdateSourceRequest};
+pub use handlers::{
+    create_source, delete_source, get_source, list_builds, list_families, list_source_releases,
+    list_sources, update_source,
+};
+
+/// Builds the images sub-router.
+///
+/// Every route resolves the caller's session (`401` without one). Source
+/// administration additionally requires an administrator (`403` otherwise).
+pub fn router(state: AppState) -> Router<AppState> {
+    axum::Router::new()
+        .route(
+            handlers::SOURCES_PATH,
+            get(handlers::list_sources).post(handlers::create_source),
+        )
+        .route(
+            handlers::SOURCE_PATH,
+            get(handlers::get_source)
+                .patch(handlers::update_source)
+                .delete(handlers::delete_source),
+        )
+        .route(
+            handlers::SOURCE_RELEASES_PATH,
+            get(handlers::list_source_releases),
+        )
+        .route(handlers::FAMILIES_PATH, get(handlers::list_families))
+        .route(handlers::BUILDS_PATH, get(handlers::list_builds))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            resolve_caller,
+        ))
+}
