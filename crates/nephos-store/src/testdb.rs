@@ -53,10 +53,15 @@ impl TestDatabase {
         let admin_url =
             std::env::var(ADMIN_URL_ENV).unwrap_or_else(|_| DEFAULT_ADMIN_URL.to_owned());
         let admin: url::Url = admin_url.parse()?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time is after 1970")
+            .subsec_nanos();
         let name = format!(
-            "nephos_test_{}_{}",
+            "nephos_test_{}_{}_{}",
             std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            nanos
         );
 
         let admin_pool = PgPoolOptions::new()
@@ -64,8 +69,11 @@ impl TestDatabase {
             .connect(admin.as_str())
             .await?;
         // Audited for SQL injection: `name` is generated as
-        // `nephos_test_<pid>_<counter>` (lowercase letters, digits, '_') and
-        // a database name cannot be a bind parameter, so it is inlined.
+        // `nephos_test_<pid>_<counter>_<subsec_nanos>` (lowercase letters,
+        // digits, '_') and a database name cannot be a bind parameter, so it
+        // is inlined. The sub-second nanoseconds make the name unique across
+        // parallel test processes even when PIDs collide (container
+        // namespacing).
         sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {}", name)))
             .execute(&admin_pool)
             .await?;
