@@ -10,7 +10,7 @@ secrets (there are none).
 
 | Trigger | Condition |
 |---|---|
-| Pull request | has the label `needs-pve`, or touches `crates/pve-client/**`, `ci/pve/**` or the workflow itself |
+| Pull request | has the label `needs-pve`, or touches `crates/clients/pve-client/**`, `ci/pve/**` or the workflow itself |
 | Nightly (03:17 UTC) | on `main`; it also keeps the cached disk from expiring (GitHub drops caches unused for 7 days) |
 | Manual | `gh workflow run pve-contract.yml` |
 
@@ -33,7 +33,7 @@ It is not part of the required `ci-ok` check. Add the label `needs-pve` to a PR 
    guest-agent channel enabled). The role has VM, pool and datastore privileges on `/pool/nephos`,
    `/storage/local-lvm` and `/storage/nephos-fixtures` only (ISO-02), plus `VM.Console` for the
    contract tests (`Datastore.AllocateSpace` covers importing and removing fixture volumes). It writes the `PVE_CONTRACT_*` variables the tests
-   read (see `crates/pve-client/tests/contract.rs`) to `$GITHUB_ENV` and
+   read (see `crates/clients/pve-client/tests/contract.rs`) to `$GITHUB_ENV` and
    `~/pve-nested/contract.env`.
    For SDN it also installs FRR if missing, creates the shared EVPN controller `evpn1` (ASN 65000,
    peer = the node itself) and gives the token `SDN.Allocate/Audit/Use` on `/sdn` (role `NephosSdn`).

@@ -1,28 +1,28 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/nephos-core",
-    "crates/nephos-proto",
-    "crates/nephos-store",
-    "crates/nephos-api",
-    "crates/nephos-engine",
-    "crates/nephos-ipam",
-    "crates/nephos-sched",
-    "crates/nephos-prov-vpc",
-    "crates/nephos-prov-subnet",
-    "crates/nephos-prov-vm",
-    "crates/nephos-prov-volume",
-    "crates/nephos-prov-ip",
-    "crates/nephos-prov-secgroup",
-    "crates/nephos-prov-route",
-    "crates/nephos-prov-tsnode",
-    "crates/nephos-prov-image",
-    "crates/nephos-prov-addon",
-    "crates/pve-client",
-    "crates/cf-client",
-    "crates/ts-client",
-    "crates/nephos-node",
-    "crates/nephos",
+    "crates/core/nephos-core",
+    "crates/core/nephos-proto",
+    "crates/platform/nephos-store",
+    "crates/platform/nephos-api",
+    "crates/platform/nephos-engine",
+    "crates/platform/nephos-ipam",
+    "crates/platform/nephos-sched",
+    "crates/providers/nephos-prov-vpc",
+    "crates/providers/nephos-prov-subnet",
+    "crates/providers/nephos-prov-vm",
+    "crates/providers/nephos-prov-volume",
+    "crates/providers/nephos-prov-ip",
+    "crates/providers/nephos-prov-secgroup",
+    "crates/providers/nephos-prov-route",
+    "crates/providers/nephos-prov-tsnode",
+    "crates/providers/nephos-prov-image",
+    "crates/providers/nephos-prov-addon",
+    "crates/clients/pve-client",
+    "crates/clients/cf-client",
+    "crates/clients/ts-client",
+    "crates/bin/nephos-node",
+    "crates/bin/nephos",
 ]
 
 [workspace.package]
@@ -36,16 +36,16 @@ repository = "https://github.com/suppakorn-tae/nephos"
 # Adding or upgrading an entry here is a hotspot change (root Cargo.toml).
 [workspace.dependencies]
 # workspace crates
-nephos-core = { path = "crates/nephos-core" }
-nephos-proto = { path = "crates/nephos-proto" }
-nephos-store = { path = "crates/nephos-store" }
-nephos-api = { path = "crates/nephos-api" }
-nephos-engine = { path = "crates/nephos-engine" }
-nephos-ipam = { path = "crates/nephos-ipam" }
-nephos-sched = { path = "crates/nephos-sched" }
-pve-client = { path = "crates/pve-client" }
-cf-client = { path = "crates/cf-client" }
-ts-client = { path = "crates/ts-client" }
+nephos-core = { path = "crates/core/nephos-core" }
+nephos-proto = { path = "crates/core/nephos-proto" }
+nephos-store = { path = "crates/platform/nephos-store" }
+nephos-api = { path = "crates/platform/nephos-api" }
+nephos-engine = { path = "crates/platform/nephos-engine" }
+nephos-ipam = { path = "crates/platform/nephos-ipam" }
+nephos-sched = { path = "crates/platform/nephos-sched" }
+pve-client = { path = "crates/clients/pve-client" }
+cf-client = { path = "crates/clients/cf-client" }
+ts-client = { path = "crates/clients/ts-client" }
 # runtime and web
 tokio = { version = "1.54", features = ["full"] }
 futures = "0.3"

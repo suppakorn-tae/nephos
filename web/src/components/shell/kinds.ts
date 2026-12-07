@@ -18,7 +18,7 @@ export interface KindEntry {
 }
 
 /**
- * Kinds registered in v0.1 (crates/nephos-core `Kind::ALL`), with the names
+ * Kinds registered in v0.1 (crates/core/nephos-core `Kind::ALL`), with the names
  * from the hi-fi sidebar. Replaced by the API response once `/api/kinds`
  * exists; see `loadKinds`.
  */

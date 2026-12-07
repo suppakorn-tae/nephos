@@ -36,7 +36,7 @@ jobs:
         with:
           filters: |
             pve:
-              - 'crates/pve-client/**'
+              - 'crates/clients/pve-client/**'
               - 'ci/pve/**'
               - '.github/workflows/pve-contract.yml'
       - id: decide

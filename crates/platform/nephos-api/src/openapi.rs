@@ -86,7 +86,7 @@ mod tests {
     /// through `nephos openapi`; this fails earlier, in `cargo test`.
     #[test]
     fn committed_document_is_current() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../openapi/nephos.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../openapi/nephos.json");
         let committed = std::fs::read_to_string(path).expect("read openapi/nephos.json");
         let generated = super::openapi().to_pretty_json().expect("serialize");
         assert_eq!(
