@@ -367,13 +367,17 @@ mod tests {
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = Uuid::now_v7();
         let mut bytes = id.into_bytes();
-        // Use the atomic counter for all random bytes (8..16). Within a
-        // process (which maps 1:1 to a test database via TestDatabase) the
-        // counter is strictly increasing, so user ids never collide even
-        // when tests run on multiple threads in parallel. The version and
-        // variant nibbles from now_v7() are preserved, so this stays a
-        // valid UUIDv7.
-        bytes[8..16].copy_from_slice(&counter.to_be_bytes());
+        // Mix a high-resolution timestamp (bytes 8..11) with the atomic
+        // counter (bytes 12..15). The timestamp differs across processes
+        // even when PIDs collide (container namespacing), and the counter
+        // differs within a process. The version and variant nibbles from
+        // now_v7() are preserved, so this stays a valid UUIDv7.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time is after 1970")
+            .as_nanos() as u32;
+        bytes[8..12].copy_from_slice(&nanos.to_be_bytes());
+        bytes[12..16].copy_from_slice(&(counter as u32).to_be_bytes());
         Uuid::from_bytes(bytes)
     }
 
