@@ -10,6 +10,346 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/api/admin/shapes": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/shapes` — every series and its shapes, ordered.",
+        "operationId": "list_shapes",
+        "responses": {
+          "200": {
+            "description": "All series and shapes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ShapeSeriesView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/shapes` — create a series or a shape.",
+        "description": "The request body must contain either `code` (series) or `series_code` (shape).",
+        "operationId": "create_shape_or_series",
+        "requestBody": {
+          "description": "Create a shape",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateShapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The created series or shape"
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The series code or shape size is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/shapes/default": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/shapes/default` — set the default shape.",
+        "operationId": "set_default_shape",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDefaultShapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new default shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShapeView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Shape not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/shapes/{id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`DELETE /api/admin/shapes/{id}` — delete a series or a shape.",
+        "description": "The ID is a UUID for shapes, or the series code for series.\nA series can only be deleted if it has no shapes.\nA shape can only be deleted if no VMs use it.",
+        "operationId": "delete_shape_or_series",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Series code or shape UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Series has shapes, or shape is used by VMs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`PATCH /api/admin/shapes/{id}` — update a series or a shape.",
+        "description": "The ID is a UUID for shapes, or the series code for series.",
+        "operationId": "update_shape_or_series",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Series code or shape UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Update a shape",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateShapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated series or shape"
+          },
+          "400": {
+            "description": "The request changes nothing or is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The series code or shape size is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/users": {
       "get": {
         "tags": [
@@ -928,461 +1268,6 @@
           },
           "503": {
             "description": "The event bus or the database is not reachable"
-          }
-        }
-      }
-    },
-    "/api/images/builds": {
-      "get": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`GET /api/images/builds` — tested image builds (signed-in callers).",
-        "operationId": "list_builds",
-        "responses": {
-          "200": {
-            "description": "The image builds",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/BuildView"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/images/families": {
-      "get": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`GET /api/images/families` — offered releases for Create VM, grouped by\nsource, with the default release of each source marked (signed-in callers).",
-        "operationId": "list_families",
-        "responses": {
-          "200": {
-            "description": "The offered image families",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/FamilyView"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/images/sources": {
-      "get": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`GET /api/images/sources` — every image source (administrators).",
-        "operationId": "list_sources",
-        "responses": {
-          "200": {
-            "description": "The image sources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/SourceView"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only administrators may list sources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`POST /api/images/sources` — create an image source (administrators).",
-        "operationId": "create_source",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateSourceRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "The created source",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SourceView"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "The request cannot be used",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only administrators may create sources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The source name is already taken",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/images/sources/{id}": {
-      "get": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`GET /api/images/sources/{id}` — an image source (administrators).",
-        "operationId": "get_source",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "The source's id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "The source",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SourceView"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only administrators may read sources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "The source does not exist",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`DELETE /api/images/sources/{id}` — delete an image source (administrators).",
-        "operationId": "delete_source",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "The source's id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "The source was deleted"
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only administrators may delete sources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "The source does not exist",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`PATCH /api/images/sources/{id}` — update an image source (administrators).",
-        "operationId": "update_source",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "The source's id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateSourceRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "The updated source",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SourceView"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "The request changes nothing or a value is invalid",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only administrators may update sources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "The source does not exist",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The source name is already taken",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/images/sources/{id}/releases": {
-      "get": {
-        "tags": [
-          "images"
-        ],
-        "summary": "`GET /api/images/sources/{id}/releases` — every release of a source\n(administrators).",
-        "operationId": "list_source_releases",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "The source's id",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "The releases of the source",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/FamilyView"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only administrators may read releases",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "The source does not exist",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorView"
-                }
-              }
-            }
           }
         }
       }
@@ -2308,47 +2193,6 @@
           }
         }
       },
-      "BuildView": {
-        "type": "object",
-        "description": "A tested image build as the API returns it.",
-        "required": [
-          "id",
-          "release_id",
-          "serial",
-          "reason",
-          "test_result",
-          "pulled_at"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "Permanent id (UUIDv7, AD-09)."
-          },
-          "pulled_at": {
-            "type": "string",
-            "format": "date-time",
-            "description": "When the build was pulled, in UTC."
-          },
-          "reason": {
-            "type": "string",
-            "description": "Why the build was pulled."
-          },
-          "release_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The release the build belongs to."
-          },
-          "serial": {
-            "type": "string",
-            "description": "The build serial."
-          },
-          "test_result": {
-            "type": "string",
-            "description": "The test result."
-          }
-        }
-      },
       "ChangeMemberRoleRequest": {
         "type": "object",
         "description": "Body of `PATCH /api/projects/{id}/members/{user_id}`.",
@@ -2444,83 +2288,69 @@
           }
         }
       },
-      "CreateSourceRequest": {
+      "CreateSeriesRequest": {
         "type": "object",
-        "description": "Body of `POST /api/images/sources`.",
+        "description": "Body of `POST /api/admin/shapes` for a series.",
         "required": [
-          "name",
-          "source_kind",
-          "distro",
-          "default_login_user"
+          "code",
+          "description"
         ],
         "properties": {
-          "default_login_user": {
+          "code": {
             "type": "string",
-            "description": "The default login user."
+            "description": "Series code: lower-case letter followed by digits (e.g. `n1`, `m1`)."
           },
-          "default_release_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "uuid",
-            "description": "The release offered by default, if any."
-          },
-          "distro": {
+          "description": {
             "type": "string",
-            "description": "The distro the source publishes."
+            "description": "Human-readable description."
           },
-          "enabled": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Whether the source is enabled."
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order for UI lists."
+          }
+        }
+      },
+      "CreateShapeRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/shapes` for a shape.",
+        "required": [
+          "series_code",
+          "size"
+        ],
+        "properties": {
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether this is the default shape for new VMs."
           },
-          "index_url": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Where the release index is fetched from."
-          },
-          "keep_builds": {
+          "memory_mib": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32",
-            "description": "How many builds per release are kept."
+            "description": "Memory in MiB; omit or `null` for `flex`."
           },
-          "name": {
+          "series_code": {
             "type": "string",
-            "description": "Unique source name."
+            "description": "The series this shape belongs to (must exist)."
           },
-          "offered": {
+          "size": {
+            "type": "string",
+            "description": "The size name within the series (e.g. `medium`, `flex`)."
+          },
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order within the series."
+          },
+          "vcpu": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32",
-            "description": "How many recent releases are offered."
-          },
-          "source_kind": {
-            "type": "string",
-            "description": "Ubuntu, Debian, Rocky or a custom URL."
-          },
-          "track": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Which track: `lts`, `stable` or `all`."
-          },
-          "update_rule": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Whether security updates are pulled automatically."
+            "description": "vCPUs; omit or `null` for `flex` (custom sizes)."
           }
         }
       },
@@ -2586,73 +2416,6 @@
           "error": {
             "type": "string",
             "description": "What went wrong and what to do about it."
-          }
-        }
-      },
-      "FamilyView": {
-        "type": "object",
-        "description": "An image release (a family) as the API returns it.",
-        "required": [
-          "id",
-          "source_id",
-          "distro",
-          "release",
-          "display_name",
-          "offered",
-          "is_default"
-        ],
-        "properties": {
-          "codename": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The distro codename, if any."
-          },
-          "display_name": {
-            "type": "string",
-            "description": "Human-readable name (`Ubuntu 26.04 LTS`, ...)."
-          },
-          "distro": {
-            "type": "string",
-            "description": "The distro (`ubuntu`, `debian`, `rocky`, ...)."
-          },
-          "eol_standard": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time",
-            "description": "Standard support end date, if known."
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "Permanent id (UUIDv7, AD-09)."
-          },
-          "is_default": {
-            "type": "boolean",
-            "description": "Whether this is the default release of its source."
-          },
-          "login_user": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The default login user for images built from this release."
-          },
-          "offered": {
-            "type": "boolean",
-            "description": "Whether the release is offered for Create VM."
-          },
-          "release": {
-            "type": "string",
-            "description": "The release version (`26.04`, `24.04`, ...)."
-          },
-          "source_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The source the release belongs to."
           }
         }
       },
@@ -2943,79 +2706,105 @@
           }
         }
       },
-      "SourceView": {
+      "SetDefaultShapeRequest": {
         "type": "object",
-        "description": "An image source as the API returns it.",
+        "description": "Body of `POST /api/admin/shapes/default`.",
         "required": [
-          "id",
-          "name",
-          "source_kind",
-          "distro",
-          "track",
-          "offered",
-          "update_rule",
-          "keep_builds",
-          "default_login_user",
-          "enabled"
+          "shape_id"
         ],
         "properties": {
-          "default_login_user": {
+          "shape_id": {
             "type": "string",
-            "description": "The default login user for images built from this source."
-          },
-          "default_release_id": {
-            "type": [
-              "string",
-              "null"
-            ],
             "format": "uuid",
-            "description": "The release offered by default for Create VM, if any."
-          },
-          "distro": {
+            "description": "The shape ID to make default."
+          }
+        }
+      },
+      "ShapeSeriesView": {
+        "type": "object",
+        "description": "A shape series with its shapes, as the API returns it.",
+        "required": [
+          "code",
+          "description",
+          "sort_order",
+          "shapes"
+        ],
+        "properties": {
+          "code": {
             "type": "string",
-            "description": "The distro the source publishes."
+            "description": "Series code (e.g. `n1`)."
           },
-          "enabled": {
-            "type": "boolean",
-            "description": "Whether the source is enabled."
+          "description": {
+            "type": "string",
+            "description": "Human-readable description."
           },
+          "shapes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShapeView"
+            },
+            "description": "Shapes in this series."
+          },
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order."
+          }
+        }
+      },
+      "ShapeView": {
+        "type": "object",
+        "description": "A shape preset, as the API returns it.",
+        "required": [
+          "id",
+          "series_code",
+          "size",
+          "name",
+          "is_default",
+          "sort_order"
+        ],
+        "properties": {
           "id": {
             "type": "string",
             "format": "uuid",
-            "description": "Permanent id (UUIDv7, AD-09)."
+            "description": "Shape UUID."
           },
-          "index_url": {
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether this is the default shape."
+          },
+          "memory_mib": {
             "type": [
-              "string",
+              "integer",
               "null"
             ],
-            "description": "Where the release index is fetched from, if the tracker reads it."
-          },
-          "keep_builds": {
-            "type": "integer",
             "format": "int32",
-            "description": "How many builds per release are kept."
+            "description": "Memory in MiB; `null` for `flex`."
           },
           "name": {
             "type": "string",
-            "description": "Unique name."
+            "description": "Full name (e.g. `n1.medium`)."
           },
-          "offered": {
+          "series_code": {
+            "type": "string",
+            "description": "Series code."
+          },
+          "size": {
+            "type": "string",
+            "description": "Size name (e.g. `medium`, `flex`)."
+          },
+          "sort_order": {
             "type": "integer",
             "format": "int32",
-            "description": "How many recent releases are offered for Create VM."
+            "description": "Sort order."
           },
-          "source_kind": {
-            "type": "string",
-            "description": "Ubuntu, Debian, Rocky or a custom URL."
-          },
-          "track": {
-            "type": "string",
-            "description": "Which track the source offers: `lts`, `stable` or `all`."
-          },
-          "update_rule": {
-            "type": "string",
-            "description": "Whether the tracker pulls security updates automatically."
+          "vcpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "vCPUs; `null` for `flex`."
           }
         }
       },
@@ -3172,78 +2961,68 @@
           }
         }
       },
-      "UpdateSourceRequest": {
+      "UpdateSeriesRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/images/sources/{id}`; only the fields given change.",
+        "description": "Body of `PATCH /api/admin/shapes/{id}` for a series.",
         "properties": {
-          "default_login_user": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "default_release_id": {
+          "description": {
             "type": [
               "string",
               "null"
             ],
-            "format": "uuid"
+            "description": "New description."
           },
-          "distro": {
+          "sort_order": {
             "type": [
-              "string",
+              "integer",
               "null"
-            ]
-          },
-          "enabled": {
+            ],
+            "format": "int32",
+            "description": "New sort order."
+          }
+        }
+      },
+      "UpdateShapeRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/admin/shapes/{id}` for a shape.",
+        "properties": {
+          "is_default": {
             "type": [
               "boolean",
               "null"
-            ]
+            ],
+            "description": "New default flag."
           },
-          "index_url": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "keep_builds": {
+          "memory_mib": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "New memory in MiB; `null` to clear (only for `flex`)."
           },
-          "name": {
+          "size": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "New size name."
           },
-          "offered": {
+          "sort_order": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "New sort order."
           },
-          "source_kind": {
+          "vcpu": {
             "type": [
-              "string",
+              "integer",
               "null"
-            ]
-          },
-          "track": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "update_rule": {
-            "type": [
-              "string",
-              "null"
-            ]
+            ],
+            "format": "int32",
+            "description": "New vCPUs; `null` to clear (only for `flex`)."
           }
         }
       },

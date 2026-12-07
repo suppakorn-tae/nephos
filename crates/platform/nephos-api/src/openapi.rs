@@ -59,6 +59,11 @@ use utoipa::OpenApi;
         crate::images::list_source_releases,
         crate::images::list_families,
         crate::images::list_builds,
+        crate::auth::shapes::list_shapes,
+        crate::auth::shapes::create_shape_or_series,
+        crate::auth::shapes::update_shape_or_series,
+        crate::auth::shapes::delete_shape_or_series,
+        crate::auth::shapes::set_default_shape,
     ),
     components(schemas(
         crate::health::Ready,
@@ -79,6 +84,13 @@ use utoipa::OpenApi;
         crate::images::BuildView,
         crate::images::CreateSourceRequest,
         crate::images::UpdateSourceRequest,
+        crate::auth::shapes::ShapeSeriesView,
+        crate::auth::shapes::ShapeView,
+        crate::auth::shapes::CreateSeriesRequest,
+        crate::auth::shapes::UpdateSeriesRequest,
+        crate::auth::shapes::CreateShapeRequest,
+        crate::auth::shapes::UpdateShapeRequest,
+        crate::auth::shapes::SetDefaultShapeRequest,
     ))
 )]
 pub struct ApiDoc;

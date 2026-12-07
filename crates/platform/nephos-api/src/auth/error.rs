@@ -156,6 +156,25 @@ impl From<nephos_store::identity_providers::Error> for Error {
     }
 }
 
+impl From<nephos_store::shapes::Error> for Error {
+    fn from(error: nephos_store::shapes::Error) -> Self {
+        match error {
+            nephos_store::shapes::Error::SeriesNotFound(_) => Self::NotFound,
+            nephos_store::shapes::Error::ShapeNotFound(_) => Self::NotFound,
+            nephos_store::shapes::Error::SeriesCodeTaken(_) => Self::Conflict("series code already exists"),
+            nephos_store::shapes::Error::ShapeSizeTaken(_, _) => Self::Conflict("shape size already exists in series"),
+            nephos_store::shapes::Error::SeriesHasShapes(_) => Self::Conflict("series has shapes; delete them first"),
+            nephos_store::shapes::Error::ShapeInUse(_) => Self::Conflict("shape is used by VMs; cannot delete"),
+            nephos_store::shapes::Error::DefaultShapeRequired => Self::BadRequest("exactly one default shape is required"),
+            nephos_store::shapes::Error::FlexMustBeEmpty => Self::BadRequest("flex shape must have no vCPU or memory"),
+            nephos_store::shapes::Error::NonFlexMustHaveSize => Self::BadRequest("non-flex shape must have vCPU and memory"),
+            nephos_store::shapes::Error::VcpuPositive => Self::BadRequest("vcpu must be positive"),
+            nephos_store::shapes::Error::MemoryPositive => Self::BadRequest("memory_mib must be positive"),
+            nephos_store::shapes::Error::Sql(e) => Self::Internal(e.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

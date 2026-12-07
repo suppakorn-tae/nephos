@@ -4,6 +4,70 @@
  */
 
 export interface paths {
+    "/api/admin/shapes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/shapes` — every series and its shapes, ordered. */
+        get: operations["list_shapes"];
+        put?: never;
+        /**
+         * `POST /api/admin/shapes` — create a series or a shape.
+         * @description The request body must contain either `code` (series) or `series_code` (shape).
+         */
+        post: operations["create_shape_or_series"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/shapes/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/admin/shapes/default` — set the default shape. */
+        post: operations["set_default_shape"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/shapes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/admin/shapes/{id}` — delete a series or a shape.
+         * @description The ID is a UUID for shapes, or the series code for series.
+         *     A series can only be deleted if it has no shapes.
+         *     A shape can only be deleted if no VMs use it.
+         */
+        delete: operations["delete_shape_or_series"];
+        options?: never;
+        head?: never;
+        /**
+         * `PATCH /api/admin/shapes/{id}` — update a series or a shape.
+         * @description The ID is a UUID for shapes, or the series code for series.
+         */
+        patch: operations["update_shape_or_series"];
+        trace?: never;
+    };
     "/api/admin/users": {
         parameters: {
             query?: never;
@@ -269,100 +333,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/images/builds": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** `GET /api/images/builds` — tested image builds (signed-in callers). */
-        get: operations["list_builds"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/images/families": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * `GET /api/images/families` — offered releases for Create VM, grouped by
-         *     source, with the default release of each source marked (signed-in callers).
-         */
-        get: operations["list_families"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/images/sources": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** `GET /api/images/sources` — every image source (administrators). */
-        get: operations["list_sources"];
-        put?: never;
-        /** `POST /api/images/sources` — create an image source (administrators). */
-        post: operations["create_source"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/images/sources/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** `GET /api/images/sources/{id}` — an image source (administrators). */
-        get: operations["get_source"];
-        put?: never;
-        post?: never;
-        /** `DELETE /api/images/sources/{id}` — delete an image source (administrators). */
-        delete: operations["delete_source"];
-        options?: never;
-        head?: never;
-        /** `PATCH /api/images/sources/{id}` — update an image source (administrators). */
-        patch: operations["update_source"];
-        trace?: never;
-    };
-    "/api/images/sources/{id}/releases": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * `GET /api/images/sources/{id}/releases` — every release of a source
-         *     (administrators).
-         */
-        get: operations["list_source_releases"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/profile": {
         parameters: {
             query?: never;
@@ -595,30 +565,6 @@ export interface components {
             /** @description The public key in OpenSSH format (for example `ssh-ed25519 AAAA...`). */
             public_key: string;
         };
-        /** @description A tested image build as the API returns it. */
-        BuildView: {
-            /**
-             * Format: uuid
-             * @description Permanent id (UUIDv7, AD-09).
-             */
-            id: string;
-            /**
-             * Format: date-time
-             * @description When the build was pulled, in UTC.
-             */
-            pulled_at: string;
-            /** @description Why the build was pulled. */
-            reason: string;
-            /**
-             * Format: uuid
-             * @description The release the build belongs to.
-             */
-            release_id: string;
-            /** @description The build serial. */
-            serial: string;
-            /** @description The test result. */
-            test_result: string;
-        };
         /** @description Body of `PATCH /api/projects/{id}/members/{user_id}`. */
         ChangeMemberRoleRequest: {
             /** @description New role: `owner`, `member` or `viewer`. */
@@ -663,39 +609,41 @@ export interface components {
             /** @description Scopes to request, e.g. `openid profile email`. */
             scopes?: string;
         };
-        /** @description Body of `POST /api/images/sources`. */
-        CreateSourceRequest: {
-            /** @description The default login user. */
-            default_login_user: string;
-            /**
-             * Format: uuid
-             * @description The release offered by default, if any.
-             */
-            default_release_id?: string | null;
-            /** @description The distro the source publishes. */
-            distro: string;
-            /** @description Whether the source is enabled. */
-            enabled?: boolean | null;
-            /** @description Where the release index is fetched from. */
-            index_url?: string | null;
+        /** @description Body of `POST /api/admin/shapes` for a series. */
+        CreateSeriesRequest: {
+            /** @description Series code: lower-case letter followed by digits (e.g. `n1`, `m1`). */
+            code: string;
+            /** @description Human-readable description. */
+            description: string;
             /**
              * Format: int32
-             * @description How many builds per release are kept.
+             * @description Sort order for UI lists.
              */
-            keep_builds?: number | null;
-            /** @description Unique source name. */
-            name: string;
+            sort_order?: number;
+        };
+        /** @description Body of `POST /api/admin/shapes` for a shape. */
+        CreateShapeRequest: {
+            /** @description Whether this is the default shape for new VMs. */
+            is_default?: boolean;
             /**
              * Format: int32
-             * @description How many recent releases are offered.
+             * @description Memory in MiB; omit or `null` for `flex`.
              */
-            offered?: number | null;
-            /** @description Ubuntu, Debian, Rocky or a custom URL. */
-            source_kind: string;
-            /** @description Which track: `lts`, `stable` or `all`. */
-            track?: string | null;
-            /** @description Whether security updates are pulled automatically. */
-            update_rule?: string | null;
+            memory_mib?: number | null;
+            /** @description The series this shape belongs to (must exist). */
+            series_code: string;
+            /** @description The size name within the series (e.g. `medium`, `flex`). */
+            size: string;
+            /**
+             * Format: int32
+             * @description Sort order within the series.
+             */
+            sort_order?: number;
+            /**
+             * Format: int32
+             * @description vCPUs; omit or `null` for `flex` (custom sizes).
+             */
+            vcpu?: number | null;
         };
         /** @description Body of `POST /api/admin/users`. */
         CreateUserRequest: {
@@ -728,38 +676,6 @@ export interface components {
         ErrorView: {
             /** @description What went wrong and what to do about it. */
             error: string;
-        };
-        /** @description An image release (a family) as the API returns it. */
-        FamilyView: {
-            /** @description The distro codename, if any. */
-            codename?: string | null;
-            /** @description Human-readable name (`Ubuntu 26.04 LTS`, ...). */
-            display_name: string;
-            /** @description The distro (`ubuntu`, `debian`, `rocky`, ...). */
-            distro: string;
-            /**
-             * Format: date-time
-             * @description Standard support end date, if known.
-             */
-            eol_standard?: string | null;
-            /**
-             * Format: uuid
-             * @description Permanent id (UUIDv7, AD-09).
-             */
-            id: string;
-            /** @description Whether this is the default release of its source. */
-            is_default: boolean;
-            /** @description The default login user for images built from this release. */
-            login_user?: string | null;
-            /** @description Whether the release is offered for Create VM. */
-            offered: boolean;
-            /** @description The release version (`26.04`, `24.04`, ...). */
-            release: string;
-            /**
-             * Format: uuid
-             * @description The source the release belongs to.
-             */
-            source_id: string;
         };
         /** @description Answer of `POST /api/profile/ssh-keys/generate`. */
         GenerateSshKeyResponse: {
@@ -904,44 +820,58 @@ export interface components {
              */
             password: string;
         };
-        /** @description An image source as the API returns it. */
-        SourceView: {
-            /** @description The default login user for images built from this source. */
-            default_login_user: string;
+        /** @description Body of `POST /api/admin/shapes/default`. */
+        SetDefaultShapeRequest: {
             /**
              * Format: uuid
-             * @description The release offered by default for Create VM, if any.
+             * @description The shape ID to make default.
              */
-            default_release_id?: string | null;
-            /** @description The distro the source publishes. */
-            distro: string;
-            /** @description Whether the source is enabled. */
-            enabled: boolean;
+            shape_id: string;
+        };
+        /** @description A shape series with its shapes, as the API returns it. */
+        ShapeSeriesView: {
+            /** @description Series code (e.g. `n1`). */
+            code: string;
+            /** @description Human-readable description. */
+            description: string;
+            /** @description Shapes in this series. */
+            shapes: components["schemas"]["ShapeView"][];
+            /**
+             * Format: int32
+             * @description Sort order.
+             */
+            sort_order: number;
+        };
+        /** @description A shape preset, as the API returns it. */
+        ShapeView: {
             /**
              * Format: uuid
-             * @description Permanent id (UUIDv7, AD-09).
+             * @description Shape UUID.
              */
             id: string;
-            /** @description Where the release index is fetched from, if the tracker reads it. */
-            index_url?: string | null;
+            /** @description Whether this is the default shape. */
+            is_default: boolean;
             /**
              * Format: int32
-             * @description How many builds per release are kept.
+             * @description Memory in MiB; `null` for `flex`.
              */
-            keep_builds: number;
-            /** @description Unique name. */
+            memory_mib?: number | null;
+            /** @description Full name (e.g. `n1.medium`). */
             name: string;
+            /** @description Series code. */
+            series_code: string;
+            /** @description Size name (e.g. `medium`, `flex`). */
+            size: string;
             /**
              * Format: int32
-             * @description How many recent releases are offered for Create VM.
+             * @description Sort order.
              */
-            offered: number;
-            /** @description Ubuntu, Debian, Rocky or a custom URL. */
-            source_kind: string;
-            /** @description Which track the source offers: `lts`, `stable` or `all`. */
-            track: string;
-            /** @description Whether the tracker pulls security updates automatically. */
-            update_rule: string;
+            sort_order: number;
+            /**
+             * Format: int32
+             * @description vCPUs; `null` for `flex`.
+             */
+            vcpu?: number | null;
         };
         /** @description A public key on the caller's profile, as returned by the API. */
         SshKeyView: {
@@ -1004,22 +934,37 @@ export interface components {
             /** @description New scopes. */
             scopes?: string | null;
         };
-        /** @description Body of `PATCH /api/images/sources/{id}`; only the fields given change. */
-        UpdateSourceRequest: {
-            default_login_user?: string | null;
-            /** Format: uuid */
-            default_release_id?: string | null;
-            distro?: string | null;
-            enabled?: boolean | null;
-            index_url?: string | null;
-            /** Format: int32 */
-            keep_builds?: number | null;
-            name?: string | null;
-            /** Format: int32 */
-            offered?: number | null;
-            source_kind?: string | null;
-            track?: string | null;
-            update_rule?: string | null;
+        /** @description Body of `PATCH /api/admin/shapes/{id}` for a series. */
+        UpdateSeriesRequest: {
+            /** @description New description. */
+            description?: string | null;
+            /**
+             * Format: int32
+             * @description New sort order.
+             */
+            sort_order?: number | null;
+        };
+        /** @description Body of `PATCH /api/admin/shapes/{id}` for a shape. */
+        UpdateShapeRequest: {
+            /** @description New default flag. */
+            is_default?: boolean | null;
+            /**
+             * Format: int32
+             * @description New memory in MiB; `null` to clear (only for `flex`).
+             */
+            memory_mib?: number | null;
+            /** @description New size name. */
+            size?: string | null;
+            /**
+             * Format: int32
+             * @description New sort order.
+             */
+            sort_order?: number | null;
+            /**
+             * Format: int32
+             * @description New vCPUs; `null` to clear (only for `flex`).
+             */
+            vcpu?: number | null;
         };
         /**
          * @description Body of `PATCH /api/admin/users/{id}`; every field is optional and only
@@ -1087,6 +1032,300 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_shapes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All series and shapes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShapeSeriesView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_shape_or_series: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Create a shape */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateShapeRequest"];
+            };
+        };
+        responses: {
+            /** @description The created series or shape */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The series code or shape size is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    set_default_shape: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetDefaultShapeRequest"];
+            };
+        };
+        responses: {
+            /** @description The new default shape */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShapeView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Shape not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_shape_or_series: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Series code or shape UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Series has shapes, or shape is used by VMs */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    update_shape_or_series: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Series code or shape UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Update a shape */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateShapeRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated series or shape */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The request changes nothing or is invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The series code or shape size is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     list_users: {
         parameters: {
             query?: never;
@@ -1845,382 +2084,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-        };
-    };
-    list_builds: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The image builds */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BuildView"][];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    list_families: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The offered image families */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FamilyView"][];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    list_sources: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The image sources */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SourceView"][];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Only administrators may list sources */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    create_source: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateSourceRequest"];
-            };
-        };
-        responses: {
-            /** @description The created source */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SourceView"];
-                };
-            };
-            /** @description The request cannot be used */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Only administrators may create sources */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description The source name is already taken */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    get_source: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The source's id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The source */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SourceView"];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Only administrators may read sources */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description The source does not exist */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    delete_source: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The source's id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The source was deleted */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Only administrators may delete sources */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description The source does not exist */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    update_source: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The source's id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UpdateSourceRequest"];
-            };
-        };
-        responses: {
-            /** @description The updated source */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SourceView"];
-                };
-            };
-            /** @description The request changes nothing or a value is invalid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Only administrators may update sources */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description The source does not exist */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description The source name is already taken */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-        };
-    };
-    list_source_releases: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The source's id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The releases of the source */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FamilyView"][];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description Only administrators may read releases */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
-            };
-            /** @description The source does not exist */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorView"];
-                };
             };
         };
     };
