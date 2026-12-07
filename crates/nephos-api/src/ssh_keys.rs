@@ -40,6 +40,8 @@ pub struct SshKeyView {
     pub name: String,
     /// The public key in OpenSSH format.
     pub public_key: String,
+    /// The SHA-256 fingerprint of the public key.
+    pub fingerprint: String,
     /// When the key was added, in UTC.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -97,7 +99,7 @@ pub async fn list_ssh_keys(
 ) -> Result<Json<Vec<SshKeyView>>, Error> {
     let pool = state.db().pool();
     let keys = sqlx::query_as::<_, SshKeyView>(
-        "select id, name, public_key, created_at from ssh_keys \
+        "select id, name, public_key, fingerprint, created_at from ssh_keys \
          where user_id = $1 order by created_at",
     )
     .bind(caller.id())
@@ -148,7 +150,7 @@ pub async fn add_ssh_key(
     let key = sqlx::query_as::<_, SshKeyView>(
         "insert into ssh_keys (user_id, name, public_key, fingerprint) \
          values ($1, $2, $3, $4) \
-         returning id, name, public_key, created_at",
+         returning id, name, public_key, fingerprint, created_at",
     )
     .bind(caller.id())
     .bind(name)

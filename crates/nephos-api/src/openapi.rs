@@ -49,6 +49,7 @@ use utoipa::OpenApi;
         crate::ssh_keys::generate_ssh_key,
         crate::ssh_keys::list_ssh_keys,
         crate::ssh_keys::remove_ssh_key,
+        crate::profile::update_profile,
     ),
     components(schemas(
         crate::health::Ready,
@@ -61,6 +62,9 @@ use utoipa::OpenApi;
         crate::ssh_keys::AddSshKeyRequest,
         crate::ssh_keys::GenerateSshKeyResponse,
         crate::ssh_keys::SshKeyView,
+        crate::profile::ProfileView,
+        crate::profile::UpdateProfileRequest,
+        nephos_store::users::ThemeMode,
     ))
 )]
 pub struct ApiDoc;

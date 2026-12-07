@@ -227,7 +227,7 @@ mod tests {
     use axum::http::{Method, StatusCode};
     use axum::middleware::from_fn_with_state;
     use axum::response::{IntoResponse, Response};
-    use nephos_store::users::{NewUser, User, create};
+    use nephos_store::users::{NewUser, ThemeMode, User, create};
     use nephos_store::{Database, TestDatabase};
     use time::OffsetDateTime;
     use tower::ServiceExt;
@@ -298,6 +298,8 @@ mod tests {
                 last_name: "User".to_owned(),
                 email: None,
                 is_admin: false,
+                timezone: None,
+                theme: ThemeMode::System,
                 disabled: false,
                 last_login_at: None,
                 created_at: OffsetDateTime::now_utc(),

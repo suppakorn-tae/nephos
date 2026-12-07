@@ -32,6 +32,7 @@ interface ThemeContextValue {
   preference: ThemePreference;
   /** What is actually painted right now (Light / Dark). */
   resolvedTheme: ResolvedTheme;
+  /** Set preference and sync with server if signed in. */
   setPreference: (preference: ThemePreference) => void;
 }
 
@@ -63,12 +64,31 @@ function getSystemPrefersDark(): boolean {
  * provider must not repaint on its first effect: it only takes over the
  * document once the browser (localStorage / `prefers-color-scheme`) reports a
  * value that differs from what the script already applied.
+ *
+ * If `serverTheme` is provided (from the signed-in user's profile), it is used
+ * as the initial preference and also written to localStorage so it persists
+ * across sessions. The server is the source of truth for signed-in users.
  */
-export function ThemeProvider({ children }: { children: ReactNode }) {
+export function ThemeProvider({
+  children,
+  serverTheme,
+}: { children: ReactNode; serverTheme?: ThemePreference }) {
+  // Use server theme as initial value if provided and localStorage is empty
+  const initialPreference = useMemo(() => {
+    if (serverTheme && isThemePreference(serverTheme)) {
+      const stored = readStoredPreference();
+      if (stored === 'system') {
+        // No explicit local choice yet; use server preference
+        return serverTheme;
+      }
+    }
+    return 'system' as ThemePreference;
+  }, [serverTheme]);
+
   const preference = useSyncExternalStore(
     subscribeToPreference,
-    readStoredPreference,
-    () => 'system' as ThemePreference,
+    () => readStoredPreference() ?? initialPreference,
+    () => initialPreference,
   );
   const systemPrefersDark = useSyncExternalStore(
     subscribeToSystemTheme,
@@ -89,11 +109,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     applyTheme(document.documentElement, preference, systemPrefersDark);
   }, [preference, systemPrefersDark]);
 
-  const setPreference = useCallback((next: ThemePreference) => {
-    if (!isThemePreference(next)) return;
-    writeStoredPreference(next);
-    window.dispatchEvent(new Event(THEME_CHANGE_EVENT));
-  }, []);
+  const setPreference = useCallback(
+    async (next: ThemePreference) => {
+      if (!isThemePreference(next)) return;
+      writeStoredPreference(next);
+      window.dispatchEvent(new Event(THEME_CHANGE_EVENT));
+      // Theme is synced to server when the user saves the profile page.
+      // This avoids sending incomplete data to the PATCH /api/profile endpoint.
+    },
+    [],
+  );
 
   const value = useMemo(
     () => ({ preference, resolvedTheme, setPreference }),

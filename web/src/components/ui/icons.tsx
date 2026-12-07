@@ -145,19 +145,24 @@ export const EditIcon = (p: SVGProps<SVGSVGElement>) => (
   </Icon>
 );
 
-export const TrashIcon = (p: SVGProps<SVGSVGElement>) => (
+export const KeyIcon = (p: SVGProps<SVGSVGElement>) => (
   <Icon {...p}>
-    <path d="M3 5h10" />
-    <path d="M5 5v10a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V5" />
-    <path d="M8 11v4M12 11v4" />
+    <path d="M10 4V2a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v2M14 4v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4" />
+    <path d="M8 10v4" />
+    <path d="M6 14h4" />
   </Icon>
 );
 
-export const KeyIcon = (p: SVGProps<SVGSVGElement>) => (
+export const CopyIcon = (p: SVGProps<SVGSVGElement>) => (
   <Icon {...p}>
-    <circle cx="5" cy="11" r="3" />
-    <path d="M8 11h6v-2H8z" />
-    <path d="M11 9V5" />
+    <rect x="8" y="2" width="6" height="12" rx="1" />
+    <path d="M4 14V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8" />
+  </Icon>
+);
+
+export const TrashIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M3 4h10M5 4v10a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V4M7 4l1 10M11 4l-1 10" />
   </Icon>
 );
 

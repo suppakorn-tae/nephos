@@ -269,6 +269,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** `PATCH /api/profile` — update the caller's own profile preferences. */
+        patch: operations["update_profile"];
+        trace?: never;
+    };
     "/api/profile/ssh-keys": {
         parameters: {
             query?: never;
@@ -568,6 +585,44 @@ export interface components {
             /** @description The member's username. */
             username: string;
         };
+        /** @description Response body for `PATCH /api/profile` and `GET /api/auth/me`. */
+        ProfileView: {
+            /**
+             * Format: date-time
+             * @description When the account was created (UTC).
+             */
+            created_at: string;
+            /** @description Whether the account is disabled. */
+            disabled: boolean;
+            /** @description Contact address, if any; never used to link a login. */
+            email?: string | null;
+            /** @description First name. */
+            first_name: string;
+            /** @description Whether the account has a local password. */
+            has_password: boolean;
+            /**
+             * Format: uuid
+             * @description Permanent UUIDv7 id (AUTH-07).
+             */
+            id: string;
+            /** @description Whether the user is an administrator. */
+            is_admin: boolean;
+            /**
+             * Format: date-time
+             * @description Last successful sign-in (UTC), if any.
+             */
+            last_login_at?: string | null;
+            /** @description Last name. */
+            last_name: string;
+            /** @description Whether the user must change the password at the next sign-in. */
+            must_change: boolean;
+            /** @description Theme preference: system, light, or dark (UX-07). */
+            theme: components["schemas"]["ThemeMode"];
+            /** @description IANA time zone name (e.g. "Asia/Bangkok"). NULL = NEPHOS_DEFAULT_TZ (UX-09). */
+            timezone?: string | null;
+            /** @description Unique, lower-case username. */
+            username: string;
+        };
         /** @description A project as the API returns it. */
         ProjectView: {
             /**
@@ -652,6 +707,8 @@ export interface components {
              * @description When the key was added, in UTC.
              */
             created_at: string;
+            /** @description The SHA-256 fingerprint of the public key. */
+            fingerprint: string;
             /**
              * Format: uuid
              * @description Permanent id (UUIDv7, AD-09).
@@ -661,6 +718,22 @@ export interface components {
             name: string;
             /** @description The public key in OpenSSH format. */
             public_key: string;
+        };
+        /**
+         * @description Theme preference. Mirrors the `theme_mode` enum.
+         * @enum {string}
+         */
+        ThemeMode: "system" | "light" | "dark";
+        /** @description Request body for `PATCH /api/profile`. */
+        UpdateProfileRequest: {
+            /** @description First name. */
+            first_name: string;
+            /** @description Last name. */
+            last_name: string;
+            /** @description Theme preference: system, light, or dark. */
+            theme: components["schemas"]["ThemeMode"];
+            /** @description IANA time zone name (e.g. "Asia/Bangkok"); empty string clears to default. */
+            timezone?: string;
         };
         /** @description Body of `PATCH /api/projects/{id}`; only the fields given change. */
         UpdateProjectRequest: {
@@ -738,6 +811,10 @@ export interface components {
             last_name: string;
             /** @description Whether the user must change the password at the next sign-in. */
             must_change: boolean;
+            /** @description Theme preference: system, light, or dark (UX-07). */
+            theme: components["schemas"]["ThemeMode"];
+            /** @description IANA time zone name (e.g. "Asia/Bangkok"). NULL = NEPHOS_DEFAULT_TZ (UX-09). */
+            timezone?: string | null;
             /** @description Unique, lower-case username. */
             username: string;
         };
@@ -1508,6 +1585,48 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    update_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProfileRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileView"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
             };
         };
     };

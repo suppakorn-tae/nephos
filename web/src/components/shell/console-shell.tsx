@@ -9,9 +9,10 @@ import { LiveEventsProvider } from './live-events-provider';
 import { buildNav } from './nav';
 import { ProjectProvider, useProject } from './project-provider';
 import type { KindEntry } from './kinds';
-import type { Project, ShellUser } from './shell-data';
+import type { Project, ShellUser } from './shell-types';
 import { Sidebar } from './sidebar';
 import { TopBar } from './top-bar';
+import { ThemeProvider } from '../theme-provider';
 
 export interface ConsoleShellProps {
   kinds: readonly KindEntry[];
@@ -67,9 +68,11 @@ export function ConsoleShell({
     // React Aria links (menu items with `href`) navigate through the Next.js router.
     <RouterProvider navigate={(href) => router.push(href)}>
       <ProjectProvider projects={projects} initialProjectId={initialProjectId}>
-        <ShellFrame kinds={kinds} user={user}>
-          {children}
-        </ShellFrame>
+        <ThemeProvider serverTheme={user.theme}>
+          <ShellFrame kinds={kinds} user={user}>
+            {children}
+          </ShellFrame>
+        </ThemeProvider>
       </ProjectProvider>
     </RouterProvider>
   );
