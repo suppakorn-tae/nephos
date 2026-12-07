@@ -38,12 +38,12 @@ async fn a_sign_in_sets_the_locked_down_cookie_and_stores_only_the_hash() {
     let response = post_json(
         &server,
         LOGIN_PATH,
-        json!({"username": " TAE ", "password": PASSWORD}),
+        json!({"username": format!(" {} ", username), "password": PASSWORD}),
         None,
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
-    assert!(response.text.contains("\"username\":\"tae\""));
+    assert!(response.text.contains(&format!("\"username\":\"{}\"", username)));
     assert!(!response.text.contains(PASSWORD), "no password is echoed");
 
     // EP-08: the cookie is host-only, Secure, HttpOnly and SameSite=Strict.
@@ -74,7 +74,7 @@ async fn a_sign_in_sets_the_locked_down_cookie_and_stores_only_the_hash() {
 
     let me = get_json(&server, ME_PATH, Some(&token)).await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.text);
-    assert_eq!(me.json()["username"], "tae");
+    assert_eq!(me.json()["username"], username);
     assert_eq!(me.json()["must_change"], false);
     assert_eq!(me.json()["has_password"], true);
     // Timestamps are RFC 3339 UTC strings, as the OpenAPI document promises.
@@ -102,7 +102,7 @@ async fn a_wrong_password_and_an_unknown_user_answer_the_same() {
     let wrong = post_json(
         &server,
         LOGIN_PATH,
-        json!({"username": "tae", "password": "not the password"}),
+        json!({"username": &username, "password": "not the password"}),
         None,
     )
     .await;
@@ -138,7 +138,7 @@ async fn a_disabled_user_cannot_sign_in() {
     let response = post_json(
         &server,
         LOGIN_PATH,
-        json!({"username": "tae", "password": PASSWORD}),
+        json!({"username": &username, "password": PASSWORD}),
         None,
     )
     .await;
@@ -166,7 +166,7 @@ async fn signing_in_again_replaces_the_session_it_was_handed() {
     let response = post_json(
         &server,
         LOGIN_PATH,
-        json!({"username": "tae", "password": PASSWORD}),
+        json!({"username": &username, "password": PASSWORD}),
         Some(&planted),
     )
     .await;
@@ -256,7 +256,7 @@ async fn failed_attempts_are_rate_limited() {
         let response = post_json(
             &server,
             LOGIN_PATH,
-            json!({"username": "tae", "password": "wrong password"}),
+            json!({"username": &username, "password": "wrong password"}),
             None,
         )
         .await;
@@ -270,7 +270,7 @@ async fn failed_attempts_are_rate_limited() {
     let limited = post_json(
         &server,
         LOGIN_PATH,
-        json!({"username": "tae", "password": PASSWORD}),
+        json!({"username": &username, "password": PASSWORD}),
         None,
     )
     .await;
@@ -340,7 +340,7 @@ async fn a_person_can_change_their_own_password() {
         post_json(
             &server,
             LOGIN_PATH,
-            json!({"username": "tae", "password": PASSWORD}),
+            json!({"username": &username, "password": PASSWORD}),
             None,
         )
         .await
@@ -352,7 +352,7 @@ async fn a_person_can_change_their_own_password() {
         post_json(
             &server,
             LOGIN_PATH,
-            json!({"username": "tae", "password": "another good password"}),
+            json!({"username": &username, "password": "another good password"}),
             None,
         )
         .await
@@ -586,7 +586,7 @@ async fn disabling_a_user_ends_their_sessions() {
         post_json(
             &server,
             LOGIN_PATH,
-            json!({"username": "tae", "password": PASSWORD}),
+            json!({"username": &username, "password": PASSWORD}),
             None,
         )
         .await
@@ -628,7 +628,7 @@ async fn an_admin_reset_returns_a_new_password_and_ends_the_sessions() {
         post_json(
             &server,
             LOGIN_PATH,
-            json!({"username": "tae", "password": PASSWORD}),
+            json!({"username": &username, "password": PASSWORD}),
             None,
         )
         .await
@@ -636,7 +636,7 @@ async fn an_admin_reset_returns_a_new_password_and_ends_the_sessions() {
         StatusCode::UNAUTHORIZED,
         "the old password no longer works"
     );
-    let fresh = sign_in(&server, "tae", &new_password).await;
+    let fresh = sign_in(&server, &username, &new_password).await;
     assert_eq!(
         get_json(&server, ME_PATH, Some(&fresh)).await.json()["must_change"],
         true
