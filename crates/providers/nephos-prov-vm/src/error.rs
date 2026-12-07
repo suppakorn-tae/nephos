@@ -1,0 +1,83 @@
+//! Errors of the VM provider.
+
+use thiserror::Error;
+
+/// `std::result::Result` with this crate's error.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// An error while moving a VM toward its spec.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// A database query failed.
+    #[error("database: {0}")]
+    Db(#[from] sqlx::Error),
+    /// The Proxmox client (or its guard) refused or failed a call.
+    #[error("proxmox: {0}")]
+    Pve(#[from] pve_client::Error),
+    /// An IPAM allocation failed (for example the subnet is out of addresses).
+    #[error("allocation: {0}")]
+    Ipam(#[from] nephos_ipam::Error),
+    /// The host inventory read failed.
+    #[error("host inventory: {0}")]
+    Store(#[from] nephos_store::Error),
+    /// No host has room for the VM (VM-06).
+    #[error("placement: {0}")]
+    Placement(#[from] nephos_sched::PlacementError),
+    /// The `virtual_machines` row of the resource is missing.
+    #[error("no virtual machine row for resource {0}")]
+    RowMissing(uuid::Uuid),
+    /// No template of the image build is on the selected host or the NAS.
+    #[error("no template for the selected image on the host or the NAS")]
+    NoTemplate,
+    /// The boot disk would have to shrink below the template disk.
+    #[error("the boot disk cannot be smaller than the template disk ({0} GiB)")]
+    DiskTooSmall(u64),
+    /// No `proxmox_connections` row to build the client from.
+    #[error("no Proxmox connection configured")]
+    NoProxmoxConnection,
+    /// The Proxmox token secret could not be read or decrypted.
+    #[error("secret: {0}")]
+    Secret(String),
+    /// A column of the subtype row holds a value the provider does not know.
+    #[error("column `{column}` holds unknown value `{value}`")]
+    BadRowValue {
+        /// Which column.
+        column: &'static str,
+        /// The unexpected value.
+        value: String,
+    },
+    /// The subnet the VM sits on is gone.
+    #[error("subnet {subnet} is gone")]
+    SubnetGone {
+        /// The subnet.
+        subnet: uuid::Uuid,
+    },
+    /// The image build the VM is cloned from is gone.
+    #[error("image build {build} is gone")]
+    BuildGone {
+        /// The build.
+        build: uuid::Uuid,
+    },
+    /// A VM that passed the guard vanished from Proxmox (architecture:
+    /// known object, gone — an error, never a silent recreation).
+    #[error("VM {vmid} is missing in Proxmox")]
+    VmGone {
+        /// The VMID.
+        vmid: u32,
+    },
+    /// The address was released by a failed step and could not be re-read.
+    #[error("VM {vmid} has no reserved address")]
+    IpMissing {
+        /// The VMID.
+        vmid: u32,
+    },
+    /// A started VM is stopped again before it became ready (VM-06).
+    #[error("the VM stopped during boot")]
+    StoppedDuringBoot,
+    /// The guest did not answer within the ready window (VM-04/06).
+    #[error("the guest did not become ready in time")]
+    GuestTimeout,
+    /// The guest agent is not answering yet; retry after a pause.
+    #[error("guest agent not answering: {0}")]
+    AgentNotReady(String),
+}

@@ -1,13 +1,41 @@
 [package]
 name = "nephos-prov-vm"
-description = "Provider for kind vm: clone, configure, cloud-init, start, resize, delete."
+description = "Provider for kind vm: place, clone, configure, cloud-init, start, ready."
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Contract tests against a nested Proxmox VE 9 (run by the `pve-contract`
+# workflow with the `needs-pve` label; never against a real home-lab host).
+contract = []
+
 [dependencies]
+# Workspace crates
+nephos-core = { workspace = true }
+nephos-store = { workspace = true }
+nephos-sched = { workspace = true }
+nephos-ipam = { workspace = true }
+pve-client = { workspace = true }
+# Runtime and data
+sqlx = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+ipnet = { workspace = true }
+# Errors, logs, API docs
+thiserror = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+axum = { workspace = true }
 
 [lints]
 workspace = true
