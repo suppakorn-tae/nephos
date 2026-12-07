@@ -223,6 +223,7 @@ async fn create_user_on_first_login(
 
     let user = users::create(
         pool,
+        None,
         &NewUser {
             username,
             first_name,

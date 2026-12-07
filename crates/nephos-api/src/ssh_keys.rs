@@ -359,10 +359,27 @@ mod tests {
             .await
     }
 
+    /// Generates a UUIDv7 whose random bytes carry `std::process::id()` plus an
+    /// atomic counter, so parallel test processes never collide on the
+    /// Postgres `uuidv7()` timestamp.
+    fn test_user_id() -> Uuid {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id() as u64;
+        let id = Uuid::now_v7();
+        let mut bytes = id.into_bytes();
+        // Overwrite the random portion (bytes 8..16) with pid ^ counter. The
+        // version (byte 6 high nibble) and variant (byte 7 high bits) are
+        // preserved, so this stays a valid UUIDv7.
+        bytes[8..16].copy_from_slice(&(pid ^ counter).to_be_bytes());
+        Uuid::from_bytes(bytes)
+    }
+
     async fn create_user(state: &AppState, username: &str, is_admin: bool) -> users::User {
         let password_hash = hash("correct horse battery").expect("hash a password");
         users::create(
             state.db().pool(),
+            Some(test_user_id()),
             &NewUser {
                 username: username.to_owned(),
                 first_name: "Test".to_owned(),

@@ -167,6 +167,7 @@ pub async fn create_user(state: &AppState, username: &str, password: &str, is_ad
     let hash = password::hash(password).expect("hash a password");
     users::create(
         state.db().pool(),
+        None,
         &NewUser {
             username: username.to_owned(),
             first_name: "Test".to_owned(),
