@@ -40,7 +40,9 @@ It is not part of the required `ci-ok` check. Add the label `needs-pve` to a PR 
    The role `NephosClusterFirewallFixture` (`Sys.Modify` on `/`) exists **for the test only**: Proxmox
    refuses to create cluster security groups and IP sets without it, which ISO-02 does not allow the
    product token; see issue #24.
-5. **Test**: `cargo test -p pve-client --features contract --test contract`.
+5. **Test**: `cargo test -p pve-client --features contract --test contract` and
+   `cargo test -p nephos-prov-image --features contract --test contract` (the image
+   test-boot lifecycle; its VMID fixture is `PVE_CONTRACT_TESTBOOT_VMID`).
 
 The nested guests cannot use KVM (the runner is itself a VM), so the template sets `kvm=0`; it has
 an empty 1 GiB disk, which is all clone/start/stop/delete need. No OS image is downloaded.
