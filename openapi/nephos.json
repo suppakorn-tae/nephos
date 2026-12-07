@@ -932,6 +932,461 @@
         }
       }
     },
+    "/api/images/builds": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`GET /api/images/builds` — tested image builds (signed-in callers).",
+        "operationId": "list_builds",
+        "responses": {
+          "200": {
+            "description": "The image builds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BuildView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/images/families": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`GET /api/images/families` — offered releases for Create VM, grouped by\nsource, with the default release of each source marked (signed-in callers).",
+        "operationId": "list_families",
+        "responses": {
+          "200": {
+            "description": "The offered image families",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FamilyView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/images/sources": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`GET /api/images/sources` — every image source (administrators).",
+        "operationId": "list_sources",
+        "responses": {
+          "200": {
+            "description": "The image sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SourceView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may list sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`POST /api/images/sources` — create an image source (administrators).",
+        "operationId": "create_source",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The created source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may create sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The source name is already taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/images/sources/{id}": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`GET /api/images/sources/{id}` — an image source (administrators).",
+        "operationId": "get_source",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The source's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The source does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`DELETE /api/images/sources/{id}` — delete an image source (administrators).",
+        "operationId": "delete_source",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The source's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The source was deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may delete sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The source does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`PATCH /api/images/sources/{id}` — update an image source (administrators).",
+        "operationId": "update_source",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The source's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request changes nothing or a value is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may update sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The source does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The source name is already taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/images/sources/{id}/releases": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "`GET /api/images/sources/{id}/releases` — every release of a source\n(administrators).",
+        "operationId": "list_source_releases",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The source's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The releases of the source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FamilyView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read releases",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The source does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/profile": {
       "patch": {
         "tags": [
@@ -1853,6 +2308,47 @@
           }
         }
       },
+      "BuildView": {
+        "type": "object",
+        "description": "A tested image build as the API returns it.",
+        "required": [
+          "id",
+          "release_id",
+          "serial",
+          "reason",
+          "test_result",
+          "pulled_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "pulled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the build was pulled, in UTC."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the build was pulled."
+          },
+          "release_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The release the build belongs to."
+          },
+          "serial": {
+            "type": "string",
+            "description": "The build serial."
+          },
+          "test_result": {
+            "type": "string",
+            "description": "The test result."
+          }
+        }
+      },
       "ChangeMemberRoleRequest": {
         "type": "object",
         "description": "Body of `PATCH /api/projects/{id}/members/{user_id}`.",
@@ -1948,6 +2444,86 @@
           }
         }
       },
+      "CreateSourceRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/images/sources`.",
+        "required": [
+          "name",
+          "source_kind",
+          "distro",
+          "default_login_user"
+        ],
+        "properties": {
+          "default_login_user": {
+            "type": "string",
+            "description": "The default login user."
+          },
+          "default_release_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The release offered by default, if any."
+          },
+          "distro": {
+            "type": "string",
+            "description": "The distro the source publishes."
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the source is enabled."
+          },
+          "index_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the release index is fetched from."
+          },
+          "keep_builds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many builds per release are kept."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique source name."
+          },
+          "offered": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many recent releases are offered."
+          },
+          "source_kind": {
+            "type": "string",
+            "description": "Ubuntu, Debian, Rocky or a custom URL."
+          },
+          "track": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which track: `lts`, `stable` or `all`."
+          },
+          "update_rule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whether security updates are pulled automatically."
+          }
+        }
+      },
       "CreateUserRequest": {
         "type": "object",
         "description": "Body of `POST /api/admin/users`.",
@@ -2010,6 +2586,73 @@
           "error": {
             "type": "string",
             "description": "What went wrong and what to do about it."
+          }
+        }
+      },
+      "FamilyView": {
+        "type": "object",
+        "description": "An image release (a family) as the API returns it.",
+        "required": [
+          "id",
+          "source_id",
+          "distro",
+          "release",
+          "display_name",
+          "offered",
+          "is_default"
+        ],
+        "properties": {
+          "codename": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The distro codename, if any."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Human-readable name (`Ubuntu 26.04 LTS`, ...)."
+          },
+          "distro": {
+            "type": "string",
+            "description": "The distro (`ubuntu`, `debian`, `rocky`, ...)."
+          },
+          "eol_standard": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Standard support end date, if known."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether this is the default release of its source."
+          },
+          "login_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The default login user for images built from this release."
+          },
+          "offered": {
+            "type": "boolean",
+            "description": "Whether the release is offered for Create VM."
+          },
+          "release": {
+            "type": "string",
+            "description": "The release version (`26.04`, `24.04`, ...)."
+          },
+          "source_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The source the release belongs to."
           }
         }
       },
@@ -2300,6 +2943,82 @@
           }
         }
       },
+      "SourceView": {
+        "type": "object",
+        "description": "An image source as the API returns it.",
+        "required": [
+          "id",
+          "name",
+          "source_kind",
+          "distro",
+          "track",
+          "offered",
+          "update_rule",
+          "keep_builds",
+          "default_login_user",
+          "enabled"
+        ],
+        "properties": {
+          "default_login_user": {
+            "type": "string",
+            "description": "The default login user for images built from this source."
+          },
+          "default_release_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The release offered by default for Create VM, if any."
+          },
+          "distro": {
+            "type": "string",
+            "description": "The distro the source publishes."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the source is enabled."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "index_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the release index is fetched from, if the tracker reads it."
+          },
+          "keep_builds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many builds per release are kept."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique name."
+          },
+          "offered": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many recent releases are offered for Create VM."
+          },
+          "source_kind": {
+            "type": "string",
+            "description": "Ubuntu, Debian, Rocky or a custom URL."
+          },
+          "track": {
+            "type": "string",
+            "description": "Which track the source offers: `lts`, `stable` or `all`."
+          },
+          "update_rule": {
+            "type": "string",
+            "description": "Whether the tracker pulls security updates automatically."
+          }
+        }
+      },
       "SshKeyView": {
         "type": "object",
         "description": "A public key on the caller's profile, as returned by the API.",
@@ -2450,6 +3169,81 @@
               "null"
             ],
             "description": "New scopes."
+          }
+        }
+      },
+      "UpdateSourceRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/images/sources/{id}`; only the fields given change.",
+        "properties": {
+          "default_login_user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_release_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "distro": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "index_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keep_builds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offered": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "source_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "track": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "update_rule": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

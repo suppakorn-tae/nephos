@@ -13,6 +13,7 @@ axum = { workspace = true }
 axum-extra = { workspace = true }
 base64 = "0.22"
 futures = { workspace = true }
+nephos-prov-image = { workspace = true }
 nephos-store = { workspace = true }
 openidconnect = { workspace = true, features = ["reqwest"] }
 rand = { workspace = true }
