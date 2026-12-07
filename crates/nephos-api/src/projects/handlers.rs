@@ -27,6 +27,8 @@ use crate::auth::{Caller, Error, ProjectRole, project_member};
 pub const PROJECTS_PATH: &str = "/api/projects";
 /// Path of `GET|PATCH|DELETE /api/projects/{id}`.
 pub const PROJECT_PATH: &str = "/api/projects/{id}";
+/// Path of `GET /api/projects/{id}/members`.
+pub const LIST_MEMBERS_PATH: &str = "/api/projects/{id}/members";
 /// Path of `POST|PATCH|DELETE /api/projects/{id}/members/{user_id}`.
 pub const MEMBERS_PATH: &str = "/api/projects/{id}/members/{user_id}";
 
@@ -102,6 +104,13 @@ pub struct MemberView {
     pub username: String,
     /// Their role: `owner`, `member` or `viewer`.
     pub role: String,
+}
+
+/// List of project members — wrapper to make utoipa generate the array schema.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MembersListView {
+    /// The list of members.
+    pub members: Vec<MemberView>,
 }
 
 impl From<store_projects::MemberView> for MemberView {
@@ -241,6 +250,33 @@ pub async fn get_project(
         return Err(Error::NotFound);
     }
     Ok(Json(ProjectView::from(project)))
+}
+
+/// `GET /api/projects/{id}/members` — list all members of a project.
+///
+/// Only members of the project may see the list (ACC-01).
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/members",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project's id")),
+    responses(
+        (status = 200, description = "The project members", body = MembersListView),
+        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
+        (status = 404, description = "Not a member of the project, or it does not exist", body = crate::auth::ErrorView)
+    )
+)]
+pub async fn list_members(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+) -> Result<Json<MembersListView>, Error> {
+    let pool = state.db().pool();
+    project_member(pool, &caller, id).await?; // 404 unless the caller is a member
+    let members = store_projects::list_members(pool, id).await?;
+    Ok(Json(MembersListView {
+        members: members.into_iter().map(MemberView::from).collect(),
+    }))
 }
 
 /// `PATCH /api/projects/{id}` — rename and/or re-describe a project.
