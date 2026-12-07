@@ -31,8 +31,8 @@ It is not part of the required `ci-ok` check. Add the label `needs-pve` to a PR 
    pool `nephos`, role `Nephos`, user `nephos@pve`, token `nephos@pve!panel` (privilege-separated;
    the secret is new on every run), and the template VM `10000` (tag `nephos-managed`, in the pool,
    guest-agent channel enabled). The role has VM, pool and datastore privileges on `/pool/nephos`,
-   `/storage/local-lvm` and `/storage/nephos-fixtures` only (ISO-02), plus `VM.Console` and
-   `Datastore.Delete` for the contract tests. It writes the `PVE_CONTRACT_*` variables the tests
+   `/storage/local-lvm` and `/storage/nephos-fixtures` only (ISO-02), plus `VM.Console` for the
+   contract tests (`Datastore.AllocateSpace` covers importing and removing fixture volumes). It writes the `PVE_CONTRACT_*` variables the tests
    read (see `crates/pve-client/tests/contract.rs`) to `$GITHUB_ENV` and
    `~/pve-nested/contract.env`.
    For SDN it also installs FRR if missing, creates the shared EVPN controller `evpn1` (ASN 65000,
