@@ -208,3 +208,15 @@ pub async fn set_disabled(state: &AppState, user: &User, disabled: bool) {
         .await
         .expect("update a user");
 }
+
+/// Generates a unique username for tests to avoid collisions when running in parallel.
+pub fn unique_username(base: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time is after 1970")
+        .subsec_nanos();
+    format!("{base}-{pid}-{counter}-{nanos}")
+}

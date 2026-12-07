@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::admin::USERS_PATH;
 use super::login::{LOGIN_PATH, LOGOUT_PATH, ME_PATH, PASSWORD_PATH};
-use super::test_support::{
+use super::test_support::{unique_username, 
     TestServer, create_user, get_json, patch_json, post_json, request, set_disabled, sign_in,
 };
 use axum::http::Method as HttpMethod;
@@ -31,7 +31,8 @@ async fn a_sign_in_sets_the_locked_down_cookie_and_stores_only_the_hash() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
 
     // Case and surrounding spaces do not matter (AUTH-07).
     let response = post_json(
@@ -96,7 +97,8 @@ async fn a_wrong_password_and_an_unknown_user_answer_the_same() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
     let wrong = post_json(
         &server,
         LOGIN_PATH,
@@ -129,7 +131,8 @@ async fn a_disabled_user_cannot_sign_in() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    let user = create_user(&server.state, "tae", PASSWORD, false).await;
+    let username = unique_username("tae");
+    let user = create_user(&server.state, &username, PASSWORD, false).await;
     set_disabled(&server.state, &user, true).await;
 
     let response = post_json(
@@ -153,8 +156,9 @@ async fn signing_in_again_replaces_the_session_it_was_handed() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
-    let planted = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
+    let planted = sign_in(&server, &username, PASSWORD).await;
 
     // The planted token is handed back at the next sign-in. The session it
     // names must not survive, and the answer must carry a different one
@@ -186,8 +190,9 @@ async fn the_session_cookie_is_the_only_way_in() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
-    let token = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
+    let token = sign_in(&server, &username, PASSWORD).await;
 
     // A token in an Authorization header is not a session: the cookie is the
     // only carrier, and `SameSite=Strict` keeps it off cross-site requests,
@@ -221,8 +226,9 @@ async fn signing_out_ends_the_session_and_clears_the_cookie() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
-    let token = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
+    let token = sign_in(&server, &username, PASSWORD).await;
 
     let response = post_json(&server, LOGOUT_PATH, json!({}), Some(&token)).await;
     assert_eq!(response.status, StatusCode::NO_CONTENT);
@@ -244,7 +250,8 @@ async fn failed_attempts_are_rate_limited() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
     for attempt in 1..=super::rate_limit::FAILURES_PER_ADDRESS {
         let response = post_json(
             &server,
@@ -294,8 +301,9 @@ async fn a_person_can_change_their_own_password() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
-    let token = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
+    let token = sign_in(&server, &username, PASSWORD).await;
 
     let too_short = post_json(
         &server,
@@ -358,9 +366,10 @@ async fn changing_the_password_ends_the_other_sessions() {
     let Some(server) = TestServer::start().await else {
         return;
     };
-    create_user(&server.state, "tae", PASSWORD, false).await;
-    let phone = sign_in(&server, "tae", PASSWORD).await;
-    let laptop = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
+    let phone = sign_in(&server, &username, PASSWORD).await;
+    let laptop = sign_in(&server, &username, PASSWORD).await;
 
     let changed = post_json(
         &server,
@@ -390,8 +399,9 @@ async fn only_an_admin_can_manage_users() {
         get_json(&server, USERS_PATH, None).await.status,
         StatusCode::UNAUTHORIZED
     );
-    create_user(&server.state, "tae", PASSWORD, false).await;
-    let token = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    create_user(&server.state, &username, PASSWORD, false).await;
+    let token = sign_in(&server, &username, PASSWORD).await;
     let forbidden = get_json(&server, USERS_PATH, Some(&token)).await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
     assert!(
@@ -550,8 +560,9 @@ async fn disabling_a_user_ends_their_sessions() {
         return;
     };
     let token = admin(&server).await;
-    let user = create_user(&server.state, "tae", PASSWORD, false).await;
-    let user_token = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    let user = create_user(&server.state, &username, PASSWORD, false).await;
+    let user_token = sign_in(&server, &username, PASSWORD).await;
     assert_eq!(
         get_json(&server, ME_PATH, Some(&user_token)).await.status,
         StatusCode::OK
@@ -591,8 +602,9 @@ async fn an_admin_reset_returns_a_new_password_and_ends_the_sessions() {
         return;
     };
     let token = admin(&server).await;
-    let user = create_user(&server.state, "tae", PASSWORD, false).await;
-    let user_token = sign_in(&server, "tae", PASSWORD).await;
+    let username = unique_username("tae");
+    let user = create_user(&server.state, &username, PASSWORD, false).await;
+    let user_token = sign_in(&server, &username, PASSWORD).await;
 
     let reset = post_json(
         &server,
