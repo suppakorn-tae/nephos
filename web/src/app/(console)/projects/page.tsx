@@ -2,7 +2,8 @@
 
 'use client';
 
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useState, useEffect, type FormEvent, type ReactNode } from 'react';
+import { useRouter } from 'next/navigation';
 import { DataTable, EmptyStateProps, DataTableColumn } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { TextField } from '@/components/ui/text-field';
@@ -10,7 +11,6 @@ import { Dialog, DialogTrigger, Modal } from '@/components/ui/dialog';
 import { PlusIcon } from '@/components/ui/icons';
 import { createNephosClient } from '@/api/client';
 import { useProject } from '@/components/shell/project-provider';
-import { useRouter } from 'next/navigation';
 
 interface ProjectRow {
   id: string;
@@ -209,13 +209,18 @@ const emptyState: EmptyStateProps = {
   action: null, // The Create button is in the header
 };
 
-export default async function ProjectsPage() {
+export default function ProjectsPage() {
   const { projects } = useProject();
-  const [rows, setRows] = useState<ProjectRow[]>(projects.map((p) => ({ id: p.id, name: p.name })));
+  const [rows, setRows] = useState<ProjectRow[]>([]);
+  const router = useRouter();
+
+  useEffect(() => {
+    setRows(projects.map((p) => ({ id: p.id, name: p.name })));
+  }, [projects]);
 
   const handleCreate = () => {
     // The dialog will call router.refresh() which re-fetches server data
-    // For now, we'll just let the page reload via router.refresh
+    router.refresh();
   };
 
   return (

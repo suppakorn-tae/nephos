@@ -2,7 +2,7 @@
 
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useState, useEffect, type FormEvent } from 'react';
 import { DataTable, EmptyStateProps, DataTableColumn } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { TextField } from '@/components/ui/text-field';
@@ -421,32 +421,34 @@ const emptyState: EmptyStateProps = {
   action: null,
 };
 
-export default async function MembersPage() {
-  const { project, projects } = useProject();
+export default function MembersPage() {
+  const { project } = useProject();
   const projectId = project?.id;
   const [rows, setRows] = useState<MemberRow[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   // Fetch members on mount
-  if (projectId) {
-    const client = createNephosClient();
-    // TODO: Add GET /api/projects/{id}/members to OpenAPI spec (currently missing)
-    const { data, error } = await client.GET('/api/projects/{id}/members' as any, {
-      params: { path: { id: projectId } },
-    });
-    if (!error && data) {
-      setRows(
-        (data as { user_id: string; username: string; role: string }[]).map((m) => ({
-          id: m.user_id,
-          username: m.username,
-          role: m.role as MemberRow['role'],
-        })),
-      );
+  useEffect(() => {
+    if (!projectId) {
+      setIsLoading(false);
+      return;
     }
-    setIsLoading(false);
-  } else {
-    setIsLoading(false);
-  }
+    const client = createNephosClient();
+    client.GET('/api/projects/{id}/members' as any, {
+      params: { path: { id: projectId } },
+    }).then(({ data, error }) => {
+      if (!error && data) {
+        setRows(
+          (data as { user_id: string; username: string; role: string }[]).map((m) => ({
+            id: m.user_id,
+            username: m.username,
+            role: m.role as MemberRow['role'],
+          })),
+        );
+      }
+      setIsLoading(false);
+    });
+  }, [projectId]);
 
   const handleMemberChange = () => {
     // router.refresh() will re-fetch server data

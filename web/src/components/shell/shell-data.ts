@@ -2,7 +2,7 @@
 
 import { cookies } from 'next/headers';
 import { createNephosClient } from '@/api/client';
-import type { Project, ShellUser, PROJECT_COOKIE } from './shell-types';
+import type { Project, ShellUser } from './shell-types';
 
 /**
  * SEAM: projects the viewer can see. Calls `GET /api/projects`.
@@ -41,4 +41,4 @@ export async function loadCurrentUser(): Promise<ShellUser> {
 
 // Re-export shared types and constants
 export type { Project, ShellUser } from './shell-types';
-export { PROJECT_COOKIE, initialsOf } from './shell-types';
+export { initialsOf } from './shell-types';

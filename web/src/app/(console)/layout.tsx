@@ -4,7 +4,8 @@ import { cookies } from 'next/headers';
 import type { ReactNode } from 'react';
 import { ConsoleShell } from '@/components/shell/console-shell';
 import { loadKinds } from '@/components/shell/kinds';
-import { loadCurrentUser, loadProjects, PROJECT_COOKIE } from '@/components/shell/shell-data';
+import { loadCurrentUser, loadProjects } from '@/components/shell/shell-data';
+import { PROJECT_COOKIE } from '@/components/shell/shell-types';
 
 // The shell depends on the visitor (cookie, session), never on build time.
 export const dynamic = 'force-dynamic';
