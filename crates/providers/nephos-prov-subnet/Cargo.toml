@@ -8,6 +8,21 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+async-trait = { workspace = true }
+ipnet = { workspace = true }
+nephos-core = { workspace = true }
+nephos-ipam = { workspace = true }
+pve-client = { workspace = true }
+serde = { workspace = true }
+sqlx = { workspace = true }
+time = { workspace = true }
+utoipa = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+nephos-store = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

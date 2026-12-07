@@ -1913,8 +1913,10 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "futures",
+ "ipnet",
  "nephos-core",
  "nephos-engine",
+ "nephos-ipam",
  "nephos-prov-image",
  "nephos-store",
  "openidconnect",
@@ -2028,6 +2030,21 @@ version = "0.0.0"
 [[package]]
 name = "nephos-prov-subnet"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "ipnet",
+ "nephos-core",
+ "nephos-ipam",
+ "nephos-store",
+ "pve-client",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-tsnode"

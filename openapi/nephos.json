@@ -10,6 +10,61 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/api/address-map": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "summary": "`GET /api/address-map` — the address map of a VPC range (NET-10).",
+        "operationId": "address_map",
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "description": "VPC range as a /16 CIDR, defaults to 172.16.0.0/16",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The address map of the range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AddressMapEntry"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The range is not a /16 network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [
@@ -3236,6 +3291,95 @@
             "description": "The public key in OpenSSH format (for example `ssh-ed25519 AAAA...`)."
           }
         }
+      },
+      "AddressMapEntry": {
+        "type": "object",
+        "description": "One row of the address map: the third octet and its state (NET-10).",
+        "required": [
+          "octet",
+          "state"
+        ],
+        "properties": {
+          "octet": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The third octet of the /24 (0..=255).",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/AddressMapState",
+            "description": "The state of the /24."
+          }
+        }
+      },
+      "AddressMapState": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One of the reserved first four /24s, never allocated (NET-09).",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "Reserved"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Free to allocate.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "Free"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Allocated to a subnet.",
+            "required": [
+              "detail",
+              "state"
+            ],
+            "properties": {
+              "detail": {
+                "type": "object",
+                "description": "Allocated to a subnet.",
+                "required": [
+                  "project",
+                  "subnet"
+                ],
+                "properties": {
+                  "project": {
+                    "type": "string",
+                    "description": "The project that owns the subnet."
+                  },
+                  "subnet": {
+                    "type": "string",
+                    "description": "The subnet's name."
+                  }
+                }
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "Used"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The state of one /24 in the address map (NET-10)."
       },
       "BuildView": {
         "type": "object",
