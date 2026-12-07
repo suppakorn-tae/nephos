@@ -365,19 +365,19 @@ mod tests {
     fn test_user_id() -> Uuid {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id = Uuid::now_v7();
-        let mut bytes = id.into_bytes();
-        // Mix a high-resolution timestamp (bytes 8..11) with the atomic
-        // counter (bytes 12..15). The timestamp differs across processes
-        // even when PIDs collide (container namespacing), and the counter
-        // differs within a process. The version and variant nibbles from
-        // now_v7() are preserved, so this stays a valid UUIDv7.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time is after 1970")
-            .as_nanos() as u32;
-        bytes[8..12].copy_from_slice(&nanos.to_be_bytes());
-        bytes[12..16].copy_from_slice(&(counter as u32).to_be_bytes());
+            .as_nanos() as u64;
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&nanos.to_be_bytes());
+        bytes[8..16].copy_from_slice(&counter.to_be_bytes());
+        // Set UUID version 7 (byte 6 high nibble) and RFC variant (byte 8 high bits).
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        // Nanoseconds differ across processes even when PIDs collide
+        // (container namespacing), and the counter differs within a process,
+        // so the full UUID is unique within and across test processes.
         Uuid::from_bytes(bytes)
     }
 
