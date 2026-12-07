@@ -89,13 +89,7 @@ pub async fn seed_build(pool: &PgPool, release_id: Uuid, seed: &Seed<'_>) -> Uui
     // The template VMID has an owning row in the allocation table, as the
     // download flow leaves it (allocate first, then reference).
     if let Some(vmid) = seed.template_vmid {
-        sqlx::query(
-            "insert into vmids (vmid, purpose) values ($1, 'template') on conflict do nothing",
-        )
-        .bind(vmid)
-        .execute(pool)
-        .await
-        .expect("vmid row");
+        hold_template_vmid(pool, vmid).await;
     }
     sqlx::query_scalar::<_, Uuid>(
         "insert into image_builds (release_id, serial, reason, test_result, template_vmid, \
@@ -116,4 +110,15 @@ pub async fn seed_build(pool: &PgPool, release_id: Uuid, seed: &Seed<'_>) -> Uui
     .fetch_one(pool)
     .await
     .expect("build row")
+}
+
+/// Give a template VMID its owning row in the allocation table (`image_builds`
+/// references it by foreign key), as the download flow leaves it: allocated
+/// first, then referenced. A plain no-op when the row is already there.
+pub async fn hold_template_vmid(pool: &PgPool, vmid: i32) {
+    sqlx::query("insert into vmids (vmid, purpose) values ($1, 'template') on conflict do nothing")
+        .bind(vmid)
+        .execute(pool)
+        .await
+        .expect("vmid row");
 }

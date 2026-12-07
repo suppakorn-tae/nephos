@@ -272,6 +272,13 @@ pub struct TestBoot<'a> {
 }
 
 impl<'a> TestBoot<'a> {
+    /// The test-boot job for one build: the pool reads and records, the
+    /// guarded Proxmox operations come through `ops`, and the timings come
+    /// from `config`.
+    pub fn new(pool: &'a PgPool, ops: &'a dyn VmOps, config: TestBootConfig) -> Self {
+        Self { pool, ops, config }
+    }
+
     /// The job over the build `build_id`: test its template exactly once.
     ///
     /// A build that already carries a label is returned unchanged (one test

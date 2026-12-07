@@ -5,7 +5,7 @@
 
 use super::model::{TestResult, TestSignals};
 use super::store;
-use crate::testutil::{Seed, fresh_db, seed_build, seed_release};
+use crate::testutil::{Seed, fresh_db, hold_template_vmid, seed_build, seed_release};
 use uuid::Uuid;
 
 // ---- pure labelling rules (IMG-09) ---------------------------------------
@@ -127,6 +127,8 @@ async fn insert_build_is_idempotent_for_the_same_serial() {
     };
     let pool = db.pool();
     let release_id = seed_release(pool, "ubuntu-24").await;
+    // The download flow allocates the VMID first; the build references it.
+    hold_template_vmid(pool, 10_501).await;
 
     let first = store::insert_build(
         pool,
