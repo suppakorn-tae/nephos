@@ -2151,8 +2151,8 @@
         "tags": [
           "projects"
         ],
-        "summary": "`DELETE /api/projects/{id}` — mark the project as deleting.",
-        "description": "Only the project's Owner may do this; the cascade of its resources lands\nwith issue #36. `Owner`-only.",
+        "summary": "`DELETE /api/projects/{id}` — mark the project as deleting and cascade\ndelete all of its child resources.",
+        "description": "Only the project's Owner may do this. The cascade removes every resource\nowned by the project (VMs, volumes, VPCs, subnets, IPs, VMIDs) and releases\ntheir IPAM allocations. Idempotent: deleting an already-deleting project\nsucceeds. `Owner`-only.",
         "operationId": "delete_project",
         "parameters": [
           {
@@ -3265,7 +3265,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "Set when the project has been deleted; the cascade lands with #36."
+            "description": "Set when the project has been deleted; its child resources are cascaded\nby issue #36."
           },
           "description": {
             "type": [

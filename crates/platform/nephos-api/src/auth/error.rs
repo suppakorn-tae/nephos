@@ -203,6 +203,14 @@ impl From<nephos_store::shapes::Error> for Error {
     }
 }
 
+impl From<nephos_engine::project::Error> for Error {
+    fn from(error: nephos_engine::project::Error) -> Self {
+        match error {
+            nephos_engine::project::Error::Sql(e) => Self::Internal(e.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

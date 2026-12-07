@@ -1912,6 +1912,7 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "futures",
+ "nephos-engine",
  "nephos-prov-image",
  "nephos-store",
  "openidconnect",
@@ -1952,6 +1953,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "nephos-core",
+ "nephos-ipam",
  "nephos-store",
  "serde_json",
  "sqlx",
