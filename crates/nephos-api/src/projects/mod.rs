@@ -50,10 +50,7 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .patch(handlers::update_project)
                 .delete(handlers::delete_project),
         )
-        .route(
-            handlers::LIST_MEMBERS_PATH,
-            get(handlers::list_members),
-        )
+        .route(handlers::LIST_MEMBERS_PATH, get(handlers::list_members))
         .route(
             handlers::MEMBERS_PATH,
             post(handlers::add_member)
