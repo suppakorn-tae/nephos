@@ -9,7 +9,7 @@ import { FakeEventSource } from './fake-event-source';
 import { STATIC_KINDS } from './kinds';
 import { LiveEventsProvider, useLiveEvents } from './live-events-provider';
 import type { LiveEvent } from './live-events';
-import type { Project, ShellUser } from './shell-data';
+import type { Project, ShellUser } from './shell-types';
 
 const navigation = vi.hoisted(() => ({
   pathname: '/virtual-machines',

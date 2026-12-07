@@ -1,29 +1,13 @@
 // Projects and the signed-in user for the shell, with the seams that load them.
+// Server-only module: uses next/headers cookies.
 
 import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
 import { cookies } from 'next/headers';
 import type { components } from '@/api/schema';
+import { PROJECT_COOKIE, SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
 
-export interface Project {
-  id: string;
-  name: string;
-}
-
-export interface ShellUser {
-  name: string;
-  email: string;
-  /** Shows the Administration entry in the sidebar. */
-  isAdmin: boolean;
-  /** User's preferred time zone (IANA name). */
-  timezone?: string;
-  /** User's theme preference: system, light, or dark. */
-  theme?: 'system' | 'light' | 'dark';
-}
-
-/** Cookie that remembers the chosen project, so server components can read it too. */
-export const PROJECT_COOKIE = 'nephos-project';
-/** Session cookie name. */
-const SESSION_COOKIE = '__Host-nephos';
+// Re-export for server components that import from this module
+export { PROJECT_COOKIE, SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
 
 /**
  * SEAM: projects the viewer can see. There is no projects endpoint yet, so this
@@ -69,12 +53,4 @@ export async function loadCurrentUser(): Promise<ShellUser> {
     // API unreachable: return a fallback so the shell still renders.
     return { name: 'Nephos user', email: 'user@example.com', isAdmin: true };
   }
-}
-
-/** Initials for the avatar: first letters of the first two words, or the first two letters. */
-export function initialsOf(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '?';
-  if (words.length === 1) return (words[0] ?? '').slice(0, 2).toUpperCase();
-  return `${(words[0] ?? '').charAt(0)}${(words[1] ?? '').charAt(0)}`.toUpperCase();
 }

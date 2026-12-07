@@ -9,7 +9,7 @@ import { LiveEventsProvider } from './live-events-provider';
 import { buildNav } from './nav';
 import { ProjectProvider, useProject } from './project-provider';
 import type { KindEntry } from './kinds';
-import type { Project, ShellUser } from './shell-data';
+import type { Project, ShellUser } from './shell-types';
 import { Sidebar } from './sidebar';
 import { TopBar } from './top-bar';
 import { ThemeProvider } from '../theme-provider';
