@@ -1226,6 +1226,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description The shape is the last default shape */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
             /** @description Not signed in */
             401: {
                 headers: {
@@ -1253,7 +1262,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The series has shapes, the shape is used by VMs, or it is the last default shape */
+            /** @description The series has shapes, or the shape is used by VMs */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1288,7 +1297,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The request changes nothing or is invalid */
+            /** @description The request changes nothing, is invalid, or would remove the last default shape */
             400: {
                 headers: {
                     [name: string]: unknown;

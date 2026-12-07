@@ -272,7 +272,7 @@ pub async fn create_shape_or_series(
     request_body(content = UpdateShapeRequest, description = "Update a shape"),
     responses(
         (status = 200, description = "The updated series or shape"),
-        (status = 400, description = "The request changes nothing or is invalid", body = ErrorView),
+        (status = 400, description = "The request changes nothing, is invalid, or would remove the last default shape", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
         (status = 404, description = "Not found", body = ErrorView),
@@ -351,10 +351,11 @@ pub async fn update_shape_or_series(
     params(("id" = String, Path, description = "Series code or shape UUID")),
     responses(
         (status = 204, description = "Deleted"),
+        (status = 400, description = "The shape is the last default shape", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
         (status = 404, description = "Not found", body = ErrorView),
-        (status = 409, description = "The series has shapes, the shape is used by VMs, or it is the last default shape", body = ErrorView)
+        (status = 409, description = "The series has shapes, or the shape is used by VMs", body = ErrorView)
     )
 )]
 pub async fn delete_shape_or_series(

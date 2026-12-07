@@ -232,6 +232,16 @@
           "204": {
             "description": "Deleted"
           },
+          "400": {
+            "description": "The shape is the last default shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Not signed in",
             "content": {
@@ -263,7 +273,7 @@
             }
           },
           "409": {
-            "description": "The series has shapes, the shape is used by VMs, or it is the last default shape",
+            "description": "The series has shapes, or the shape is used by VMs",
             "content": {
               "application/json": {
                 "schema": {
@@ -308,7 +318,7 @@
             "description": "The updated series or shape"
           },
           "400": {
-            "description": "The request changes nothing or is invalid",
+            "description": "The request changes nothing, is invalid, or would remove the last default shape",
             "content": {
               "application/json": {
                 "schema": {
