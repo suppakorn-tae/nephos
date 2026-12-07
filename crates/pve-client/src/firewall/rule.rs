@@ -431,8 +431,13 @@ impl PveClient {
             path.push(&pos);
             let query: Vec<(&str, String)> =
                 rule.digest.iter().map(|d| ("digest", d.clone())).collect();
-            self.send(Method::DELETE, &path, &query, &[]).await?;
-            deleted = true;
+            match self.send(Method::DELETE, &path, &query, &[]).await {
+                Ok(_) => deleted = true,
+                // Proxmox rejects the delete with 500 "detected modified configuration"
+                // when the config changed since we read the digest. Re-read and retry.
+                Err(Error::Api { .. }) => continue,
+                Err(e) => return Err(e),
+            }
         }
         Err(Error::Decode("rules did not go away".into()))
     }

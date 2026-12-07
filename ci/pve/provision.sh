@@ -14,7 +14,9 @@ NODE="$(pve_ssh "pvesh get /nodes --output-format json | perl -MJSON::PP -0777 -
 
 # Fixture image for the download-url test: served from this branch on GitHub so the nested
 # node can fetch it over HTTPS; the checksum is pinned below.
-FIXTURE_REF="${GITHUB_REF_NAME:-main}"
+# GITHUB_HEAD_REF is the PR's branch name; GITHUB_REF_NAME is `pull/N/merge` on PR merge
+# checkouts, which raw.githubusercontent.com cannot serve.
+FIXTURE_REF="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}"
 FIXTURE_REPO="${GITHUB_REPOSITORY:-suppakorn-tae/nephos}"
 
 echo "::add-mask::$SECRET"
