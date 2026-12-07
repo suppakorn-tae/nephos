@@ -567,6 +567,20 @@ mod tests {
             .execute(pool)
             .await
             .expect("set class");
+        let vpc_id: Uuid = {
+            let resource_id: Uuid = sqlx::query_scalar("INSERT INTO resources (project_id, kind, name) VALUES ($1, 'vpc', 'test-vpc') RETURNING id")
+                .bind(_project_id)
+                .fetch_one(pool)
+                .await
+                .expect("vpc resource");
+            sqlx::query_scalar(
+                "INSERT INTO vpcs (id, vrf_vni, sdn_zone) VALUES ($1, 6000, 'testvpc') RETURNING id",
+            )
+            .bind(resource_id)
+            .fetch_one(pool)
+            .await
+            .expect("vpc")
+        };
         let subnet_id: Uuid = {
             let resource_id: Uuid = sqlx::query_scalar("INSERT INTO resources (project_id, kind, name) VALUES ($1, 'subnet', 'test-subnet') RETURNING id")
                 .bind(_project_id)
@@ -574,9 +588,10 @@ mod tests {
                 .await
                 .expect("resource");
             sqlx::query_scalar(
-                "INSERT INTO subnets (id, kind, vpc_id, cidr, vni, vnet_id) VALUES ($1, 'subnet', uuidv7(), '10.10.10.0/24', 1, 'vnet1') RETURNING id",
+                "INSERT INTO subnets (id, kind, vpc_id, cidr, vni, vnet_id) VALUES ($1, 'subnet', $2, '10.10.10.0/24', 1, 'vnet1') RETURNING id",
             )
             .bind(resource_id)
+            .bind(vpc_id)
             .fetch_one(pool)
             .await
             .expect("subnet")
@@ -596,13 +611,19 @@ mod tests {
         .await
         .expect("vmid");
 
+        let vm_id: Uuid = sqlx::query_scalar("INSERT INTO resources (project_id, kind, name) VALUES ($1, 'vm', 'test-vm') RETURNING id")
+            .bind(_project_id)
+            .fetch_one(pool)
+            .await
+            .expect("vm resource");
         sqlx::query(
             "INSERT INTO virtual_machines (id, kind, vmid, subnet_id, host_id, image_build_id, shape_id, \
              vcpu, memory_mib, boot_disk_gib, boot_storage_class_id, boot_storage_id, cpu_type, \
              mac_address, login_user) \
-             VALUES (uuidv7(), 'vm', $1, $2, $3, $4, $5, 1, 1024, 10, $6, $7, 'x86-64-v3', \
+             VALUES ($1, 'vm', $2, $3, $4, $5, $6, 1, 1024, 10, $7, $8, 'x86-64-v3', \
              'aa:bb:cc:dd:ee:ff', 'ubuntu')"
         )
+        .bind(vm_id)
         .bind(vmid)
         .bind(subnet_id)
         .bind(host_id)
