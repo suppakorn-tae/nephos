@@ -269,6 +269,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/profile/ssh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/profile/ssh-keys` — list the caller's public keys. */
+        get: operations["list_ssh_keys"];
+        put?: never;
+        /** `POST /api/profile/ssh-keys` — add a validated OpenSSH public key. */
+        post: operations["add_ssh_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profile/ssh-keys/generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/profile/ssh-keys/generate` — generate an ed25519 pair and return
+         *     the private key once.
+         * @description The key pair is generated in memory and the private key is returned in the
+         *     response. It is never written to the database, never logged, and cannot be
+         *     retrieved again.
+         */
+        post: operations["generate_ssh_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profile/ssh-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/profile/ssh-keys/{id}` — remove one of the caller's own keys.
+         * @description The row is only deleted when it belongs to the caller, so a key owned by
+         *     another user (or a missing key) both answer `404` and key ownership is
+         *     never revealed to callers who do not own it.
+         */
+        delete: operations["remove_ssh_key"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects": {
         parameters: {
             query?: never;
@@ -394,6 +457,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Body of `POST /api/profile/ssh-keys`. */
+        AddSshKeyRequest: {
+            /** @description A name for the key, unique per user. */
+            name: string;
+            /** @description The public key in OpenSSH format (for example `ssh-ed25519 AAAA...`). */
+            public_key: string;
+        };
         /** @description Body of `PATCH /api/projects/{id}/members/{user_id}`. */
         ChangeMemberRoleRequest: {
             /** @description New role: `owner`, `member` or `viewer`. */
@@ -469,6 +539,15 @@ export interface components {
         ErrorView: {
             /** @description What went wrong and what to do about it. */
             error: string;
+        };
+        /** @description Answer of `POST /api/profile/ssh-keys/generate`. */
+        GenerateSshKeyResponse: {
+            /** @description The SHA-256 fingerprint of the public key. */
+            fingerprint: string;
+            /** @description The private key in OpenSSH PEM format. Shown once and never stored. */
+            private_key: string;
+            /** @description The public key in OpenSSH format. */
+            public_key: string;
         };
         /** @description Body of `POST /api/auth/login`. */
         LoginRequest: {
@@ -565,6 +644,23 @@ export interface components {
              *     sign-in.
              */
             password: string;
+        };
+        /** @description A public key on the caller's profile, as returned by the API. */
+        SshKeyView: {
+            /**
+             * Format: date-time
+             * @description When the key was added, in UTC.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7, AD-09).
+             */
+            id: string;
+            /** @description Name the user gave the key. */
+            name: string;
+            /** @description The public key in OpenSSH format. */
+            public_key: string;
         };
         /** @description Body of `PATCH /api/projects/{id}`; only the fields given change. */
         UpdateProjectRequest: {
@@ -1412,6 +1508,163 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_ssh_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's public keys */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshKeyView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    add_ssh_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddSshKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description The key was added */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshKeyView"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name or fingerprint is already taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The public key is not valid OpenSSH */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    generate_ssh_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The generated key pair; the private key is shown once */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenerateSshKeyResponse"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    remove_ssh_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The key's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The key was removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No such key, or it belongs to another user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
             };
         };
     };
