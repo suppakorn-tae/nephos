@@ -1,6 +1,6 @@
 [package]
 name = "nephos-prov-vpc"
-description = "Provider for kind vpc: EVPN zone + VRF, gateway LXC, firewall."
+description = "Provider for kind vpc: EVPN zone + VRF per VPC, short SDN IDs, several VPCs per project."
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -8,6 +8,26 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# workspace crates
+nephos-core = { workspace = true }
+pve-client = { workspace = true }
+
+# runtime
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+# data
+sqlx = { workspace = true, features = ["postgres"] }
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["v7"] }
+time = { workspace = true }
+ipnet = { workspace = true }
+
+# API docs
+utoipa = { workspace = true }
+
+[dev-dependencies]
+nephos-store = { workspace = true }
 
 [lints]
 workspace = true
