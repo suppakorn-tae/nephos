@@ -12,8 +12,9 @@ use uuid::Uuid;
 
 use super::admin::USERS_PATH;
 use super::login::{LOGIN_PATH, LOGOUT_PATH, ME_PATH, PASSWORD_PATH};
-use super::test_support::{unique_username, 
+use super::test_support::{
     TestServer, create_user, get_json, patch_json, post_json, request, set_disabled, sign_in,
+    unique_username,
 };
 use axum::http::Method as HttpMethod;
 
@@ -43,7 +44,11 @@ async fn a_sign_in_sets_the_locked_down_cookie_and_stores_only_the_hash() {
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
-    assert!(response.text.contains(&format!("\"username\":\"{}\"", username)));
+    assert!(
+        response
+            .text
+            .contains(&format!("\"username\":\"{}\"", username))
+    );
     assert!(!response.text.contains(PASSWORD), "no password is echoed");
 
     // EP-08: the cookie is host-only, Secure, HttpOnly and SameSite=Strict.
