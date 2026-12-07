@@ -167,9 +167,14 @@ async fn tracker_is_idempotent() {
         .expect("second track");
 
     // No new releases are added the second time: they already exist.
+    // Releases whose standard support has ended are re-recorded as EOL, but
+    // nothing new is pulled.
     assert!(
-        second.added.is_empty(),
-        "second run adds nothing: {second:?}"
+        second
+            .added
+            .iter()
+            .all(|a| matches!(a.reason, PullReason::Eol)),
+        "second run only re-records EOL: {second:?}"
     );
     // The offered set and default release are unchanged.
     let offered: BTreeSet<String> = store::list_releases_for_source(pool, source.id)
