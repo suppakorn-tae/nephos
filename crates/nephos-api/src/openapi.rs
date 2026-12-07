@@ -34,6 +34,7 @@ use utoipa::OpenApi;
         crate::projects::list_projects,
         crate::projects::create_project,
         crate::projects::get_project,
+        crate::projects::list_members,
         crate::projects::update_project,
         crate::projects::delete_project,
         crate::projects::add_member,

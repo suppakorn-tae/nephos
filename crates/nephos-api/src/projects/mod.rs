@@ -20,15 +20,16 @@ mod tests;
 
 pub use handlers::{
     __path_add_member, __path_change_member_role, __path_create_project, __path_delete_project,
-    __path_get_project, __path_list_projects, __path_remove_member, __path_update_project,
+    __path_get_project, __path_list_members, __path_list_projects, __path_remove_member,
+    __path_update_project,
 };
 pub use handlers::{
     ChangeMemberRoleRequest, CreateProjectRequest, MemberView, ProjectView, UpdateProjectRequest,
 };
 #[allow(unused_imports)] // the handlers are registered in `crate::openapi`
 pub use handlers::{
-    add_member, change_member_role, create_project, delete_project, get_project, list_projects,
-    remove_member, update_project,
+    add_member, change_member_role, create_project, delete_project, get_project, list_members,
+    list_projects, remove_member, update_project,
 };
 
 /// Builds the projects sub-router.
@@ -48,6 +49,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(handlers::get_project)
                 .patch(handlers::update_project)
                 .delete(handlers::delete_project),
+        )
+        .route(
+            handlers::LIST_MEMBERS_PATH,
+            get(handlers::list_members),
         )
         .route(
             handlers::MEMBERS_PATH,
