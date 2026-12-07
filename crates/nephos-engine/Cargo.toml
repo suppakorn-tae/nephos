@@ -8,6 +8,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+async-trait = { workspace = true }
+nephos-core = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
