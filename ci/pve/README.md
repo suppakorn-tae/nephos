@@ -71,7 +71,8 @@ VM exists only on your machine). Variables: `PVE_WORK` (default `~/pve-nested`),
 - More contract tests need more fixtures: extend `provision-remote.sh` (not the install), so the
   cached disk stays valid.
 - Privileges: if a new `pve-client` call needs a privilege, add it to `PRIVS` in
-  `provision-remote.sh` and say so in the PR; ISO-02 forbids granting anything at `/`.
+  `provision-remote.sh` and say so in the PR; ISO-02 forbids granting anything at `/`,
+  except the read-only `Sys.Audit` decided on #11.
 
 ## Timings
 
@@ -89,6 +90,5 @@ is cold until the nightly (or a merge) has saved the new image on `main`.
 ## Findings that shaped the setup
 
 - Proxmox 9.3 answers `GET /version` only with `Sys.Audit` on `/`, so the token gets that one
-  read-only privilege in a separate role (`NephosNodeAudit`), on top of the pool and storage role.
-  ISO-02 says "permissions on its pool only"; the product decision on this (use a different call, or
-  accept `Sys.Audit`) is for the `pve-client` owner and Tae.
+  read-only privilege in role `NephosNodeAudit`, on top of the pool-and-storage role. Decision #11:
+  `Sys.Audit` on `/` is the accepted exception to ISO-02's pool-only rule.

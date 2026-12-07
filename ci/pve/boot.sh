@@ -22,8 +22,9 @@ log "QEMU started (pid $(cat "$PVE_WORK/qemu.pid"))"
 wait_for() { # description, timeout, command...
   local what=$1 limit=$2
   shift 2
+  local deadline=$(( SECONDS + limit ))
   until "$@" >/dev/null 2>&1; do
-    if [ "$SECONDS" -gt "$limit" ]; then
+    if [ "$SECONDS" -gt "$deadline" ]; then
       log "ERROR: timed out waiting for $what"
       return 1
     fi

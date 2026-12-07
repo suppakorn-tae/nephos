@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A new push replaces the running test. An unrelated label (hotspot-gate adds some) must not
-  # cancel it, so such events get a group of their own.
-  group: pve-contract-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'needs-pve' && github.run_id || '' }}
+  # A new push to the same PR replaces the running test. Schedule and manual runs on `main`
+  # use separate groups (`-schedule`, `-workflow_dispatch`) so they never cancel each other.
+  group: pve-contract-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
@@ -43,10 +43,19 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           PATHS: ${{ steps.f.outputs.pve }}
-          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'needs-pve') }}
+          LABEL: ${{ github.event.label.name }}
         run: |
           run=false
-          if [ "$EVENT" != pull_request ] || [ "$PATHS" = true ] || [ "$LABELLED" = true ]; then run=true; fi
+          if [ "$EVENT" != pull_request ]; then
+            # schedule and workflow_dispatch always run
+            run=true
+          elif [ -z "$LABEL" ]; then
+            # opened / synchronize / reopened: run when pve-client, ci/pve or the workflow changed
+            [ "$PATHS" = true ] && run=true
+          elif [ "$LABEL" = needs-pve ]; then
+            # labeled: only `needs-pve` starts a nested run; unrelated labels (hotspot, etc.) skip
+            run=true
+          fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
   contract:
