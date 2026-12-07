@@ -567,8 +567,20 @@ mod tests {
             .execute(pool)
             .await
             .expect("set class");
-        let subnet_id: Uuid = sqlx::query_scalar("INSERT INTO subnets (id, kind, vpc_id, cidr, vni, vnet_id) VALUES (uuidv7(), 'subnet', uuidv7(), '10.10.10.0/24', 1, 'vnet1') RETURNING id")
-            .fetch_one(pool).await.expect("subnet");
+        let subnet_id: Uuid = {
+            let resource_id: Uuid = sqlx::query_scalar("INSERT INTO resources (project_id, kind, name) VALUES ($1, 'subnet', 'test-subnet') RETURNING id")
+                .bind(_project_id)
+                .fetch_one(pool)
+                .await
+                .expect("resource");
+            sqlx::query_scalar(
+                "INSERT INTO subnets (id, kind, vpc_id, cidr, vni, vnet_id) VALUES ($1, 'subnet', uuidv7(), '10.10.10.0/24', 1, 'vnet1') RETURNING id",
+            )
+            .bind(resource_id)
+            .fetch_one(pool)
+            .await
+            .expect("subnet")
+        };
         let release_id: Uuid = sqlx::query_scalar("INSERT INTO image_releases (distro, release, display_name) VALUES ('ubuntu', '24.04', 'Ubuntu 24.04') RETURNING id")
             .fetch_one(pool).await.expect("release");
         let build_id: Uuid = sqlx::query_scalar("INSERT INTO image_builds (release_id, serial, reason) VALUES ($1, '1', 'new_release') RETURNING id")
