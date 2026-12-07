@@ -244,6 +244,7 @@ mod tests {
     async fn make_user(db: &Database, username: &str, is_admin: bool) -> User {
         create(
             db.pool(),
+            None,
             &NewUser {
                 username: username.to_owned(),
                 first_name: "First".to_owned(),

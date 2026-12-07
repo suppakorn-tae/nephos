@@ -242,11 +242,17 @@ pub async fn list(pool: &PgPool) -> Result<Vec<User>> {
 
 /// Creates a user and, when a hash is given, their password, in one
 /// transaction so a failure leaves neither behind.
-pub async fn create(pool: &PgPool, new: &NewUser) -> Result<User> {
+///
+/// When `id` is [`Some`], that UUID is used for the new row; when [`None`],
+/// the database default (`uuidv7()`) is used. Tests pass an explicit id
+/// built from `std::process::id()` plus an atomic counter so that parallel
+/// test processes never collide on the `uuidv7()` timestamp.
+pub async fn create(pool: &PgPool, id: Option<Uuid>, new: &NewUser) -> Result<User> {
     let mut tx = pool.begin().await?;
-    let sql = "insert into users (username, first_name, last_name, email, is_admin) \
-               values ($1, $2, $3, $4, $5) returning id";
+    let sql = "insert into users (id, username, first_name, last_name, email, is_admin) \
+               values (COALESCE($1, uuidv7()), $2, $3, $4, $5, $6) returning id";
     let id: Uuid = match sqlx::query_scalar(sql)
+        .bind(id)
         .bind(&new.username)
         .bind(&new.first_name)
         .bind(&new.last_name)
@@ -553,7 +559,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let created = create(db.pool(), &new_user("tae", true))
+        let created = create(db.pool(), None, &new_user("tae", true))
             .await
             .expect("create");
         assert_eq!(created.username, "tae");
@@ -586,10 +592,10 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        create(db.pool(), &new_user("tae", false))
+        create(db.pool(), None, &new_user("tae", false))
             .await
             .expect("first");
-        let error = create(db.pool(), &new_user("tae", false))
+        let error = create(db.pool(), None, &new_user("tae", false))
             .await
             .expect_err("duplicate");
         assert!(
@@ -606,7 +612,7 @@ mod tests {
         };
         let mut broken = new_user("tae", false);
         broken.password_hash = Some("plaintext".to_owned());
-        assert!(create(db.pool(), &broken).await.is_err());
+        assert!(create(db.pool(), None, &broken).await.is_err());
         assert!(list(db.pool()).await.expect("list").is_empty());
     }
 
@@ -615,7 +621,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let admin = create(db.pool(), &new_user("admin", true))
+        let admin = create(db.pool(), None, &new_user("admin", true))
             .await
             .expect("admin");
 
@@ -638,7 +644,7 @@ mod tests {
         ));
 
         // With a second admin the same change goes through.
-        let second = create(db.pool(), &new_user("admin2", true))
+        let second = create(db.pool(), None, &new_user("admin2", true))
             .await
             .expect("admin2");
         change.is_admin = false;
@@ -670,7 +676,7 @@ mod tests {
         ));
 
         // With a third admin, disabling the second one is fine.
-        create(db.pool(), &new_user("admin3", true))
+        create(db.pool(), None, &new_user("admin3", true))
             .await
             .expect("admin3");
         assert!(
@@ -686,7 +692,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let user = create(db.pool(), &new_user("tae", false))
+        let user = create(db.pool(), None, &new_user("tae", false))
             .await
             .expect("user");
         let token = token(1);
@@ -738,7 +744,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let user = create(db.pool(), &new_user("tae", false))
+        let user = create(db.pool(), None, &new_user("tae", false))
             .await
             .expect("user");
         let live = token(1);
@@ -801,7 +807,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let user = create(db.pool(), &new_user("tae", false))
+        let user = create(db.pool(), None, &new_user("tae", false))
             .await
             .expect("user");
         let error = create_session(
@@ -826,7 +832,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let user = create(db.pool(), &new_user("tae", false))
+        let user = create(db.pool(), None, &new_user("tae", false))
             .await
             .expect("user");
         let keep = token(1);
@@ -879,7 +885,7 @@ mod tests {
         let Some((_test, db)) = fresh().await else {
             return;
         };
-        let user = create(db.pool(), &new_user("tae", false))
+        let user = create(db.pool(), None, &new_user("tae", false))
             .await
             .expect("user");
         assert!(user.last_login_at.is_none());

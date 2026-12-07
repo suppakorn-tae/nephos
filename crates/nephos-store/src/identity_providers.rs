@@ -419,6 +419,7 @@ mod tests {
         let username = format!("oidc-{}", &short[..8]);
         let user = crate::users::create(
             pool,
+            None,
             &NewUser {
                 username,
                 first_name: "OIDC".to_owned(),

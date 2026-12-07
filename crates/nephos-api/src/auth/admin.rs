@@ -145,6 +145,7 @@ pub async fn create_user(
     let hash = password::hash(generated.expose())?;
     let user = users::create(
         state.db().pool(),
+        None,
         &NewUser {
             username,
             first_name,

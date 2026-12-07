@@ -445,6 +445,7 @@ mod tests {
     async fn new_user(db: &Database, username: &str, is_admin: bool) -> crate::users::User {
         crate::users::create(
             db.pool(),
+            None,
             &crate::users::NewUser {
                 username: username.to_owned(),
                 first_name: "First".to_owned(),

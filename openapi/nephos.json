@@ -932,6 +932,188 @@
         }
       }
     },
+    "/api/profile/ssh-keys": {
+      "get": {
+        "tags": [
+          "profile"
+        ],
+        "summary": "`GET /api/profile/ssh-keys` — list the caller's public keys.",
+        "operationId": "list_ssh_keys",
+        "responses": {
+          "200": {
+            "description": "The caller's public keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SshKeyView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "profile"
+        ],
+        "summary": "`POST /api/profile/ssh-keys` — add a validated OpenSSH public key.",
+        "operationId": "add_ssh_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddSshKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The key was added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SshKeyView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name or fingerprint is already taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The public key is not valid OpenSSH",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/ssh-keys/generate": {
+      "post": {
+        "tags": [
+          "profile"
+        ],
+        "summary": "`POST /api/profile/ssh-keys/generate` — generate an ed25519 pair and return\nthe private key once.",
+        "description": "The key pair is generated in memory and the private key is returned in the\nresponse. It is never written to the database, never logged, and cannot be\nretrieved again.",
+        "operationId": "generate_ssh_key",
+        "responses": {
+          "200": {
+            "description": "The generated key pair; the private key is shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerateSshKeyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/ssh-keys/{id}": {
+      "delete": {
+        "tags": [
+          "profile"
+        ],
+        "summary": "`DELETE /api/profile/ssh-keys/{id}` — remove one of the caller's own keys.",
+        "description": "The row is only deleted when it belongs to the caller, so a key owned by\nanother user (or a missing key) both answer `404` and key ownership is\nnever revealed to callers who do not own it.",
+        "operationId": "remove_ssh_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The key's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The key was removed"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such key, or it belongs to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects": {
       "get": {
         "tags": [
@@ -1545,6 +1727,24 @@
   },
   "components": {
     "schemas": {
+      "AddSshKeyRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/profile/ssh-keys`.",
+        "required": [
+          "name",
+          "public_key"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "A name for the key, unique per user."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "The public key in OpenSSH format (for example `ssh-ed25519 AAAA...`)."
+          }
+        }
+      },
       "ChangeMemberRoleRequest": {
         "type": "object",
         "description": "Body of `PATCH /api/projects/{id}/members/{user_id}`.",
@@ -1702,6 +1902,29 @@
           "error": {
             "type": "string",
             "description": "What went wrong and what to do about it."
+          }
+        }
+      },
+      "GenerateSshKeyResponse": {
+        "type": "object",
+        "description": "Answer of `POST /api/profile/ssh-keys/generate`.",
+        "required": [
+          "public_key",
+          "fingerprint",
+          "private_key"
+        ],
+        "properties": {
+          "fingerprint": {
+            "type": "string",
+            "description": "The SHA-256 fingerprint of the public key."
+          },
+          "private_key": {
+            "type": "string",
+            "description": "The private key in OpenSSH PEM format. Shown once and never stored."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "The public key in OpenSSH format."
           }
         }
       },
@@ -1884,6 +2107,36 @@
           "password": {
             "type": "string",
             "description": "The new password, shown once. The user must change it at the next\nsign-in."
+          }
+        }
+      },
+      "SshKeyView": {
+        "type": "object",
+        "description": "A public key on the caller's profile, as returned by the API.",
+        "required": [
+          "id",
+          "name",
+          "public_key",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the key was added, in UTC."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name the user gave the key."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "The public key in OpenSSH format."
           }
         }
       },

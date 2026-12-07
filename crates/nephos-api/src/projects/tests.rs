@@ -129,6 +129,7 @@ async fn create_user(state: &AppState, username: &str, is_admin: bool) -> users:
     let password_hash = hash("correct horse battery").expect("hash a password");
     users::create(
         state.db().pool(),
+        None,
         &NewUser {
             username: username.to_owned(),
             first_name: "Test".to_owned(),
