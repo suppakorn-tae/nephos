@@ -243,6 +243,31 @@ pub async fn get_project(
     Ok(Json(ProjectView::from(project)))
 }
 
+/// `GET /api/projects/{id}/members` — list all members of a project.
+///
+/// Only members of the project may see the list (ACC-01).
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/members",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project's id")),
+    responses(
+        (status = 200, description = "The project members", body = Vec<MemberView>),
+        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
+        (status = 404, description = "Not a member of the project, or it does not exist", body = crate::auth::ErrorView)
+    )
+)]
+pub async fn list_members(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<MemberView>>, Error> {
+    let pool = state.db().pool();
+    project_member(pool, &caller, id).await?; // 404 unless the caller is a member
+    let members = store_projects::list_members(pool, id).await?;
+    Ok(Json(members.into_iter().map(MemberView::from).collect()))
+}
+
 /// `PATCH /api/projects/{id}` — rename and/or re-describe a project.
 ///
 /// `Viewer` is read-only (`403`); `Owner` and `Member` may write.

@@ -1,27 +1,34 @@
-// Projects and the signed-in user for the shell, with the seams that load them.
+// Server-side data loading functions for the shell.
 
-export interface Project {
-  id: string;
-  name: string;
-}
-
-export interface ShellUser {
-  name: string;
-  email: string;
-  /** Shows the Administration entry in the sidebar. */
-  isAdmin: boolean;
-}
-
-/** Cookie that remembers the chosen project, so server components can read it too. */
-export const PROJECT_COOKIE = 'nephos-project';
+import { cookies } from 'next/headers';
+import { createNephosClient } from '@/api/client';
+import type { Project, ShellUser, PROJECT_COOKIE } from './shell-types';
 
 /**
- * SEAM: projects the viewer can see. There is no projects endpoint yet, so this
- * is one placeholder project; replace it with the generated client call
- * (`GET /api/projects`) once the endpoint exists.
+ * SEAM: projects the viewer can see. Calls `GET /api/projects`.
  */
 export async function loadProjects(): Promise<readonly Project[]> {
-  return [{ id: 'default', name: 'default' }];
+  const cookieStore = await cookies();
+  const client = createNephosClient({
+    fetch: async (input, init) => {
+      const res = await fetch(input, {
+        ...init,
+        headers: {
+          ...init?.headers,
+          cookie: cookieStore.toString(),
+        },
+        cache: 'no-store',
+      });
+      return res;
+    },
+  });
+
+  const { data, error } = await client.GET('/api/projects');
+  if (error) {
+    console.error('Failed to load projects:', error);
+    return [];
+  }
+  return (data ?? []).map((p) => ({ id: p.id, name: p.name }));
 }
 
 /**
@@ -32,10 +39,6 @@ export async function loadCurrentUser(): Promise<ShellUser> {
   return { name: 'Nephos user', email: 'user@example.com', isAdmin: true };
 }
 
-/** Initials for the avatar: first letters of the first two words, or the first two letters. */
-export function initialsOf(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '?';
-  if (words.length === 1) return (words[0] ?? '').slice(0, 2).toUpperCase();
-  return `${(words[0] ?? '').charAt(0)}${(words[1] ?? '').charAt(0)}`.toUpperCase();
-}
+// Re-export shared types and constants
+export type { Project, ShellUser } from './shell-types';
+export { PROJECT_COOKIE, initialsOf } from './shell-types';

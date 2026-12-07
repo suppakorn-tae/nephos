@@ -8,7 +8,7 @@ import type { NavGroup } from './nav';
 import { NotificationsButton } from './notifications-button';
 import { ProjectSwitcher } from './project-switcher';
 import { ServicesMenu } from './services-menu';
-import type { ShellUser } from './shell-data';
+import type { ShellUser } from './shell-types';
 import { TOP_BAR_FOCUS } from './styles';
 import { ThemeMenu } from './theme-menu';
 import { UserMenu } from './user-menu';

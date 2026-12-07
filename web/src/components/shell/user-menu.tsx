@@ -5,7 +5,7 @@
 import { Button, MenuTrigger } from 'react-aria-components';
 import { Menu, MenuItem, MenuSection, Tooltip, TooltipTrigger } from '@/components/ui';
 import { TOP_BAR_FOCUS } from './styles';
-import { initialsOf, type ShellUser } from './shell-data';
+import { initialsOf, type ShellUser } from './shell-types';
 import { signOut } from '@/app/(auth)/sign-in/actions';
 
 /**

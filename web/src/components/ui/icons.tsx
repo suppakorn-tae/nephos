@@ -69,6 +69,28 @@ export const SpinnerIcon = (p: SVGProps<SVGSVGElement>) => (
   </Icon>
 );
 
+export const UserIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <circle cx="8" cy="5" r="3" />
+    <path d="M2 14c0-3.3 2.7-6 6-6s6 2.7 6 6" />
+  </Icon>
+);
+
+export const TrashIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M3 6h10" />
+    <path d="M5 6v9c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2V6" />
+    <path d="M9 6V4c0-1.1.9-2 2-2h2c1.1 0 2 .9 2 2v2" />
+  </Icon>
+);
+
+export const EditIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L13.5 3z" />
+    <path d="m15 3 3 3" />
+  </Icon>
+);
+
 /* Status shapes: differ by form, not only colour (WCAG 1.4.1). */
 export const StatusCheckIcon = (p: SVGProps<SVGSVGElement>) => (
   <Icon {...p} stroke="none" fill="currentColor">

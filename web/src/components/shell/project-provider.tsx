@@ -4,7 +4,7 @@
 
 import { useRouter } from 'next/navigation';
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
-import { PROJECT_COOKIE, type Project } from './shell-data';
+import { PROJECT_COOKIE, type Project } from './shell-types';
 
 interface ProjectContextValue {
   projects: readonly Project[];
