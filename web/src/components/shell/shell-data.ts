@@ -4,7 +4,7 @@
 import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
 import { cookies } from 'next/headers';
 import type { components } from '@/api/schema';
-import { PROJECT_COOKIE, SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
+import { SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
 
 // Re-export for server components that import from this module
 export { PROJECT_COOKIE, SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
