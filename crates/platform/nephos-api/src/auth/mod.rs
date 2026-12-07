@@ -79,6 +79,7 @@ pub use oidc::{
 pub use oidc::{
     authorize, callback, create_provider, delete_provider, list_providers, update_provider,
 };
+pub use password::{GeneratedPassword, hash};
 pub use shapes::{
     __path_create_shape_or_series, __path_delete_shape_or_series, __path_list_shapes,
     __path_set_default_shape, __path_update_shape_or_series,
@@ -87,7 +88,6 @@ pub use shapes::{
     create_shape_or_series, delete_shape_or_series, list_shapes, set_default_shape,
     update_shape_or_series,
 };
-pub use password::{GeneratedPassword, hash};
 
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};

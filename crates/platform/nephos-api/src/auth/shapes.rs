@@ -412,12 +412,24 @@ fn map_shape_error(err: store_shapes::Error) -> Error {
         store_shapes::Error::SeriesNotFound(_) => Error::NotFound,
         store_shapes::Error::ShapeNotFound(_) => Error::NotFound,
         store_shapes::Error::SeriesCodeTaken(_) => Error::Conflict("series code already exists"),
-        store_shapes::Error::ShapeSizeTaken(_, _) => Error::Conflict("shape size already exists in series"),
-        store_shapes::Error::SeriesHasShapes(_) => Error::Conflict("series has shapes; delete them first"),
-        store_shapes::Error::ShapeInUse(_) => Error::Conflict("shape is used by VMs; cannot delete"),
-        store_shapes::Error::DefaultShapeRequired => Error::BadRequest("exactly one default shape is required"),
-        store_shapes::Error::FlexMustBeEmpty => Error::BadRequest("flex shape must have no vCPU or memory"),
-        store_shapes::Error::NonFlexMustHaveSize => Error::BadRequest("non-flex shape must have vCPU and memory"),
+        store_shapes::Error::ShapeSizeTaken(_, _) => {
+            Error::Conflict("shape size already exists in series")
+        }
+        store_shapes::Error::SeriesHasShapes(_) => {
+            Error::Conflict("series has shapes; delete them first")
+        }
+        store_shapes::Error::ShapeInUse(_) => {
+            Error::Conflict("shape is used by VMs; cannot delete")
+        }
+        store_shapes::Error::DefaultShapeRequired => {
+            Error::BadRequest("exactly one default shape is required")
+        }
+        store_shapes::Error::FlexMustBeEmpty => {
+            Error::BadRequest("flex shape must have no vCPU or memory")
+        }
+        store_shapes::Error::NonFlexMustHaveSize => {
+            Error::BadRequest("non-flex shape must have vCPU and memory")
+        }
         store_shapes::Error::VcpuPositive => Error::BadRequest("vcpu must be positive"),
         store_shapes::Error::MemoryPositive => Error::BadRequest("memory_mib must be positive"),
         store_shapes::Error::Sql(e) => Error::Internal(e.to_string()),
