@@ -36,6 +36,7 @@ use utoipa::OpenApi;
         crate::projects::get_project,
         crate::projects::update_project,
         crate::projects::delete_project,
+        crate::projects::list_members,
         crate::projects::add_member,
         crate::projects::change_member_role,
         crate::projects::remove_member,

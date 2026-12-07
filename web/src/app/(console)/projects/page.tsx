@@ -2,7 +2,7 @@
 
 'use client';
 
-import { useState, useEffect, type FormEvent, type ReactNode } from 'react';
+import { useState, useEffect, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { DataTable, EmptyStateProps, DataTableColumn } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
@@ -31,7 +31,7 @@ function CreateProjectDialog({ onCreated }: { onCreated: () => void }) {
     setError(null);
 
     const client = createNephosClient();
-    const { data, error: err } = await client.POST('/api/projects', {
+    const { error: err } = await client.POST('/api/projects', {
       body: { name: name || undefined, description: description || undefined },
     });
 
@@ -214,7 +214,10 @@ export default function ProjectsPage() {
   const [rows, setRows] = useState<ProjectRow[]>([]);
   const router = useRouter();
 
+  // Sync rows with projects prop; setState in useEffect is intentional sync
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setRows(projects.map((p) => ({ id: p.id, name: p.name })));
   }, [projects]);
 

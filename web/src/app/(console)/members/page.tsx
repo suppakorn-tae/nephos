@@ -430,11 +430,13 @@ export default function MembersPage() {
   // Fetch members on mount
   useEffect(() => {
     if (!projectId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsLoading(false);
       return;
     }
     const client = createNephosClient();
-    client.GET('/api/projects/{id}/members' as any, {
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    client.GET('/api/projects/{id}/members', {
       params: { path: { id: projectId } },
     }).then(({ data, error }) => {
       if (!error && data) {
