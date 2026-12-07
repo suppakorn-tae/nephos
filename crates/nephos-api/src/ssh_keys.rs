@@ -448,7 +448,12 @@ mod tests {
         .await;
         assert_eq!(post.status, StatusCode::UNAUTHORIZED, "{}", post.text);
         let id = Uuid::now_v7();
-        let del = delete_json(&server, &format!("{SSH_KEY_PATH}/{id}"), None).await;
+        let del = delete_json(
+            &server,
+            &SSH_KEY_PATH.replace("{id}", &id.to_string()),
+            None,
+        )
+        .await;
         assert_eq!(del.status, StatusCode::UNAUTHORIZED, "{}", del.text);
         let generated = post_json(&server, SSH_KEYS_GENERATE_PATH, json!({}), None).await;
         assert_eq!(
@@ -616,7 +621,12 @@ mod tests {
         .await;
         let id = Uuid::parse_str(added.json()["id"].as_str().expect("an id")).expect("a uuid");
 
-        let removed = delete_json(&server, &format!("{SSH_KEY_PATH}/{id}"), Some(&token)).await;
+        let removed = delete_json(
+            &server,
+            &SSH_KEY_PATH.replace("{id}", &id.to_string()),
+            Some(&token),
+        )
+        .await;
         assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text);
 
         let list = get_json(&server, SSH_KEYS_PATH, Some(&token)).await;
@@ -624,7 +634,12 @@ mod tests {
         assert!(body.as_array().expect("an array").is_empty());
 
         // Deleting it again is not found.
-        let again = delete_json(&server, &format!("{SSH_KEY_PATH}/{id}"), Some(&token)).await;
+        let again = delete_json(
+            &server,
+            &SSH_KEY_PATH.replace("{id}", &id.to_string()),
+            Some(&token),
+        )
+        .await;
         assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text);
     }
 
@@ -644,8 +659,12 @@ mod tests {
         let id = Uuid::parse_str(added.json()["id"].as_str().expect("an id")).expect("a uuid");
 
         let (_other, other_token) = signed_in(&server, "other").await;
-        let removed =
-            delete_json(&server, &format!("{SSH_KEY_PATH}/{id}"), Some(&other_token)).await;
+        let removed = delete_json(
+            &server,
+            &SSH_KEY_PATH.replace("{id}", &id.to_string()),
+            Some(&other_token),
+        )
+        .await;
         assert_eq!(removed.status, StatusCode::NOT_FOUND, "{}", removed.text);
 
         // The owner still has the key.
