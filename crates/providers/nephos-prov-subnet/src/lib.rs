@@ -428,7 +428,8 @@ fn vnet_id_of(id: ResourceId) -> String {
     format!("nx{}", &hex[..6])
 }
 
-/// Whether `cidr` sits inside `range`.
+/// Whether `cidr` sits inside `range` (used to reject a user-chosen /24
+/// outside the VPC range).
 fn in_range(range: Ipv4Net, cidr: &Ipv4Net) -> bool {
     let rlo = u32::from(range.addr());
     let rhi = rlo | (u32::MAX >> u32::from(range.prefix_len()));
