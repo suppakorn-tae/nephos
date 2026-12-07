@@ -1537,6 +1537,9 @@ name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -2027,6 +2030,25 @@ version = "0.0.0"
 [[package]]
 name = "nephos-prov-vm"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "ipnet",
+ "nephos-core",
+ "nephos-ipam",
+ "nephos-sched",
+ "nephos-store",
+ "pve-client",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-volume"
