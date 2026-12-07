@@ -49,6 +49,11 @@ use utoipa::OpenApi;
         crate::ssh_keys::generate_ssh_key,
         crate::ssh_keys::list_ssh_keys,
         crate::ssh_keys::remove_ssh_key,
+        crate::auth::shapes::list_shapes,
+        crate::auth::shapes::create_shape_or_series,
+        crate::auth::shapes::update_shape_or_series,
+        crate::auth::shapes::delete_shape_or_series,
+        crate::auth::shapes::set_default_shape,
     ),
     components(schemas(
         crate::health::Ready,
@@ -61,6 +66,13 @@ use utoipa::OpenApi;
         crate::ssh_keys::AddSshKeyRequest,
         crate::ssh_keys::GenerateSshKeyResponse,
         crate::ssh_keys::SshKeyView,
+        crate::auth::shapes::CreateSeriesRequest,
+        crate::auth::shapes::CreateShapeRequest,
+        crate::auth::shapes::UpdateSeriesRequest,
+        crate::auth::shapes::UpdateShapeRequest,
+        crate::auth::shapes::SetDefaultShapeRequest,
+        crate::auth::shapes::ShapeSeriesView,
+        crate::auth::shapes::ShapeView,
     ))
 )]
 pub struct ApiDoc;

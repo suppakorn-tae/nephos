@@ -68,21 +68,23 @@ pub async fn callback(
     if query.error.is_some() {
         // The provider refused the sign-in; do not echo its detail.
         return Err(Error::BadRequest(
-            "the identity provider refused the sign-in",
+            "the identity provider refused the sign-in".to_string(),
         ));
     }
 
     let code = query.code.ok_or(Error::BadRequest(
-        "the provider did not return an authorization code",
+        "the provider did not return an authorization code".to_string(),
     ))?;
-    let csrf_state = query
-        .state
-        .ok_or(Error::BadRequest("the provider did not return a state"))?;
+    let csrf_state = query.state.ok_or(Error::BadRequest(
+        "the provider did not return a state".to_string(),
+    ))?;
     let pending = state
         .auth()
         .take_pending_authorization(&csrf_state)
         .await
-        .ok_or(Error::BadRequest("unknown or expired sign-in state"))?;
+        .ok_or(Error::BadRequest(
+            "unknown or expired sign-in state".to_string(),
+        ))?;
 
     let pool = state.db().pool();
     let provider = identity_providers::get_provider_or_not_found(pool, pending.provider_id).await?;
@@ -103,9 +105,9 @@ pub async fn callback(
         .await
         .map_err(|error| Error::Internal(error.to_string()))?;
 
-    let id_token = token_response
-        .id_token()
-        .ok_or(Error::BadRequest("the provider did not return an ID token"))?;
+    let id_token = token_response.id_token().ok_or(Error::BadRequest(
+        "the provider did not return an ID token".to_string(),
+    ))?;
 
     // Verify the ID token: signature, issuer, audience and the nonce we sent.
     let verifier = client
@@ -120,7 +122,7 @@ pub async fn callback(
     let issuer = claims.issuer().as_str();
     if issuer != provider.issuer_url {
         return Err(Error::BadRequest(
-            "the ID token was issued by a different provider",
+            "the ID token was issued by a different provider".to_string(),
         ));
     }
 
@@ -269,7 +271,7 @@ async fn oidc_client(
     provider: &identity_providers::Provider,
 ) -> Result<OidcClient, Error> {
     let issuer_url = IssuerUrl::new(provider.issuer_url.clone())
-        .map_err(|_| Error::BadRequest("invalid issuer URL"))?;
+        .map_err(|_| Error::BadRequest("invalid issuer URL".to_string()))?;
     let client_id = ClientId::new(provider.client_id.clone());
     let client_secret = client_secret_plaintext(state, pool, provider.client_secret_id).await?;
 
@@ -310,9 +312,9 @@ async fn client_secret_plaintext(
 
 /// The redirect URI the provider calls back to: `{public_url}/api/auth/oidc/callback`.
 fn redirect_url(state: &AppState) -> Result<RedirectUrl, Error> {
-    let public_url = state
-        .public_url()
-        .ok_or(Error::BadRequest("NEPHOS_PUBLIC_URL is not configured"))?;
+    let public_url = state.public_url().ok_or(Error::BadRequest(
+        "NEPHOS_PUBLIC_URL is not configured".to_string(),
+    ))?;
     RedirectUrl::new(format!("{public_url}{}", super::OIDC_CALLBACK_PATH))
-        .map_err(|_| Error::BadRequest("invalid redirect URL"))
+        .map_err(|_| Error::BadRequest("invalid redirect URL".to_string()))
 }

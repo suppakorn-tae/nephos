@@ -120,16 +120,16 @@ impl From<store_projects::Error> for Error {
         match error {
             store_projects::Error::NotFound => Self::NotFound,
             store_projects::Error::InvalidName => {
-                Self::BadRequest("the project name breaks the naming rule")
+                Self::BadRequest("the project name breaks the naming rule".to_string())
             }
             store_projects::Error::NameTaken(_) => {
-                Self::Conflict("the project name is already taken")
+                Self::Conflict("the project name is already taken".to_string())
             }
             store_projects::Error::MemberExists(_) => {
-                Self::BadRequest("the user is already a member of the project")
+                Self::BadRequest("the user is already a member of the project".to_string())
             }
             store_projects::Error::LastOwner => {
-                Self::BadRequest("the last Owner cannot leave the project")
+                Self::BadRequest("the last Owner cannot leave the project".to_string())
             }
             store_projects::Error::Sql(e) => Self::Internal(e.to_string()),
         }
@@ -144,7 +144,7 @@ fn parse_role(role: &str) -> Result<ProjectRole, Error> {
         "member" => Ok(ProjectRole::Member),
         "viewer" => Ok(ProjectRole::Viewer),
         _ => Err(Error::BadRequest(
-            "the role must be owner, member or viewer",
+            "the role must be owner, member or viewer".to_string(),
         )),
     }
 }

@@ -183,7 +183,7 @@ pub async fn change_password(
     let pool = state.db().pool();
     let Some(credential) = users::password_credential(pool, caller.id()).await? else {
         return Err(Error::BadRequest(
-            "this account has no local password; an administrator can set one",
+            "this account has no local password; an administrator can set one".to_string(),
         ));
     };
     if !password::verify(&credential.hash, &body.current) {
@@ -192,7 +192,7 @@ pub async fn change_password(
     password::validate(&body.new)?;
     if body.new == body.current {
         return Err(Error::BadRequest(
-            "the new password must be different from the current one",
+            "the new password must be different from the current one".to_string(),
         ));
     }
     let hash = password::hash(&body.new)?;

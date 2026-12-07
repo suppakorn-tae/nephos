@@ -10,6 +10,346 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/api/admin/shapes": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/shapes` — every series and its shapes, ordered.",
+        "operationId": "list_shapes",
+        "responses": {
+          "200": {
+            "description": "All series and shapes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ShapeSeriesView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/shapes` — create a series or a shape.",
+        "description": "The request body must contain either `code` (series) or `series_code` (shape).",
+        "operationId": "create_shape_or_series",
+        "requestBody": {
+          "description": "Create a shape",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateShapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The created series or shape"
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The series code or shape size is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/shapes/default": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/shapes/default` — set the default shape.",
+        "operationId": "set_default_shape",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDefaultShapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new default shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShapeView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Shape not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/shapes/{id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`DELETE /api/admin/shapes/{id}` — delete a series or a shape.",
+        "description": "The ID is a UUID for shapes, or the series code for series.\nA series can only be deleted if it has no shapes.\nA shape can only be deleted if no VMs use it.",
+        "operationId": "delete_shape_or_series",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Series code or shape UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Series has shapes, or shape is used by VMs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`PATCH /api/admin/shapes/{id}` — update a series or a shape.",
+        "description": "The ID is a UUID for shapes, or the series code for series.",
+        "operationId": "update_shape_or_series",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Series code or shape UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Update a shape",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateShapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated series or shape"
+          },
+          "400": {
+            "description": "The request changes nothing or is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The series code or shape size is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/users": {
       "get": {
         "tags": [
@@ -1840,6 +2180,72 @@
           }
         }
       },
+      "CreateSeriesRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/shapes` for a series.",
+        "required": [
+          "code",
+          "description"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Series code: lower-case letter followed by digits (e.g. `n1`, `m1`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Human-readable description."
+          },
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order for UI lists."
+          }
+        }
+      },
+      "CreateShapeRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/shapes` for a shape.",
+        "required": [
+          "series_code",
+          "size"
+        ],
+        "properties": {
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether this is the default shape for new VMs."
+          },
+          "memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Memory in MiB; omit or `null` for `flex`."
+          },
+          "series_code": {
+            "type": "string",
+            "description": "The series this shape belongs to (must exist)."
+          },
+          "size": {
+            "type": "string",
+            "description": "The size name within the series (e.g. `medium`, `flex`)."
+          },
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order within the series."
+          },
+          "vcpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "vCPUs; omit or `null` for `flex` (custom sizes)."
+          }
+        }
+      },
       "CreateUserRequest": {
         "type": "object",
         "description": "Body of `POST /api/admin/users`.",
@@ -2110,6 +2516,108 @@
           }
         }
       },
+      "SetDefaultShapeRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/shapes/default`.",
+        "required": [
+          "shape_id"
+        ],
+        "properties": {
+          "shape_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The shape ID to make default."
+          }
+        }
+      },
+      "ShapeSeriesView": {
+        "type": "object",
+        "description": "A shape series with its shapes, as the API returns it.",
+        "required": [
+          "code",
+          "description",
+          "sort_order",
+          "shapes"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Series code (e.g. `n1`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Human-readable description."
+          },
+          "shapes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShapeView"
+            },
+            "description": "Shapes in this series."
+          },
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order."
+          }
+        }
+      },
+      "ShapeView": {
+        "type": "object",
+        "description": "A shape preset, as the API returns it.",
+        "required": [
+          "id",
+          "series_code",
+          "size",
+          "name",
+          "is_default",
+          "sort_order"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Shape UUID."
+          },
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether this is the default shape."
+          },
+          "memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Memory in MiB; `null` for `flex`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Full name (e.g. `n1.medium`)."
+          },
+          "series_code": {
+            "type": "string",
+            "description": "Series code."
+          },
+          "size": {
+            "type": "string",
+            "description": "Size name (e.g. `medium`, `flex`)."
+          },
+          "sort_order": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sort order."
+          },
+          "vcpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "vCPUs; `null` for `flex`."
+          }
+        }
+      },
       "SshKeyView": {
         "type": "object",
         "description": "A public key on the caller's profile, as returned by the API.",
@@ -2219,6 +2727,71 @@
               "null"
             ],
             "description": "New scopes."
+          }
+        }
+      },
+      "UpdateSeriesRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/admin/shapes/{id}` for a series.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New description."
+          },
+          "sort_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "New sort order."
+          }
+        }
+      },
+      "UpdateShapeRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/admin/shapes/{id}` for a shape.",
+        "properties": {
+          "is_default": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "New default flag."
+          },
+          "memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "New memory in MiB; `null` to clear (only for `flex`)."
+          },
+          "size": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New size name."
+          },
+          "sort_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "New sort order."
+          },
+          "vcpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "New vCPUs; `null` to clear (only for `flex`)."
           }
         }
       },

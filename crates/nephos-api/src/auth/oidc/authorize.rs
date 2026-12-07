@@ -121,7 +121,7 @@ async fn oidc_client(
     provider: &identity_providers::Provider,
 ) -> Result<OidcClient, Error> {
     let issuer_url = IssuerUrl::new(provider.issuer_url.clone())
-        .map_err(|_| Error::BadRequest("invalid issuer URL"))?;
+        .map_err(|_| Error::BadRequest("invalid issuer URL".to_string()))?;
     let client_id = ClientId::new(provider.client_id.clone());
     let client_secret = client_secret_plaintext(state, pool, provider.client_secret_id).await?;
 
@@ -162,9 +162,9 @@ async fn client_secret_plaintext(
 
 /// The redirect URI the provider calls back to: `{public_url}/api/auth/oidc/callback`.
 fn redirect_url(state: &AppState) -> Result<RedirectUrl, Error> {
-    let public_url = state
-        .public_url()
-        .ok_or(Error::BadRequest("NEPHOS_PUBLIC_URL is not configured"))?;
+    let public_url = state.public_url().ok_or(Error::BadRequest(
+        "NEPHOS_PUBLIC_URL is not configured".to_string(),
+    ))?;
     RedirectUrl::new(format!("{public_url}{}", super::OIDC_CALLBACK_PATH))
-        .map_err(|_| Error::BadRequest("invalid redirect URL"))
+        .map_err(|_| Error::BadRequest("invalid redirect URL".to_string()))
 }

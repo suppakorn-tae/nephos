@@ -61,13 +61,13 @@ pub enum Error {
     /// The request conflicts with the current state (for example a name is
     /// already taken).
     #[error("{0}")]
-    Conflict(&'static str),
+    Conflict(String),
     /// No user has this id.
     #[error("no user has this id")]
     NotFound,
     /// The request body cannot be used as it is.
     #[error("{0}")]
-    BadRequest(&'static str),
+    BadRequest(String),
     /// A dependency failed. The detail is logged, never returned.
     #[error("internal error: {0}")]
     Internal(String),
@@ -146,12 +146,49 @@ impl From<nephos_store::identity_providers::Error> for Error {
         match error {
             nephos_store::identity_providers::Error::NotFound(_) => Self::NotFound,
             nephos_store::identity_providers::Error::ProviderInUse(_) => {
-                Self::Conflict("the provider is still in use by linked accounts")
+                Self::Conflict("the provider is still in use by linked accounts".to_string())
             }
             nephos_store::identity_providers::Error::IdentityExists => {
-                Self::Conflict("the identity link already exists")
+                Self::Conflict("the identity link already exists".to_string())
             }
             other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<nephos_store::shapes::Error> for Error {
+    fn from(error: nephos_store::shapes::Error) -> Self {
+        match error {
+            nephos_store::shapes::Error::SeriesNotFound(_) => Self::NotFound,
+            nephos_store::shapes::Error::ShapeNotFound(_) => Self::NotFound,
+            nephos_store::shapes::Error::SeriesCodeTaken(_) => {
+                Self::Conflict("series code already exists".to_string())
+            }
+            nephos_store::shapes::Error::ShapeSizeTaken(_, _) => {
+                Self::Conflict("shape size already exists in series".to_string())
+            }
+            nephos_store::shapes::Error::SeriesHasShapes(_) => {
+                Self::Conflict("series has shapes; delete them first".to_string())
+            }
+            nephos_store::shapes::Error::ShapeInUse(_) => {
+                Self::Conflict("shape is used by VMs; cannot delete".to_string())
+            }
+            nephos_store::shapes::Error::DefaultShapeRequired => {
+                Self::BadRequest("exactly one default shape is required".to_string())
+            }
+            nephos_store::shapes::Error::FlexMustBeEmpty => {
+                Self::BadRequest("flex shape must have no vCPU or memory".to_string())
+            }
+            nephos_store::shapes::Error::NonFlexMustHaveSize => {
+                Self::BadRequest("non-flex shape must have vCPU and memory".to_string())
+            }
+            nephos_store::shapes::Error::VcpuPositive => {
+                Self::BadRequest("vcpu must be positive".to_string())
+            }
+            nephos_store::shapes::Error::MemoryPositive => {
+                Self::BadRequest("memory_mib must be positive".to_string())
+            }
+            nephos_store::shapes::Error::Sql(e) => Self::Internal(e.to_string()),
         }
     }
 }
@@ -179,7 +216,7 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(
-            Error::Conflict("the provider is still in use").status(),
+            Error::Conflict("the provider is still in use".to_string()).status(),
             StatusCode::CONFLICT
         );
     }

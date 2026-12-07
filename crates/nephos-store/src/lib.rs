@@ -19,11 +19,21 @@ pub mod identity_providers;
 pub mod projects;
 pub mod secrets;
 mod settings;
+pub mod shapes;
 mod testdb;
 pub mod users;
 
 pub use error::{Error, Result};
 pub use settings::{default_cpu_type, get_setting, set_setting};
+pub use shapes::{
+    Error as ShapeError, NewShape, NewShapeSeries, Shape, ShapeResult, ShapeSeries,
+    ShapeSeriesWithShapes, UpdateShape, UpdateShapeSeries,
+};
+pub use shapes::{
+    create_series, create_shape, delete_series, delete_shape, get_default_shape, get_series,
+    get_shape, list_all as list_shapes, set_default_shape, update_series, update_shape,
+    valid_series_code, valid_shape_size,
+};
 pub use testdb::TestDatabase;
 
 use std::str::FromStr;

@@ -198,7 +198,7 @@ pub async fn update_user(
         && body.is_admin.is_none()
         && body.disabled.is_none()
     {
-        return Err(Error::BadRequest("the request changes nothing"));
+        return Err(Error::BadRequest("the request changes nothing".to_string()));
     }
 
     let pool = state.db().pool();
@@ -255,14 +255,14 @@ pub async fn reset_password(
 }
 
 /// A trimmed, non-empty name no longer than [`MAX_NAME_LENGTH`].
-fn name(value: &str, emptiness: &'static str) -> Result<String, Error> {
+fn name(value: &str, emptiness: &str) -> Result<String, Error> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(Error::BadRequest(emptiness));
+        return Err(Error::BadRequest(emptiness.to_string()));
     }
     if trimmed.chars().count() > MAX_NAME_LENGTH {
         return Err(Error::BadRequest(
-            "a name may be at most 100 characters long",
+            "a name may be at most 100 characters long".to_string(),
         ));
     }
     Ok(trimmed.to_owned())
@@ -279,7 +279,7 @@ fn email(value: Option<&str>) -> Result<Option<String>, Error> {
     }
     if trimmed.chars().count() > MAX_EMAIL_LENGTH || !trimmed.contains('@') {
         return Err(Error::BadRequest(
-            "an e-mail address needs an @ and at most 200 characters",
+            "an e-mail address needs an @ and at most 200 characters".to_string(),
         ));
     }
     Ok(Some(trimmed.to_owned()))

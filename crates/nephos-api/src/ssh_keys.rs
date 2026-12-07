@@ -128,18 +128,18 @@ pub async fn add_ssh_key(
 ) -> Result<(StatusCode, Json<SshKeyView>), Error> {
     let name = body.name.trim();
     if name.is_empty() {
-        return Err(Error::BadRequest("a key name is required"));
+        return Err(Error::BadRequest("a key name is required".to_string()));
     }
     if name.chars().count() > MAX_NAME_LENGTH {
         return Err(Error::BadRequest(
-            "a key name may be at most 100 characters long",
+            "a key name may be at most 100 characters long".to_string(),
         ));
     }
     // `PublicKey::from_openssh` guarantees the key is a valid OpenSSH key; the
     // schema check constraint `public_key ~ '^(ssh-|ecdsa-|sk-)'` is satisfied
     // by every algorithm `from_openssh` accepts.
     let public_key = ssh_key::PublicKey::from_openssh(&body.public_key)
-        .map_err(|_| Error::BadRequest("not a valid OpenSSH public key"))?;
+        .map_err(|_| Error::BadRequest("not a valid OpenSSH public key".to_string()))?;
     let fingerprint = format!(
         "{}",
         ssh_key::Fingerprint::new(ssh_key::HashAlg::Sha256, public_key.key_data())
@@ -158,10 +158,10 @@ pub async fn add_ssh_key(
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(d) if d.constraint() == Some("ssh_keys_user_id_name_key") => {
-            Error::Conflict("a key with this name already exists")
+            Error::Conflict("a key with this name already exists".to_string())
         }
         sqlx::Error::Database(d) if d.constraint() == Some("ssh_keys_user_id_fingerprint_key") => {
-            Error::Conflict("this public key is already on your profile")
+            Error::Conflict("this public key is already on your profile".to_string())
         }
         _ => Error::Internal(e.to_string()),
     })?;

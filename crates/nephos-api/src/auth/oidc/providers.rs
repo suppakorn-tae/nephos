@@ -224,7 +224,7 @@ pub async fn update_provider(
         && body.auto_create_users.is_none()
         && body.enabled.is_none()
     {
-        return Err(Error::BadRequest("the request changes nothing"));
+        return Err(Error::BadRequest("the request changes nothing".to_string()));
     }
 
     let pool = state.db().pool();
