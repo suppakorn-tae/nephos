@@ -122,6 +122,16 @@ impl Reconciler {
                     resource.mark_observed();
                     resource.phase = Phase::Ready;
                     resource.clear_error();
+                    let finished = OffsetDateTime::now_utc();
+                    self.insert_step(
+                        operation_id,
+                        seq,
+                        "ready",
+                        started,
+                        Some(finished),
+                        Some(StepOutcome::Ok),
+                    )
+                    .await?;
                     terminal = Some((OperationStatus::Succeeded, None));
                     break;
                 }
@@ -760,7 +770,7 @@ mod tests {
 
         // A failed step was recorded.
         let (outcome,): (Option<String>,) = sqlx::query_as(
-            "select outcome from operation_steps where operation_id in (select id from operations where resource_id = $1)",
+            "select outcome::text from operation_steps where operation_id in (select id from operations where resource_id = $1)",
         )
         .bind(id)
         .fetch_one(pool)
@@ -800,6 +810,15 @@ mod tests {
         registry.register(Box::new(IdempotentProvider));
         let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
 
+        // Record the parent's name before deletion: deleting a resource nulls
+        // `operations.resource_id` (ON DELETE SET NULL), so the delete
+        // operation is identified afterwards by its copied `resource_name`.
+        let (parent_name,): (String,) = sqlx::query_as("select name from resources where id = $1")
+            .bind(parent_id)
+            .fetch_one(pool)
+            .await
+            .expect("read parent name");
+
         let outcome = reconciler
             .reconcile_resource(parent_id)
             .await
@@ -826,18 +845,26 @@ mod tests {
         assert!(!exists.0, "parent removed");
 
         // A delete operation with a delete step was recorded.
-        let (op_count,): (i64,) =
-            sqlx::query_as("select count(*) from operations where resource_id = $1")
-                .bind(parent_id)
-                .fetch_one(pool)
-                .await
-                .expect("count operations");
+        // `operations.resource_id` is nulled when the resource row is deleted
+        // (ON DELETE SET NULL), so identify the parent's operation by its
+        // copied `resource_name`.
+        let (op_count,): (i64,) = sqlx::query_as(
+            "select count(*) from operations where resource_name = $1 and action = 'reconcile'",
+        )
+        .bind(&parent_name)
+        .fetch_one(pool)
+        .await
+        .expect("count operations");
         assert_eq!(op_count, 1);
-        let (step_count,): (i64,) =
-            sqlx::query_as("select count(*) from operation_steps where name = 'delete'")
-                .fetch_one(pool)
-                .await
-                .expect("count delete steps");
+        let (step_count,): (i64,) = sqlx::query_as(
+            "select count(*) from operation_steps os
+                 join operations o on os.operation_id = o.id
+                 where os.name = 'delete' and o.resource_name = $1",
+        )
+        .bind(&parent_name)
+        .fetch_one(pool)
+        .await
+        .expect("count delete steps");
         assert_eq!(step_count, 1);
     }
 
