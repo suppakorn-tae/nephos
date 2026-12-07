@@ -435,7 +435,6 @@ export default function MembersPage() {
       return;
     }
     const client = createNephosClient();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     client.GET('/api/projects/{id}/members', {
       params: { path: { id: projectId } },
     }).then(({ data, error }) => {

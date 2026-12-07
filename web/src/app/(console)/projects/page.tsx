@@ -215,7 +215,6 @@ export default function ProjectsPage() {
   const router = useRouter();
 
   // Sync rows with projects prop; setState in useEffect is intentional sync
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setRows(projects.map((p) => ({ id: p.id, name: p.name })));
