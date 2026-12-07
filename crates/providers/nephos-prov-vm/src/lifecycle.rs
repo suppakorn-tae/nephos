@@ -8,6 +8,7 @@
 //! VMID and the reserved address and keeps data volumes unless
 //! `delete_with_vm` is set.
 
+// Trigger a full CI re-run (stale rust/ci-ok on PR #159); code is unchanged.
 use std::time::Duration;
 
 use nephos_core::operation::StepOutcome;
