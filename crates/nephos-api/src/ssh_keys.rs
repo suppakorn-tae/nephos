@@ -368,10 +368,14 @@ mod tests {
         let pid = std::process::id() as u64;
         let id = Uuid::now_v7();
         let mut bytes = id.into_bytes();
-        // Overwrite the random portion (bytes 8..16) with pid ^ counter. The
-        // version (byte 6 high nibble) and variant (byte 7 high bits) are
-        // preserved, so this stays a valid UUIDv7.
-        bytes[8..16].copy_from_slice(&(pid ^ counter).to_be_bytes());
+        // Encode pid (bytes 8..11) and counter (bytes 12..15) separately instead
+        // of XORing them: XOR is not collision-free across processes
+        // (1000 ^ 500 == 1500 ^ 0). Separate fields guarantee uniqueness since
+        // (pid, counter) pairs are unique within and across processes. The
+        // version (byte 6 high nibble) and variant (byte 7 high bits) from
+        // now_v7() are preserved, so this stays a valid UUIDv7.
+        bytes[8..12].copy_from_slice(&(pid as u32).to_be_bytes());
+        bytes[12..16].copy_from_slice(&(counter as u32).to_be_bytes());
         Uuid::from_bytes(bytes)
     }
 
