@@ -49,6 +49,14 @@ use utoipa::OpenApi;
         crate::ssh_keys::generate_ssh_key,
         crate::ssh_keys::list_ssh_keys,
         crate::ssh_keys::remove_ssh_key,
+        crate::images::list_sources,
+        crate::images::create_source,
+        crate::images::get_source,
+        crate::images::update_source,
+        crate::images::delete_source,
+        crate::images::list_source_releases,
+        crate::images::list_families,
+        crate::images::list_builds,
     ),
     components(schemas(
         crate::health::Ready,
@@ -57,10 +65,15 @@ use utoipa::OpenApi;
         crate::projects::CreateProjectRequest,
         crate::projects::UpdateProjectRequest,
         crate::projects::ChangeMemberRoleRequest,
-        crate::auth::oidc::ProviderView,
+        crate::ssh_keys::SshKeyView,
         crate::ssh_keys::AddSshKeyRequest,
         crate::ssh_keys::GenerateSshKeyResponse,
-        crate::ssh_keys::SshKeyView,
+        crate::images::SourceView,
+        crate::images::FamilyView,
+        crate::images::BuildView,
+        crate::images::CreateSourceRequest,
+        crate::images::UpdateSourceRequest,
+        crate::auth::oidc::ProviderView,
     ))
 )]
 pub struct ApiDoc;

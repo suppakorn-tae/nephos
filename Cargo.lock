@@ -1909,6 +1909,7 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "futures",
+ "nephos-prov-image",
  "nephos-store",
  "openidconnect",
  "rand 0.10.4",
@@ -1990,6 +1991,18 @@ version = "0.0.0"
 [[package]]
 name = "nephos-prov-image"
 version = "0.0.0"
+dependencies = [
+ "nephos-store",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-ip"
