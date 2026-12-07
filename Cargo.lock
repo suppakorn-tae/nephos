@@ -1848,7 +1848,10 @@ dependencies = [
 name = "nephos-engine"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "nephos-core",
  "nephos-store",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.21",
  "time",
