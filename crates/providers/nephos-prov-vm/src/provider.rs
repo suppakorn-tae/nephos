@@ -99,7 +99,7 @@ fn agent_deadline_passed(
 }
 
 /// Syncs the power state read from Proxmox into the row and the envelope.
-fn sync_power(r: &mut Resource<VmSpec, VmStatus>, row: &mut VmRow, power: PowerState) {
+pub(crate) fn sync_power(r: &mut Resource<VmSpec, VmStatus>, row: &mut VmRow, power: PowerState) {
     let next = match power {
         PowerState::Running => VmPowerState::Running,
         PowerState::Stopped => {
@@ -197,8 +197,13 @@ impl VmProvider {
                 vmid: row.status.vmid,
             });
         };
-        let status = ctx.pve.vm_status(row.status.vmid).await?;
-        sync_power(r, &mut row, status.power());
+        // Sync the observed power state and uptime from Proxmox (VM-07,
+        // MON-02) so they stay current on every reconcile.
+        let status = crate::sync_power_state(ctx, r, &mut row)
+            .await?
+            .ok_or(Error::VmGone {
+                vmid: row.status.vmid,
+            })?;
         if let Some(lock) = &status.lock {
             return Ok(wait(
                 format!("the VM is locked by Proxmox ({lock})"),
@@ -216,7 +221,15 @@ impl VmProvider {
             return self.step_cloud_init(ctx, r, &mut row, &vm, now).await;
         }
 
-        // Step 5: start.
+        // From here the VM exists in Proxmox and is configured. Reconcile the
+        // observed power state with `desired_power`: start, stop and restart
+        // run as idempotent reconcile operations (VM-07).
+        if condition_true(r, &ConditionType::Configured) {
+            return self.step_power(ctx, r, &mut row, now).await;
+        }
+
+        // Step 5: start (initial creation only; once configured, step_power
+        // drives start/stop/restart via desired_power).
         if status.power() != PowerState::Running {
             return self.step_start(ctx, r, &mut row, now).await;
         }
@@ -773,36 +786,6 @@ impl VmProvider {
                     build: row.spec.image_build_id,
                 })?;
         Ok(kind == "basic")
-    }
-
-    // ---- delete ------------------------------------------------------------
-
-    /// Removes what the resource created in Proxmox. Allocations (address,
-    /// VMID) are freed by the engine after this returns; freeing the address
-    /// here as well is a no-op when the engine does it later.
-    pub(crate) async fn delete_inner(&self, ctx: &VmCtx, id: Uuid, vmid: u32) -> Result<()> {
-        let Some(row) = row::load(&ctx.pool, id).await? else {
-            return Ok(()); // the row is gone: nothing left to clean
-        };
-        let _ = row;
-        if ctx.pve.find_vm(vmid).await?.is_none() {
-            // Nothing in Proxmox (already gone, or never cloned).
-            return Ok(());
-        }
-        let status = ctx.pve.vm_status(vmid).await?;
-        if status.power() == PowerState::Running
-            && let Some(upid) = ctx.pve.stop_vm(vmid).await?
-        {
-            ctx.pve.wait_task(&upid, TASK_WAIT).await?;
-        }
-        match ctx.pve.delete_vm(vmid).await? {
-            None => Ok(()),
-            Some(upid) => ctx
-                .pve
-                .wait_task(&upid, TASK_WAIT)
-                .await
-                .map_err(Error::Pve),
-        }
     }
 
     // ---- failure cleanup (VM-06) --------------------------------------------

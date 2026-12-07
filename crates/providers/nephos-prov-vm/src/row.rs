@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::mac::MacAddress;
-use crate::spec::{CpuType, VmPowerState, VmSpec, VmStatus};
+use crate::spec::{CpuType, DesiredPower, VmPowerState, VmSpec, VmStatus};
 use nephos_core::ids::ProjectId;
 
 /// One `virtual_machines` row, spec and status columns together, plus the
@@ -31,7 +31,8 @@ const SELECT: &str = "select v.id, r.name, r.project_id, v.vmid, v.subnet_id, v.
                       v.cpu_units, v.mac_address::text as mac_address, \
                       v.private_ip::text as private_ip, v.login_user, v.password_login, \
                       v.package_upgrade, v.serial_console, \
-                      v.power_state::text as power_state, v.needs_restart, v.pve_task_upid \
+                      v.power_state::text as power_state, v.needs_restart, v.pve_task_upid, \
+                      v.desired_power \
                       from virtual_machines v \
                       join resources r on r.id = v.id \
                       where v.id = $1";
@@ -77,6 +78,7 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
             package_upgrade: r.get("package_upgrade"),
             serial_console: r.get("serial_console"),
             pinned_host_id: r.get("pinned_host_id"),
+            desired_power: DesiredPower::parse(&r.get::<String, _>("desired_power"))?,
         },
         status: VmStatus {
             vmid,
@@ -87,6 +89,9 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
             power_state: VmPowerState::parse(&r.get::<String, _>("power_state"))?,
             needs_restart: r.get("needs_restart"),
             pve_task_upid: r.get("pve_task_upid"),
+            // Uptime is re-synced from Proxmox on every reconcile (MON-02), so
+            // a freshly loaded row starts without it.
+            uptime: None,
         },
     })
 }
