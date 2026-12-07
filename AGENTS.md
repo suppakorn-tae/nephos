@@ -44,14 +44,14 @@ A hotspot is a file whose change can break other agents' work, the API contract,
 | Path | Why |
 |---|---|
 | `migrations/**` | schema is shared by everything; applied migrations are never edited |
-| `crates/nephos-core/**` | shared types, resource kinds, the `Provider` trait |
-| `crates/nephos-proto/**` | server ↔ `nephos-node` wire protocol |
+| `crates/core/nephos-core/**` | shared types, resource kinds, the `Provider` trait |
+| `crates/core/nephos-proto/**` | server ↔ `nephos-node` wire protocol |
 | `openapi/**` | the public API contract the dashboard is generated from |
-| `crates/nephos-engine/**` | job queue, retries, idempotency (ARC-03) |
-| `crates/nephos-ipam/**` | allocation of addresses, subnets and VMIDs |
-| `crates/pve-client/**` | the isolation guards (ISO-01/02): never touch non-Nephos VMs |
-| `crates/nephos-node/**` | changes nftables, VRF routes, keepalived on real hosts |
-| `crates/nephos-api/src/auth/**`, `crates/nephos-store/src/secrets/**` | sign-in, sessions, roles, secret encryption |
+| `crates/platform/nephos-engine/**` | job queue, retries, idempotency (ARC-03) |
+| `crates/platform/nephos-ipam/**` | allocation of addresses, subnets and VMIDs |
+| `crates/clients/pve-client/**` | the isolation guards (ISO-01/02): never touch non-Nephos VMs |
+| `crates/bin/nephos-node/**` | changes nftables, VRF routes, keepalived on real hosts |
+| `crates/platform/nephos-api/src/auth/**`, `crates/platform/nephos-store/src/secrets/**` | sign-in, sessions, roles, secret encryption |
 | `Cargo.toml` (workspace root), `rust-toolchain.toml`, `web/package.json`, `.github/**`, `deploy/**`, `AGENTS.md` | build, CI, release and these rules |
 
 Lockfiles and per-crate `Cargo.toml` files are not hotspots.

@@ -49,7 +49,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     services:
-      # Test Postgres for nephos-store's tests (see crates/nephos-store/README.md);
+      # Test Postgres for nephos-store's tests (see crates/platform/nephos-store/README.md);
       # same service and credentials as the migrations job.
       postgres:
         image: postgres:19

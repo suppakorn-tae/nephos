@@ -413,10 +413,16 @@ Proxmox, Cloudflare, Tailscale, OIDC providers, IP pools, VPC range, image sourc
 
     nephos/
       crates/
-        nephos-core/  nephos-proto/  nephos-store/  nephos-api/  nephos-engine/
-        nephos-ipam/  nephos-sched/  nephos-prov-{vpc,subnet,vm,volume,ip,secgroup,route,tsnode,image,addon}/
-        pve-client/   cf-client/     ts-client/   nephos-node/
-        nephos/                       -- the server binary: wires everything, `nephos serve`
+        core/
+          nephos-core/  nephos-proto/
+        platform/
+          nephos-store/  nephos-api/  nephos-engine/  nephos-ipam/  nephos-sched/
+        providers/
+          nephos-prov-{vpc,subnet,vm,volume,ip,secgroup,route,tsnode,image,addon}/
+        clients/
+          pve-client/   cf-client/     ts-client/
+        bin/
+          nephos-node/  nephos/        -- the server binary: wires everything, `nephos serve`
       migrations/                     -- SQL migrations (sqlx), 0001 = database design v0.1
       web/                            -- Next.js dashboard (nephos-web, Node.js server), pnpm, Tailwind, React Aria Components
       addons/                         -- built-in toolchain manifests: go, node, python, rust, docker

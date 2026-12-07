@@ -34,7 +34,7 @@ use sqlx::postgres::PgPoolOptions;
 
 /// The embedded migration set from the repository-root `migrations/`
 /// directory, applied in filename order.
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../../migrations");
 
 /// A live PostgreSQL pool with every embedded migration applied.
 #[derive(Clone)]

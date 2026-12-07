@@ -2,7 +2,11 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
-<<<<<<< Updated upstream
+## 2026-12-06 — crates grouped into folders (issue #103, decided by Tae)
+
+- **Layout**: `crates/` is grouped by role — `core/` (nephos-core, nephos-proto), `platform/` (nephos-store, nephos-api, nephos-engine, nephos-ipam, nephos-sched), `providers/` (nephos-prov-*), `clients/` (pve-client, cf-client, ts-client), `bin/` (nephos, nephos-node). Crate names and all contracts stay the same; only paths move.
+- **Timing**: done in one PR, after the in-flight PRs merge, so no open branch has to rebase over the renames.
+
 ## 2026-12-06 — Proxmox token: read-only Sys.Audit on / (issue #11, decided by Tae)
 
 - **Exception to ISO-02**: the Nephos API token may hold read-only `Sys.Audit` on `/`. It is needed because PVE 9.3 answers `GET /version` only with it. The token has no write privilege outside pool `nephos`; every change still goes through the `pve-client` guards.
