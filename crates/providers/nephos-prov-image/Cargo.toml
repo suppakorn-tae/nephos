@@ -7,6 +7,12 @@ license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Test-boot contract tests against a nested Proxmox VE 9 (run by the
+# `pve-contract` workflow with the label `needs-pve`). They read the target
+# from the environment and are never run by a plain `cargo test`.
+contract = []
+
 [dependencies]
 # Runtime and data
 tokio = { workspace = true }
@@ -19,6 +25,11 @@ time = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true }
+async-trait = { workspace = true }
+# The Proxmox side of the test boot goes through the guarded client (ARC-01);
+# the test VM's VMID is allocated by the database (ARC-03).
+pve-client = { workspace = true }
+nephos-ipam = { workspace = true }
 
 [lints]
 workspace = true
