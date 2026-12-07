@@ -419,7 +419,14 @@ mod tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pid = std::process::id();
-        let username = format!("{base_username}-{pid}-{counter}");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time is after 1970")
+            .subsec_nanos();
+        // Nanoseconds differ across test processes even when PIDs collide
+        // (container namespacing), and the counter differs within a process,
+        // so the username is unique within and across test processes.
+        let username = format!("{base_username}-{pid}-{counter}-{nanos}");
         let user = create_user(&server.state, &username, false).await;
         let token = sign_in(server, &username, "correct horse battery").await;
         (user, token)
