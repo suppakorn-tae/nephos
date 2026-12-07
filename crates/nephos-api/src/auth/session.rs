@@ -106,6 +106,19 @@ pub fn client_ip(headers: &HeaderMap) -> Option<IpAddr> {
         .ok()
 }
 
+/// Trims `value` to at most `MAX_USER_AGENT` bytes.
+///
+/// If a hard cut at the cap lands inside a multi-byte character, the string
+/// is cut at the last character boundary below the cap instead of being kept
+/// whole, so the result never exceeds the documented byte cap.
+fn trim_user_agent(value: &str) -> &str {
+    let mut end = value.len().min(MAX_USER_AGENT);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 /// The `User-Agent` of the request, trimmed to something storable.
 fn user_agent(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(axum::http::header::USER_AGENT)?.to_str().ok()?;
@@ -113,7 +126,7 @@ fn user_agent(headers: &HeaderMap) -> Option<&str> {
     if trimmed.is_empty() {
         return None;
     }
-    trimmed.get(..MAX_USER_AGENT).or(Some(trimmed))
+    Some(trim_user_agent(trimmed))
 }
 
 /// Starts a session for `user_id` and returns the cookie to set.
@@ -275,5 +288,19 @@ mod tests {
         );
         assert_eq!(user_agent(&headers(&[("user-agent", "  ")])), None);
         assert_eq!(user_agent(&headers(&[])), None);
+    }
+
+    #[test]
+    fn a_multi_byte_user_agent_is_trimmed_at_a_char_boundary() {
+        // "€" is 3 bytes; byte 512 lands inside a character (510 is the last
+        // boundary below the cap), so the result stops at 510 bytes instead
+        // of being kept whole (600 bytes).
+        let long = "€".repeat(200);
+        let trimmed = trim_user_agent(&long);
+        assert_eq!(trimmed.len(), 170 * 3);
+        assert_eq!(trimmed, "€".repeat(170));
+
+        // Under the cap, nothing is cut.
+        assert_eq!(trim_user_agent("short"), "short");
     }
 }

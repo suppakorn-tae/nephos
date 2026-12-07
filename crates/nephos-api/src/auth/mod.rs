@@ -192,9 +192,10 @@ pub(crate) async fn resolve_caller(
 /// What a signed-in person may see on the event stream (UX-06).
 ///
 /// Project membership arrives with issue #17; until then a signed-in person
-/// sees the platform's own (project-less) events, which carry no project
-/// data, and an administrator sees everything. A stream that cannot ask (no
-/// caller) still fails closed in the handler.
+/// who is not an administrator sees nothing (the code fails closed), and an
+/// administrator sees the platform's own (project-less) events, which carry
+/// no project data. A stream that cannot ask (no caller) still fails closed
+/// in the handler.
 fn visibility_for(user: &User) -> Visibility {
     let visibility = Visibility::projects(Vec::new());
     if user.is_admin {
