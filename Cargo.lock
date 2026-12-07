@@ -2060,6 +2060,17 @@ version = "0.0.0"
 [[package]]
 name = "nephos-prov-vpc"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "nephos-core",
+ "pve-client",
+ "serde",
+ "sqlx",
+ "time",
+ "tokio",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-sched"

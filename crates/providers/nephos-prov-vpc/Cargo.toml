@@ -8,6 +8,22 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# workspace crates
+nephos-core = { workspace = true }
+pve-client = { workspace = true }
+
+# runtime
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+# data
+sqlx = { workspace = true, features = ["postgres"] }
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["v7"] }
+time = { workspace = true }
+
+# API docs
+utoipa = { workspace = true }
 
 [lints]
 workspace = true
