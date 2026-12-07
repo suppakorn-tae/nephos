@@ -14,10 +14,10 @@ STORAGE=local-lvm
 # What the Nephos token may do (ISO-02): manage VMs and read the pool, on the pool and on the
 # storages where VM disks and fixture images live (plus read-only Sys.Audit, see below).
 # Nothing on other VMs. VM.Console is needed for console tickets (termproxy/vncproxy 403
-# without it). Datastore.AllocateSpace covers both importing and removing
-# the volume the download-url contract test cleans up; there is no
-# Datastore.Delete privilege in Proxmox VE 9.
-PRIVS='Pool.Audit,Pool.Allocate,VM.Allocate,VM.Audit,VM.Clone,VM.PowerMgmt,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,Datastore.Audit,Datastore.AllocateSpace,VM.Console'
+# without it). Datastore.AllocateSpace covers removing the volume the download-url
+# contract test cleans up; Datastore.AllocateTemplate is needed to start a download-url
+# import; there is no Datastore.Delete privilege in Proxmox VE 9.
+PRIVS='Pool.Audit,Pool.Allocate,VM.Allocate,VM.Audit,VM.Clone,VM.PowerMgmt,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,Datastore.Audit,Datastore.AllocateSpace,Datastore.AllocateTemplate,VM.Console'
 
 pvesh get "/pools/$POOL" >/dev/null 2>&1 || pvesh create /pools --poolid "$POOL" >&2
 pveum role add "$ROLE" --privs "$PRIVS" >&2 2>/dev/null || pveum role modify "$ROLE" --privs "$PRIVS" >&2
