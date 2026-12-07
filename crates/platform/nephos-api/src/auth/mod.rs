@@ -54,6 +54,7 @@ pub mod oidc;
 mod password;
 mod rate_limit;
 mod session;
+pub mod shapes;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -79,6 +80,14 @@ pub use oidc::{
     authorize, callback, create_provider, delete_provider, list_providers, update_provider,
 };
 pub use password::{GeneratedPassword, hash};
+pub use shapes::{
+    __path_create_shape_or_series, __path_delete_shape_or_series, __path_list_shapes,
+    __path_set_default_shape, __path_update_shape_or_series,
+};
+pub use shapes::{
+    create_shape_or_series, delete_shape_or_series, list_shapes, set_default_shape,
+    update_shape_or_series,
+};
 
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};
@@ -113,6 +122,15 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(admin::USER_PATH, patch(admin::update_user))
         .route(admin::USER_PASSWORD_PATH, post(admin::reset_password))
+        .route(
+            shapes::SHAPES_PATH,
+            get(shapes::list_shapes).post(shapes::create_shape_or_series),
+        )
+        .route(
+            shapes::SHAPE_PATH,
+            patch(shapes::update_shape_or_series).delete(shapes::delete_shape_or_series),
+        )
+        .route(shapes::SHAPES_DEFAULT_PATH, post(shapes::set_default_shape))
         .merge(oidc::router(state.clone()))
         .layer(middleware::from_fn_with_state(state, resolve_caller))
 }

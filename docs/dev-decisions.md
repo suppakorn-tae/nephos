@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-07 — default shape invariants (issue #43, PR #151)
+
+- **Exactly one default shape**: the store now enforces the invariant the API already advertised — a second default cannot be created or set (409 `DefaultShapeAlreadySet`), and the last default cannot be cleared or deleted (400 `DefaultShapeRequired`). VM-02 says admins "choose the default shape" (singular); the database enforces at most one, the store now enforces at least one.
+- **Flex is never the default**: `n1.flex` has no preset vCPU/memory, so it cannot fill the size fields on Create VM. Creating or patching it with `is_default: true`, or `POST /api/admin/shapes/default` on it, is rejected with 400 (`FlexCannotBeDefault`).
+- Both guards live in one place, `nephos-store::shapes`; change them there if the behaviour is revisited.
+
 ## 2026-12-06 — crates grouped into folders (issue #103, decided by Tae)
 
 - **Layout**: `crates/` is grouped by role — `core/` (nephos-core, nephos-proto), `platform/` (nephos-store, nephos-api, nephos-engine, nephos-ipam, nephos-sched), `providers/` (nephos-prov-*), `clients/` (pve-client, cf-client, ts-client), `bin/` (nephos, nephos-node). Crate names and all contracts stay the same; only paths move.
