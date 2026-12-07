@@ -29,10 +29,12 @@ It is not part of the required `ci-ok` check. Add the label `needs-pve` to a PR 
    written), forwards `127.0.0.1:8006` (API) and `127.0.0.1:2222` (ssh) and waits for the API.
 4. **Provision**, `provision.sh` + `provision-remote.sh` (idempotent, runs on every boot): creates
    pool `nephos`, role `Nephos`, user `nephos@pve`, token `nephos@pve!panel` (privilege-separated;
-   the secret is new on every run), and the template VM `10000` (tag `nephos-managed`, in the pool).
-   The role has VM, pool and datastore privileges on `/pool/nephos` and `/storage/local-lvm` only
-   (ISO-02). It writes the `PVE_CONTRACT_*` variables the tests read (see
-   `crates/pve-client/tests/contract.rs`) to `$GITHUB_ENV` and `~/pve-nested/contract.env`.
+   the secret is new on every run), and the template VM `10000` (tag `nephos-managed`, in the pool,
+   guest-agent channel enabled). The role has VM, pool and datastore privileges on `/pool/nephos`,
+   `/storage/local-lvm` and `/storage/nephos-fixtures` only (ISO-02), plus `VM.Console` for the
+   contract tests (`Datastore.AllocateSpace` covers importing and removing fixture volumes). It writes the `PVE_CONTRACT_*` variables the tests
+   read (see `crates/pve-client/tests/contract.rs`) to `$GITHUB_ENV` and
+   `~/pve-nested/contract.env`.
    For SDN it also installs FRR if missing, creates the shared EVPN controller `evpn1` (ASN 65000,
    peer = the node itself) and gives the token `SDN.Allocate/Audit/Use` on `/sdn` (role `NephosSdn`).
    The role `NephosClusterFirewallFixture` (`Sys.Modify` on `/`) exists **for the test only**: Proxmox
