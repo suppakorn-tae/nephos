@@ -363,19 +363,18 @@ mod tests {
     /// atomic counter, so parallel test processes never collide on the
     /// Postgres `uuidv7()` timestamp.
     fn test_user_id() -> Uuid {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id() as u64;
         let id = Uuid::now_v7();
         let mut bytes = id.into_bytes();
-        // Encode pid (bytes 8..11) and counter (bytes 12..15) separately instead
-        // of XORing them: XOR is not collision-free across processes
-        // (1000 ^ 500 == 1500 ^ 0). Separate fields guarantee uniqueness since
-        // (pid, counter) pairs are unique within and across processes. The
-        // version (byte 6 high nibble) and variant (byte 7 high bits) from
-        // now_v7() are preserved, so this stays a valid UUIDv7.
-        bytes[8..12].copy_from_slice(&(pid as u32).to_be_bytes());
-        bytes[12..16].copy_from_slice(&(counter as u32).to_be_bytes());
+        // Use the atomic counter for all random bytes (8..16). Within a
+        // process (which maps 1:1 to a test database via TestDatabase) the
+        // counter is strictly increasing, so user ids never collide even
+        // when tests run on multiple threads in parallel. The version and
+        // variant nibbles from now_v7() are preserved, so this stays a
+        // valid UUIDv7.
+        bytes[8..16].copy_from_slice(&counter.to_be_bytes());
         Uuid::from_bytes(bytes)
     }
 
