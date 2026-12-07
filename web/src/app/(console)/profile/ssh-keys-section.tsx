@@ -44,8 +44,9 @@ export function SshKeysSection({ onDeleteKey }: SshKeysSectionProps) {
   };
 
   useEffect(() => {
+    // loadKeys is async, so setState is not called synchronously
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadKeys();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleAddKey = async () => {
