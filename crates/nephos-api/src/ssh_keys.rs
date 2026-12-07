@@ -363,8 +363,7 @@ mod tests {
     /// atomic counter, so parallel test processes never collide on the
     /// Postgres `uuidv7()` timestamp.
     fn test_user_id() -> Uuid {
-        static COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = Uuid::now_v7();
         let mut bytes = id.into_bytes();
