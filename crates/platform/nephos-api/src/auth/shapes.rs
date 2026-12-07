@@ -188,7 +188,8 @@ pub async fn list_shapes(
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
-        (status = 409, description = "The series code or shape size is taken", body = ErrorView),
+        (status = 404, description = "The series does not exist", body = ErrorView),
+        (status = 409, description = "The series code or shape size is taken, or a default shape already exists", body = ErrorView),
         (status = 422, description = "Validation failed", body = ErrorView)
     )
 )]
@@ -220,16 +221,13 @@ pub async fn create_shape_or_series(
         )
         .await
         .map_err(map_shape_error)?;
-        Ok((
-            StatusCode::CREATED,
-            Json(
-                serde_json::to_value(ShapeSeriesView::from(store_shapes::ShapeSeriesWithShapes {
-                    series,
-                    shapes: vec![],
-                }))
-                .unwrap(),
-            ),
-        ))
+        let view = ShapeSeriesView::from(store_shapes::ShapeSeriesWithShapes {
+            series,
+            shapes: vec![],
+        });
+        let body = serde_json::to_value(view)
+            .map_err(|e| Error::Internal(format!("failed to encode series view: {e}")))?;
+        Ok((StatusCode::CREATED, Json(body)))
     } else if body.get("series_code").is_some() {
         // Shape creation
         let req: CreateShapeRequest = serde_json::from_value(body)
@@ -252,10 +250,9 @@ pub async fn create_shape_or_series(
         )
         .await
         .map_err(map_shape_error)?;
-        Ok((
-            StatusCode::CREATED,
-            Json(serde_json::to_value(ShapeView::from(shape)).unwrap()),
-        ))
+        let body = serde_json::to_value(ShapeView::from(shape))
+            .map_err(|e| Error::Internal(format!("failed to encode shape view: {e}")))?;
+        Ok((StatusCode::CREATED, Json(body)))
     } else {
         Err(Error::BadRequest(
             "request must contain either 'code' (series) or 'series_code' (shape)",
@@ -279,7 +276,7 @@ pub async fn create_shape_or_series(
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
         (status = 404, description = "Not found", body = ErrorView),
-        (status = 409, description = "The series code or shape size is taken", body = ErrorView),
+        (status = 409, description = "The shape size is taken in the series, or a default shape already exists", body = ErrorView),
         (status = 422, description = "Validation failed", body = ErrorView)
     )
 )]
@@ -315,7 +312,9 @@ pub async fn update_shape_or_series(
         let shape = store_shapes::update_shape(pool, shape_id, &change)
             .await
             .map_err(map_shape_error)?;
-        Ok(Json(serde_json::to_value(ShapeView::from(shape)).unwrap()))
+        let body = serde_json::to_value(ShapeView::from(shape))
+            .map_err(|e| Error::Internal(format!("failed to encode shape view: {e}")))?;
+        Ok(Json(body))
     } else {
         // Series update
         let req: UpdateSeriesRequest = serde_json::from_value(body)
@@ -334,9 +333,9 @@ pub async fn update_shape_or_series(
             series,
             shapes: vec![],
         };
-        Ok(Json(
-            serde_json::to_value(ShapeSeriesView::from(with_shapes)).unwrap(),
-        ))
+        let body = serde_json::to_value(ShapeSeriesView::from(with_shapes))
+            .map_err(|e| Error::Internal(format!("failed to encode series view: {e}")))?;
+        Ok(Json(body))
     }
 }
 
@@ -355,7 +354,7 @@ pub async fn update_shape_or_series(
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
         (status = 404, description = "Not found", body = ErrorView),
-        (status = 409, description = "Series has shapes, or shape is used by VMs", body = ErrorView)
+        (status = 409, description = "The series has shapes, the shape is used by VMs, or it is the last default shape", body = ErrorView)
     )
 )]
 pub async fn delete_shape_or_series(
@@ -388,6 +387,7 @@ pub async fn delete_shape_or_series(
     request_body = SetDefaultShapeRequest,
     responses(
         (status = 200, description = "The new default shape", body = ShapeView),
+        (status = 400, description = "The shape cannot be the default (flex)", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
         (status = 404, description = "Shape not found", body = ErrorView)
@@ -421,8 +421,20 @@ fn map_shape_error(err: store_shapes::Error) -> Error {
         store_shapes::Error::ShapeInUse(_) => {
             Error::Conflict("shape is used by VMs; cannot delete")
         }
+        store_shapes::Error::InvalidSeriesCode(_) => {
+            Error::BadRequest("series code must be a lower-case letter followed by digits")
+        }
+        store_shapes::Error::InvalidShapeSize(_) => {
+            Error::BadRequest("shape size must be lower-case alphanumeric")
+        }
+        store_shapes::Error::DefaultShapeAlreadySet => {
+            Error::Conflict("a default shape already exists")
+        }
         store_shapes::Error::DefaultShapeRequired => {
             Error::BadRequest("exactly one default shape is required")
+        }
+        store_shapes::Error::FlexCannotBeDefault => {
+            Error::BadRequest("the flex shape cannot be the default")
         }
         store_shapes::Error::FlexMustBeEmpty => {
             Error::BadRequest("flex shape must have no vCPU or memory")
@@ -468,7 +480,23 @@ mod tests {
                 axum::http::StatusCode::CONFLICT,
             ),
             (
+                store_shapes::Error::InvalidSeriesCode("x".into()),
+                axum::http::StatusCode::BAD_REQUEST,
+            ),
+            (
+                store_shapes::Error::InvalidShapeSize("x".into()),
+                axum::http::StatusCode::BAD_REQUEST,
+            ),
+            (
+                store_shapes::Error::DefaultShapeAlreadySet,
+                axum::http::StatusCode::CONFLICT,
+            ),
+            (
                 store_shapes::Error::DefaultShapeRequired,
+                axum::http::StatusCode::BAD_REQUEST,
+            ),
+            (
+                store_shapes::Error::FlexCannotBeDefault,
                 axum::http::StatusCode::BAD_REQUEST,
             ),
             (

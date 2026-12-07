@@ -173,8 +173,20 @@ impl From<nephos_store::shapes::Error> for Error {
             nephos_store::shapes::Error::ShapeInUse(_) => {
                 Self::Conflict("shape is used by VMs; cannot delete")
             }
+            nephos_store::shapes::Error::InvalidSeriesCode(_) => {
+                Self::BadRequest("series code must be a lower-case letter followed by digits")
+            }
+            nephos_store::shapes::Error::InvalidShapeSize(_) => {
+                Self::BadRequest("shape size must be lower-case alphanumeric")
+            }
+            nephos_store::shapes::Error::DefaultShapeAlreadySet => {
+                Self::Conflict("a default shape already exists")
+            }
             nephos_store::shapes::Error::DefaultShapeRequired => {
                 Self::BadRequest("exactly one default shape is required")
+            }
+            nephos_store::shapes::Error::FlexCannotBeDefault => {
+                Self::BadRequest("the flex shape cannot be the default")
             }
             nephos_store::shapes::Error::FlexMustBeEmpty => {
                 Self::BadRequest("flex shape must have no vCPU or memory")

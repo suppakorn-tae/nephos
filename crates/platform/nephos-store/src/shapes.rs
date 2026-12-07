@@ -98,8 +98,16 @@ pub enum Error {
     SeriesHasShapes(String),
     #[error("shape {0} is used by VMs; cannot delete")]
     ShapeInUse(Uuid),
+    #[error("series code {0} is invalid")]
+    InvalidSeriesCode(String),
+    #[error("shape size {0} is invalid")]
+    InvalidShapeSize(String),
+    #[error("a default shape already exists")]
+    DefaultShapeAlreadySet,
     #[error("exactly one default shape is required")]
     DefaultShapeRequired,
+    #[error("the flex shape cannot be the default")]
+    FlexCannotBeDefault,
     #[error("flex shape must have no vCPU or memory")]
     FlexMustBeEmpty,
     #[error("non-flex shape must have vCPU and memory")]
@@ -117,15 +125,14 @@ impl From<sqlx::Error> for Error {
             && let Some(constraint) = db_err.constraint()
         {
             match constraint {
-                "shape_series_pkey" | "shape_series_code_key" => {
+                "shape_series_pkey" => {
                     return Error::SeriesCodeTaken("unknown".to_owned());
                 }
                 "shapes_series_code_size_key" => {
                     return Error::ShapeSizeTaken("unknown".to_owned(), "unknown".to_owned());
                 }
-                "shapes_is_default_partial_idx" => {
-                    return Error::DefaultShapeRequired;
-                }
+                // The partial unique index `create unique index on shapes ((true)) where is_default`.
+                "shapes_expr_idx" => return Error::DefaultShapeAlreadySet,
                 _ => {}
             }
         }
@@ -162,16 +169,19 @@ fn validate_shape(size: &str, vcpu: Option<i16>, memory_mib: Option<i32>) -> Sha
         if vcpu.is_some() || memory_mib.is_some() {
             return Err(Error::FlexMustBeEmpty);
         }
-    } else {
-        if vcpu.is_none() || memory_mib.is_none() {
-            return Err(Error::NonFlexMustHaveSize);
-        }
-        if vcpu.unwrap() <= 0 {
-            return Err(Error::VcpuPositive);
-        }
-        if memory_mib.unwrap() <= 0 {
-            return Err(Error::MemoryPositive);
-        }
+        return Ok(());
+    }
+    let Some(v) = vcpu else {
+        return Err(Error::NonFlexMustHaveSize);
+    };
+    if v <= 0 {
+        return Err(Error::VcpuPositive);
+    }
+    let Some(m) = memory_mib else {
+        return Err(Error::NonFlexMustHaveSize);
+    };
+    if m <= 0 {
+        return Err(Error::MemoryPositive);
     }
     Ok(())
 }
@@ -240,7 +250,7 @@ pub async fn get_default_shape(pool: &PgPool) -> ShapeResult<Option<Shape>> {
 /// Creates a new shape series.
 pub async fn create_series(pool: &PgPool, new: &NewShapeSeries) -> ShapeResult<ShapeSeries> {
     if !valid_series_code(&new.code) {
-        return Err(Error::SeriesCodeTaken(new.code.clone()));
+        return Err(Error::InvalidSeriesCode(new.code.clone()));
     }
     let series = sqlx::query_as::<_, ShapeSeries>(
         "INSERT INTO shape_series (code, description, sort_order) VALUES ($1, $2, $3) \
@@ -261,14 +271,15 @@ pub async fn create_shape(pool: &PgPool, new: &NewShape) -> ShapeResult<Shape> {
         .await?
         .ok_or(Error::SeriesNotFound(new.series_code.clone()))?;
 
+    if !valid_shape_size(&new.size) {
+        return Err(Error::InvalidShapeSize(new.size.clone()));
+    }
+
     // Validate shape data
     validate_shape(&new.size, new.vcpu, new.memory_mib)?;
 
-    if !valid_shape_size(&new.size) {
-        return Err(Error::ShapeSizeTaken(
-            new.size.clone(),
-            new.series_code.clone(),
-        ));
+    if new.is_default && new.size == "flex" {
+        return Err(Error::FlexCannotBeDefault);
     }
 
     let shape = sqlx::query_as::<_, Shape>(
@@ -325,19 +336,24 @@ pub async fn update_shape(pool: &PgPool, id: Uuid, change: &UpdateShape) -> Shap
     let is_default = change.is_default.unwrap_or(current.is_default);
     let sort_order = change.sort_order.unwrap_or(current.sort_order);
 
+    if !valid_shape_size(size) {
+        return Err(Error::InvalidShapeSize(size.to_owned()));
+    }
+
     // Validate shape data
     validate_shape(size, vcpu, memory_mib)?;
 
-    if !valid_shape_size(size) {
-        return Err(Error::ShapeSizeTaken(
-            size.to_owned(),
-            current.series_code.clone(),
-        ));
+    if is_default && size == "flex" {
+        return Err(Error::FlexCannotBeDefault);
     }
 
+    // Refuse to clear the last default in the same statement that applies
+    // the change, so the check and the write cannot race.
+    let removing_last_default = !is_default && current.is_default;
     let shape = sqlx::query_as::<_, Shape>(
         "UPDATE shapes SET size = $2, vcpu = $3, memory_mib = $4, is_default = $5, sort_order = $6 \
          WHERE id = $1 \
+           AND NOT ($7 AND is_default AND (SELECT count(*) FROM shapes WHERE is_default) = 1) \
          RETURNING id, series_code, size, vcpu, memory_mib, is_default, sort_order",
     )
     .bind(id)
@@ -346,45 +362,83 @@ pub async fn update_shape(pool: &PgPool, id: Uuid, change: &UpdateShape) -> Shap
     .bind(memory_mib)
     .bind(is_default)
     .bind(sort_order)
-    .fetch_one(pool)
+    .bind(removing_last_default)
+    .fetch_optional(pool)
     .await?;
-    Ok(shape)
+    match shape {
+        Some(shape) => Ok(shape),
+        None if removing_last_default => {
+            // Re-check so a racing change reads as the right error; the
+            // write itself was atomic, so no bad state is possible.
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM shapes WHERE is_default")
+                .fetch_one(pool)
+                .await?;
+            match get_shape(pool, id).await? {
+                Some(s) if s.is_default && count == 1 => Err(Error::DefaultShapeRequired),
+                _ => Err(Error::ShapeNotFound(id)),
+            }
+        }
+        None => Err(Error::ShapeNotFound(id)),
+    }
 }
 
 /// Deletes a shape series (only if it has no shapes).
 pub async fn delete_series(pool: &PgPool, code: &str) -> ShapeResult<()> {
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM shapes WHERE series_code = $1")
-        .bind(code)
-        .fetch_one(pool)
-        .await?;
-    if count > 0 {
-        return Err(Error::SeriesHasShapes(code.to_owned()));
-    }
-    let done = sqlx::query("DELETE FROM shape_series WHERE code = $1")
-        .bind(code)
-        .execute(pool)
-        .await?;
+    // One statement: the delete cannot race a concurrent shape insert.
+    let done = sqlx::query(
+        "DELETE FROM shape_series WHERE code = $1 \
+         AND NOT EXISTS (SELECT 1 FROM shapes WHERE series_code = $1)",
+    )
+    .bind(code)
+    .execute(pool)
+    .await?;
     if done.rows_affected() == 0 {
-        return Err(Error::SeriesNotFound(code.to_owned()));
+        // Best-effort classification; the write itself was safe either way.
+        let exists = get_series(pool, code).await?.is_some();
+        return if exists {
+            Err(Error::SeriesHasShapes(code.to_owned()))
+        } else {
+            Err(Error::SeriesNotFound(code.to_owned()))
+        };
     }
     Ok(())
 }
 
-/// Deletes a shape (only if not used by any VM).
+/// Deletes a shape (only if no VM uses it and it is not the last default).
 pub async fn delete_shape(pool: &PgPool, id: Uuid) -> ShapeResult<()> {
-    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM virtual_machines WHERE shape_id = $1")
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-    if used > 0 {
-        return Err(Error::ShapeInUse(id));
-    }
-    let done = sqlx::query("DELETE FROM shapes WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    // One statement: the delete cannot race a concurrent VM insert or a
+    // concurrent "set this other shape default" change.
+    let done = sqlx::query(
+        "DELETE FROM shapes WHERE id = $1 \
+         AND NOT EXISTS (SELECT 1 FROM virtual_machines WHERE shape_id = $1) \
+         AND NOT (is_default AND (SELECT count(*) FROM shapes WHERE is_default) = 1)",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     if done.rows_affected() == 0 {
-        return Err(Error::ShapeNotFound(id));
+        // Best-effort classification; the write itself was safe either way.
+        match get_shape(pool, id).await? {
+            None => return Err(Error::ShapeNotFound(id)),
+            Some(shape) => {
+                let used: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM virtual_machines WHERE shape_id = $1")
+                        .bind(id)
+                        .fetch_one(pool)
+                        .await?;
+                if used > 0 {
+                    return Err(Error::ShapeInUse(id));
+                }
+                let defaults: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM shapes WHERE is_default")
+                        .fetch_one(pool)
+                        .await?;
+                if shape.is_default && defaults == 1 {
+                    return Err(Error::DefaultShapeRequired);
+                }
+                return Err(Error::ShapeNotFound(id));
+            }
+        }
     }
     Ok(())
 }
@@ -394,7 +448,10 @@ pub async fn set_default_shape(pool: &PgPool, id: Uuid) -> ShapeResult<Shape> {
     let mut tx = pool.begin().await?;
 
     // Verify shape exists (read from pool, not transaction - just a read)
-    let _ = get_shape(pool, id).await?.ok_or(Error::ShapeNotFound(id))?;
+    let shape = get_shape(pool, id).await?.ok_or(Error::ShapeNotFound(id))?;
+    if shape.size == "flex" {
+        return Err(Error::FlexCannotBeDefault);
+    }
 
     // Clear current default
     sqlx::query("UPDATE shapes SET is_default = false WHERE is_default")
@@ -492,7 +549,103 @@ mod tests {
         )
         .await
         .expect_err("invalid code");
-        assert!(matches!(err, Error::SeriesCodeTaken(_)));
+        assert!(matches!(err, Error::InvalidSeriesCode(_)));
+    }
+
+    #[tokio::test]
+    async fn create_shape_refuses_a_second_default() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let pool = db.pool();
+        // n1.medium is seeded as the only default.
+        let err = create_shape(
+            pool,
+            &NewShape {
+                series_code: "n1".to_owned(),
+                size: "big".to_owned(),
+                vcpu: Some(16),
+                memory_mib: Some(32768),
+                is_default: true,
+                sort_order: 10,
+            },
+        )
+        .await
+        .expect_err("second default");
+        assert!(matches!(err, Error::DefaultShapeAlreadySet));
+    }
+
+    #[tokio::test]
+    async fn update_shape_refuses_to_clear_the_last_default() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let pool = db.pool();
+        let current = get_default_shape(pool)
+            .await
+            .expect("default")
+            .expect("exists");
+        let err = update_shape(
+            pool,
+            current.id,
+            &UpdateShape {
+                is_default: Some(false),
+                ..UpdateShape::default()
+            },
+        )
+        .await
+        .expect_err("last default");
+        assert!(matches!(err, Error::DefaultShapeRequired));
+        // The default is still there.
+        let still = get_default_shape(pool)
+            .await
+            .expect("default")
+            .expect("exists");
+        assert_eq!(still.id, current.id);
+    }
+
+    #[tokio::test]
+    async fn flex_cannot_be_the_default_shape() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let pool = db.pool();
+        let flex = list_all(pool)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|s| s.series.code == "n1")
+            .and_then(|s| s.shapes.into_iter().find(|s| s.size == "flex"))
+            .expect("flex");
+        let err = set_default_shape(pool, flex.id)
+            .await
+            .expect_err("flex default");
+        assert!(matches!(err, Error::FlexCannotBeDefault));
+        // And via create, in a series that exists:
+        create_series(
+            pool,
+            &NewShapeSeries {
+                code: "m1".to_owned(),
+                description: "test".to_owned(),
+                sort_order: 1,
+            },
+        )
+        .await
+        .expect("m1");
+        let err = create_shape(
+            pool,
+            &NewShape {
+                series_code: "m1".to_owned(),
+                size: "flex".to_owned(),
+                vcpu: None,
+                memory_mib: None,
+                is_default: true,
+                sort_order: 0,
+            },
+        )
+        .await
+        .expect_err("flex default");
+        assert!(matches!(err, Error::FlexCannotBeDefault));
     }
 
     #[tokio::test]

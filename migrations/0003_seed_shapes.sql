@@ -1,7 +1,8 @@
 -- Seed the default n1 shape series with its 6 shapes (VM-02).
 -- The n1 series is general-purpose, generation 1. Only default at install;
 -- admins can add, edit, remove series and shapes afterwards.
--- Shape IDs are stable UUIDv7 generated here; future admin edits insert new rows.
+-- Shape IDs are stable UUIDv7 literals (the same ids on every install);
+-- future admin edits insert new rows.
 
 -- n1 series: general purpose, gen 1
 insert into shape_series (code, description, sort_order)
@@ -13,7 +14,7 @@ on conflict (code) do update set
 -- n1.micro: 1 vCPU, 1 GiB
 insert into shapes (id, series_code, size, vcpu, memory_mib, is_default, sort_order)
 values (
-    '0195f3c0-0a8e-7b3e-8c5f-0a8e7b3e8c5f'::uuid, -- uuidv7 placeholder, generated at migration time
+    '0195f3c0-0a8e-7b3e-8c5f-0a8e7b3e8c5f'::uuid, -- stable UUIDv7 literal
     'n1', 'micro', 1, 1024, false, 0
 )
 on conflict (series_code, size) do update set

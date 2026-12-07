@@ -1118,7 +1118,16 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The series code or shape size is taken */
+            /** @description The series does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The series code or shape size is taken, or a default shape already exists */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1158,6 +1167,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ShapeView"];
+                };
+            };
+            /** @description The shape cannot be the default (flex) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
                 };
             };
             /** @description Not signed in */
@@ -1235,7 +1253,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Series has shapes, or shape is used by VMs */
+            /** @description The series has shapes, the shape is used by VMs, or it is the last default shape */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1306,7 +1324,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The series code or shape size is taken */
+            /** @description The shape size is taken in the series, or a default shape already exists */
             409: {
                 headers: {
                     [name: string]: unknown;

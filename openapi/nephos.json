@@ -105,8 +105,18 @@
               }
             }
           },
+          "404": {
+            "description": "The series does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
           "409": {
-            "description": "The series code or shape size is taken",
+            "description": "The series code or shape size is taken, or a default shape already exists",
             "content": {
               "application/json": {
                 "schema": {
@@ -152,6 +162,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ShapeView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The shape cannot be the default (flex)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
                 }
               }
             }
@@ -243,7 +263,7 @@
             }
           },
           "409": {
-            "description": "Series has shapes, or shape is used by VMs",
+            "description": "The series has shapes, the shape is used by VMs, or it is the last default shape",
             "content": {
               "application/json": {
                 "schema": {
@@ -328,7 +348,7 @@
             }
           },
           "409": {
-            "description": "The series code or shape size is taken",
+            "description": "The shape size is taken in the series, or a default shape already exists",
             "content": {
               "application/json": {
                 "schema": {
