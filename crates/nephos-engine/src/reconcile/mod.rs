@@ -161,11 +161,19 @@ impl Reconciler {
                         Some(StepOutcome::Ok),
                     )
                     .await?;
+                    // The wait job's dedupe key must not collide with the
+                    // in-flight reconcile job's `reconcile:{resource_id}` key,
+                    // or `on conflict (dedupe_key) do nothing` drops it.
+                    // `operation_id` is fresh per `reconcile_resource` call, so
+                    // consecutive waits stay distinct.
                     self.queue
                         .enqueue(
-                            &NewJob::new("reconcile", format!("reconcile:{}", resource_id))
-                                .for_resource(resource_id)
-                                .run_after(run_after),
+                            &NewJob::new(
+                                "reconcile",
+                                format!("reconcile:wait:{}:{}", resource_id, operation_id),
+                            )
+                            .for_resource(resource_id)
+                            .run_after(run_after),
                         )
                         .await?;
                     terminal = Some((OperationStatus::Waiting, Some(run_after)));
@@ -744,6 +752,59 @@ mod tests {
         let r = read_resource(pool, id).await;
         assert!(r.is_current());
         assert_eq!(r.phase, Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn wait_dedupe_key_does_not_collide_with_in_flight_job() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 2, 0, None).await;
+
+        let mut registry = Registry::new();
+        registry.register(Box::new(WaitProvider));
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
+
+        // An in-flight reconcile job carries dedupe key `reconcile:{resource_id}`.
+        let in_flight = NewJob::new("reconcile", format!("reconcile:{id}")).for_resource(id);
+        let enqueued = reconciler
+            .queue()
+            .enqueue(&in_flight)
+            .await
+            .expect("enqueue");
+        assert!(enqueued.created, "the in-flight job is created");
+
+        // The provider returns Wait, so the reconciler re-queues a wait job.
+        let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
+        let ReconcileOutcome::Waiting { .. } = outcome else {
+            panic!("expected Waiting, got {outcome:?}");
+        };
+
+        // The wait job got its own dedupe key `reconcile:wait:{id}:{op}` instead
+        // of colliding with the in-flight `reconcile:{id}` job: both jobs live.
+        let (count,): (i64,) = sqlx::query_as("select count(*) from jobs")
+            .fetch_one(pool)
+            .await
+            .expect("count jobs");
+        assert_eq!(count, 2, "in-flight job plus the wait job");
+
+        // The pre-enqueued job survives untouched.
+        let (key,): (String,) = sqlx::query_as("select dedupe_key from jobs where dedupe_key = $1")
+            .bind(format!("reconcile:{id}"))
+            .fetch_one(pool)
+            .await
+            .expect("read in-flight job");
+        assert_eq!(key, format!("reconcile:{id}"));
+
+        // The wait job has its own key.
+        let (wait_count,): (i64,) =
+            sqlx::query_as("select count(*) from jobs where dedupe_key like $1")
+                .bind("reconcile:wait:%")
+                .fetch_one(pool)
+                .await
+                .expect("count wait jobs");
+        assert_eq!(wait_count, 1, "a wait job with its own dedupe key");
     }
 
     #[tokio::test]
