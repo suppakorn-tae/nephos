@@ -8,6 +8,7 @@ pub mod auth;
 pub mod config;
 pub mod health;
 pub mod openapi;
+pub mod profile;
 pub mod projects;
 pub mod sse;
 pub mod ssh_keys;
@@ -95,5 +96,6 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
+        .merge(profile::router(state.clone()))
         .with_state(state)
 }

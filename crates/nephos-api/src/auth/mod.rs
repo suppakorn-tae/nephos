@@ -224,6 +224,11 @@ pub struct UserView {
     pub email: Option<String>,
     /// Whether the user is an administrator.
     pub is_admin: bool,
+    /// IANA time zone name (e.g. "Asia/Bangkok"). NULL = NEPHOS_DEFAULT_TZ (UX-09).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Theme preference: system, light, or dark (UX-07).
+    pub theme: nephos_store::users::ThemeMode,
     /// Whether the account is disabled.
     pub disabled: bool,
     /// Whether the account has a local password.
@@ -247,6 +252,8 @@ impl From<&User> for UserView {
             last_name: user.last_name.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            timezone: user.timezone.clone(),
+            theme: user.theme,
             disabled: user.disabled,
             has_password: user.has_password,
             must_change: user.must_change,

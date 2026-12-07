@@ -7,13 +7,11 @@ import { Menu, MenuItem, MenuSection, Tooltip, TooltipTrigger } from '@/componen
 import { TOP_BAR_FOCUS } from './styles';
 import { initialsOf, type ShellUser } from './shell-data';
 import { signOut } from '@/app/(auth)/sign-in/actions';
+import { useRouter } from 'next/navigation';
 
-/**
- * Profile is not built yet (kept disabled). Sign out ends the session through
- * the Next.js server action, which clears the `__Host-nephos` cookie and calls
- * POST /api/auth/logout.
- */
 export function UserMenu({ user }: { user: ShellUser }) {
+  const router = useRouter();
+
   return (
     <MenuTrigger>
       <TooltipTrigger delay={400}>
@@ -26,9 +24,10 @@ export function UserMenu({ user }: { user: ShellUser }) {
         <Tooltip>{user.name}</Tooltip>
       </TooltipTrigger>
       <Menu
-        disabledKeys={['profile']}
         onAction={(key) => {
-          if (key === 'sign-out') {
+          if (key === 'profile') {
+            router.push('/profile');
+          } else if (key === 'sign-out') {
             signOut();
           }
         }}

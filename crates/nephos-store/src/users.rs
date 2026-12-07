@@ -40,6 +40,29 @@ use uuid::Uuid;
 
 use thiserror::Error;
 
+/// Theme preference. Mirrors the `theme_mode` enum.
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Debug,
+    sqlx::Type,
+    utoipa::ToSchema,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[sqlx(type_name = "theme_mode", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Follow the operating system / browser preference.
+    System,
+    /// Always use the light theme.
+    Light,
+    /// Always use the dark theme.
+    Dark,
+}
+
 /// A person, as the API and the dashboard see them.
 ///
 /// `has_password` and `must_change` come from `password_credentials`; an
@@ -58,6 +81,10 @@ pub struct User {
     pub email: Option<String>,
     /// Whether the user is an administrator (ACC-02).
     pub is_admin: bool,
+    /// IANA time zone name (e.g. "Asia/Bangkok"). NULL = NEPHOS_DEFAULT_TZ (UX-09).
+    pub timezone: Option<String>,
+    /// Theme preference: system, light, or dark (UX-07).
+    pub theme: ThemeMode,
     /// Set when the account may not sign in any more.
     pub disabled: bool,
     /// Last successful sign-in, in UTC.
@@ -106,6 +133,19 @@ pub struct UserChange {
     pub is_admin: bool,
     /// Whether the account is disabled.
     pub disabled: bool,
+}
+
+/// Preferences a user can change themselves (AUTH-07, UX-07, UX-09).
+#[derive(Clone, Debug)]
+pub struct UserPreferences {
+    /// First name.
+    pub first_name: String,
+    /// Last name.
+    pub last_name: String,
+    /// IANA time zone name (e.g. "Asia/Bangkok"); `None` clears to default.
+    pub timezone: Option<String>,
+    /// Theme preference: system, light, or dark.
+    pub theme: ThemeMode,
 }
 
 /// A password credential row.
@@ -190,6 +230,7 @@ pub fn normalize_username(username: &str) -> String {
 macro_rules! user_fields {
     () => {
         "u.id, u.username, u.first_name, u.last_name, u.email, u.is_admin, \
+         u.timezone, u.theme, \
          u.disabled_at is not null as disabled, u.last_login_at, u.created_at, \
          exists (select 1 from password_credentials pc where pc.user_id = u.id) as has_password, \
          coalesce((select pc.must_change from password_credentials pc where pc.user_id = u.id), \
@@ -347,6 +388,42 @@ async fn apply_change(
         .bind(change.email.as_deref())
         .bind(change.is_admin)
         .bind(change.disabled)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Updates a user's own preferences (name, timezone, theme).
+///
+/// This does not require admin rights and does not check the last-admin guard.
+pub async fn update_preferences(pool: &PgPool, id: Uuid, prefs: &UserPreferences) -> Result<User> {
+    let mut tx = pool.begin().await?;
+    let _current = match by_id(&mut *tx, id).await? {
+        Some(user) => user,
+        None => return Err(Error::NotFound(id)),
+    };
+
+    apply_preferences(&mut tx, id, prefs).await?;
+    let user = by_id(&mut *tx, id).await?.ok_or(Error::NotFound(id))?;
+    tx.commit().await?;
+    Ok(user)
+}
+
+/// Writes the user preferences inside `tx`.
+async fn apply_preferences(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    prefs: &UserPreferences,
+) -> Result<()> {
+    let sql = "update users set first_name = $2, last_name = $3, timezone = $4, theme = $5, \
+               updated_at = now() \
+               where id = $1";
+    sqlx::query(sql)
+        .bind(id)
+        .bind(&prefs.first_name)
+        .bind(&prefs.last_name)
+        .bind(prefs.timezone.as_deref())
+        .bind(prefs.theme)
         .execute(&mut **tx)
         .await?;
     Ok(())

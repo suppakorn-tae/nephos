@@ -114,3 +114,24 @@ export const StatusDisabledIcon = (p: SVGProps<SVGSVGElement>) => (
     <path d="M4 12 12 4" />
   </Icon>
 );
+
+export const KeyIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M10 4V2a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v2M14 4v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4" />
+    <path d="M8 10v4" />
+    <path d="M6 14h4" />
+  </Icon>
+);
+
+export const CopyIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <rect x="8" y="2" width="6" height="12" rx="1" />
+    <path d="M4 14V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8" />
+  </Icon>
+);
+
+export const TrashIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M3 4h10M5 4v10a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V4M7 4l1 10M11 4l-1 10" />
+  </Icon>
+);

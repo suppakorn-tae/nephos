@@ -2045,6 +2045,7 @@ dependencies = [
  "time",
  "tokio",
  "url",
+ "utoipa",
  "uuid",
  "zeroize",
 ]
