@@ -83,8 +83,9 @@ FIXTURE_STORAGE=nephos-fixtures
 FIXTURE_DIR=/var/lib/pve-fixtures
 mkdir -p "$FIXTURE_DIR"
 if ! pvesh get "/storage/$FIXTURE_STORAGE" >/dev/null 2>&1; then
-  pvesh create /storage --storage "$FIXTURE_STORAGE" --type dir --dir "$FIXTURE_DIR" \
-    --content import,images >&2
+  # pvesh create /storage does not accept the dir-storage --dir option in
+  # Proxmox VE 9, so use pvesm add instead (same underlying config).
+  pvesm add dir "$FIXTURE_STORAGE" --path "$FIXTURE_DIR" --content import,images >&2
 fi
 pveum acl modify "/storage/$FIXTURE_STORAGE" --roles "$ROLE" --users "$USERID" >&2
 pveum acl modify "/storage/$FIXTURE_STORAGE" --roles "$ROLE" --tokens "$USERID!$TOKEN" >&2
