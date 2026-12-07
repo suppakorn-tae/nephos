@@ -23,8 +23,8 @@ export function SshKeysSection({ onDeleteKey }: SshKeysSectionProps) {
   const [isLoading, setIsLoading] = useState(true);
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatedKey, setGeneratedKey] = useState<GenerateSshKeyResponse | null>(null);
-  const [showGenerateDialog, setShowGenerateDialog] = useState(false);
-  const [showAddDialog, setShowAddDialog] = useState(false);
+  const [_showGenerateDialog, setShowGenerateDialog] = useState(false);
+  const [_showAddDialog, setShowAddDialog] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
   const [newPublicKey, setNewPublicKey] = useState('');
   const [isAdding, setIsAdding] = useState(false);
@@ -45,6 +45,7 @@ export function SshKeysSection({ onDeleteKey }: SshKeysSectionProps) {
 
   useEffect(() => {
     loadKeys();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleAddKey = async () => {

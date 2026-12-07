@@ -7,11 +7,9 @@ import { Toaster, toast } from '@/components/ui/toast';
 import { Button } from '@/components/ui/button';
 import { TextField } from '@/components/ui/text-field';
 import { Select, SelectItem } from '@/components/ui/select';
-import { Dialog, DialogTrigger, Modal } from '@/components/ui/dialog';
 import { ConfirmDialog } from '@/components/ui/dialog';
 import { SshKeysSection } from './ssh-keys-section';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/ui/tabs';
-import { cn } from '@/components/ui/cn';
 import type { components } from '@/api/schema';
 import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
 
