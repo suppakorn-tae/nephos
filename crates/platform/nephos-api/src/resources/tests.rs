@@ -736,6 +736,7 @@ async fn real_vm_store_creates_row_and_patches_desired_power() {
     let g = get_json(&server, &path, Some(&token)).await;
     assert_eq!(g.json()["spec"]["desired_power"], "stopped");
     assert_eq!(g.json()["spec"]["vcpu"], 2);
+    assert_eq!(g.json()["spec"]["cpu_type"], "x86-64-v3");
     assert_eq!(g.json()["generation"], 2);
 
     // A resize keeps the other fields.

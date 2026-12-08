@@ -47,6 +47,21 @@ const IMMUTABLE: &[&str] = &[
     "pinned_host_id",
 ];
 
+/// The Proxmox and database name of the default CPU model. `CpuType`'s serde
+/// name for it is `x86-64--v3` (kebab-case splits every digit run), so the
+/// API speaks the real name and converts at the edge.
+const CPU_V3: &str = "x86-64-v3";
+const CPU_V3_SERDE: &str = "x86-64--v3";
+
+/// Swaps the `cpu_type` spelling between the API and serde, in `map`.
+fn swap_cpu(map: &mut Map<String, Value>, from: &str, to: &str) {
+    if let Some(v) = map.get_mut("cpu_type")
+        && v.as_str() == Some(from)
+    {
+        *v = Value::from(to);
+    }
+}
+
 /// Validates and stores the spec of `vm` resources.
 #[derive(Clone)]
 pub struct VmSpecStore {
@@ -91,7 +106,7 @@ fn check_keys(map: &Map<String, Value>) -> Result<(), SpecError> {
 /// The create defaults, for fields a client may leave out.
 fn with_defaults(mut map: Map<String, Value>) -> Map<String, Value> {
     for (key, value) in [
-        ("cpu_type", Value::from("x86-64-v3")),
+        ("cpu_type", Value::from(CPU_V3)),
         ("password_login", Value::from(false)),
         ("package_upgrade", Value::from(true)),
         ("serial_console", Value::from(true)),
@@ -105,6 +120,7 @@ fn with_defaults(mut map: Map<String, Value>) -> Map<String, Value> {
 /// Builds the typed spec from a complete body.
 fn parse(mut map: Map<String, Value>, project_id: Uuid) -> Result<VmSpec, SpecError> {
     map.insert("project_id".to_owned(), Value::from(project_id.to_string()));
+    swap_cpu(&mut map, CPU_V3, CPU_V3_SERDE);
     serde_json::from_value(Value::Object(map)).map_err(|e| {
         invalid(
             format!("the spec is not valid: {e}"),
@@ -118,6 +134,7 @@ fn stored(spec: &VmSpec) -> Result<Map<String, Value>, SpecError> {
     match serde_json::to_value(spec) {
         Ok(Value::Object(mut map)) => {
             map.remove("project_id");
+            swap_cpu(&mut map, CPU_V3_SERDE, CPU_V3);
             Ok(map)
         }
         _ => Err(invalid(
