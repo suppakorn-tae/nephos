@@ -13,7 +13,7 @@ pub(crate) mod tests;
 use std::time::Duration;
 
 use pve_client::{
-    CloneRequest, DownloadUrlRequest, Error as PveError, PveClient, StorageContent, Upid,
+    CloneRequest, DownloadUrlRequest, Error as PveError, PveClient, StorageContent, Upid, VmCreate,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -126,12 +126,15 @@ impl ImageOps for PveImageOps {
         self.client.delete_volume(node, storage, volid).await
     }
 
-    async fn create_vm_from_import(&self, _spec: &ImportVm) -> OpsResult<Option<Upid>> {
-        // pve-client has no VM create yet; tracked as its own issue so this
-        // PR stays inside the image provider. Fails closed, sends nothing.
-        Err(PveError::Config(
-            "pve-client cannot create a VM from an imported disk yet".into(),
-        ))
+    async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>> {
+        let req = VmCreate::new(
+            &spec.node,
+            spec.vmid,
+            &spec.name,
+            &spec.storage,
+            &spec.import_volid,
+        );
+        self.client.create_vm(&req).await
     }
 
     async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>> {

@@ -8,7 +8,7 @@
 //! path ([`PveClient::find_vm`] / [`PveClient::find_lxc`]).
 //!
 //! Steps are safe to retry (ARC-03): `start`, `stop`, `shutdown`, `delete`,
-//! `clone`, `create_lxc`, `download_url` and `make_template` return `None`
+//! `clone`, `create_vm`, `create_lxc`, `download_url` and `make_template` return `None`
 //! instead of a task when there is nothing left to do. Long operations return a
 //! [`Upid`]; store it, then [`PveClient::wait_task`]. One call is *not* in the
 //! retry-safe set: [`PveClient::agent_exec`] starts a command in the guest, so
@@ -24,6 +24,7 @@ mod agent;
 mod client;
 mod config;
 mod console;
+mod create;
 mod error;
 mod firewall;
 mod guard;
@@ -39,6 +40,7 @@ pub use agent::{
 pub use client::{CloneRequest, PveClient, VmConfigUpdate};
 pub use config::{Config, Secret, TlsTrust};
 pub use console::ConsoleTicket;
+pub use create::VmCreate;
 pub use error::{Error, GuardViolation, Result};
 pub use firewall::{
     FirewallOptions, IpSet, IpSetEntry, IpSetEntrySpec, LogLevel, Policy, Rule, RuleAction,

@@ -35,6 +35,7 @@ PVE_CONTRACT_IMPORT_STORAGE=nephos-fixtures
 PVE_CONTRACT_IMPORT_URL=https://raw.githubusercontent.com/${FIXTURE_REPO}/${FIXTURE_REF}/ci/pve/fixtures/nephos-contract.qcow2
 PVE_CONTRACT_IMPORT_SHA256=1cf9628816a6a48f951f27c6bf3205f294978c359041499358a183814c101c97
 PVE_CONTRACT_AGENT_VMID=19001
+PVE_CONTRACT_CREATE_VMID=19002
 ENV
 log "provisioned; contract variables in $ENV_FILE (source it, or 'set -a; . file; set +a')"
 if [ -n "${GITHUB_ENV:-}" ]; then cat "$ENV_FILE" >>"$GITHUB_ENV"; fi
