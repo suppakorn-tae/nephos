@@ -31,6 +31,11 @@
 //!   spent or the reaper dead-letters the job, [`Queue`] fails the operation
 //!   and moves the resource to `error` in the same transaction that deletes
 //!   the job.
+//! - **Typed state is checkpointed on the resource.** The kind's typed
+//!   `spec` and `status` live in JSONB columns on `resources`
+//!   (`0008_engine_spec_status.sql`); the typed adapter rehydrates them before
+//!   every provider call and the engine persists the mutated `status` with
+//!   each step, so a resume continues from durable typed state.
 //! - **Superseded operations finish with the winner.** An operation whose
 //!   generation was applied by a later one (the job carries only the newest)
 //!   gets the same final status, so none stays `queued`.
@@ -38,7 +43,6 @@
 //! [`request_reconcile`] is the one way to ask for a reconcile: the API calls
 //! it in its write transaction.
 
-use std::any::Any;
 use std::time::Duration as StdDuration;
 
 use sqlx::{PgConnection, PgPool, Row};
@@ -82,8 +86,6 @@ pub struct Reconciler {
     pool: PgPool,
     queue: Queue,
     registry: Registry,
-    /// Context handed to every provider call (downcast by the provider).
-    ctx: Box<dyn Any + Send + Sync>,
     /// Pauses provider steps while Proxmox has no quorum (NFR-06).
     gate: Option<ClusterGate>,
     /// How long a claimed job is leased; renewed at a third of it while it runs.
@@ -92,19 +94,16 @@ pub struct Reconciler {
 
 impl Reconciler {
     /// A new reconciler over `pool`, using `queue` to reschedule `Wait` steps
-    /// and `registry` to look up providers by kind. `ctx` is handed to every
-    /// provider call.
-    pub fn new(
-        pool: PgPool,
-        queue: Queue,
-        registry: Registry,
-        ctx: impl Any + Send + Sync,
-    ) -> Self {
+    /// and `registry` to look up providers by kind.
+    ///
+    /// Providers carry their own context (the services they need) through the
+    /// typed [`nephos_core::provider::Provider`] adapter, so the reconciler
+    /// itself holds no context.
+    pub fn new(pool: PgPool, queue: Queue, registry: Registry) -> Self {
         Self {
             pool,
             queue,
             registry,
-            ctx: Box::new(ctx),
             gate: None,
             lease: LEASE,
         }
@@ -223,7 +222,7 @@ impl Reconciler {
                 (Step::Wait(RECHECK_AFTER), READ_ONLY_REASON)
             } else {
                 (
-                    provider.reconcile(self.ctx.as_ref(), &mut resource).await,
+                    provider.reconcile(&mut resource).await,
                     PROVIDER_WAIT_REASON,
                 )
             };
@@ -444,7 +443,8 @@ impl Reconciler {
     async fn load_resource(&self, id: Uuid) -> Result<Option<EngineResource>> {
         let row = sqlx::query(
             "select id, project_id, kind, name, parent_id, phase::text as phase, generation,
-                    observed_generation, error_reason, error_hint, created_at, updated_at, deleting_at
+                    observed_generation, error_reason, error_hint, created_at, updated_at, deleting_at,
+                    spec, status
              from resources where id = $1",
         )
         .bind(id)
@@ -468,6 +468,8 @@ impl Reconciler {
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
             deleting_at: row.get("deleting_at"),
+            spec: row.get("spec"),
+            status: row.get("status"),
             conditions,
         }))
     }
@@ -698,12 +700,16 @@ impl Reconciler {
         }))
     }
 
-    /// Deletes `resource`'s owned children first (post-order), then the
-    /// resource row itself.
+    /// Deletes `resource`'s owned children first (post-order), then calls the
+    /// kind's provider to remove what the resource created in the real world,
+    /// and finally removes the resource row.
     ///
-    /// `adopt` is the API's delete operation. The delete step, the operation's
-    /// end and the row removal commit together, so a re-run never finds a
-    /// finished operation with the resource still there.
+    /// `adopt` is the API's delete operation. Children are deleted before
+    /// their parent (ARC-08). The provider's `delete` is idempotent (ARC-03):
+    /// each step is committed once and a re-run continues from the last
+    /// durable step. The delete step, the operation's end and the row removal
+    /// commit together, so a re-run never finds a finished operation with the
+    /// resource still there.
     async fn delete_resource(
         &self,
         resource: &mut EngineResource,
@@ -722,40 +728,139 @@ impl Reconciler {
             Box::pin(self.delete_resource(&mut child, None)).await?;
         }
 
+        let provider = match self.registry.get(&resource.kind) {
+            Some(p) => p,
+            None => return Err(Error::ProviderNotRegistered(resource.kind.clone())),
+        };
+
         let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
+        let started = OffsetDateTime::now_utc();
+        let step = provider.delete(resource).await;
+        match step {
+            Step::Done => {
+                let finished = OffsetDateTime::now_utc();
+                let mut tx = self.pool.begin().await?;
+                insert_step(
+                    &mut tx,
+                    operation_id,
+                    seq,
+                    "delete",
+                    started,
+                    finished,
+                    StepOutcome::Ok,
+                )
+                .await?;
+                update_resource(&mut tx, resource).await?;
+                for condition in &resource.conditions {
+                    upsert_condition(&mut tx, resource.id, condition).await?;
+                }
+                // This operation succeeds; every other open one for the
+                // resource is moot once it is gone.
+                sqlx::query(
+                    "update operations set status = 'cancelled', finished_at = $3
+                     where resource_id = $1 and id <> $2
+                       and status in ('queued', 'running', 'waiting')",
+                )
+                .bind(resource.id)
+                .bind(operation_id)
+                .bind(finished)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "update operations set status = 'succeeded', finished_at = $2 where id = $1",
+                )
+                .bind(operation_id)
+                .bind(finished)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("delete from resources where id = $1")
+                    .bind(resource.id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(ReconcileOutcome::Deleting)
+            }
+            Step::Progress { name, outcome } => {
+                self.commit_step(
+                    resource,
+                    operation_id,
+                    seq,
+                    name,
+                    started,
+                    outcome,
+                    Tail::Continue,
+                )
+                .await?;
+                // Continue the delete on a fresh job, due at once.
+                self.enqueue_delete(resource.id, operation_id).await?;
+                Ok(ReconcileOutcome::Waiting {
+                    run_after: OffsetDateTime::now_utc(),
+                })
+            }
+            Step::Wait(duration) => {
+                let run_after = OffsetDateTime::now_utc()
+                    + TimeDuration::try_from(duration).unwrap_or(TimeDuration::ZERO);
+                self.commit_step(
+                    resource,
+                    operation_id,
+                    seq,
+                    "wait",
+                    started,
+                    StepOutcome::Ok,
+                    Tail::Wait(run_after, PROVIDER_WAIT_REASON),
+                )
+                .await?;
+                Ok(ReconcileOutcome::Waiting { run_after })
+            }
+            Step::Error(reason) => {
+                resource.set_error(reason.clone(), None);
+                let finished = OffsetDateTime::now_utc();
+                let mut tx = self.pool.begin().await?;
+                insert_step(
+                    &mut tx,
+                    operation_id,
+                    seq,
+                    "delete",
+                    started,
+                    finished,
+                    StepOutcome::Failed,
+                )
+                .await?;
+                update_resource(&mut tx, resource).await?;
+                sqlx::query(
+                    "update operations set status = 'failed', finished_at = $2, error_message = $3
+                     where id = $1",
+                )
+                .bind(operation_id)
+                .bind(finished)
+                .bind(&reason)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(ReconcileOutcome::Errored {
+                    reason: resource.error_reason.clone().unwrap_or_default(),
+                })
+            }
+        }
+    }
+
+    /// Queues a job to continue an in-progress delete, due at once. One job
+    /// per resource; re-enqueueing is a no-op (ARC-03).
+    async fn enqueue_delete(&self, resource_id: Uuid, operation_id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        insert_step(
-            &mut tx,
-            operation_id,
-            seq,
-            "delete",
-            now,
-            now,
-            StepOutcome::Ok,
-        )
-        .await?;
-        // This operation succeeds; every other open one for the resource is
-        // moot once it is gone.
         sqlx::query(
-            "update operations set status = 'cancelled', finished_at = $3
-             where resource_id = $1 and id <> $2 and status in ('queued', 'running', 'waiting')",
+            "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
+             values ('reconcile', $1, $2, $3, clock_timestamp())
+             on conflict (dedupe_key) do nothing",
         )
-        .bind(resource.id)
+        .bind(format!("reconcile:delete:{resource_id}"))
+        .bind(resource_id)
         .bind(operation_id)
-        .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("update operations set status = 'succeeded', finished_at = $2 where id = $1")
-            .bind(operation_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("delete from resources where id = $1")
-            .bind(resource.id)
-            .execute(&mut *tx)
-            .await?;
+        notify(&mut tx).await?;
         tx.commit().await?;
-        Ok(ReconcileOutcome::Deleting)
+        Ok(())
     }
 }
 
@@ -970,7 +1075,8 @@ async fn update_resource(conn: &mut PgConnection, resource: &EngineResource) -> 
                 phase = case when deleting_at is not null or generation > $6
                              then phase else $1::resource_phase end,
                 observed_generation = greatest(observed_generation, $2),
-                error_reason = $3, error_hint = $4, updated_at = now()
+                error_reason = $3, error_hint = $4,
+                spec = $7, status = $8, updated_at = now()
          where id = $5",
     )
     .bind(resource.phase.to_string())
@@ -979,6 +1085,8 @@ async fn update_resource(conn: &mut PgConnection, resource: &EngineResource) -> 
     .bind(&resource.error_hint)
     .bind(resource.id)
     .bind(resource.generation as i64)
+    .bind(&resource.spec)
+    .bind(&resource.status)
     .execute(conn)
     .await?;
     Ok(())
@@ -1124,6 +1232,44 @@ mod tests {
         observed: i64,
         deleting_at: Option<OffsetDateTime>,
     ) -> Uuid {
+        insert_resource_with_spec(pool, kind, generation, observed, deleting_at, None).await
+    }
+
+    /// Inserts a `resource_kinds` row and a `resources` row with optional spec,
+    /// returning the id.
+    async fn insert_resource_with_spec(
+        pool: &sqlx::PgPool,
+        kind: &str,
+        generation: i64,
+        observed: i64,
+        deleting_at: Option<OffsetDateTime>,
+        spec: Option<serde_json::Value>,
+    ) -> Uuid {
+        insert_resource_with_spec_and_status(
+            pool,
+            kind,
+            generation,
+            observed,
+            deleting_at,
+            spec,
+            None,
+        )
+        .await
+    }
+
+    /// Inserts a `resource_kinds` row and a `resources` row with optional spec
+    /// and status, returning the id. When absent, the spec and status default
+    /// to valid typed values for the kind's fake provider (so the typed
+    /// adapter can deserialize them).
+    async fn insert_resource_with_spec_and_status(
+        pool: &sqlx::PgPool,
+        kind: &str,
+        generation: i64,
+        observed: i64,
+        deleting_at: Option<OffsetDateTime>,
+        spec: Option<serde_json::Value>,
+        status: Option<serde_json::Value>,
+    ) -> Uuid {
         sqlx::query(
             "insert into resource_kinds (kind, service, display_name) values ($1, 'test', 'Test') \
              on conflict (kind) do nothing",
@@ -1143,16 +1289,45 @@ mod tests {
                 .await
                 .expect("insert project");
 
+        let name = format!("r{}", Uuid::now_v7().simple().to_string()[24..].to_owned());
+        let spec_json = spec.unwrap_or_else(|| match kind {
+            "vpc" => serde_json::json!({ "name": name }),
+            "subnet" => serde_json::json!({
+                "vpc_id": "00000000-0000-0000-0000-000000000000",
+                "snat": true
+            }),
+            "vm" => serde_json::json!({
+                "project_id": "00000000-0000-0000-0000-000000000000",
+                "image_build_id": "00000000-0000-0000-0000-000000000000",
+                "subnet_id": "00000000-0000-0000-0000-000000000000",
+                "vcpu": 1, "memory_mib": 1024, "boot_disk_gib": 20,
+                "boot_storage_class_id": "00000000-0000-0000-0000-000000000000",
+                "cpu_type": "x86-64-v3", "login_user": "nephos",
+                "desired_power": "running"
+            }),
+            _ => serde_json::json!({}),
+        });
+        let status_json = status.unwrap_or_else(|| match kind {
+            // Valid typed statuses for the fake providers below: every
+            // required field present, all progress flags off.
+            "vpc" => serde_json::json!({ "ready": false }),
+            "subnet" => serde_json::json!({ "ready": false }),
+            "vm" => serde_json::json!({ "ready": false }),
+            _ => serde_json::json!({}),
+        });
+
         let (id,): (Uuid,) = sqlx::query_as(
-            "insert into resources (project_id, kind, name, generation, observed_generation, deleting_at)
-             values ($1, $2, $3, $4, $5, $6) returning id",
+            "insert into resources (project_id, kind, name, generation, observed_generation, deleting_at, spec, status)
+             values ($1, $2, $3, $4, $5, $6, $7, $8) returning id",
         )
         .bind(project)
         .bind(kind)
-        .bind(format!("r{}", Uuid::now_v7().simple().to_string()[24..].to_owned()))
+        .bind(&name)
         .bind(generation)
         .bind(observed)
         .bind(deleting_at)
+        .bind(spec_json)
+        .bind(status_json)
         .fetch_one(pool)
         .await
         .expect("insert resource");
@@ -1160,16 +1335,13 @@ mod tests {
     }
 
     async fn read_resource(pool: &sqlx::PgPool, id: Uuid) -> EngineResource {
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new(), ());
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new());
         reconciler
             .load_resource(id)
             .await
             .expect("load resource")
             .expect("resource exists")
     }
-
-    /// Fake ctx: nothing needed.
-    struct Ctx;
 
     /// Idempotent provider: place → clone → boot → Done. Safe to run twice.
     struct IdempotentProvider;
@@ -1180,7 +1352,7 @@ mod tests {
             "fake"
         }
 
-        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+        async fn reconcile(&self, resource: &mut EngineResource) -> Step {
             if resource.is_current() {
                 return Step::Done;
             }
@@ -1226,6 +1398,10 @@ mod tests {
             resource.phase = Phase::Ready;
             Step::Done
         }
+
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
+            Step::Done
+        }
     }
 
     /// Wait provider: returns Wait once, then Done.
@@ -1237,13 +1413,17 @@ mod tests {
             "fake"
         }
 
-        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+        async fn reconcile(&self, resource: &mut EngineResource) -> Step {
             if resource.is_current() {
                 return Step::Done;
             }
             resource.mark_observed();
             resource.phase = Phase::Ready;
             Step::Wait(StdDuration::from_secs(5))
+        }
+
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
+            Step::Done
         }
     }
 
@@ -1256,9 +1436,13 @@ mod tests {
             "fake"
         }
 
-        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+        async fn reconcile(&self, resource: &mut EngineResource) -> Step {
             resource.set_error("boom", Some("try again".to_owned()));
             Step::Error("boom".to_owned())
+        }
+
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
+            Step::Done
         }
     }
 
@@ -1275,7 +1459,7 @@ mod tests {
             r.register(Box::new(IdempotentProvider));
             r
         };
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
 
         let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
         match outcome {
@@ -1324,8 +1508,11 @@ mod tests {
             fn kind(&self) -> &str {
                 "fake"
             }
-            async fn reconcile(&self, _ctx: &dyn Any, _resource: &mut EngineResource) -> Step {
+            async fn reconcile(&self, _resource: &mut EngineResource) -> Step {
                 self.0.fetch_add(1, Ordering::SeqCst);
+                Step::Done
+            }
+            async fn delete(&self, _resource: &mut EngineResource) -> Step {
                 Step::Done
             }
         }
@@ -1340,7 +1527,7 @@ mod tests {
         let mut registry = Registry::new();
         registry.register(Box::new(Counting(calls.clone())));
         let reconciler =
-            Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx).with_gate(gate.clone());
+            Reconciler::new(pool.clone(), Queue::new(pool), registry).with_gate(gate.clone());
 
         // No quorum: the job waits, the provider is never called, nothing fails.
         gate.set_quorate(false);
@@ -1371,7 +1558,7 @@ mod tests {
 
         let mut registry = Registry::new();
         registry.register(Box::new(WaitProvider));
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
 
         let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
         let ReconcileOutcome::Waiting { run_after } = outcome else {
@@ -1411,7 +1598,7 @@ mod tests {
 
         let mut registry = Registry::new();
         registry.register(Box::new(WaitProvider));
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
 
         // An in-flight reconcile job carries dedupe key `reconcile:{resource_id}`.
         let in_flight = NewJob::new("reconcile", format!("reconcile:{id}")).for_resource(id);
@@ -1464,7 +1651,7 @@ mod tests {
 
         let mut registry = Registry::new();
         registry.register(Box::new(ErrorProvider));
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
 
         let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
         let ReconcileOutcome::Errored { reason } = outcome else {
@@ -1516,7 +1703,7 @@ mod tests {
 
         let mut registry = Registry::new();
         registry.register(Box::new(IdempotentProvider));
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
 
         // Record the parent's name before deletion: deleting a resource nulls
         // `operations.resource_id` (ON DELETE SET NULL), so the delete
@@ -1584,7 +1771,7 @@ mod tests {
         let pool = db.pool();
         let id = insert_resource(pool, "vpc", 2, 0, None).await;
 
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new(), Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new());
         let err = reconciler
             .reconcile_resource(id)
             .await
@@ -1669,7 +1856,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         let outcome = reconciler.run_once().await.expect("run").expect("a job");
         assert_eq!(outcome, ReconcileOutcome::Current);
@@ -1702,12 +1888,8 @@ mod tests {
         let op = api_operation(pool, id, "create", 1).await;
         api_request(pool, id, op).await;
 
-        let reconciler = Reconciler::new(
-            pool.clone(),
-            Queue::new(pool),
-            registry_of(ErrorProvider),
-            Ctx,
-        );
+        let reconciler =
+            Reconciler::new(pool.clone(), Queue::new(pool), registry_of(ErrorProvider));
         let outcome = reconciler.run_once().await.expect("run").expect("a job");
         assert!(matches!(outcome, ReconcileOutcome::Errored { .. }));
         assert_eq!(
@@ -1729,7 +1911,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         reconciler
             .queue()
@@ -1787,7 +1968,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         // The retry runs once, then again (a second delivery of the same job).
         for _ in 0..2 {
@@ -1818,7 +1998,7 @@ mod tests {
             fn kind(&self) -> &str {
                 "fake"
             }
-            async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+            async fn reconcile(&self, resource: &mut EngineResource) -> Step {
                 if resource.condition(&ConditionType::Placed).is_none() {
                     resource.set_condition(Condition::new(
                         ConditionType::Placed,
@@ -1830,13 +2010,11 @@ mod tests {
                 }
                 Step::Done
             }
+            async fn delete(&self, _resource: &mut EngineResource) -> Step {
+                Step::Done
+            }
         }
-        let reconciler = Reconciler::new(
-            pool.clone(),
-            Queue::new(pool),
-            registry_of(WaitThenDone),
-            Ctx,
-        );
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(WaitThenDone));
         let outcome = reconciler.run_once().await.expect("run").expect("a job");
         assert!(matches!(outcome, ReconcileOutcome::Waiting { .. }));
         assert_eq!(op_status(pool, op).await.0, "waiting");
@@ -1866,7 +2044,7 @@ mod tests {
             "fake"
         }
 
-        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+        async fn reconcile(&self, resource: &mut EngineResource) -> Step {
             if resource.generation == 1 {
                 let pool = self.0.clone();
                 let op = api_operation(&pool, resource.id, "update", 2).await;
@@ -1881,6 +2059,10 @@ mod tests {
             }
             resource.mark_observed();
             resource.phase = Phase::Ready;
+            Step::Done
+        }
+
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
             Step::Done
         }
     }
@@ -1899,7 +2081,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(WritesDuringRun(pool.clone())),
-            Ctx,
         );
         reconciler.run_once().await.expect("run").expect("a job");
 
@@ -1944,7 +2125,7 @@ mod tests {
             fn kind(&self) -> &str {
                 "fake"
             }
-            async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+            async fn reconcile(&self, resource: &mut EngineResource) -> Step {
                 if resource.generation == 1 {
                     let pool = self.0.clone();
                     sqlx::query("update resources set generation = 2 where id = $1")
@@ -1956,12 +2137,14 @@ mod tests {
                 resource.mark_observed();
                 Step::Done
             }
+            async fn delete(&self, _resource: &mut EngineResource) -> Step {
+                Step::Done
+            }
         }
         let reconciler = Reconciler::new(
             pool.clone(),
             Queue::new(pool),
             registry_of(BumpsSilently(pool.clone())),
-            Ctx,
         );
         reconciler
             .queue()
@@ -2035,7 +2218,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         reconciler.run_once().await.expect("run").expect("a job");
         assert_eq!(op_status(pool, b).await.0, "succeeded");
@@ -2058,7 +2240,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         let outcome = reconciler.run_once().await.expect("run").expect("a job");
         assert_eq!(outcome, ReconcileOutcome::Deleting);
@@ -2079,7 +2260,7 @@ mod tests {
         api_request(pool, id, op).await;
 
         // No provider registered: every attempt errors.
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new(), Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new());
         let max = RetryPolicy::default().max_attempts();
         for _ in 0..max {
             sqlx::query("update jobs set run_after = now()")
@@ -2125,12 +2306,15 @@ mod tests {
         fn kind(&self) -> &str {
             "fake"
         }
-        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+        async fn reconcile(&self, resource: &mut EngineResource) -> Step {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(self.sleep).await;
             if let Step::Error(reason) = &self.step {
                 resource.set_error(reason.clone(), None);
             }
+            self.step.clone()
+        }
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
             self.step.clone()
         }
     }
@@ -2176,8 +2360,7 @@ mod tests {
                 Queue::new(pool).enqueue(&enqueue).await.expect("enqueue");
             }
             let (provider, calls) = scripted(Step::Error("boom".to_owned()));
-            let reconciler =
-                Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider), Ctx);
+            let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider));
 
             // The first attempt: runs to the end, then the worker dies.
             let worker = WorkerId::generate();
@@ -2238,8 +2421,7 @@ mod tests {
         let first = api_operation(pool, id, "create", 1).await;
         api_request(pool, id, first).await;
         let (provider, calls) = scripted(Step::Error("boom".to_owned()));
-        let reconciler =
-            Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider), Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider));
         reconciler.run_once().await.expect("run").expect("job");
 
         let retry = api_operation(pool, id, "update", 1).await;
@@ -2306,7 +2488,7 @@ mod tests {
             .execute(pool)
             .await
             .expect("running");
-        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new(), Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new());
         reconciler
             .queue()
             .enqueue(&NewJob::new("reconcile", format!("reconcile:{id}")).for_resource(id))
@@ -2336,7 +2518,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         // Nine reaps behind it; the tenth lease runs out too.
         sqlx::query(
@@ -2369,9 +2550,8 @@ mod tests {
         api_request(pool, id, op).await;
         let (mut provider, calls) = scripted(Step::Done);
         provider.sleep = StdDuration::from_millis(1200);
-        let reconciler =
-            Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider), Ctx)
-                .with_lease(StdDuration::from_millis(300));
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider))
+            .with_lease(StdDuration::from_millis(300));
 
         let reaper = {
             let queue = Queue::new(pool);
@@ -2419,7 +2599,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         );
         let wait_job = NewJob::new("reconcile", format!("reconcile:wait:{id}:{swept}:0:1"))
             .for_resource(id)
@@ -2449,8 +2628,7 @@ mod tests {
         let op = api_operation(pool, id, "create", 1).await;
         api_request(pool, id, op).await;
         let (provider, _calls) = scripted(Step::Wait(StdDuration::from_secs(30)));
-        let reconciler =
-            Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider), Ctx);
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider));
 
         for cycle in 1..=5 {
             make_all_due(pool).await;
@@ -2482,9 +2660,8 @@ mod tests {
         let id = insert_resource(pool, "fake", 1, 0, None).await;
         let gate = ClusterGate::new();
         let (provider, _calls) = scripted(Step::Wait(StdDuration::from_secs(30)));
-        let reconciler =
-            Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider), Ctx)
-                .with_gate(gate.clone());
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider))
+            .with_gate(gate.clone());
 
         reconciler.reconcile_resource(id).await.expect("wait");
         gate.set_quorate(false);
@@ -2520,7 +2697,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(IdempotentProvider),
-            Ctx,
         )
         .with_gate(gate.clone());
 
@@ -2563,7 +2739,7 @@ mod tests {
             fn kind(&self) -> &str {
                 "fake"
             }
-            async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+            async fn reconcile(&self, resource: &mut EngineResource) -> Step {
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Step::Progress {
                         name: "first",
@@ -2572,6 +2748,9 @@ mod tests {
                 }
                 tokio::time::sleep(StdDuration::from_secs(3)).await;
                 resource.mark_observed();
+                Step::Done
+            }
+            async fn delete(&self, _resource: &mut EngineResource) -> Step {
                 Step::Done
             }
         }
@@ -2588,7 +2767,6 @@ mod tests {
             pool.clone(),
             Queue::new(pool),
             registry_of(SlowSecondStep(calls.clone())),
-            Ctx,
         )
         .with_lease(StdDuration::from_millis(300));
 
@@ -2688,5 +2866,482 @@ mod tests {
         assert_eq!(job_count(pool).await, 0);
         assert_eq!(op_status(pool, op).await.0, "running");
         assert_ne!(read_resource(pool, id).await.phase, Phase::Error);
+    }
+
+    // --- typed provider acceptance tests (#169) ---
+
+    use serde::{Deserialize, Serialize};
+    use utoipa::ToSchema;
+
+    /// Records every provider call, in order, for idempotency assertions.
+    #[derive(Clone, Debug, Default)]
+    struct CallLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl CallLog {
+        fn new() -> Self {
+            Self::default()
+        }
+        fn push(&self, step: &str) {
+            self.0.lock().expect("log lock").push(step.to_owned());
+        }
+        fn get(&self) -> Vec<String> {
+            self.0.lock().expect("log lock").clone()
+        }
+    }
+
+    /// Fake typed provider for kind `vpc`: assign-zone → allocate-vrf → ready.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+    struct VpcStatus {
+        sdn_zone: Option<String>,
+        vrf_vni: Option<i32>,
+        ready: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+    struct VpcSpec {
+        name: String,
+    }
+
+    struct VpcCtx;
+
+    struct VpcProvider(CallLog);
+
+    #[async_trait::async_trait]
+    impl nephos_core::provider::Provider for VpcProvider {
+        const KIND: &'static str = "vpc";
+        type Spec = VpcSpec;
+        type Status = VpcStatus;
+        type Ctx = VpcCtx;
+
+        async fn validate(
+            &self,
+            _ctx: &Self::Ctx,
+            _new: &Self::Spec,
+            _old: Option<&Self::Spec>,
+        ) -> std::result::Result<(), nephos_core::provider::ValidationFailure> {
+            Ok(())
+        }
+
+        async fn reconcile(
+            &self,
+            _ctx: &Self::Ctx,
+            r: &mut nephos_core::resource::Resource<Self::Spec, Self::Status>,
+        ) -> nephos_core::provider::Outcome {
+            self.0.push("vpc-reconcile");
+            if r.status.sdn_zone.is_none() {
+                r.status.sdn_zone = Some("nxzone".to_owned());
+                return nephos_core::provider::Outcome::Progress(nephos_core::provider::Step {
+                    seq: 0,
+                    name: "assign-zone",
+                    outcome: nephos_core::operation::StepOutcome::Ok,
+                });
+            }
+            if r.status.vrf_vni.is_none() {
+                r.status.vrf_vni = Some(1000);
+                return nephos_core::provider::Outcome::Progress(nephos_core::provider::Step {
+                    seq: 1,
+                    name: "allocate-vrf",
+                    outcome: nephos_core::operation::StepOutcome::Ok,
+                });
+            }
+            if !r.status.ready {
+                r.status.ready = true;
+                r.mark_observed();
+                return nephos_core::provider::Outcome::Done;
+            }
+            nephos_core::provider::Outcome::Done
+        }
+
+        async fn delete(
+            &self,
+            _ctx: &Self::Ctx,
+            r: &mut nephos_core::resource::Resource<Self::Spec, Self::Status>,
+        ) -> nephos_core::provider::Outcome {
+            self.0.push("vpc-delete");
+            r.status = VpcStatus::default();
+            nephos_core::provider::Outcome::Done
+        }
+    }
+
+    /// Fake typed provider for kind `subnet`: allocate → ready.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+    struct SubnetStatus {
+        cidr: Option<String>,
+        ready: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+    struct SubnetSpec {
+        cidr: Option<String>,
+    }
+
+    struct SubnetCtx;
+    struct SubnetProvider(CallLog);
+
+    #[async_trait::async_trait]
+    impl nephos_core::provider::Provider for SubnetProvider {
+        const KIND: &'static str = "subnet";
+        type Spec = SubnetSpec;
+        type Status = SubnetStatus;
+        type Ctx = SubnetCtx;
+
+        async fn validate(
+            &self,
+            _ctx: &Self::Ctx,
+            _new: &Self::Spec,
+            _old: Option<&Self::Spec>,
+        ) -> std::result::Result<(), nephos_core::provider::ValidationFailure> {
+            Ok(())
+        }
+
+        async fn reconcile(
+            &self,
+            _ctx: &Self::Ctx,
+            r: &mut nephos_core::resource::Resource<Self::Spec, Self::Status>,
+        ) -> nephos_core::provider::Outcome {
+            self.0.push("subnet-reconcile");
+            if r.status.cidr.is_none() {
+                r.status.cidr = Some("172.16.1.0/24".to_owned());
+                return nephos_core::provider::Outcome::Progress(nephos_core::provider::Step {
+                    seq: 0,
+                    name: "allocate-cidr",
+                    outcome: nephos_core::operation::StepOutcome::Ok,
+                });
+            }
+            if !r.status.ready {
+                r.status.ready = true;
+                r.mark_observed();
+                return nephos_core::provider::Outcome::Done;
+            }
+            nephos_core::provider::Outcome::Done
+        }
+
+        async fn delete(
+            &self,
+            _ctx: &Self::Ctx,
+            r: &mut nephos_core::resource::Resource<Self::Spec, Self::Status>,
+        ) -> nephos_core::provider::Outcome {
+            self.0.push("subnet-delete");
+            r.status = SubnetStatus::default();
+            nephos_core::provider::Outcome::Done
+        }
+    }
+
+    /// Fake typed provider for kind `vm`: place → ready.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+    struct VmStatus {
+        vmid: Option<i32>,
+        ready: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+    struct VmSpec {
+        vmid: Option<i32>,
+    }
+
+    struct VmCtx;
+    struct VmProvider(CallLog);
+
+    #[async_trait::async_trait]
+    impl nephos_core::provider::Provider for VmProvider {
+        const KIND: &'static str = "vm";
+        type Spec = VmSpec;
+        type Status = VmStatus;
+        type Ctx = VmCtx;
+
+        async fn validate(
+            &self,
+            _ctx: &Self::Ctx,
+            _new: &Self::Spec,
+            _old: Option<&Self::Spec>,
+        ) -> std::result::Result<(), nephos_core::provider::ValidationFailure> {
+            Ok(())
+        }
+
+        async fn reconcile(
+            &self,
+            _ctx: &Self::Ctx,
+            r: &mut nephos_core::resource::Resource<Self::Spec, Self::Status>,
+        ) -> nephos_core::provider::Outcome {
+            self.0.push("vm-reconcile");
+            if r.status.vmid.is_none() {
+                r.status.vmid = Some(100);
+                return nephos_core::provider::Outcome::Progress(nephos_core::provider::Step {
+                    seq: 0,
+                    name: "place",
+                    outcome: nephos_core::operation::StepOutcome::Ok,
+                });
+            }
+            if !r.status.ready {
+                r.status.ready = true;
+                r.mark_observed();
+                return nephos_core::provider::Outcome::Done;
+            }
+            nephos_core::provider::Outcome::Done
+        }
+
+        async fn delete(
+            &self,
+            _ctx: &Self::Ctx,
+            r: &mut nephos_core::resource::Resource<Self::Spec, Self::Status>,
+        ) -> nephos_core::provider::Outcome {
+            self.0.push("vm-delete");
+            r.status = VmStatus::default();
+            nephos_core::provider::Outcome::Done
+        }
+    }
+
+    /// Registers the three fake typed providers and returns their call logs.
+    fn typed_registry() -> (Registry, CallLog, CallLog, CallLog) {
+        let vpc_log = CallLog::new();
+        let subnet_log = CallLog::new();
+        let vm_log = CallLog::new();
+        let mut registry = Registry::new();
+        registry.register(Box::new(crate::operations::adapter::TypedProvider::new(
+            VpcProvider(vpc_log.clone()),
+            VpcCtx,
+        )));
+        registry.register(Box::new(crate::operations::adapter::TypedProvider::new(
+            SubnetProvider(subnet_log.clone()),
+            SubnetCtx,
+        )));
+        registry.register(Box::new(crate::operations::adapter::TypedProvider::new(
+            VmProvider(vm_log.clone()),
+            VmCtx,
+        )));
+        (registry, vpc_log, subnet_log, vm_log)
+    }
+
+    /// One run takes the resource to `Done`: every step is committed (with the
+    /// typed status persisted after each), so the run ends fully applied and a
+    /// second run changes nothing (ARC-03).
+    #[tokio::test]
+    async fn typed_vpc_create_persists_status_after_each_step() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource_with_spec_and_status(pool, "vpc", 2, 0, None, None, None).await;
+        let (registry, vpc_log, _subnet_log, _vm_log) = typed_registry();
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+
+        let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
+        assert!(matches!(outcome, ReconcileOutcome::Current), "{outcome:?}");
+        let (op,): (Uuid,) = sqlx::query_as("select id from operations where resource_id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("operation");
+        assert_eq!(
+            step_names(pool, op).await,
+            ["assign-zone", "allocate-vrf", "ready"]
+        );
+        let r = read_resource(pool, id).await;
+        let status: VpcStatus = serde_json::from_value(r.status.clone()).unwrap();
+        assert_eq!(status.sdn_zone.as_deref(), Some("nxzone"));
+        assert_eq!(status.vrf_vni, Some(1000));
+        assert!(status.ready);
+        assert!(r.is_current(), "observed_generation catches up");
+        assert_eq!(vpc_log.get(), vec!["vpc-reconcile"; 3]);
+
+        // Second run: already at spec, no step is recorded or provider call
+        // made again (ARC-03).
+        let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
+        assert!(matches!(outcome, ReconcileOutcome::Current));
+        assert_eq!(
+            step_names(pool, op).await,
+            ["assign-zone", "allocate-vrf", "ready"]
+        );
+        let r = read_resource(pool, id).await;
+        let status: VpcStatus = serde_json::from_value(r.status).unwrap();
+        assert!(status.ready);
+        assert_eq!(
+            vpc_log.get(),
+            vec!["vpc-reconcile"; 3],
+            "no provider call on re-run"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_vpc_reconcile_is_idempotent_each_step_twice() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource_with_spec_and_status(pool, "vpc", 2, 0, None, None, None).await;
+        let (registry, vpc_log, _subnet_log, _vm_log) = typed_registry();
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+
+        // Drive to Done.
+        for _ in 0..5 {
+            if matches!(
+                reconciler.reconcile_resource(id).await.expect("reconcile"),
+                ReconcileOutcome::Current
+            ) {
+                break;
+            }
+        }
+        let before = read_resource(pool, id).await;
+        let before_status: VpcStatus = serde_json::from_value(before.status.clone()).unwrap();
+        let before_log = vpc_log.get();
+
+        // Run twice more: the world is already at the spec, nothing happens again (ARC-03).
+        let o1 = reconciler.reconcile_resource(id).await.expect("reconcile");
+        let o2 = reconciler.reconcile_resource(id).await.expect("reconcile");
+        assert!(matches!(o1, ReconcileOutcome::Current));
+        assert!(matches!(o2, ReconcileOutcome::Current));
+        let after = read_resource(pool, id).await;
+        assert_eq!(after, before, "second run changes nothing (ARC-03)");
+        let after_status: VpcStatus = serde_json::from_value(after.status).unwrap();
+        assert_eq!(after_status, before_status);
+        assert_eq!(
+            vpc_log.get(),
+            before_log,
+            "no additional provider calls on re-reconcile (ARC-03)"
+        );
+    }
+
+    /// The persisted `status` JSONB rehydrates the typed provider on resume:
+    /// the already-assigned zone is not assigned again, the run continues at
+    /// the next step and finishes, and no step is recorded twice.
+    #[tokio::test]
+    async fn typed_status_is_rehydrated_on_resume() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        // Generation 2, observed 1: the zone was already assigned in a previous
+        // run and its status is durable in the `status` JSONB column.
+        let id = insert_resource_with_spec_and_status(
+            pool,
+            "vpc",
+            2,
+            1,
+            None,
+            None, // spec: { "name": <generated> }
+            Some(
+                serde_json::to_value(&VpcStatus {
+                    sdn_zone: Some("nxzone".to_owned()),
+                    vrf_vni: None,
+                    ready: false,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+
+        let (registry, vpc_log, _subnet_log, _vm_log) = typed_registry();
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+
+        let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
+        assert!(matches!(outcome, ReconcileOutcome::Current));
+        let (op,): (Uuid,) = sqlx::query_as("select id from operations where resource_id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("operation");
+        // The provider rehydrated `sdn_zone` from the persisted status and
+        // skipped assign-zone: the run recorded exactly the remaining steps.
+        assert_eq!(step_names(pool, op).await, ["allocate-vrf", "ready"]);
+        assert_eq!(vpc_log.get(), vec!["vpc-reconcile", "vpc-reconcile"]);
+        let r = read_resource(pool, id).await;
+        let status: VpcStatus = serde_json::from_value(r.status.clone()).unwrap();
+        assert_eq!(
+            status.sdn_zone.as_deref(),
+            Some("nxzone"),
+            "rehydrated from DB"
+        );
+        assert_eq!(status.vrf_vni, Some(1000));
+        assert!(status.ready);
+        assert!(r.is_current());
+    }
+
+    /// Delete removes owned children before the parent (ARC-08), calls the
+    /// typed providers' `delete`, removes every row, and a re-run on the gone
+    /// resource is a no-op (ARC-03).
+    #[tokio::test]
+    async fn typed_delete_calls_provider_delete_children_first_and_is_idempotent() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let now = OffsetDateTime::now_utc();
+
+        // Parent VPC with two subnet children.
+        let parent_id = insert_resource_with_spec_and_status(
+            pool,
+            "vpc",
+            1,
+            1,
+            Some(now),
+            None, // spec: { "name": <generated> }
+            None, // status: { "ready": false }
+        )
+        .await;
+        let child1 = insert_resource_with_spec_and_status(
+            pool, "subnet", 1, 1, None, None, // spec: { "vpc_id": ..., "snat": true }
+            None, // status: { "ready": false }
+        )
+        .await;
+        let child2 =
+            insert_resource_with_spec_and_status(pool, "subnet", 1, 1, None, None, None).await;
+        sqlx::query("update resources set parent_id = $1 where id = $2")
+            .bind(parent_id)
+            .bind(child1)
+            .execute(pool)
+            .await
+            .expect("link child1");
+        sqlx::query("update resources set parent_id = $1 where id = $2")
+            .bind(parent_id)
+            .bind(child2)
+            .execute(pool)
+            .await
+            .expect("link child2");
+
+        let (registry, vpc_log, subnet_log, _vm_log) = typed_registry();
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+
+        let outcome = reconciler
+            .reconcile_resource(parent_id)
+            .await
+            .expect("reconcile delete");
+        assert!(matches!(outcome, ReconcileOutcome::Deleting));
+
+        // Children deleted first (subnet-delete logged), then the parent
+        // (vpc-delete).
+        let mut calls = subnet_log.get();
+        calls.extend(vpc_log.get());
+        let parent_pos = calls.iter().position(|c| c == "vpc-delete");
+        assert!(parent_pos.is_some(), "vpc-delete was called");
+        let child_pos = calls.iter().position(|c| c == "subnet-delete");
+        assert!(
+            child_pos.is_some() && child_pos.unwrap() < parent_pos.unwrap(),
+            "children deleted before parent"
+        );
+
+        // All rows gone.
+        for id in [child1, child2, parent_id] {
+            let exists: (bool,) =
+                sqlx::query_as("select exists(select 1 from resources where id = $1)")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("check");
+            assert!(!exists.0, "resource {id} removed");
+        }
+
+        // The delete is idempotent: re-running on the gone resource is a
+        // no-op that calls no provider again (ARC-03).
+        let before = vpc_log.get();
+        let outcome = reconciler
+            .reconcile_resource(parent_id)
+            .await
+            .expect("re-run on gone resource");
+        assert!(matches!(outcome, ReconcileOutcome::Current));
+        assert_eq!(
+            vpc_log.get(),
+            before,
+            "no provider call on the gone resource"
+        );
     }
 }

@@ -12,6 +12,7 @@ async-trait = { workspace = true }
 nephos-core = { workspace = true }
 nephos-ipam = { workspace = true }
 pve-client = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
@@ -22,6 +23,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 nephos-store = { workspace = true }
+utoipa = { workspace = true }
 
 [lints]
 workspace = true

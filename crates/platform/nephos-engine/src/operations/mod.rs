@@ -2,7 +2,8 @@
 //! moves a resource one step at a time while the engine records start/end UTC
 //! timings and outcomes (MON-08).
 
-use std::any::Any;
+pub mod adapter;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -37,7 +38,7 @@ pub enum Step {
 ///
 /// Object-safe so the registry can hold one boxed provider per resource kind.
 /// The engine never knows a provider's typed spec/status; providers read and
-/// write those through their own context (`ctx`) and subtype tables.
+/// write those through their own context and subtype tables.
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// The resource kind this provider serves, e.g. `"vpc"`.
@@ -45,10 +46,15 @@ pub trait Provider: Send + Sync {
 
     /// Move the resource one step toward its spec.
     ///
-    /// `ctx` is the provider's own services (downcast by the provider).
     /// `resource` holds the supertype lifecycle fields plus observed
-    /// conditions, which the provider may mutate. Returns what happened.
-    async fn reconcile(&self, ctx: &dyn Any, resource: &mut EngineResource) -> Step;
+    /// conditions and the typed `spec`/`status` (JSONB), which the provider
+    /// may mutate. Returns what happened.
+    async fn reconcile(&self, resource: &mut EngineResource) -> Step;
+
+    /// Remove what this resource created in the real world. Its children are
+    /// already gone (ARC-08); the engine frees allocations and removes the
+    /// row afterwards. Safe to call any number of times (ARC-03).
+    async fn delete(&self, resource: &mut EngineResource) -> Step;
 }
 
 /// One reconcile operation for a resource, tracked in memory and persisted
@@ -195,6 +201,10 @@ pub struct EngineResource {
     pub updated_at: OffsetDateTime,
     /// When deletion was requested; `None` until then.
     pub deleting_at: Option<OffsetDateTime>,
+    /// The kind's typed spec, as JSON. Only the API writes it.
+    pub spec: Value,
+    /// The kind's typed status, as JSON. Only the reconciler writes it.
+    pub status: Value,
     /// Observed conditions (`Placed`, `Cloned`, `Ready`, …).
     pub conditions: Vec<Condition>,
 }
@@ -284,6 +294,8 @@ mod tests {
             created_at: now(),
             updated_at: now(),
             deleting_at: None,
+            spec: Value::default(),
+            status: Value::default(),
             conditions: Vec::new(),
         }
     }
@@ -376,7 +388,7 @@ mod tests {
             "fake"
         }
 
-        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+        async fn reconcile(&self, resource: &mut EngineResource) -> Step {
             if resource.is_current() {
                 return Step::Done;
             }
@@ -420,6 +432,10 @@ mod tests {
             ));
             Step::Done
         }
+
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
+            Step::Done
+        }
     }
 
     #[tokio::test]
@@ -430,7 +446,7 @@ mod tests {
 
         let mut outcomes = Vec::new();
         for _ in 0..10 {
-            match provider.reconcile(&(), &mut r).await {
+            match provider.reconcile(&mut r).await {
                 Step::Done => {
                     outcomes.push(Step::Done);
                     break;
@@ -457,8 +473,8 @@ mod tests {
 
         // Run twice more: already at spec, nothing happens again (ARC-03).
         let before = r.clone();
-        assert_eq!(provider.reconcile(&(), &mut r).await, Step::Done);
-        assert_eq!(provider.reconcile(&(), &mut r).await, Step::Done);
+        assert_eq!(provider.reconcile(&mut r).await, Step::Done);
+        assert_eq!(provider.reconcile(&mut r).await, Step::Done);
         assert_eq!(r, before);
     }
 }
