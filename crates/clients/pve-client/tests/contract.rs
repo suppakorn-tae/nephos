@@ -585,20 +585,37 @@ async fn create_vm_from_an_imported_disk() {
     let upid = c.download_url(&dl).await.unwrap().expect("download starts");
     c.wait_task(&upid, WAIT).await.unwrap();
 
-    let req = VmCreate::new(&node, new, "contract-create", &storage, &volid)
-        .resources(1, 256)
-        .tag("contract-test");
+    let token = "0190e0a0-0000-7000-8000-0000000000c1";
+    let req =
+        VmCreate::new(&node, new, "contract-create", &storage, &volid, token).resources(1, 256);
     let upid = c.create_vm(&req).await.unwrap().expect("create starts");
     c.wait_task(&upid, WAIT).await.unwrap();
+
+    // a pool-scoped token cannot set tags at create (VM.Config.Options on
+    // /vms/<id>), so the VM is untagged until the tag step; the strict reader
+    // refuses it meanwhile
+    assert!(matches!(
+        c.find_vm(new).await,
+        Err(Error::Guard(GuardViolation::MissingTag { .. }))
+    ));
+    // simulated crash here: the retry creates nothing and finishes the job,
+    // but only for the token that was recorded
     assert_eq!(
         c.create_vm(&req).await.unwrap(),
         None,
         "second create is a no-op"
     );
+    assert!(matches!(
+        c.finish_untagged_create(new, "0190e0a0-0000-7000-8000-0000000000c2")
+            .await,
+        Err(Error::Guard(GuardViolation::CreateRecoveryRefused { .. }))
+    ));
+    assert!(c.finish_untagged_create(new, token).await.unwrap());
+    assert!(!c.finish_untagged_create(new, token).await.unwrap());
 
-    // pool and tag were set by the create itself; the guard reads them back
+    // now it is a Nephos VM: pool and tag read back through the guard
     let vm = c.find_vm(new).await.unwrap().expect("in the Nephos pool");
-    assert!(vm.tags.contains("contract-test"), "{}", vm.tags);
+    assert!(vm.tags.contains("nephos-managed"), "{}", vm.tags);
     let config = |key: &str| vm.config.get(key).and_then(|v| v.as_str()).unwrap_or("");
     assert!(config("scsi0").contains(&storage), "{:?}", vm.config);
     assert!(config("ide2").contains("cloudinit"), "{:?}", vm.config);

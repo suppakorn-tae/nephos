@@ -38,6 +38,15 @@ pub enum GuardViolation {
         /// The tag that must stay.
         tag: String,
     },
+    /// Finishing an interrupted create was refused: the VM is not provably the
+    /// one Nephos was creating, so nothing was changed.
+    #[error("refused to finish the create of VM {vmid}: {why}")]
+    CreateRecoveryRefused {
+        /// The VMID the recovery was asked about.
+        vmid: u32,
+        /// The check that failed.
+        why: String,
+    },
     /// An SDN or firewall object is not a Nephos object (wrong ID prefix, or an
     /// existing object that is not what Nephos creates).
     #[error("{kind} `{id}` is not a Nephos object: {why}")]

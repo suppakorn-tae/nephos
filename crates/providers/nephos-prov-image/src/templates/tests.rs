@@ -93,6 +93,61 @@ async fn template_is_made_once_on_shared_storage() {
     assert_eq!(u32::try_from(stored).ok(), Some(a));
 }
 
+#[tokio::test]
+async fn a_crash_between_create_and_tag_is_finished_with_the_same_token() {
+    let Some((_t, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let rel = seed_release(pool, "tpl-crash").await;
+    let build = with_template(pool, rel, "20261203", 0, "pending").await;
+    let fake = Fake::default();
+    let open = |pool: PgPool| async move {
+        sqlx::query_as::<_, (Option<Uuid>, bool)>(
+            "select template_create_token, template_created_at is not null \
+             from image_builds where id = $1",
+        )
+        .bind(build)
+        .fetch_one(&pool)
+        .await
+        .expect("row")
+    };
+
+    // dies after the VM exists but before it is tagged
+    fake.state(|s| s.fail_finish = true);
+    assert!(
+        make_build_template(pool, &fake, &shared(), build)
+            .await
+            .is_err()
+    );
+    let (token, done) = open(pool.clone()).await;
+    let token = token.expect("the token was recorded before Proxmox was asked");
+    assert!(!done, "the create is still open");
+    assert_eq!(
+        fake.state(|s| s.untagged.values().copied().next()),
+        Some(token)
+    );
+
+    // the retry creates nothing, finishes the open create with the same token
+    fake.state(|s| s.fail_finish = false);
+    let vmid = make_build_template(pool, &fake, &shared(), build)
+        .await
+        .expect("retry");
+    assert_eq!(open(pool.clone()).await, (Some(token), true));
+    assert_eq!(
+        fake.state(|s| (s.creates, s.untagged.len(), s.vms.get(&vmid).copied())),
+        (1, 0, Some(true))
+    );
+
+    // a finished create is never reopened: no second create, same token
+    let again = make_build_template(pool, &fake, &shared(), build)
+        .await
+        .expect("again");
+    assert_eq!(again, vmid);
+    assert_eq!(open(pool.clone()).await, (Some(token), true));
+    assert_eq!(fake.state(|s| s.creates), 1);
+}
+
 async fn put_template(pool: &PgPool, fake: &Fake, build: Uuid) -> u32 {
     make_build_template(pool, fake, &shared(), build)
         .await

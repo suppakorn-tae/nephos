@@ -354,6 +354,9 @@ async fn rrddata_is_fetched_through_the_guard() {
     ));
 }
 
+const TOKEN: &str = "0190e0a0-0000-7000-8000-000000000001";
+const CONFIG: &str = "/nodes/node-1/qemu/10050/config";
+
 fn vm_create() -> VmCreate {
     VmCreate::new(
         "node-1",
@@ -361,14 +364,41 @@ fn vm_create() -> VmCreate {
         "nephos-debian-20260101",
         "backup-nfs",
         "backup-nfs:import/debian-13.qcow2",
+        TOKEN,
     )
     .resources(2, 2048)
     .net("vmbr0")
-    .tag("template")
+}
+
+/// What Proxmox answers for the config of VM 10050.
+fn config(f: &Fake, tags: Option<&str>, description: Option<&str>) {
+    let mut c = json!({"name": "nephos-debian-20260101", "digest": "abc"});
+    if let Some(t) = tags {
+        c["tags"] = json!(t);
+    }
+    if let Some(d) = description {
+        c["description"] = json!(d);
+    }
+    f.on("GET", CONFIG, c);
+}
+
+fn token_line() -> String {
+    format!("nephos-create-token={TOKEN}")
+}
+
+fn refused(r: pve_client::Result<bool>) -> bool {
+    matches!(
+        r,
+        Err(Error::Guard(
+            GuardViolation::CreateRecoveryRefused { .. }
+                | GuardViolation::NotInPool { .. }
+                | GuardViolation::VmidOutOfRange { .. }
+        ))
+    )
 }
 
 #[tokio::test]
-async fn create_vm_sets_pool_tag_agent_import_and_cloudinit_and_is_retry_safe() {
+async fn create_vm_sets_pool_token_agent_import_and_cloudinit_but_no_tags() {
     let f = Fake::start().await;
     f.pool(&[]);
     f.on("POST", "/nodes/node-1/qemu", json!(UPID));
@@ -381,7 +411,7 @@ async fn create_vm_sets_pool_tag_agent_import_and_cloudinit_and_is_retry_safe() 
         "vmid=10050",
         "name=nephos-debian-20260101",
         "pool=nephos",
-        "tags=nephos-managed%3Btemplate",
+        "description=nephos-create-token%3D0190e0a0-0000-7000-8000-000000000001",
         "agent=1",
         "scsi0=backup-nfs%3A0%2Cimport-from%3Dbackup-nfs%3Aimport%2Fdebian-13.qcow2",
         "ide2=backup-nfs%3Acloudinit",
@@ -392,12 +422,109 @@ async fn create_vm_sets_pool_tag_agent_import_and_cloudinit_and_is_retry_safe() 
     ] {
         assert!(body.contains(want), "{want} not in {body}");
     }
+    // tags at create need VM.Config.Options on /vms/<id>, which a pool ACL
+    // cannot grant: they are added by finish_untagged_create instead
+    assert!(!body.contains("tags="), "{body}");
     assert!(!body.contains("start="), "{body}");
+}
 
-    // the first attempt created it; the retry finds it and does nothing
-    f.vm(10_050, TAG, false).pool(&[10_050]);
+#[tokio::test]
+async fn create_vm_sends_nothing_when_the_vmid_is_in_the_pool_with_or_without_tags() {
+    let f = Fake::start().await;
+    f.on("POST", "/nodes/node-1/qemu", json!(UPID));
+    let c = f.client();
+    for tags in [None, TAG] {
+        f.vm(10_050, tags, false).pool(&[10_050]);
+        assert_eq!(c.create_vm(&vm_create()).await.unwrap(), None);
+    }
+    assert!(f.mutations().is_empty());
+    // the strict reader still refuses the untagged VM: nothing was loosened
+    f.vm(10_050, None, false).pool(&[10_050]);
+    assert!(matches!(
+        c.find_vm(10_050).await,
+        Err(Error::Guard(GuardViolation::MissingTag { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn a_crash_after_create_is_finished_by_the_retry() {
+    let f = Fake::start().await;
+    f.pool(&[]);
+    f.on("POST", "/nodes/node-1/qemu", json!(UPID));
+    f.on("PUT", CONFIG, json!(null));
+    let c = f.client();
+    c.create_vm(&vm_create()).await.unwrap().expect("a task");
+
+    // the process died here: the VM exists, in the pool, untagged
+    f.pool(&[10_050]);
+    config(&f, None, Some(&token_line()));
     assert_eq!(c.create_vm(&vm_create()).await.unwrap(), None);
-    assert_eq!(f.mutations().len(), 1);
+    assert!(c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    let put = &f.mutations()[1];
+    assert!(put.body.contains("tags=nephos-managed"), "{}", put.body);
+    assert!(put.body.contains("digest=abc"), "{}", put.body);
+
+    // and once more after the tag is there: the same result, nothing sent
+    config(&f, TAG, Some(&token_line()));
+    assert!(!c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    assert_eq!(f.mutations().len(), 2);
+}
+
+#[tokio::test]
+async fn the_whole_flow_twice_gives_the_same_result() {
+    let f = Fake::start().await;
+    f.pool(&[]);
+    f.on("POST", "/nodes/node-1/qemu", json!(UPID));
+    f.on("PUT", CONFIG, json!(null));
+    let c = f.client();
+    assert!(c.create_vm(&vm_create()).await.unwrap().is_some());
+    f.pool(&[10_050]);
+    config(&f, None, Some(&token_line()));
+    assert!(c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    // second run of every step
+    config(&f, TAG, Some(&token_line()));
+    assert_eq!(c.create_vm(&vm_create()).await.unwrap(), None);
+    assert!(!c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    assert_eq!(f.mutations().len(), 2);
+}
+
+#[tokio::test]
+async fn finishing_a_create_is_refused_unless_every_check_holds() {
+    let f = Fake::start().await;
+    f.on("PUT", CONFIG, json!(null));
+    let c = f.client();
+    let other = "nephos-create-token=0190e0a0-0000-7000-8000-0000000000ff";
+
+    // token of another create
+    f.pool(&[10_050]);
+    config(&f, None, Some(other));
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    // no token at all (somebody else's VM that happens to sit in the pool)
+    config(&f, None, None);
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    config(&f, None, Some("a database server"));
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    // tagged by someone else, even with the right token
+    config(&f, Some("prod"), Some(&token_line()));
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    config(&f, Some("nephos-managed;prod"), Some(other));
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    // not a member of the Nephos pool
+    f.pool(&[]);
+    config(&f, None, Some(&token_line()));
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    // a lookalike in the pool that is a container, not a VM
+    f.pool_of("lxc", &[10_050]);
+    assert!(refused(c.finish_untagged_create(10_050, TOKEN).await));
+    // out of range: not even a request
+    let before = f.requests().len();
+    assert!(refused(c.finish_untagged_create(9_999, TOKEN).await));
+    assert_eq!(f.requests().len(), before);
+    // an invalid token never reaches Proxmox
+    assert!(c.finish_untagged_create(10_050, "x; delete").await.is_err());
+    assert_eq!(f.requests().len(), before);
+
+    assert!(f.mutations().is_empty(), "nothing was touched");
 }
 
 #[tokio::test]
@@ -423,17 +550,4 @@ async fn create_vm_refuses_an_invalid_request_without_any_request() {
         Err(Error::Config(_))
     ));
     assert!(f.requests().is_empty());
-}
-
-#[tokio::test]
-async fn create_vm_never_touches_a_pool_member_without_the_tag() {
-    let f = Fake::start().await;
-    f.vm(10_050, None, false).pool(&[10_050]);
-    f.on("POST", "/nodes/node-1/qemu", json!(UPID));
-    let err = f.client().create_vm(&vm_create()).await.unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Guard(GuardViolation::MissingTag { .. })
-    ));
-    assert!(f.mutations().is_empty());
 }

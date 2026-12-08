@@ -160,7 +160,7 @@ impl PveClient {
     }
 
     /// The Nephos pool filtered to one member kind (`qemu`, `lxc`, `storage`).
-    async fn pool_members(&self, kind: &str) -> Result<Pool> {
+    pub(crate) async fn pool_members(&self, kind: &str) -> Result<Pool> {
         self.get(&["pools", self.guard.pool()], &[("type", kind.to_owned())])
             .await
     }
@@ -391,7 +391,7 @@ impl PveClient {
         Ok(true)
     }
 
-    async fn put_config(&self, vm: &Vm, update: &VmConfigUpdate) -> Result<()> {
+    pub(crate) async fn put_config(&self, vm: &Vm, update: &VmConfigUpdate) -> Result<()> {
         // `digest` makes Proxmox refuse the write when the config changed since
         // our guard read, so the tag check cannot be raced.
         let digest = match vm.config.get("digest") {
