@@ -23,6 +23,9 @@ pub enum DataPlaneError {
     /// Reading or writing the section's file failed.
     #[error(transparent)]
     State(#[from] StateError),
+    /// A gateway container could not be configured.
+    #[error(transparent)]
+    Gateway(#[from] crate::gateway::GatewayError),
     /// The section could not be rendered.
     #[error("render {section}: {source}")]
     Render {

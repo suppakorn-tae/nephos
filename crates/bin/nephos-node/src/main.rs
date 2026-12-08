@@ -3,6 +3,7 @@
 mod cycle;
 mod dataplane;
 mod enrol;
+mod gateway;
 mod panel;
 mod state;
 
@@ -18,6 +19,7 @@ use clap::{Parser, Subcommand};
 use crate::cycle::{Agent, CycleOutcome, print_plan};
 use crate::dataplane::FileDataPlane;
 use crate::enrol::EnrolParams;
+use crate::gateway::{GatewayPlane, RealPct};
 use crate::panel::HttpPanel;
 use crate::state::StateDir;
 
@@ -122,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
             let ca = std::fs::read(state.ca_pem_path()).context("read CA bundle")?;
             let agent = Agent {
                 panel: HttpPanel::new(&enrolled.panel_url, &identity, &ca)?,
-                dataplane: FileDataPlane::new(state.rendered_dir()),
+                dataplane: GatewayPlane::new(FileDataPlane::new(state.rendered_dir()), RealPct),
                 state,
             };
             if dry_run {
