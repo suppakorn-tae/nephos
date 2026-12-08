@@ -1,8 +1,9 @@
 //! Health endpoints: liveness (`/healthz`) and readiness (`/readyz`).
 //!
 //! `/healthz` only says the process is up, so a database or Proxmox outage
-//! never fails it. `/readyz` checks the database now; Proxmox and cluster
-//! quorum join the same check later (architecture §Watching Nephos itself,
+//! never fails it. `/readyz` checks the database and reports a read-only
+//! cluster (`cluster_read_only`, no 503: reads still work); Proxmox joins
+//! the same check later (architecture §Watching Nephos itself,
 //! NFR-06).
 
 use axum::Json;
@@ -26,6 +27,9 @@ pub struct Ready {
     pub status: String,
     /// `"ok"`, or what failed and what to do about it.
     pub database: String,
+    /// `true` while Proxmox has no quorum: Nephos still answers reads, but
+    /// jobs that change Proxmox wait until quorum is back (NFR-06).
+    pub cluster_read_only: bool,
 }
 
 /// `GET /healthz` — liveness.
@@ -63,6 +67,7 @@ pub async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Ready>) 
             Json(Ready {
                 status: "ready".to_owned(),
                 database: "ok".to_owned(),
+                cluster_read_only: state.cluster_read_only(),
             }),
         ),
         Err(error) => (
@@ -72,6 +77,7 @@ pub async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Ready>) 
                 database: format!(
                     "{error}; check that NEPHOS_DATABASE_URL points at a running PostgreSQL server"
                 ),
+                cluster_read_only: state.cluster_read_only(),
             }),
         ),
     }

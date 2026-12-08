@@ -1960,6 +1960,7 @@ dependencies = [
  "nephos-core",
  "nephos-ipam",
  "nephos-store",
+ "pve-client",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
