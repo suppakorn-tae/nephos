@@ -31,7 +31,7 @@ Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and go
 8. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
 9. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
 10. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
-10. When it merges, the issue closes; remove your worktree.
+11. When it merges, the issue closes; remove your worktree.
 
 ## When the docs don't decide something
 
