@@ -30,8 +30,26 @@ const TASK_WAIT_AFTER: Duration = Duration::from_secs(15);
 /// Reschedule delay while the VM is in a transitional power state.
 const GUEST_POLL: Duration = Duration::from_secs(5);
 
+/// The task type of a Proxmox UPID (`qmstart`, `qmstop`, ...).
+fn task_kind(upid: &str) -> Option<&str> {
+    upid.split(':').nth(5)
+}
+
 fn wait(reason: impl Into<String>, after: Duration) -> Outcome {
     Outcome::Wait(WaitReason::new(reason.into()), after)
+}
+
+/// How old the newest RRD sample may be before its uptime is not trusted.
+const RRD_MAX_AGE_SECS: i64 = 300;
+
+/// The newest uptime from the samples that is recent enough, `None` when the
+/// read failed, the samples carry no uptime, or the newest one is stale.
+fn fresh_uptime(points: Option<Vec<pve_client::RrdPoint>>, now_unix: i64) -> Option<f64> {
+    let newest = points?.into_iter().rev().find(|p| p.uptime.is_some())?;
+    if now_unix - newest.time > RRD_MAX_AGE_SECS {
+        return None;
+    }
+    newest.uptime
 }
 
 /// Syncs the observed power state and guest uptime from Proxmox into the row
@@ -55,21 +73,44 @@ pub(crate) async fn sync_power_state(
     };
     let status = ctx.pve.vm_status(row.status.vmid).await?;
     super::provider::sync_power(r, row, status.power());
-    // Guest uptime from the latest RRD sample (MON-02).
-    if let Ok(points) = ctx
-        .pve
-        .vm_rrddata(row.status.vmid, RrdTimeframe::Hour, None)
-        .await
-        && let Some(last) = points.last()
-    {
-        row.status.uptime = last.uptime;
-        r.status.uptime = last.uptime;
-    }
+    // Guest uptime (MON-02) comes from the RRD samples. It only exists while
+    // the VM runs: clear it otherwise, and ignore a missing or stale sample
+    // instead of showing an old number.
+    let uptime = if status.power() == PowerState::Running {
+        fresh_uptime(
+            ctx.pve
+                .vm_rrddata(row.status.vmid, RrdTimeframe::Hour, None)
+                .await
+                .ok(),
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
+    } else {
+        None
+    };
+    row.status.uptime = uptime;
+    r.status.uptime = uptime;
     Ok(Some(status))
 }
 
 impl VmProvider {
     // ---- power lifecycle: start -------------------------------------------
+
+    /// Records that the start half of a restart is done: `desired_power` goes
+    /// `restarting -> running` in the database (compare and set), so the next
+    /// reconcile pass, which re-reads the row, does not restart again.
+    async fn settle_restart(&self, ctx: &VmCtx, r: &mut Resource<VmSpec, VmStatus>) -> Result<()> {
+        if r.spec.desired_power == DesiredPower::Restarting {
+            row::set_desired_power(
+                &ctx.pool,
+                r.id.as_uuid(),
+                DesiredPower::Restarting,
+                DesiredPower::Running,
+            )
+            .await?;
+            r.spec.desired_power = DesiredPower::Running;
+        }
+        Ok(())
+    }
 
     /// Powers the VM on if it is not already running. Idempotent: an already
     /// running VM is a skipped step. The Proxmox start task is checkpointed
@@ -81,6 +122,7 @@ impl VmProvider {
         row: &mut VmRow,
         _now: OffsetDateTime,
     ) -> Result<Outcome> {
+        let id = r.id.as_uuid();
         // Checkpointed start task: after a crash, wait on the same UPID
         // instead of starting another (ARC-03).
         if let Some(upid) = &row.status.pve_task_upid {
@@ -91,13 +133,12 @@ impl VmProvider {
                 }
                 Err(e) => return Err(Error::Pve(e)),
             }
-            row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await?;
+            row::set_task_upid(&ctx.pool, id, None).await?;
             row.status.pve_task_upid = None;
         }
         let status = ctx.pve.vm_status(row.status.vmid).await?;
         if status.power() == PowerState::Running {
-            row.status.power_state = VmPowerState::Running;
-            r.status.power_state = VmPowerState::Running;
+            self.record_running(ctx, r, row).await?;
             return Ok(Outcome::Progress(Step {
                 seq: 10,
                 name: "start",
@@ -108,8 +149,7 @@ impl VmProvider {
             // Power said not-running, but start saw it running: stale read.
             let status = ctx.pve.vm_status(row.status.vmid).await?;
             if status.power() == PowerState::Running {
-                row.status.power_state = VmPowerState::Running;
-                r.status.power_state = VmPowerState::Running;
+                self.record_running(ctx, r, row).await?;
                 return Ok(Outcome::Progress(Step {
                     seq: 10,
                     name: "start",
@@ -121,17 +161,16 @@ impl VmProvider {
             });
         };
         let upid = upid.to_string();
-        row::set_task_upid(&ctx.pool, r.id.as_uuid(), Some(&upid)).await?;
+        row::set_task_upid(&ctx.pool, id, Some(&upid)).await?;
         row.status.pve_task_upid = Some(upid.clone());
-        row::set_power(&ctx.pool, r.id.as_uuid(), VmPowerState::Booting).await?;
+        row::set_power(&ctx.pool, id, VmPowerState::Booting).await?;
         row.status.power_state = VmPowerState::Booting;
         r.status.power_state = VmPowerState::Booting;
         match ctx.pve.wait_task(&Upid::parse(&upid)?, TASK_WAIT).await {
             Ok(()) => {
-                row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await?;
+                row::set_task_upid(&ctx.pool, id, None).await?;
                 row.status.pve_task_upid = None;
-                row.status.power_state = VmPowerState::Running;
-                r.status.power_state = VmPowerState::Running;
+                self.record_running(ctx, r, row).await?;
                 Ok(Outcome::Progress(Step {
                     seq: 10,
                     name: "start",
@@ -145,10 +184,24 @@ impl VmProvider {
         }
     }
 
+    /// The VM is running: persist it and finish a pending restart.
+    async fn record_running(
+        &self,
+        ctx: &VmCtx,
+        r: &mut Resource<VmSpec, VmStatus>,
+        row: &mut VmRow,
+    ) -> Result<()> {
+        row::set_power(&ctx.pool, r.id.as_uuid(), VmPowerState::Running).await?;
+        row.status.power_state = VmPowerState::Running;
+        r.status.power_state = VmPowerState::Running;
+        self.settle_restart(ctx, r).await
+    }
+
     // ---- power lifecycle: stop --------------------------------------------
 
     /// Powers the VM off if it is running. Idempotent: an already stopped VM
-    /// is a skipped step. The Proxmox stop task is checkpointed like start.
+    /// is a skipped step. The Proxmox stop task is checkpointed like start,
+    /// and `stopped` is recorded only once the task has succeeded.
     async fn step_stop(
         &self,
         ctx: &VmCtx,
@@ -156,6 +209,7 @@ impl VmProvider {
         row: &mut VmRow,
         _now: OffsetDateTime,
     ) -> Result<Outcome> {
+        let id = r.id.as_uuid();
         if let Some(upid) = &row.status.pve_task_upid {
             match ctx.pve.wait_task(&Upid::parse(upid)?, TASK_WAIT).await {
                 Ok(()) => {}
@@ -164,13 +218,12 @@ impl VmProvider {
                 }
                 Err(e) => return Err(Error::Pve(e)),
             }
-            row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await?;
+            row::set_task_upid(&ctx.pool, id, None).await?;
             row.status.pve_task_upid = None;
         }
         let status = ctx.pve.vm_status(row.status.vmid).await?;
         if status.power() == PowerState::Stopped {
-            row.status.power_state = VmPowerState::Stopped;
-            r.status.power_state = VmPowerState::Stopped;
+            self.record_stopped(ctx, r, row).await?;
             return Ok(Outcome::Progress(Step {
                 seq: 11,
                 name: "stop",
@@ -181,8 +234,7 @@ impl VmProvider {
             // Already stopped by the time we asked (racy read).
             let status = ctx.pve.vm_status(row.status.vmid).await?;
             if status.power() == PowerState::Stopped {
-                row.status.power_state = VmPowerState::Stopped;
-                r.status.power_state = VmPowerState::Stopped;
+                self.record_stopped(ctx, r, row).await?;
                 return Ok(Outcome::Progress(Step {
                     seq: 11,
                     name: "stop",
@@ -194,15 +246,13 @@ impl VmProvider {
             });
         };
         let upid = upid.to_string();
-        row::set_task_upid(&ctx.pool, r.id.as_uuid(), Some(&upid)).await?;
+        row::set_task_upid(&ctx.pool, id, Some(&upid)).await?;
         row.status.pve_task_upid = Some(upid.clone());
-        row::set_power(&ctx.pool, r.id.as_uuid(), VmPowerState::Stopped).await?;
-        row.status.power_state = VmPowerState::Stopped;
-        r.status.power_state = VmPowerState::Stopped;
         match ctx.pve.wait_task(&Upid::parse(&upid)?, TASK_WAIT).await {
             Ok(()) => {
-                row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await?;
+                row::set_task_upid(&ctx.pool, id, None).await?;
                 row.status.pve_task_upid = None;
+                self.record_stopped(ctx, r, row).await?;
                 Ok(Outcome::Progress(Step {
                     seq: 11,
                     name: "stop",
@@ -214,6 +264,21 @@ impl VmProvider {
             }
             Err(e) => Err(Error::Pve(e)),
         }
+    }
+
+    /// The VM is stopped: persist it and drop the uptime.
+    async fn record_stopped(
+        &self,
+        ctx: &VmCtx,
+        r: &mut Resource<VmSpec, VmStatus>,
+        row: &mut VmRow,
+    ) -> Result<()> {
+        row::set_power(&ctx.pool, r.id.as_uuid(), VmPowerState::Stopped).await?;
+        row.status.power_state = VmPowerState::Stopped;
+        row.status.uptime = None;
+        r.status.power_state = VmPowerState::Stopped;
+        r.status.uptime = None;
+        Ok(())
     }
 
     // ---- power lifecycle: desired vs observed -----------------------------
@@ -231,6 +296,17 @@ impl VmProvider {
     ) -> Result<Outcome> {
         let desired = r.spec.desired_power;
         let observed = row.status.power_state;
+
+        // A checkpointed start or stop task finishes first, whatever the
+        // observed state looks like now: it may have just completed, and
+        // deciding afresh would restart a VM whose restart is already done.
+        if let Some(upid) = &row.status.pve_task_upid {
+            match task_kind(upid) {
+                Some("qmstart") => return self.step_start_lifecycle(ctx, r, row, now).await,
+                Some("qmstop") => return self.step_stop(ctx, r, row, now).await,
+                _ => {}
+            }
+        }
 
         // Transitional states (provisioning, booting, paused, …): wait for
         // Proxmox to settle before deciding what to do.
@@ -260,10 +336,13 @@ impl VmProvider {
                 self.step_stop(ctx, r, row, now).await
             }
             (DesiredPower::Restarting, VmPowerState::Stopped) => {
+                // `step_start_lifecycle` flips `desired_power` to running in
+                // the database once the VM is up (not before).
                 let outcome = self.step_start_lifecycle(ctx, r, row, now).await?;
-                r.spec.desired_power = DesiredPower::Running;
-                r.phase = Phase::Ready;
-                r.mark_observed();
+                if matches!(outcome, Outcome::Progress(_)) {
+                    r.phase = Phase::Ready;
+                    r.mark_observed();
+                }
                 Ok(outcome)
             }
             // `Resizing` / `Error` / `Provisioning` are transitional and were
@@ -278,76 +357,97 @@ impl VmProvider {
 
     // ---- delete -----------------------------------------------------------
 
-    /// Removes what the resource created in Proxmox and releases the VMID and
-    /// the reserved address. Idempotent: deleting an already-deleted (or
-    /// never-cloned) VM is a no-op. Data volumes are kept unless
-    /// `delete_with_vm` is set (their `vm_id` is nulled by the cascade so they
-    /// survive as orphan volumes); volumes flagged `delete_with_vm` are
-    /// removed here so they are not orphaned.
-    pub(crate) async fn delete_inner(&self, ctx: &VmCtx, id: uuid::Uuid, vmid: u32) -> Result<()> {
-        let Some(_row) = row::load(&ctx.pool, id).await? else {
-            return Ok(()); // the row is gone: nothing left to clean
+    /// Removes the VM from Proxmox, then in one transaction frees what the
+    /// resource holds in the database. Retry-safe at every point:
+    ///
+    /// - the Proxmox phase re-reads the world (a missing VM is done);
+    /// - the database phase is one transaction, so a failure leaves nothing
+    ///   half-done and the retry (which still finds the row) repeats it;
+    /// - the row is removed last inside that transaction, together with the
+    ///   `delete_with_vm` volumes (through their `resources` rows), the
+    ///   detached kept volumes and the VMID.
+    ///
+    /// Data volumes are kept unless `delete_with_vm` is set. Deleting the VM
+    /// in Proxmox purges every disk in its config, so a kept volume that is
+    /// still attached there makes the delete fail closed
+    /// ([`Error::KeptVolumeAttached`]); there is no detach code yet (#69).
+    /// The VMID comes from the row; `vmid_hint` is used only when the row is
+    /// already gone.
+    pub(crate) async fn delete_inner(
+        &self,
+        ctx: &VmCtx,
+        id: uuid::Uuid,
+        vmid_hint: u32,
+    ) -> Result<()> {
+        let vmid = match row::load(&ctx.pool, id).await? {
+            Some(row) => row.status.vmid,
+            None => vmid_hint,
         };
 
-        // Stop the VM if it is running, then delete it. Both are idempotent:
-        // `stop_vm`/`delete_vm` return `None` when there is nothing left to
-        // do. Use `find_vm` first so a VM that was never cloned (or was
-        // already deleted externally) is a no-op rather than an error — delete
-        // works from every state.
-        if ctx.pve.find_vm(vmid).await?.is_some() {
+        // Proxmox phase. A VM that was never cloned, or is already gone, is
+        // skipped: delete works from every state.
+        if let Some(vm) = ctx.pve.find_vm(vmid).await? {
+            let kept: Vec<(uuid::Uuid, i16)> = sqlx::query_as(
+                "select id, scsi_slot from volumes \
+                 where vm_id = $1 and not delete_with_vm and scsi_slot is not null",
+            )
+            .bind(id)
+            .fetch_all(&ctx.pool)
+            .await?;
+            for (volume, slot) in kept {
+                let key = format!("scsi{slot}");
+                if vm.config.contains_key(&key) {
+                    return Err(Error::KeptVolumeAttached {
+                        vmid,
+                        volume,
+                        slot: key,
+                    });
+                }
+            }
             let status = ctx.pve.vm_status(vmid).await?;
             if status.power() == PowerState::Running
                 && let Some(upid) = ctx.pve.stop_vm(vmid).await?
             {
                 ctx.pve.wait_task(&upid, TASK_WAIT).await?;
             }
-            match ctx.pve.delete_vm(vmid).await? {
-                None => {}
-                Some(upid) => ctx.pve.wait_task(&upid, TASK_WAIT).await?,
+            if let Some(upid) = ctx.pve.delete_vm(vmid).await? {
+                ctx.pve.wait_task(&upid, TASK_WAIT).await?;
             }
         }
 
-        // Volumes flagged `delete_with_vm` that belonged to this VM are
-        // removed so they are not orphaned; the rest keep `vm_id = null` and
-        // survive as orphan volumes. Fetch the candidates first (their
-        // `vm_id` is still set), then delete the flagged ones after the
-        // cascade has nulled `vm_id`.
-        let doomed: Vec<(uuid::Uuid, bool)> =
-            sqlx::query_as("select id, delete_with_vm from volumes where vm_id = $1")
-                .bind(id)
-                .fetch_all(&ctx.pool)
-                .await?;
-
-        // Drop the subtype row. Its `vm_id -> volumes` foreign key is
-        // `on delete set null`, so data volumes survive as orphans (kept
-        // unless `delete_with_vm`). Removing the row also drops the VMID
-        // reference so `release_vmid` below is not refused by the restrict
-        // foreign key (virtual_machines.vmid -> vmids).
-        // Detach first: `vm_id` and `scsi_slot` must be null together
-        // (volumes_slot_iff_attached), which the bare cascade would break.
+        // Database phase: all or nothing.
+        let mut tx = ctx.pool.begin().await?;
+        // Volumes flagged `delete_with_vm` go with the VM: delete their
+        // `resources` rows, which cascades to the `volumes` subtype rows.
+        sqlx::query(
+            "delete from resources where id in \
+             (select id from volumes where vm_id = $1 and delete_with_vm)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        // Kept volumes survive as detached volumes; `vm_id` and `scsi_slot`
+        // must be null together (volumes_slot_iff_attached).
         sqlx::query("update volumes set vm_id = null, scsi_slot = null where vm_id = $1")
             .bind(id)
-            .execute(&ctx.pool)
+            .execute(&mut *tx)
             .await?;
+        // The row last. Removing it frees the reserved address (a column of
+        // this row) and the VMID reference, so the VMID can be released.
         sqlx::query("delete from virtual_machines where id = $1")
             .bind(id)
-            .execute(&ctx.pool)
+            .execute(&mut *tx)
             .await?;
-
-        for (volume_id, delete_with_vm) in doomed {
-            if delete_with_vm {
-                let _ = sqlx::query("delete from volumes where id = $1")
-                    .bind(volume_id)
-                    .execute(&ctx.pool)
-                    .await;
-            }
-        }
-
-        // Release the VMID and the reserved address. Both releases are
-        // idempotent no-ops when nothing is held (and now that the row is
-        // gone the VMID release is not refused by the FK).
-        let _ = nephos_ipam::release_vmid(&ctx.pool, vmid as i32).await;
-        let _ = nephos_ipam::release_vm_address(&ctx.pool, id).await;
+        // Same statement as `nephos_ipam::release_vmid`, inside this
+        // transaction so the release commits or rolls back with the rest.
+        sqlx::query("delete from vmids where vmid = $1")
+            .bind(i32::try_from(vmid).map_err(|_| Error::BadRowValue {
+                column: "vmid",
+                value: vmid.to_string(),
+            })?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
 
         debug!(%id, vmid, "deleted the VM and released its VMID and address");
         Ok(())
@@ -464,6 +564,13 @@ mod tests {
                 guard
                     .routes
                     .insert(("GET".to_owned(), cur), VecDeque::from([(200, body)]));
+            }
+            // Model Proxmox: once the VM is deleted it is no longer in the pool.
+            if method == Method::DELETE && path.contains("/qemu/") {
+                guard.routes.insert(
+                    ("GET".to_owned(), "/pools/nephos".to_owned()),
+                    VecDeque::from([(200, json!({"data": {"members": []}}))]),
+                );
             }
             let key = (method.to_string(), path.clone());
             match guard.routes.get_mut(&key) {
@@ -719,7 +826,7 @@ mod tests {
         f.on(
             "GET",
             &format!("/nodes/{NODE}/qemu/{vmid}/rrddata"),
-            json!([{"time": 1700000000, "uptime": uptime}]),
+            json!([{"time": OffsetDateTime::now_utc().unix_timestamp(), "uptime": uptime}]),
         )
     }
 
@@ -755,7 +862,7 @@ mod tests {
                 host_id: Some(Uuid::now_v7()),
                 boot_storage_id: Some(Uuid::now_v7()),
                 mac_address: crate::mac::MacAddress::from_uuid(id).to_string(),
-                private_ip: Some("172.16.5.2".into()),
+                private_ip: Some("172.16.5.2/32".into()),
                 power_state: VmPowerState::Stopped,
                 needs_restart: false,
                 pve_task_upid: None,
@@ -1208,5 +1315,425 @@ mod tests {
             .expect("power running→start");
         assert!(matches!(o, Outcome::Progress(step) if step.name == "start"));
         assert_eq!(r.status.power_state, VmPowerState::Running);
+    }
+
+    // ---- review fixes ------------------------------------------------------
+
+    async fn db_power(pool: &sqlx::PgPool, id: Uuid) -> (String, String) {
+        sqlx::query_as(
+            "select power_state::text, desired_power from virtual_machines where id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read power")
+    }
+
+    /// One reconcile pass as `reconcile_inner` does it: re-read the row, sync
+    /// from Proxmox, run the power step.
+    async fn power_pass(ctx: &VmCtx, id: Uuid, r: &mut Resource<VmSpec, VmStatus>) -> Outcome {
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        r.spec = row.spec.clone();
+        r.status = row.status.clone();
+        crate::sync_power_state(ctx, r, &mut row)
+            .await
+            .expect("sync");
+        VmProvider
+            .step_power(ctx, r, &mut row, now())
+            .await
+            .expect("power pass")
+    }
+
+    #[tokio::test]
+    async fn restart_runs_once_across_reconcile_passes() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        sqlx::query("update virtual_machines set power_state = 'running', desired_power = 'restarting' where id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("request restart");
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        vm_status_running(&f, vmid);
+        for action in ["stop", "start"] {
+            f.on(
+                "POST",
+                &format!("/nodes/{NODE}/qemu/{vmid}/status/{action}"),
+                json!(UPID),
+            );
+        }
+        task_ok(&f);
+
+        let mut r = stopped_resource(id);
+        for _ in 0..5 {
+            power_pass(&ctx, id, &mut r).await;
+        }
+        let count = |what: &str| {
+            f.mutations()
+                .iter()
+                .filter(|m| m.path.contains(what))
+                .count()
+        };
+        assert_eq!(count("/status/stop"), 1, "one stop");
+        assert_eq!(count("/status/start"), 1, "one start");
+        assert_eq!(
+            db_power(pool, id).await,
+            ("running".to_owned(), "running".to_owned()),
+            "desired_power is persisted back to running"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_failure_does_not_record_stopped() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        sqlx::query("update virtual_machines set power_state = 'running' where id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("running");
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        vm_status_running(&f, vmid);
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/status/stop"),
+            json!(UPID),
+        );
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{UPID}/status"),
+            json!({"status": "stopped", "exitstatus": "ERROR: boom"}),
+        );
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let mut r = stopped_resource(id);
+        r.status.power_state = VmPowerState::Running;
+        let out = VmProvider.step_stop(&ctx, &mut r, &mut row, now()).await;
+        assert!(out.is_err(), "the failed task is an error");
+        assert_eq!(
+            db_power(pool, id).await.0,
+            "running",
+            "not recorded stopped"
+        );
+    }
+
+    #[test]
+    fn uptime_ignores_missing_and_stale_samples() {
+        let point = |time, uptime| pve_client::RrdPoint {
+            time,
+            uptime,
+            ..Default::default()
+        };
+        let now = 10_000;
+        assert_eq!(fresh_uptime(None, now), None, "failed read");
+        assert_eq!(fresh_uptime(Some(vec![point(now, None)]), now), None);
+        assert_eq!(
+            fresh_uptime(
+                Some(vec![point(now - 10, Some(5.0)), point(now, None)]),
+                now
+            ),
+            Some(5.0),
+            "newest sample that has an uptime"
+        );
+        assert_eq!(
+            fresh_uptime(Some(vec![point(now - 3600, Some(5.0))]), now),
+            None,
+            "stale sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_vm_has_no_uptime() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        pool_member(&f, vmid);
+        vm_config(&f, vmid); // stopped
+        rrddata_uptime(&f, vmid, 99.0);
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let mut r = stopped_resource(id);
+        r.status.uptime = Some(500.0);
+        row.status.uptime = Some(500.0);
+        crate::sync_power_state(&ctx, &mut r, &mut row)
+            .await
+            .expect("sync");
+        assert_eq!(r.status.uptime, None);
+        assert_eq!(row.status.uptime, None);
+    }
+
+    #[tokio::test]
+    async fn create_flow_is_not_short_circuited_by_the_power_steps() {
+        use nephos_core::condition::ConditionType;
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        pool_member(&f, vmid);
+        vm_config(&f, vmid); // stopped
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/status/start"),
+            json!(UPID),
+        );
+        task_ok(&f);
+        let mut r = stopped_resource(id);
+        let ready = |r: &Resource<VmSpec, VmStatus>| {
+            r.condition(&ConditionType::Ready)
+                .is_some_and(|c| c.status == nephos_core::condition::ConditionStatus::True)
+        };
+
+        // Not ready yet, VM stopped: the create flow's `start` runs (seq 4,
+        // power `booting` then recorded by the ready step), not the power step.
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let status = ctx.pve.vm_status(vmid).await.expect("status");
+        let out = VmProvider
+            .step_after_configured(&ctx, &mut r, &mut row, now(), &status)
+            .await
+            .expect("start");
+        assert!(matches!(out, Outcome::Progress(s) if s.name == "start" && s.seq == 4));
+        assert!(!ready(&r));
+
+        // Running, but the guest agent does not answer: wait, not Ready.
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let status = ctx.pve.vm_status(vmid).await.expect("status");
+        assert_eq!(status.power(), PowerState::Running);
+        let out = VmProvider
+            .step_after_configured(&ctx, &mut r, &mut row, now(), &status)
+            .await
+            .expect("ready wait");
+        assert!(matches!(out, Outcome::Wait(..)), "waits for the agent");
+        assert!(!ready(&r));
+        assert_ne!(r.phase, Phase::Ready);
+
+        // The agent reports the reserved address: Ready.
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/agent/ping"),
+            json!(null),
+        );
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/qemu/{vmid}/agent/network-get-interfaces"),
+            json!({"result": [{"name": "eth0", "ip-addresses": [
+                {"ip-address": "172.16.5.2", "ip-address-type": "ipv4", "prefix": 24}
+            ]}]}),
+        );
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let out = VmProvider
+            .step_after_configured(&ctx, &mut r, &mut row, now(), &status)
+            .await
+            .expect("ready");
+        assert!(matches!(out, Outcome::Done), "{out:?}");
+        assert!(ready(&r));
+        assert_eq!(r.phase, Phase::Ready);
+
+        // Once Ready, the power steps take over (VM is running and wanted so).
+        let out = VmProvider
+            .step_after_configured(&ctx, &mut r, &mut row, now(), &status)
+            .await
+            .expect("power");
+        assert!(matches!(out, Outcome::Done));
+    }
+
+    /// A kept and a `delete_with_vm` data volume attached to the VM, each
+    /// with its `resources` row. Returns `(kept, doomed)`.
+    async fn seed_volumes(pool: &sqlx::PgPool, vm: Uuid) -> (Uuid, Uuid) {
+        let class: Uuid = sqlx::query_scalar("select id from storage_classes limit 1")
+            .fetch_one(pool)
+            .await
+            .expect("class");
+        let project: Uuid = sqlx::query_scalar("select project_id from resources limit 1")
+            .fetch_one(pool)
+            .await
+            .expect("project");
+        let mut ids = Vec::new();
+        for (slot, name, with_vm) in [(1i16, "keep", false), (2, "drop", true)] {
+            let v = Uuid::now_v7();
+            sqlx::query(
+                "insert into resources (id, project_id, kind, name) values ($1, $2, 'volume', $3)",
+            )
+            .bind(v)
+            .bind(project)
+            .bind(format!("vol-{name}"))
+            .execute(pool)
+            .await
+            .expect("volume resource");
+            sqlx::query("insert into volumes (id, kind, size_gib, storage_class_id, vm_id, scsi_slot, serial, delete_with_vm) values ($1, 'volume', 10, $2, $3, $4, $5, $6)")
+                .bind(v)
+                .bind(class)
+                .bind(vm)
+                .bind(slot)
+                .bind(format!("sn-{name}"))
+                .bind(with_vm)
+                .execute(pool)
+                .await
+                .expect("volume");
+            ids.push(v);
+        }
+        (ids[0], ids[1])
+    }
+
+    async fn count(pool: &sqlx::PgPool, sql: &'static str, id: Uuid) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    #[tokio::test]
+    async fn delete_retry_after_a_failure_leaks_nothing() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        let (keep, drop) = seed_volumes(pool, id).await;
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
+        task_ok(&f);
+
+        // Inject a failure on the last step of the database phase.
+        sqlx::query("create function boom() returns trigger language plpgsql as $$ begin raise exception 'injected'; end $$")
+            .execute(pool)
+            .await
+            .expect("fn");
+        sqlx::query(
+            "create trigger boom before delete on vmids for each row execute function boom()",
+        )
+        .execute(pool)
+        .await
+        .expect("trigger");
+
+        // The row's VMID wins over a wrong hint.
+        let first = VmProvider.delete_inner(&ctx, id, 12345).await;
+        assert!(first.is_err(), "the injected failure is propagated");
+        // All or nothing: nothing was changed by the failed attempt.
+        assert_eq!(
+            count(
+                pool,
+                "select count(*) from virtual_machines where id = $1",
+                id
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(pool, "select count(*) from resources where id = $1", drop).await,
+            1
+        );
+        assert_eq!(
+            count(pool, "select count(*) from volumes where vm_id = $1", id).await,
+            2
+        );
+
+        sqlx::query("drop trigger boom on vmids")
+            .execute(pool)
+            .await
+            .expect("drop trigger");
+        VmProvider
+            .delete_inner(&ctx, id, 12345)
+            .await
+            .expect("retry finishes the cleanup");
+
+        assert_eq!(
+            count(
+                pool,
+                "select count(*) from virtual_machines where id = $1",
+                id
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("select count(*) from vmids where vmid = 10001")
+                .fetch_one(pool)
+                .await
+                .expect("count"),
+            0,
+            "VMID released"
+        );
+        assert_eq!(
+            count(pool, "select count(*) from volumes where id = $1", drop).await,
+            0
+        );
+        assert_eq!(
+            count(pool, "select count(*) from resources where id = $1", drop).await,
+            0,
+            "no orphan resources row"
+        );
+        assert_eq!(
+            count(pool, "select count(*) from resources where id = $1", id).await,
+            1,
+            "engine owns the VM resources row"
+        );
+        assert_eq!(
+            count(pool, "select count(*) from volumes where id = $1 and vm_id is null and scsi_slot is null", keep).await,
+            1,
+            "kept volume survives detached"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_fails_closed_while_a_kept_volume_is_attached_in_proxmox() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        let (_keep, _drop) = seed_volumes(pool, id).await;
+        pool_member(&f, vmid);
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/qemu/{vmid}/config"),
+            json!({"name": "vm-10001", "cores": 2, "tags": TAG, "scsi1": "local-lvm:vm-10001-disk-1"}),
+        );
+        f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
+        task_ok(&f);
+
+        let out = VmProvider.delete_inner(&ctx, id, vmid).await;
+        assert!(
+            matches!(out, Err(Error::KeptVolumeAttached { .. })),
+            "{out:?}"
+        );
+        assert_eq!(f.mutation_count(), 0, "nothing was sent to Proxmox");
+        assert_eq!(
+            count(
+                pool,
+                "select count(*) from virtual_machines where id = $1",
+                id
+            )
+            .await,
+            1
+        );
     }
 }

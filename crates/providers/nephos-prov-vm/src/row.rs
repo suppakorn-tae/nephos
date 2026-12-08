@@ -149,3 +149,23 @@ pub async fn set_power(pool: &PgPool, id: Uuid, state: VmPowerState) -> Result<b
     .await?;
     Ok(done.rows_affected() > 0)
 }
+
+/// Moves `desired_power` from `from` to `to`, only while it still holds
+/// `from` (compare and set), so a user's newer request is never overwritten.
+/// Returns whether this call made the change.
+pub async fn set_desired_power(
+    pool: &PgPool,
+    id: Uuid,
+    from: DesiredPower,
+    to: DesiredPower,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "update virtual_machines set desired_power = $3 where id = $1 and desired_power = $2",
+    )
+    .bind(id)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}

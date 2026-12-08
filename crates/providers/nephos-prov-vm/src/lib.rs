@@ -184,12 +184,7 @@ impl Provider for VmProvider {
 
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
         match self.delete_inner(ctx, r.id.as_uuid(), r.status.vmid).await {
-            Ok(()) => {
-                // Freeing the address is a no-op when the engine frees the
-                // allocations afterwards (the trait contract).
-                let _ = nephos_ipam::release_vm_address(&ctx.pool, r.id.as_uuid()).await;
-                Outcome::Done
-            }
+            Ok(()) => Outcome::Done,
             Err(e) => {
                 if provider::transient(&e) {
                     return Outcome::Wait(

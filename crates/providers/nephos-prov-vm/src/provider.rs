@@ -221,21 +221,34 @@ impl VmProvider {
             return self.step_cloud_init(ctx, r, &mut row, &vm, now).await;
         }
 
-        // From here the VM exists in Proxmox and is configured. Reconcile the
-        // observed power state with `desired_power`: start, stop and restart
-        // run as idempotent reconcile operations (VM-07).
-        if condition_true(r, &ConditionType::Configured) {
-            return self.step_power(ctx, r, &mut row, now).await;
+        self.step_after_configured(ctx, r, &mut row, now, &status)
+            .await
+    }
+
+    /// What follows a configured VM. Until the `Ready` condition is true this
+    /// is the create flow: step 5 start, step 6 ready (the guest agent
+    /// reports the reserved address, VM-06). Afterwards the power steps
+    /// reconcile `desired_power` (VM-07). Power steps must never short-circuit
+    /// the create flow, or a new VM would be Ready before it has an address.
+    pub(crate) async fn step_after_configured(
+        &self,
+        ctx: &VmCtx,
+        r: &mut Resource<VmSpec, VmStatus>,
+        row: &mut VmRow,
+        now: OffsetDateTime,
+        status: &pve_client::VmStatus,
+    ) -> Result<Outcome> {
+        if condition_true(r, &ConditionType::Ready) {
+            return self.step_power(ctx, r, row, now).await;
         }
 
-        // Step 5: start (initial creation only; once configured, step_power
-        // drives start/stop/restart via desired_power).
+        // Step 5: start.
         if status.power() != PowerState::Running {
-            return self.step_start(ctx, r, &mut row, now).await;
+            return self.step_start(ctx, r, row, now).await;
         }
 
         // Step 6: ready (guest agent reports the reserved address).
-        self.step_ready(ctx, r, &mut row, now).await
+        self.step_ready(ctx, r, row, now).await
     }
 
     // ---- step 1: place -----------------------------------------------------
@@ -730,9 +743,17 @@ impl VmProvider {
                 return Ok(wait(format!("the VM is {}", status.status), GUEST_POLL));
             }
         }
-        let ip = row.status.private_ip.clone().ok_or(Error::IpMissing {
-            vmid: row.status.vmid,
-        })?;
+        // The column is `inet`, read as text (`172.16.5.2/32`); the guest
+        // agent reports the bare address.
+        let ip = row
+            .status
+            .private_ip
+            .as_deref()
+            .and_then(|ip| ip.split('/').next())
+            .map(str::to_owned)
+            .ok_or(Error::IpMissing {
+                vmid: row.status.vmid,
+            })?;
 
         // Full images carry a guest agent (IMG-09): ready means the agent
         // answers and reports the reserved address. Basic images have none;
@@ -886,6 +907,10 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
         Error::NoProxmoxConnection | Error::Secret(_) => (
             "the panel cannot talk to Proxmox".to_owned(),
             Some("check the Proxmox connection settings".to_owned()),
+        ),
+        Error::KeptVolumeAttached { .. } => (
+            "a data volume is still attached to this virtual machine in Proxmox".to_owned(),
+            Some("detach the volume first, deleting now would destroy its disk".to_owned()),
         ),
         Error::AgentNotReady(_) => ("the guest agent is not answering yet".to_owned(), None),
     }
