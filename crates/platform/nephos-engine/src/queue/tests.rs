@@ -536,3 +536,60 @@ async fn an_enqueue_wakes_a_listener() {
     );
     task.await.expect("enqueue task").expect("enqueue");
 }
+
+#[tokio::test]
+async fn settle_completes_an_unchanged_job_once_and_reruns_a_changed_one() {
+    let Some((_test, db)) = database().await else {
+        return;
+    };
+    let pool = db.pool();
+    let queue = Queue::new(pool);
+    let (w, policy) = (worker("w"), RetryPolicy::default());
+    let done = Settle::Succeeded {
+        applied_generation: None,
+    };
+
+    queue
+        .enqueue(&NewJob::new("reconcile", "k1"))
+        .await
+        .expect("enqueue");
+    let job = queue.claim(&w, LEASE).await.expect("claim").expect("job");
+    assert_eq!(
+        queue.settle(&job, &w, done, &policy).await.expect("settle"),
+        Settled::Completed
+    );
+    assert_eq!(
+        queue.settle(&job, &w, done, &policy).await.expect("again"),
+        Settled::NotLeased,
+        "a second settle changes nothing"
+    );
+    assert_eq!(jobs_in_queue(pool).await, 0);
+
+    // A write lands on the job while it is leased: it stays, due now.
+    let resource = make_resource(pool).await;
+    queue
+        .enqueue(&NewJob::new("reconcile", "k2").for_resource(resource))
+        .await
+        .expect("enqueue");
+    let job = queue.claim(&w, LEASE).await.expect("claim").expect("job");
+    let (operation,): (Uuid,) = sqlx::query_as(
+        "insert into operations (resource_kind, resource_name, action) \
+         values ('vpc', 'x', 'update') returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("operation");
+    sqlx::query("update jobs set operation_id = $2 where id = $1")
+        .bind(job.id)
+        .bind(operation)
+        .execute(pool)
+        .await
+        .expect("swap operation");
+    assert_eq!(
+        queue.settle(&job, &w, done, &policy).await.expect("settle"),
+        Settled::Rerun
+    );
+    assert_eq!(jobs_in_queue(pool).await, 1);
+    let again = queue.claim(&w, LEASE).await.expect("claim").expect("job");
+    assert_eq!((again.id, again.operation_id), (job.id, Some(operation)));
+}
