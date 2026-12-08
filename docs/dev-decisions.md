@@ -2,6 +2,11 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-08 — where a kind's spec is written (issue #21, decided by Tae)
+
+- **Option 1**: the API crate defines the object-safe `KindSpecStore` trait (validate, insert, update, read of the kind's subtype row) and registers one per kind on `AppState`. The generic routes own the `resources` row, generation bump, operation and reconcile job. Each provider crate adds one implementation; a kind without one answers 501 on create and spec change.
+- **Follow-ups**: the reconciler adopting `jobs.operation_id` (#164). Quota checks in `validate` run before the transaction, so providers re-check hard limits in `insert`.
+
 ## 2026-12-07 — default shape invariants (issue #43, PR #151)
 
 - **Exactly one default shape**: the store now enforces the invariant the API already advertised — a second default cannot be created or set (409 `DefaultShapeAlreadySet`), and the last default cannot be cleared or deleted (400 `DefaultShapeRequired`). VM-02 says admins "choose the default shape" (singular); the database enforces at most one, the store now enforces at least one.

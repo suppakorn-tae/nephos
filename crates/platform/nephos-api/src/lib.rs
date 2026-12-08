@@ -11,6 +11,7 @@ pub mod images;
 pub mod openapi;
 pub mod profile;
 pub mod projects;
+pub mod resources;
 pub mod sse;
 pub mod ssh_keys;
 
@@ -40,6 +41,8 @@ pub struct AppState {
     /// is configured; OIDC providers that need a client secret then cannot be
     /// created or used.
     secrets: Option<SecretStore>,
+    /// Per-kind spec writers for the generic resource routes (ARC-06).
+    kind_specs: resources::KindSpecs,
 }
 
 impl AppState {
@@ -53,7 +56,20 @@ impl AppState {
             auth: auth::AuthState::new(),
             public_url: std::env::var("NEPHOS_PUBLIC_URL").ok(),
             secrets: SecretStore::from_env().ok(),
+            kind_specs: resources::KindSpecs::new(),
         }
+    }
+
+    /// Registers the spec writers of the resource kinds this server serves.
+    #[must_use]
+    pub fn with_kind_specs(mut self, kind_specs: resources::KindSpecs) -> Self {
+        self.kind_specs = kind_specs;
+        self
+    }
+
+    /// The spec writers of the generic resource routes.
+    pub fn kind_specs(&self) -> &resources::KindSpecs {
+        &self.kind_specs
     }
 
     /// The database handle.
@@ -97,6 +113,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(images::router(state.clone()))
+        .merge(resources::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))
         .with_state(state)

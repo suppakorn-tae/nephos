@@ -1757,6 +1757,94 @@
         }
       }
     },
+    "/api/kinds": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/kinds` the registered kinds, for the dashboard's service list (ARC-11).",
+        "operationId": "list_kinds",
+        "responses": {
+          "200": {
+            "description": "The kinds users can list and create",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/KindView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/operations/{id}": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/operations/{id}` an operation with its steps, for live progress (UX-02).",
+        "description": "Visible to members of the operation's project; an admin action\n(no project) only to administrators.",
+        "operationId": "get_operation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The operation's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such operation, or not visible",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/profile": {
       "patch": {
         "tags": [
@@ -2610,6 +2698,455 @@
         }
       }
     },
+    "/api/projects/{id}/{kind}": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/{kind}` the project's resources of one kind.",
+        "operationId": "list_resources",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "The resource kind, e.g. vm",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ResourceView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or unknown kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`POST /api/projects/{id}/{kind}` create a resource; answers `202` with the operation.",
+        "operationId": "create_resource",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "The resource kind, e.g. vm",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteResourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted; watch the operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot create",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or unknown kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The spec is refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The server cannot create this kind yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{id}/{kind}/{resource_id}": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/{kind}/{resource_id}` one resource with spec and conditions.",
+        "operationId": "get_resource",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "The resource kind, e.g. vm",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "The resource's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, unknown kind or resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`DELETE /api/projects/{id}/{kind}/{resource_id}` request deletion; answers `202`.",
+        "description": "The engine deletes owned children first (ARC-08). Asking twice returns\nthe first delete operation.",
+        "operationId": "delete_resource",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "The resource kind, e.g. vm",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "The resource's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted; watch the operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot delete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, unknown kind or resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`PATCH /api/projects/{id}/{kind}/{resource_id}` rename and/or change the spec.",
+        "description": "A rename answers `200` and never touches Proxmox (PRJ-05). A spec change\nbumps the generation, creates an operation and answers `202`.",
+        "operationId": "update_resource",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "The resource kind, e.g. vm",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "The resource's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteResourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Renamed; nothing to apply",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted; watch the operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, unknown kind or resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken, or the resource is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The spec is refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The server cannot change this kind yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "tags": [
@@ -2660,6 +3197,28 @@
   },
   "components": {
     "schemas": {
+      "Accepted": {
+        "type": "object",
+        "description": "The answer to a write: the operation to watch (VM-03).",
+        "required": [
+          "resource_id"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The operation applying the change; `null` for a rename, which has\nnothing to apply."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The resource the write changed."
+          }
+        }
+      },
       "AddSshKeyRequest": {
         "type": "object",
         "description": "Body of `POST /api/profile/ssh-keys`.",
@@ -2747,6 +3306,50 @@
           "new": {
             "type": "string",
             "description": "The new password."
+          }
+        }
+      },
+      "ConditionView": {
+        "type": "object",
+        "description": "One observed condition of a resource.",
+        "required": [
+          "type",
+          "status",
+          "observed_generation",
+          "last_transition_at"
+        ],
+        "properties": {
+          "last_transition_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the status last changed, UTC."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A sentence for people."
+          },
+          "observed_generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The generation it was observed at."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A short machine-friendly reason."
+          },
+          "status": {
+            "type": "string",
+            "description": "`true`, `false` or `unknown`."
+          },
+          "type": {
+            "type": "string",
+            "description": "The condition type, e.g. `Ready`."
           }
         }
       },
@@ -3115,6 +3718,34 @@
           }
         }
       },
+      "KindView": {
+        "type": "object",
+        "description": "A registered resource kind, for the dashboard's service list (ARC-11).",
+        "required": [
+          "kind",
+          "service",
+          "display_name",
+          "writable"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string",
+            "description": "The name shown in the dashboard, e.g. `Virtual Machines`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind, e.g. `vm`; also the path segment of its routes."
+          },
+          "service": {
+            "type": "string",
+            "description": "The service it belongs to: `Compute`, `Networking`, `Storage`."
+          },
+          "writable": {
+            "type": "boolean",
+            "description": "Whether users can create it through the API; `false` when the server\nhas no spec writer for the kind yet."
+          }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "description": "Body of `POST /api/auth/login`.",
@@ -3154,6 +3785,100 @@
           "username": {
             "type": "string",
             "description": "The member's username."
+          }
+        }
+      },
+      "OperationView": {
+        "type": "object",
+        "description": "An operation with its steps.",
+        "required": [
+          "id",
+          "resource_kind",
+          "resource_name",
+          "action",
+          "status",
+          "created_at",
+          "steps"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`create`, `update`, `delete`, ..."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Queued at, UTC."
+          },
+          "error_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to do next."
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What failed, in user words."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Finished at, UTC."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The operation id."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project, `null` for an admin action."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The resource, `null` once it is gone."
+          },
+          "resource_kind": {
+            "type": "string",
+            "description": "The resource's kind at the time."
+          },
+          "resource_name": {
+            "type": "string",
+            "description": "The resource's name at the time."
+          },
+          "status": {
+            "type": "string",
+            "description": "`queued`, `running`, `waiting`, `succeeded`, `failed` or `cancelled`."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepView"
+            },
+            "description": "The steps recorded so far, in order."
+          },
+          "target_generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The generation the operation applies."
           }
         }
       },
@@ -3379,6 +4104,130 @@
           }
         }
       },
+      "ResourceDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ResourceView",
+            "description": "The resource's own fields."
+          },
+          {
+            "type": "object",
+            "required": [
+              "conditions"
+            ],
+            "properties": {
+              "conditions": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ConditionView"
+                },
+                "description": "What the reconciler observed."
+              },
+              "spec": {
+                "description": "What the user asked for; the shape depends on the kind."
+              }
+            }
+          }
+        ],
+        "description": "One resource with its spec and conditions."
+      },
+      "ResourceView": {
+        "type": "object",
+        "description": "One resource as a list row.",
+        "required": [
+          "id",
+          "project_id",
+          "kind",
+          "name",
+          "phase",
+          "generation",
+          "observed_generation",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time, UTC."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who created it."
+          },
+          "deleting_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When deletion was requested."
+          },
+          "error_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to do next."
+          },
+          "error_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What failed, in user words."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bumped on every spec change."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind, e.g. `vm`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name, unique per project and kind. Renaming never touches Proxmox."
+          },
+          "observed_generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The generation the reconciler has applied."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The owning resource, if any."
+          },
+          "phase": {
+            "type": "string",
+            "description": "Lifecycle phase: `pending`, `provisioning`, `ready`, `updating`, `error`, `deleting`."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project that owns it."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last change, UTC."
+          }
+        }
+      },
       "SetDefaultShapeRequest": {
         "type": "object",
         "description": "Body of `POST /api/admin/shapes/default`.",
@@ -3589,6 +4438,46 @@
           "public_key": {
             "type": "string",
             "description": "The public key in OpenSSH format."
+          }
+        }
+      },
+      "StepView": {
+        "type": "object",
+        "description": "One step of an operation (UX-02).",
+        "required": [
+          "seq",
+          "name",
+          "started_at"
+        ],
+        "properties": {
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it finished, UTC; `null` while it runs."
+          },
+          "name": {
+            "type": "string",
+            "description": "Step name, e.g. `clone`."
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ok`, `failed` or `skipped`; `null` while it runs."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Position in the operation, from 0."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it started, UTC."
           }
         }
       },
@@ -3963,6 +4852,30 @@
           "username": {
             "type": "string",
             "description": "Unique, lower-case username."
+          }
+        }
+      },
+      "WriteResourceRequest": {
+        "type": "object",
+        "description": "Body of `POST` and `PATCH` on a resource.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name. On create an empty or missing name is generated; on update\nit renames the resource without touching Proxmox (PRJ-05)."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The owning resource, on create."
+          },
+          "spec": {
+            "description": "The kind-specific spec. Required on create; on update a change bumps\nthe generation and starts an operation."
           }
         }
       }
