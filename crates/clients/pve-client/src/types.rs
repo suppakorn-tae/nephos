@@ -204,6 +204,9 @@ pub struct VmStatus {
     /// VM name.
     #[serde(default)]
     pub name: Option<String>,
+    /// Guest uptime in seconds, when the guest agent reports it.
+    #[serde(default)]
+    pub uptime: Option<u64>,
 }
 
 impl VmStatus {

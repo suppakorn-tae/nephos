@@ -129,11 +129,12 @@ async fn vm_status_reports_power_and_lock() {
     f.on(
         "GET",
         "/nodes/node-1/qemu/10001/status/current",
-        json!({"status": "running", "qmpstatus": "running", "lock": "clone", "name": "vm-10001"}),
+        json!({"status": "running", "qmpstatus": "running", "lock": "clone", "name": "vm-10001", "uptime": 12345}),
     );
     let s = f.client().vm_status(10001).await.unwrap();
     assert_eq!(s.power(), PowerState::Running);
     assert_eq!(s.lock.as_deref(), Some("clone"));
+    assert_eq!(s.uptime, Some(12345));
 }
 
 #[tokio::test]

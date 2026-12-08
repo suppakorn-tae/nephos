@@ -13,9 +13,9 @@ use std::time::Duration;
 use nephos_core::operation::StepOutcome;
 use nephos_core::provider::{Outcome, Step, WaitReason};
 use nephos_core::resource::{Phase, Resource};
-use pve_client::{PowerState, RrdTimeframe, Upid};
+use pve_client::{PowerState, Upid};
 use time::OffsetDateTime;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::{Error, Result};
 use crate::row::{self, VmRow};
@@ -39,19 +39,6 @@ fn wait(reason: impl Into<String>, after: Duration) -> Outcome {
     Outcome::Wait(WaitReason::new(reason.into()), after)
 }
 
-/// How old the newest RRD sample may be before its uptime is not trusted.
-const RRD_MAX_AGE_SECS: i64 = 300;
-
-/// The newest uptime from the samples that is recent enough, `None` when the
-/// read failed, the samples carry no uptime, or the newest one is stale.
-fn fresh_uptime(points: Option<Vec<pve_client::RrdPoint>>, now_unix: i64) -> Option<f64> {
-    let newest = points?.into_iter().rev().find(|p| p.uptime.is_some())?;
-    if now_unix - newest.time > RRD_MAX_AGE_SECS {
-        return None;
-    }
-    newest.uptime
-}
-
 /// Syncs the observed power state and guest uptime from Proxmox into the row
 /// and the resource. Called on every reconcile so the dashboard always shows
 /// current power state and uptime (MON-02). Returns the Proxmox status, or
@@ -73,17 +60,11 @@ pub(crate) async fn sync_power_state(
     };
     let status = ctx.pve.vm_status(row.status.vmid).await?;
     super::provider::sync_power(r, row, status.power());
-    // Guest uptime (MON-02) comes from the RRD samples. It only exists while
-    // the VM runs: clear it otherwise, and ignore a missing or stale sample
-    // instead of showing an old number.
+    // Guest uptime (MON-02) comes from `status/current` (the guest agent
+    // reports it when available). It only exists while the VM runs: clear it
+    // otherwise. If the guest agent doesn't report uptime, it's `None`.
     let uptime = if status.power() == PowerState::Running {
-        fresh_uptime(
-            ctx.pve
-                .vm_rrddata(row.status.vmid, RrdTimeframe::Hour, None)
-                .await
-                .ok(),
-            OffsetDateTime::now_utc().unix_timestamp(),
-        )
+        status.uptime.map(|u| u as f64)
     } else {
         None
     };
@@ -203,8 +184,11 @@ impl VmProvider {
     // ---- power lifecycle: stop --------------------------------------------
 
     /// Powers the VM off if it is running. Idempotent: an already stopped VM
-    /// is a skipped step. The Proxmox stop task is checkpointed like start,
-    /// and `stopped` is recorded only once the task has succeeded.
+    /// is a skipped step. It first asks the guest to shut down (ACPI) and
+    /// waits up to [`TASK_WAIT`]; if the guest does not power off in time, or
+    /// the request fails, it falls back to a hard stop. Each Proxmox task is
+    /// checkpointed like start, and `stopped` is recorded only once a task
+    /// has succeeded or Proxmox reports the VM stopped.
     async fn step_stop(
         &self,
         ctx: &VmCtx,
@@ -213,9 +197,28 @@ impl VmProvider {
         _now: OffsetDateTime,
     ) -> Result<Outcome> {
         let id = r.id.as_uuid();
-        if let Some(upid) = &row.status.pve_task_upid {
-            match ctx.pve.wait_task(&Upid::parse(upid)?, TASK_WAIT).await {
+        let vmid = row.status.vmid;
+        let stop_step = |outcome| {
+            Outcome::Progress(Step {
+                seq: 11,
+                name: "stop",
+                outcome,
+            })
+        };
+        // Set once the graceful attempt has timed out or failed.
+        let mut hard = false;
+        if let Some(upid) = row.status.pve_task_upid.clone() {
+            let graceful = task_kind(&upid) == Some("qmshutdown");
+            match ctx.pve.wait_task(&Upid::parse(&upid)?, TASK_WAIT).await {
                 Ok(()) => {}
+                Err(pve_client::Error::TaskTimeout { .. }) if graceful => {
+                    warn!(%id, vmid, "guest did not shut down in time, forcing stop");
+                    hard = true;
+                }
+                Err(pve_client::Error::TaskFailed { .. }) if graceful => {
+                    warn!(%id, vmid, "guest shutdown failed, forcing stop");
+                    hard = true;
+                }
                 Err(pve_client::Error::TaskTimeout { .. }) => {
                     return Ok(wait("the stop task is still running", TASK_WAIT_AFTER));
                 }
@@ -224,29 +227,49 @@ impl VmProvider {
             row::set_task_upid(&ctx.pool, id, None).await?;
             row.status.pve_task_upid = None;
         }
-        let status = ctx.pve.vm_status(row.status.vmid).await?;
+        let status = ctx.pve.vm_status(vmid).await?;
         if status.power() == PowerState::Stopped {
             self.record_stopped(ctx, r, row).await?;
-            return Ok(Outcome::Progress(Step {
-                seq: 11,
-                name: "stop",
-                outcome: StepOutcome::Skipped,
-            }));
+            return Ok(stop_step(StepOutcome::Skipped));
         }
-        let Some(upid) = ctx.pve.stop_vm(row.status.vmid).await? else {
+        if !hard {
+            match ctx.pve.shutdown_vm(vmid).await {
+                Ok(Some(upid)) => {
+                    let upid = upid.to_string();
+                    row::set_task_upid(&ctx.pool, id, Some(&upid)).await?;
+                    row.status.pve_task_upid = Some(upid.clone());
+                    match ctx.pve.wait_task(&Upid::parse(&upid)?, TASK_WAIT).await {
+                        Ok(()) => {
+                            row::set_task_upid(&ctx.pool, id, None).await?;
+                            row.status.pve_task_upid = None;
+                            self.record_stopped(ctx, r, row).await?;
+                            return Ok(stop_step(StepOutcome::Ok));
+                        }
+                        Err(
+                            pve_client::Error::TaskTimeout { .. }
+                            | pve_client::Error::TaskFailed { .. },
+                        ) => {
+                            warn!(%id, vmid, "guest did not shut down in time, forcing stop");
+                            row::set_task_upid(&ctx.pool, id, None).await?;
+                            row.status.pve_task_upid = None;
+                        }
+                        Err(e) => return Err(Error::Pve(e)),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(%id, vmid, error = %e, "graceful shutdown request failed, forcing stop")
+                }
+            }
+        }
+        let Some(upid) = ctx.pve.stop_vm(vmid).await? else {
             // Already stopped by the time we asked (racy read).
-            let status = ctx.pve.vm_status(row.status.vmid).await?;
+            let status = ctx.pve.vm_status(vmid).await?;
             if status.power() == PowerState::Stopped {
                 self.record_stopped(ctx, r, row).await?;
-                return Ok(Outcome::Progress(Step {
-                    seq: 11,
-                    name: "stop",
-                    outcome: StepOutcome::Skipped,
-                }));
+                return Ok(stop_step(StepOutcome::Skipped));
             }
-            return Err(Error::VmGone {
-                vmid: row.status.vmid,
-            });
+            return Err(Error::VmGone { vmid });
         };
         let upid = upid.to_string();
         row::set_task_upid(&ctx.pool, id, Some(&upid)).await?;
@@ -256,11 +279,7 @@ impl VmProvider {
                 row::set_task_upid(&ctx.pool, id, None).await?;
                 row.status.pve_task_upid = None;
                 self.record_stopped(ctx, r, row).await?;
-                Ok(Outcome::Progress(Step {
-                    seq: 11,
-                    name: "stop",
-                    outcome: StepOutcome::Ok,
-                }))
+                Ok(stop_step(StepOutcome::Ok))
             }
             Err(pve_client::Error::TaskTimeout { .. }) => {
                 Ok(wait("the stop task is still running", TASK_WAIT_AFTER))
@@ -306,7 +325,7 @@ impl VmProvider {
         if let Some(upid) = &row.status.pve_task_upid {
             match task_kind(upid) {
                 Some("qmstart") => return self.step_start_lifecycle(ctx, r, row, now).await,
-                Some("qmstop") => return self.step_stop(ctx, r, row, now).await,
+                Some("qmstop" | "qmshutdown") => return self.step_stop(ctx, r, row, now).await,
                 _ => {}
             }
         }
@@ -438,15 +457,16 @@ impl VmProvider {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // Same statement as `nephos_ipam::release_vmid`, inside this
-        // transaction so the release commits or rolls back with the rest.
-        sqlx::query("delete from vmids where vmid = $1")
-            .bind(i32::try_from(vmid).map_err(|_| Error::BadRowValue {
+        // The VMID goes back to IPAM inside this transaction, so the release
+        // commits or rolls back with the rest.
+        nephos_ipam::release_vmid_in(
+            &mut tx,
+            i32::try_from(vmid).map_err(|_| Error::BadRowValue {
                 column: "vmid",
                 value: vmid.to_string(),
-            })?)
-            .execute(&mut *tx)
-            .await?;
+            })?,
+        )
+        .await?;
         tx.commit().await?;
 
         debug!(%id, vmid, "deleted the VM and released its VMID and address");
@@ -549,17 +569,16 @@ mod tests {
                     .strip_suffix("/status/start")
                     .or(path.strip_suffix("/status/reboot"))
             {
-                let body = json!({"data": {"status": "running", "qmpstatus": "running"}});
+                let body = json!({"data": {"status": "running", "qmpstatus": "running", "uptime": 100u64}});
                 let cur = format!("{base}/status/current");
                 guard
                     .routes
                     .insert(("GET".to_owned(), cur), VecDeque::from([(200, body)]));
             } else if method == Method::POST
-                && let Some(base) = path
-                    .strip_suffix("/status/stop")
-                    .or(path.strip_suffix("/status/shutdown"))
+                && let Some(base) = path.strip_suffix("/status/stop")
             {
-                let body = json!({"data": {"status": "stopped", "qmpstatus": "stopped"}});
+                let body =
+                    json!({"data": {"status": "stopped", "qmpstatus": "stopped", "uptime": null}});
                 let cur = format!("{base}/status/current");
                 guard
                     .routes
@@ -797,7 +816,7 @@ mod tests {
         .on(
             "GET",
             &format!("/nodes/{NODE}/qemu/{vmid}/status/current"),
-            json!({"status": "stopped", "qmpstatus": "stopped"}),
+            json!({"status": "stopped", "qmpstatus": "stopped", "uptime": null}),
         )
     }
 
@@ -805,7 +824,7 @@ mod tests {
         f.on(
             "GET",
             &format!("/nodes/{NODE}/qemu/{vmid}/status/current"),
-            json!({"status": "running", "qmpstatus": "running"}),
+            json!({"status": "running", "qmpstatus": "running", "uptime": 100u64}),
         )
     }
 
@@ -819,14 +838,6 @@ mod tests {
             "GET",
             &format!("/nodes/{NODE}/tasks/{UPID}/status"),
             json!({"status": "stopped", "exitstatus": "OK"}),
-        )
-    }
-
-    fn rrddata_uptime(f: &FakePve, vmid: u32, uptime: f64) -> &FakePve {
-        f.on(
-            "GET",
-            &format!("/nodes/{NODE}/qemu/{vmid}/rrddata"),
-            json!([{"time": OffsetDateTime::now_utc().unix_timestamp(), "uptime": uptime}]),
         )
     }
 
@@ -978,6 +989,107 @@ mod tests {
         assert_eq!(f.mutation_count(), 1);
     }
 
+    #[tokio::test]
+    async fn stop_prefers_graceful_shutdown() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        vm_status_running(&f, vmid);
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/status/shutdown"),
+            json!(UPID),
+        );
+        task_ok(&f);
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let mut r = stopped_resource(id);
+        r.status.vmid = vmid;
+        r.status.power_state = VmPowerState::Running;
+        VmProvider
+            .step_stop(&ctx, &mut r, &mut row, now())
+            .await
+            .expect("stop");
+        assert_eq!(r.status.power_state, VmPowerState::Stopped);
+        let hits = |what: &str| {
+            f.mutations()
+                .iter()
+                .filter(|q| q.path.contains(what))
+                .count()
+        };
+        assert_eq!(hits("/status/shutdown"), 1);
+        assert_eq!(hits("/status/stop"), 0, "no hard stop when ACPI worked");
+        // Twice: Proxmox now reports stopped, so a skipped step, no new requests.
+        vm_config(&f, vmid);
+        let again = VmProvider
+            .step_stop(&ctx, &mut r, &mut row, now())
+            .await
+            .expect("again");
+        assert!(matches!(again, Outcome::Progress(s) if s.outcome == StepOutcome::Skipped));
+        assert_eq!(f.mutation_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_falls_back_to_hard_stop_when_shutdown_fails() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        vm_status_running(&f, vmid);
+        let shutdown_upid = UPID.replace("qmstart", "qmshutdown");
+        let stop_upid = UPID.replace("qmstart", "qmstop");
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/status/shutdown"),
+            json!(shutdown_upid),
+        );
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/status/stop"),
+            json!(stop_upid),
+        );
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{shutdown_upid}/status"),
+            json!({"status": "stopped", "exitstatus": "ERROR: timeout waiting for shutdown"}),
+        );
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{stop_upid}/status"),
+            json!({"status": "stopped", "exitstatus": "OK"}),
+        );
+        let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
+        let mut r = stopped_resource(id);
+        r.status.vmid = vmid;
+        r.status.power_state = VmPowerState::Running;
+        VmProvider
+            .step_stop(&ctx, &mut r, &mut row, now())
+            .await
+            .expect("stop");
+        assert_eq!(r.status.power_state, VmPowerState::Stopped);
+        assert!(row.status.pve_task_upid.is_none());
+        let hits = |what: &str| {
+            f.mutations()
+                .iter()
+                .filter(|q| q.path.contains(what))
+                .count()
+        };
+        assert_eq!(hits("/status/shutdown"), 1);
+        assert_eq!(hits("/status/stop"), 1, "hard stop after the failed ACPI");
+    }
+
     // ---- restart ---------------------------------------------------------
 
     #[tokio::test]
@@ -1067,8 +1179,7 @@ mod tests {
 
         pool_member(&f, vmid);
         vm_config(&f, vmid);
-        vm_status_running(&f, vmid);
-        rrddata_uptime(&f, vmid, 1234.5);
+        vm_status_running(&f, vmid); // includes uptime: 100
 
         let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
         let mut r = stopped_resource(id);
@@ -1082,7 +1193,8 @@ mod tests {
         assert_eq!(status.power(), PowerState::Running);
         assert_eq!(r.status.power_state, VmPowerState::Running);
         assert_eq!(row.status.power_state, VmPowerState::Running);
-        assert_eq!(r.status.uptime, Some(1234.5));
+        // Uptime comes from status/current (100 seconds in vm_status_running)
+        assert_eq!(r.status.uptime, Some(100.0));
     }
 
     #[tokio::test]
@@ -1423,31 +1535,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn uptime_ignores_missing_and_stale_samples() {
-        let point = |time, uptime| pve_client::RrdPoint {
-            time,
-            uptime,
-            ..Default::default()
-        };
-        let now = 10_000;
-        assert_eq!(fresh_uptime(None, now), None, "failed read");
-        assert_eq!(fresh_uptime(Some(vec![point(now, None)]), now), None);
-        assert_eq!(
-            fresh_uptime(
-                Some(vec![point(now - 10, Some(5.0)), point(now, None)]),
-                now
-            ),
-            Some(5.0),
-            "newest sample that has an uptime"
-        );
-        assert_eq!(
-            fresh_uptime(Some(vec![point(now - 3600, Some(5.0))]), now),
-            None,
-            "stale sample"
-        );
-    }
-
     #[tokio::test]
     async fn stopped_vm_has_no_uptime() {
         let Some((_test, db)) = test_db().await else {
@@ -1459,8 +1546,7 @@ mod tests {
         let vmid = 10001u32;
         let (id, _) = seed_vm(pool).await;
         pool_member(&f, vmid);
-        vm_config(&f, vmid); // stopped
-        rrddata_uptime(&f, vmid, 99.0);
+        vm_config(&f, vmid); // stopped (includes uptime: null)
         let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
         let mut r = stopped_resource(id);
         r.status.uptime = Some(500.0);

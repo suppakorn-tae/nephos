@@ -141,7 +141,7 @@ impl Fake {
         self.on(
             "GET",
             &format!("/nodes/node-1/qemu/{vmid}/status/current"),
-            json!({"status": if running {"running"} else {"stopped"}, "qmpstatus": if running {"running"} else {"stopped"}}),
+            json!({"status": if running {"running"} else {"stopped"}, "qmpstatus": if running {"running"} else {"stopped"}, "uptime": if running {Some(12345u64)} else {None::<u64>}}),
         );
         self
     }
