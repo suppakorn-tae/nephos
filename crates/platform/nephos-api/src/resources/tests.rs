@@ -456,3 +456,148 @@ async fn roles_kinds_and_unwritable_kinds() {
     .await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn parent_must_live_in_the_same_project() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_u, token) = signed_in(&server, "tae", false).await;
+    let a = project(&server, &token).await;
+    let r = post_json(
+        &server,
+        "/api/projects",
+        json!({"name": "beta"}),
+        Some(&token),
+    )
+    .await;
+    let b: Uuid = uuid_of(&r.json(), "id");
+    let in_b = post_json(
+        &server,
+        &format!("/api/projects/{b}/vm"),
+        json!({"spec": {"vcpu": 1}}),
+        Some(&token),
+    )
+    .await;
+    let parent_b = uuid_of(&in_b.json(), "resource_id");
+    let base = format!("/api/projects/{a}/vm");
+
+    // A parent of another project, and one that does not exist: 422, not 500.
+    for parent in [parent_b, Uuid::now_v7()] {
+        let r = post_json(
+            &server,
+            &base,
+            json!({"spec": {"vcpu": 1}, "parent_id": parent}),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    }
+    // A parent in the same project works; a deleting one is refused.
+    let ok = post_json(&server, &base, json!({"spec": {"vcpu": 1}}), Some(&token)).await;
+    let parent_a = uuid_of(&ok.json(), "resource_id");
+    let r = post_json(
+        &server,
+        &base,
+        json!({"spec": {"vcpu": 1}, "parent_id": parent_a}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    delete_json(&server, &format!("{base}/{parent_a}"), Some(&token)).await;
+    let r = post_json(
+        &server,
+        &base,
+        json!({"spec": {"vcpu": 1}, "parent_id": parent_a}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+}
+
+#[tokio::test]
+async fn concurrent_deletes_share_one_operation() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_u, token) = signed_in(&server, "tae", false).await;
+    let p = project(&server, &token).await;
+    let base = format!("/api/projects/{p}/vm");
+    let r = post_json(&server, &base, json!({"spec": {"vcpu": 1}}), Some(&token)).await;
+    let rid = uuid_of(&r.json(), "resource_id");
+    let path = format!("{base}/{rid}");
+    let (a, b, c) = tokio::join!(
+        delete_json(&server, &path, Some(&token)),
+        delete_json(&server, &path, Some(&token)),
+        delete_json(&server, &path, Some(&token)),
+    );
+    for r in [&a, &b, &c] {
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+        assert_eq!(r.json()["operation_id"], a.json()["operation_id"]);
+    }
+    let (n,): (i64,) = sqlx::query_as(
+        "select count(*) from operations where resource_id = $1 and action = 'delete'",
+    )
+    .bind(rid)
+    .fetch_one(server.pool())
+    .await
+    .expect("count");
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn viewers_cannot_write_and_empty_patch_is_refused() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_o, owner) = signed_in(&server, "owner", false).await;
+    let (viewer, viewer_token) = signed_in(&server, "viewer", false).await;
+    let p = project(&server, &owner).await;
+    sqlx::query(
+        "insert into project_members (project_id, user_id, role) values ($1, $2, 'viewer')",
+    )
+    .bind(p)
+    .bind(viewer.id)
+    .execute(server.pool())
+    .await
+    .expect("add viewer");
+    let base = format!("/api/projects/{p}/vm");
+    let r = post_json(&server, &base, json!({"spec": {"vcpu": 1}}), Some(&owner)).await;
+    let path = format!("{base}/{}", uuid_of(&r.json(), "resource_id"));
+
+    let c = post_json(
+        &server,
+        &base,
+        json!({"spec": {"vcpu": 1}}),
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(c.status, StatusCode::FORBIDDEN);
+    let u = patch_json(&server, &path, json!({"name": "x"}), Some(&viewer_token)).await;
+    assert_eq!(u.status, StatusCode::FORBIDDEN);
+    let d = delete_json(&server, &path, Some(&viewer_token)).await;
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get_json(&server, &path, Some(&viewer_token)).await.status,
+        StatusCode::OK
+    );
+
+    let e = patch_json(&server, &path, json!({}), Some(&owner)).await;
+    assert_eq!(e.status, StatusCode::BAD_REQUEST, "{}", e.text);
+}
+
+#[tokio::test]
+async fn admin_on_a_missing_project_gets_404() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_a, token) = signed_in(&server, "root", true).await;
+    let r = post_json(
+        &server,
+        &format!("/api/projects/{}/vm", Uuid::now_v7()),
+        json!({"spec": {"vcpu": 1}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+}

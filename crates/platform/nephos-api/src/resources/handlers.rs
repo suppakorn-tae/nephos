@@ -3,15 +3,21 @@
 //! One set of handlers serves every kind in the `resource_kinds` table. The
 //! per-kind part (the typed subtype row) goes through [`KindSpecStore`].
 //! Every write runs in one transaction (supertype row, subtype row,
-//! operation) and enqueues the reconcile job after commit; a lost enqueue is
-//! picked up by the drift loop because `generation != observed_generation`.
+//! operation, reconcile job) and locks the resource row first, so a `202`
+//! always means a job exists and concurrent writes cannot interleave.
+//!
+//! Known limits: the job's dedupe key is `reconcile:{resource}`, so while one
+//! is queued a newer operation replaces its `operation_id` (the reconciler
+//! adopting `jobs.operation_id` is issue #164; until then the API operation
+//! stays `queued`). `KindSpecStore::validate` runs before the transaction, so
+//! two concurrent creates can both pass a quota check; stores re-check in
+//! `insert` where it matters.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use nephos_core::resource::is_valid_name;
-use nephos_engine::queue::{NewJob, Queue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
@@ -288,6 +294,26 @@ async fn load_resource(
     .ok_or(Error::NotFound.into())
 }
 
+/// Loads the resource and locks its row until the transaction ends.
+async fn lock_resource(
+    conn: &mut sqlx::PgConnection,
+    project_id: Uuid,
+    kind: &str,
+    id: Uuid,
+) -> ApiResult<ResourceView> {
+    sqlx::query_as(concat!(
+        "select ",
+        cols!(),
+        " from resources where id = $1 and project_id = $2 and kind = $3 for update"
+    ))
+    .bind(id)
+    .bind(project_id)
+    .bind(kind)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(Error::NotFound.into())
+}
+
 fn store_for<'a>(state: &'a AppState, kind: &str) -> ApiResult<&'a dyn KindSpecStore> {
     state
         .kind_specs()
@@ -296,12 +322,13 @@ fn store_for<'a>(state: &'a AppState, kind: &str) -> ApiResult<&'a dyn KindSpecS
         .ok_or_else(|| ApiError::NotWritable(kind.to_owned()))
 }
 
-/// Maps the unique-name violation to `409`.
+/// Maps the unique-name violation to `409` and a missing project to `404`.
 fn name_error(e: sqlx::Error) -> ApiError {
-    let taken = e
-        .as_database_error()
-        .is_some_and(|d| d.is_unique_violation());
-    if taken {
+    let db = e.as_database_error();
+    if db.is_some_and(|d| d.is_foreign_key_violation()) {
+        return Error::NotFound.into();
+    }
+    if db.is_some_and(|d| d.is_unique_violation()) {
         ApiError::Name(
             StatusCode::CONFLICT,
             "a resource of this kind already has this name in the project",
@@ -335,15 +362,29 @@ async fn insert_operation(
     Ok(id)
 }
 
-/// Queues the reconcile job. Enqueuing twice keeps one job (dedupe key), and
-/// a failure here is logged: the drift loop finds the resource anyway.
-async fn enqueue_reconcile(state: &AppState, resource_id: Uuid, operation_id: Uuid) {
-    let job = NewJob::new("reconcile", format!("reconcile:{resource_id}"))
-        .for_resource(resource_id)
-        .for_operation(operation_id);
-    if let Err(e) = Queue::new(state.db().pool()).enqueue(&job).await {
-        tracing::warn!(%resource_id, error = %e, "could not enqueue the reconcile job");
-    }
+/// Queues the reconcile job in the caller's transaction, so it commits with
+/// the operation. A job already queued for the resource keeps its place but
+/// takes the newest operation id; the engine is woken on commit.
+async fn enqueue_reconcile(
+    conn: &mut sqlx::PgConnection,
+    resource_id: Uuid,
+    operation_id: Uuid,
+) -> ApiResult<()> {
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, operation_id) \
+         values ('reconcile', $1, $2, $3) \
+         on conflict (dedupe_key) do update set operation_id = excluded.operation_id",
+    )
+    .bind(format!("reconcile:{resource_id}"))
+    .bind(resource_id)
+    .bind(operation_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("select pg_notify($1, '')")
+        .bind(nephos_engine::queue::DEFAULT_CHANNEL)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// `GET /api/kinds` the registered kinds, for the dashboard's service list (ARC-11).
@@ -456,6 +497,24 @@ pub async fn create_resource(
     store.validate(pool, project, &spec, None).await?;
 
     let mut tx = pool.begin().await?;
+    if let Some(parent) = body.parent_id {
+        // The owner must be live and in this project: children are deleted
+        // with their parent (ARC-08), so a foreign parent would cross projects.
+        let ok: Option<(Uuid,)> = sqlx::query_as(
+            "select id from resources where id = $1 and project_id = $2 \
+             and deleting_at is null for share",
+        )
+        .bind(parent)
+        .bind(project)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if ok.is_none() {
+            return Err(ApiError::Name(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the parent does not exist in this project or is being deleted",
+            ));
+        }
+    }
     let resource: ResourceView = sqlx::query_as(concat!(
         "insert into resources (id, project_id, kind, name, parent_id, created_by) \
          values ($1, $2, $3, $4, $5, $6) returning ",
@@ -473,8 +532,8 @@ pub async fn create_resource(
     .map_err(name_error)?;
     store.insert(&mut tx, id, &spec).await?;
     let operation_id = insert_operation(&mut tx, &member, &resource, "create", 1).await?;
+    enqueue_reconcile(&mut tx, id, operation_id).await?;
     tx.commit().await?;
-    enqueue_reconcile(&state, id, operation_id).await;
     Ok((
         StatusCode::ACCEPTED,
         Json(Accepted {
@@ -562,10 +621,10 @@ pub async fn update_resource(
     let member = project_member(pool, &caller, project).await?;
     member.require_write()?;
     require_kind(pool, &kind).await?;
-    let current = load_resource(pool, project, &kind, id).await?;
-    if current.deleting_at.is_some() {
-        return Err(Error::Conflict("the resource is being deleted").into());
+    if body.name.is_none() && body.spec.is_none() {
+        return Err(Error::BadRequest("give a name, a spec or both").into());
     }
+    load_resource(pool, project, &kind, id).await?;
     if let Some(name) = &body.name
         && !is_valid_name(name)
     {
@@ -584,6 +643,10 @@ pub async fn update_resource(
     }
 
     let mut tx = pool.begin().await?;
+    let current = lock_resource(&mut tx, project, &kind, id).await?;
+    if current.deleting_at.is_some() {
+        return Err(Error::Conflict("the resource is being deleted").into());
+    }
     // The name is the only column a rename changes: no generation bump, no job.
     sqlx::query("update resources set name = coalesce($2, name), updated_at = now() where id = $1")
         .bind(id)
@@ -604,17 +667,16 @@ pub async fn update_resource(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-        operation_id = Some(
-            insert_operation(&mut tx, &member, &resource, "update", resource.generation).await?,
-        );
+        let op =
+            insert_operation(&mut tx, &member, &resource, "update", resource.generation).await?;
+        enqueue_reconcile(&mut tx, id, op).await?;
+        operation_id = Some(op);
     }
     tx.commit().await?;
-    let status = match operation_id {
-        Some(op) => {
-            enqueue_reconcile(&state, id, op).await;
-            StatusCode::ACCEPTED
-        }
-        None => StatusCode::OK,
+    let status = if operation_id.is_some() {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
     };
     Ok((
         status,
@@ -653,7 +715,6 @@ pub async fn delete_resource(
     let member = project_member(pool, &caller, project).await?;
     member.require_write()?;
     require_kind(pool, &kind).await?;
-    let current = load_resource(pool, project, &kind, id).await?;
     let accepted = |operation_id| {
         (
             StatusCode::ACCEPTED,
@@ -663,19 +724,22 @@ pub async fn delete_resource(
             }),
         )
     };
+    let mut tx = pool.begin().await?;
+    // The row lock makes concurrent deletes take turns: the second sees
+    // `deleting_at` and returns the first one's operation.
+    let current = lock_resource(&mut tx, project, &kind, id).await?;
     if current.deleting_at.is_some() {
         let earlier: Option<(Uuid,)> = sqlx::query_as(
             "select id from operations where resource_id = $1 and action = 'delete' \
-             order by created_at desc limit 1",
+             order by created_at desc, id desc limit 1",
         )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some((op,)) = earlier {
             return Ok(accepted(op));
         }
     }
-    let mut tx = pool.begin().await?;
     let resource: ResourceView = sqlx::query_as(concat!(
         "update resources set phase = 'deleting', deleting_at = coalesce(deleting_at, now()), \
          updated_at = now() where id = $1 returning ",
@@ -686,8 +750,8 @@ pub async fn delete_resource(
     .fetch_one(&mut *tx)
     .await?;
     let op = insert_operation(&mut tx, &member, &resource, "delete", resource.generation).await?;
+    enqueue_reconcile(&mut tx, id, op).await?;
     tx.commit().await?;
-    enqueue_reconcile(&state, id, op).await;
     Ok(accepted(op))
 }
 

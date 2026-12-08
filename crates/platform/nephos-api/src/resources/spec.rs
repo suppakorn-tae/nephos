@@ -35,7 +35,9 @@ pub trait KindSpecStore: Send + Sync {
     /// The kind this store serves, e.g. `"vm"` (a `resource_kinds.kind` value).
     fn kind(&self) -> &str;
 
-    /// Shape checks, quota and capacity. Reads the world, never writes.
+    /// Shape checks, quota and capacity. Reads the world, never writes. It
+    /// runs before the transaction, so two concurrent writes can both pass a
+    /// quota check: re-check limits in [`Self::insert`] where they must hold.
     /// `old` is the current spec on an update.
     async fn validate(
         &self,
