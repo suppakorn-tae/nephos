@@ -409,8 +409,9 @@ mod tests {
                 .expect("create default resources");
 
         // Add a VM holding a VMID to test VMID release.
-        // image_build_id is NOT NULL (FK -> image_builds), so provision a
-        // minimal image_release + image_build first.
+        // image_build_id and boot_storage_class_id are NOT NULL FKs, so
+        // provision minimal image_release/image_build and storage_class rows
+        // first.
         let release_id: Uuid = sqlx::query_scalar(
             "insert into image_releases (distro, release, display_name)
              values ('debian', '12', 'Debian 12') returning id",
@@ -426,6 +427,13 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("insert image build");
+        let storage_class_id: Uuid = sqlx::query_scalar(
+            "insert into storage_classes (name)
+             values ('flex') returning id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("insert storage class");
         let vm_id = ResourceId::new().as_uuid();
         sqlx::query(
             "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
@@ -439,12 +447,13 @@ mod tests {
         .await
         .expect("insert vm resource");
         sqlx::query(
-            "insert into virtual_machines (id, kind, subnet_id, image_build_id, vmid, power_state, vcpu, memory_mib, boot_disk_gib, cpu_limit, cpu_units, login_user)
-             values ($1, 'vm', $2, $3, 10000, 'provisioning', 1, 1024, 20, 100, 1, 'nephos')",
+            "insert into virtual_machines (id, kind, subnet_id, image_build_id, boot_storage_class_id, vmid, power_state, vcpu, memory_mib, boot_disk_gib, mac_address, login_user)
+             values ($1, 'vm', $2, $3, $4, 10000, 'provisioning', 1, 1024, 20, '02:00:00:00:00:01'::macaddr, 'nephos')",
         )
         .bind(vm_id)
         .bind(subnet_id)
         .bind(image_build_id)
+        .bind(storage_class_id)
         .execute(pool)
         .await
         .expect("insert virtual machine");
