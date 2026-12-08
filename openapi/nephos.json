@@ -1357,6 +1357,50 @@
         }
       }
     },
+    "/api/hosts": {
+      "get": {
+        "tags": [
+          "compute"
+        ],
+        "summary": "`GET /api/hosts` the hosts a VM can be pinned to (administrators only).",
+        "operationId": "list_hosts",
+        "responses": {
+          "200": {
+            "description": "The hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HostView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/images/builds": {
       "get": {
         "tags": [
@@ -2753,6 +2797,62 @@
         }
       }
     },
+    "/api/projects/{id}/subnets": {
+      "get": {
+        "tags": [
+          "compute"
+        ],
+        "summary": "`GET /api/projects/{id}/subnets` the project's subnets with VPC and range.",
+        "operationId": "list_subnets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project's subnets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubnetView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member of the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/{kind}": {
       "get": {
         "tags": [
@@ -2876,7 +2976,7 @@
             }
           },
           "403": {
-            "description": "Viewers cannot create",
+            "description": "Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3202,6 +3302,74 @@
         }
       }
     },
+    "/api/shapes": {
+      "get": {
+        "tags": [
+          "compute"
+        ],
+        "summary": "`GET /api/shapes` shapes and their series, for any signed-in user.",
+        "operationId": "list_shapes",
+        "responses": {
+          "200": {
+            "description": "All series and shapes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ShapeSeriesView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/storage-classes": {
+      "get": {
+        "tags": [
+          "compute"
+        ],
+        "summary": "`GET /api/storage-classes` the storage classes, default marked.",
+        "operationId": "list_storage_classes",
+        "responses": {
+          "200": {
+            "description": "The storage classes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/StorageClassView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/console/{vm}": {
       "get": {
         "tags": [
@@ -3495,13 +3663,21 @@
           "serial",
           "reason",
           "test_result",
-          "pulled_at"
+          "pulled_at",
+          "limitations"
         ],
         "properties": {
           "id": {
             "type": "string",
             "format": "uuid",
             "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What will not work in a VM made from this build (IMG-09): empty for a\nfull build, a list of plain-words notes for a basic one. Show them\nbefore the user creates the VM."
           },
           "pulled_at": {
             "type": "string",
@@ -3895,7 +4071,8 @@
           "release",
           "display_name",
           "offered",
-          "is_default"
+          "is_default",
+          "logo"
         ],
         "properties": {
           "codename": {
@@ -3937,6 +4114,10 @@
             ],
             "description": "The default login user for images built from this release."
           },
+          "logo": {
+            "type": "string",
+            "description": "The logo key the picker shows: the distro name, lower-case (`ubuntu`, `debian`, ...)."
+          },
           "offered": {
             "type": "boolean",
             "description": "Whether the release is offered for Create VM."
@@ -3972,6 +4153,42 @@
           "public_key": {
             "type": "string",
             "description": "The public key in OpenSSH format."
+          }
+        }
+      },
+      "HostView": {
+        "type": "object",
+        "description": "A host the \"Advanced\" picker may offer (VM-10).",
+        "required": [
+          "id",
+          "name",
+          "cpu_threads",
+          "memory_mib",
+          "maintenance"
+        ],
+        "properties": {
+          "cpu_threads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hardware threads."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7); the value of `pinned_host_id`."
+          },
+          "maintenance": {
+            "type": "boolean",
+            "description": "Whether the host is in maintenance and takes no new VMs."
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Physical memory, MiB."
+          },
+          "name": {
+            "type": "string",
+            "description": "The host name."
           }
         }
       },
@@ -4740,6 +4957,82 @@
             "type": "string",
             "format": "date-time",
             "description": "When it started, UTC."
+          }
+        }
+      },
+      "StorageClassView": {
+        "type": "object",
+        "description": "A storage class a boot disk can go on (STO-09).",
+        "required": [
+          "id",
+          "name",
+          "is_default"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the class is for, if described."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7)."
+          },
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether Create VM pre-selects it."
+          },
+          "name": {
+            "type": "string",
+            "description": "The class name (`fast`, `bulk`, ...)."
+          }
+        }
+      },
+      "SubnetView": {
+        "type": "object",
+        "description": "A subnet of a project, for the network picker.",
+        "required": [
+          "id",
+          "name",
+          "vpc_id",
+          "vpc_name",
+          "cidr",
+          "internet_access",
+          "phase"
+        ],
+        "properties": {
+          "cidr": {
+            "type": "string",
+            "description": "The subnet's range, e.g. `172.16.5.0/24`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The subnet's resource id; the value of the VM's `subnet_id`."
+          },
+          "internet_access": {
+            "type": "boolean",
+            "description": "Whether VMs on it can reach the internet."
+          },
+          "name": {
+            "type": "string",
+            "description": "The subnet's name."
+          },
+          "phase": {
+            "type": "string",
+            "description": "Lifecycle phase of the subnet resource."
+          },
+          "vpc_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The VPC it belongs to."
+          },
+          "vpc_name": {
+            "type": "string",
+            "description": "The VPC's name."
           }
         }
       },

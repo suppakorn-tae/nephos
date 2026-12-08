@@ -7,17 +7,27 @@
 //! (`VmProvider::validate_spec`) always see a whole spec. The provider acts
 //! on `desired_power` when the reconcile job runs.
 //!
+//! Login (KEY-01..04, VM-08) is create-only. A create body may carry
+//! `ssh_key_ids` (the caller's saved keys), `ssh_public_keys` (pasted or
+//! generated public keys), `member_key_user_ids` (project members whose profile
+//! keys are added) and `password` (needs `password_login: true`). `prepare`
+//! resolves them into `vm_ssh_keys` rows and a SHA-512 crypt hash; the
+//! password itself is never stored, logged or returned. `pinned_host_id` is
+//! admin-only until the role that may pin is decided (#190).
+//!
 //! The API allocates the VMID and derives the MAC before the row exists
 //! (the `nephos-prov-vm` contract); the provider owns the status columns.
 
 use async_trait::async_trait;
 use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid};
 use nephos_prov_vm::{MacAddress, VmProvider, VmSpec, row};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use sha_crypt::{PasswordHasher as _, ShaCrypt};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::spec::{KindSpecStore, SpecError};
+use crate::auth::ProjectMember;
 
 /// The fields a client may send; anything else is refused instead of ignored.
 const FIELDS: &[&str] = &[
@@ -37,7 +47,24 @@ const FIELDS: &[&str] = &[
     "serial_console",
     "pinned_host_id",
     "desired_power",
+    "ssh_key_ids",
+    "ssh_public_keys",
+    "member_key_user_ids",
+    "password",
 ];
+
+/// Create-only login fields: consumed by `prepare`, never part of the typed spec.
+const LOGIN_FIELDS: &[&str] = &[
+    "ssh_key_ids",
+    "ssh_public_keys",
+    "member_key_user_ids",
+    "password",
+];
+
+/// The most keys of one kind a create may carry.
+const MAX_KEYS: usize = 20;
+/// Password length limits (characters).
+const PASSWORD_LEN: std::ops::RangeInclusive<usize> = 8..=128;
 
 /// Fields that cannot change after the VM exists; a resize or move is not a spec edit.
 const IMMUTABLE: &[&str] = &[
@@ -45,7 +72,16 @@ const IMMUTABLE: &[&str] = &[
     "subnet_id",
     "boot_storage_class_id",
     "pinned_host_id",
+    "ssh_key_ids",
+    "ssh_public_keys",
+    "member_key_user_ids",
+    "password",
 ];
+
+/// Internal keys `prepare` adds for `insert`; clients cannot send them
+/// (`check_keys` refuses unknown fields).
+const RESOLVED_KEYS: &str = "_ssh_keys";
+const PASSWORD_HASH: &str = "_password_hash";
 
 /// The Proxmox and database name of the default CPU model. `CpuType`'s serde
 /// name for it is `x86-64--v3` (kebab-case splits every digit run), so the
@@ -119,6 +155,9 @@ fn with_defaults(mut map: Map<String, Value>) -> Map<String, Value> {
 
 /// Builds the typed spec from a complete body.
 fn parse(mut map: Map<String, Value>, project_id: Uuid) -> Result<VmSpec, SpecError> {
+    for key in LOGIN_FIELDS {
+        map.remove(*key);
+    }
     map.insert("project_id".to_owned(), Value::from(project_id.to_string()));
     swap_cpu(&mut map, CPU_V3, CPU_V3_SERDE);
     serde_json::from_value(Value::Object(map)).map_err(|e| {
@@ -127,6 +166,184 @@ fn parse(mut map: Map<String, Value>, project_id: Uuid) -> Result<VmSpec, SpecEr
             "check the field names and values",
         )
     })
+}
+
+/// A string array field; absent means empty.
+fn string_list<'a>(map: &'a Map<String, Value>, key: &str) -> Result<Vec<&'a str>, SpecError> {
+    let Some(value) = map.get(key).filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .filter(|a| a.len() <= MAX_KEYS)
+        .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| {
+            invalid(
+                format!("`{key}` must be a list of at most {MAX_KEYS} strings"),
+                "check the field",
+            )
+        })?;
+    Ok(items)
+}
+
+/// A uuid array field; absent means empty.
+fn uuid_list(map: &Map<String, Value>, key: &str) -> Result<Vec<Uuid>, SpecError> {
+    string_list(map, key)?
+        .into_iter()
+        .map(|s| {
+            s.parse::<Uuid>().map_err(|_| {
+                invalid(
+                    format!("`{key}` holds an id that is not valid"),
+                    "check the id",
+                )
+            })
+        })
+        .collect()
+}
+
+/// The password, if sent; only its shape is checked here.
+fn password_of(map: &Map<String, Value>) -> Result<Option<&str>, SpecError> {
+    match map.get("password") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(p)) if PASSWORD_LEN.contains(&p.chars().count()) => Ok(Some(p)),
+        Some(_) => Err(invalid(
+            "the password must be 8 to 128 characters",
+            "pick another password",
+        )),
+    }
+}
+
+/// The OpenSSH text and SHA-256 fingerprint of a pasted public key.
+fn parse_public_key(text: &str) -> Result<(String, String), SpecError> {
+    let key = ssh_key::PublicKey::from_openssh(text.trim()).map_err(|_| {
+        invalid(
+            "a pasted key is not a valid OpenSSH public key",
+            "paste the whole line of a .pub file",
+        )
+    })?;
+    let fingerprint = ssh_key::Fingerprint::new(ssh_key::HashAlg::Sha256, key.key_data());
+    let openssh = key.to_openssh().map_err(|_| {
+        invalid(
+            "a pasted key is not a valid OpenSSH public key",
+            "paste the whole line of a .pub file",
+        )
+    })?;
+    Ok((openssh, fingerprint.to_string()))
+}
+
+/// Shape checks of the login fields on a create (no database).
+fn check_login(map: &Map<String, Value>) -> Result<(), SpecError> {
+    uuid_list(map, "ssh_key_ids")?;
+    uuid_list(map, "member_key_user_ids")?;
+    for key in string_list(map, "ssh_public_keys")? {
+        parse_public_key(key)?;
+    }
+    if password_of(map)?.is_some() && map.get("password_login") != Some(&Value::Bool(true)) {
+        return Err(invalid(
+            "a password needs `password_login` to be true",
+            "turn password login on, or remove the password",
+        ));
+    }
+    Ok(())
+}
+
+/// A key to place in the VM, as a `vm_ssh_keys` row.
+struct KeyRow {
+    fingerprint: String,
+    public_key: String,
+    source: &'static str,
+    ssh_key_id: Option<Uuid>,
+    for_user_id: Option<Uuid>,
+}
+
+/// Resolves the three key sources into rows, one per fingerprint (first wins).
+async fn resolve_keys(
+    pool: &PgPool,
+    member: &ProjectMember,
+    map: &Map<String, Value>,
+) -> Result<Vec<KeyRow>, SpecError> {
+    let mut rows: Vec<KeyRow> = Vec::new();
+    let saved = uuid_list(map, "ssh_key_ids")?;
+    if !saved.is_empty() {
+        let found: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "select id, public_key, fingerprint from ssh_keys \
+             where id = any($1) and user_id = $2 order by created_at, id",
+        )
+        .bind(&saved)
+        .bind(member.caller.id())
+        .fetch_all(pool)
+        .await?;
+        let distinct: std::collections::HashSet<_> = saved.iter().collect();
+        if found.len() != distinct.len() {
+            return Err(invalid(
+                "a saved key is not on your profile",
+                "pick keys from your own profile",
+            ));
+        }
+        for (id, public_key, fingerprint) in found {
+            rows.push(KeyRow {
+                fingerprint,
+                public_key,
+                source: "saved",
+                ssh_key_id: Some(id),
+                for_user_id: None,
+            });
+        }
+    }
+    let users = uuid_list(map, "member_key_user_ids")?;
+    if !users.is_empty() {
+        let members: i64 = sqlx::query_scalar(
+            "select count(*) from project_members where project_id = $1 and user_id = any($2)",
+        )
+        .bind(member.project_id)
+        .bind(&users)
+        .fetch_one(pool)
+        .await?;
+        let distinct: std::collections::HashSet<_> = users.iter().collect();
+        if usize::try_from(members).ok() != Some(distinct.len()) {
+            return Err(invalid(
+                "a user whose keys you asked for is not a member of this project",
+                "pick project members",
+            ));
+        }
+        let found: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+            "select id, user_id, public_key, fingerprint from ssh_keys \
+             where user_id = any($1) order by created_at, id",
+        )
+        .bind(&users)
+        .fetch_all(pool)
+        .await?;
+        for (id, user_id, public_key, fingerprint) in found {
+            rows.push(KeyRow {
+                fingerprint,
+                public_key,
+                source: "member",
+                ssh_key_id: Some(id),
+                for_user_id: Some(user_id),
+            });
+        }
+    }
+    for text in string_list(map, "ssh_public_keys")? {
+        let (public_key, fingerprint) = parse_public_key(text)?;
+        rows.push(KeyRow {
+            fingerprint,
+            public_key,
+            source: "uploaded",
+            ssh_key_id: None,
+            for_user_id: None,
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|r| seen.insert(r.fingerprint.clone()));
+    Ok(rows)
+}
+
+/// The salted SHA-512 crypt hash of `password` (`$6$...`).
+fn hash_password(password: &str) -> Result<String, SpecError> {
+    ShaCrypt::default()
+        .hash_password(password.as_bytes())
+        .map(|h| h.to_string())
+        .map_err(|_| invalid("the password could not be hashed", "try again"))
 }
 
 /// The stored spec as a JSON object without `project_id`.
@@ -183,7 +400,9 @@ impl KindSpecStore for VmSpecStore {
         let patch = object(new)?;
         check_keys(patch)?;
         let Some(old) = old else {
-            let spec = parse(with_defaults(patch.clone()), project_id)?;
+            let defaulted = with_defaults(patch.clone());
+            check_login(&defaulted)?;
+            let spec = parse(defaulted, project_id)?;
             return VmProvider::validate_spec(pool, &spec, None)
                 .await
                 .map_err(from_failure);
@@ -222,14 +441,54 @@ impl KindSpecStore for VmSpecStore {
             .map_err(from_failure)
     }
 
+    async fn prepare(
+        &self,
+        pool: &PgPool,
+        member: &ProjectMember,
+        spec: Value,
+    ) -> Result<Value, SpecError> {
+        let mut map = object(&spec)?.clone();
+        // Who may pin a VM to a host is open (#190); admins only until decided.
+        if map.get("pinned_host_id").is_some_and(|v| !v.is_null()) && !member.caller.is_admin() {
+            return Err(SpecError::Forbidden);
+        }
+        let keys: Vec<Value> = resolve_keys(pool, member, &map)
+            .await?
+            .into_iter()
+            .map(|k| {
+                json!({
+                    "fingerprint": k.fingerprint,
+                    "public_key": k.public_key,
+                    "source": k.source,
+                    "ssh_key_id": k.ssh_key_id,
+                    "for_user_id": k.for_user_id,
+                })
+            })
+            .collect();
+        let password_hash = password_of(&map)?.map(hash_password).transpose()?;
+        for key in LOGIN_FIELDS {
+            map.remove(*key);
+        }
+        map.insert(RESOLVED_KEYS.to_owned(), Value::Array(keys));
+        if let Some(hash) = password_hash {
+            map.insert(PASSWORD_HASH.to_owned(), Value::from(hash));
+        }
+        Ok(Value::Object(map))
+    }
+
     async fn insert(
         &self,
         conn: &mut PgConnection,
         resource_id: Uuid,
         spec: &Value,
     ) -> Result<(), SpecError> {
+        let mut map = object(spec)?.clone();
+        let keys = map.remove(RESOLVED_KEYS);
+        let password_hash = map
+            .remove(PASSWORD_HASH)
+            .and_then(|v| v.as_str().map(str::to_owned));
         // `project_id` is not a column; the nil id only satisfies the typed parse.
-        let spec = parse(with_defaults(object(spec)?.clone()), Uuid::nil())?;
+        let spec = parse(with_defaults(map), Uuid::nil())?;
         let vmid_min: Option<i32> =
             sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
                 .fetch_optional(&self.pool)
@@ -248,9 +507,9 @@ impl KindSpecStore for VmSpecStore {
             "insert into virtual_machines (id, vmid, subnet_id, pinned_host_id, image_build_id, \
              shape_id, vcpu, memory_mib, boot_disk_gib, boot_storage_class_id, cpu_type, \
              cpu_limit, cpu_units, mac_address, login_user, password_login, package_upgrade, \
-             serial_console, desired_power) \
+             serial_console, desired_power, password_hash) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::cpu_type, $12::float8::numeric, \
-             $13, $14::macaddr, $15, $16, $17, $18, $19)",
+             $13, $14::macaddr, $15, $16, $17, $18, $19, $20)",
         )
         .bind(resource_id)
         .bind(vmid)
@@ -271,8 +530,31 @@ impl KindSpecStore for VmSpecStore {
         .bind(spec.package_upgrade)
         .bind(spec.serial_console)
         .bind(spec.desired_power.as_str())
+        .bind(password_hash)
         .execute(&mut *conn)
         .await?;
+        for key in keys
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let text = |name: &str| key.get(name).and_then(Value::as_str);
+            let id = |name: &str| text(name).and_then(|s| s.parse::<Uuid>().ok());
+            sqlx::query(
+                "insert into vm_ssh_keys (vm_id, fingerprint, public_key, source, ssh_key_id, \
+                 for_user_id) values ($1, $2, $3, $4::key_source, $5, $6) \
+                 on conflict do nothing",
+            )
+            .bind(resource_id)
+            .bind(text("fingerprint"))
+            .bind(text("public_key"))
+            .bind(text("source"))
+            .bind(id("ssh_key_id"))
+            .bind(id("for_user_id"))
+            .execute(&mut *conn)
+            .await?;
+        }
         Ok(())
     }
 

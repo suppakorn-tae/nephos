@@ -226,6 +226,7 @@ impl From<SpecError> for ApiError {
     fn from(e: SpecError) -> Self {
         match e {
             SpecError::Invalid { reason, hint } => Self::InvalidSpec(reason, hint),
+            SpecError::Forbidden => Self::Common(Error::Forbidden),
             SpecError::Database(e) => Self::Common(e.into()),
         }
     }
@@ -450,7 +451,7 @@ pub async fn list_resources(
     responses(
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 400, description = "The request cannot be used", body = ErrorView),
-        (status = 403, description = "Viewers cannot create", body = ErrorView),
+        (status = 403, description = "Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only)", body = ErrorView),
         (status = 404, description = "Not a member, or unknown kind", body = ErrorView),
         (status = 409, description = "The name is taken", body = ErrorView),
         (status = 422, description = "The spec is refused", body = ErrorView),
@@ -483,6 +484,7 @@ pub async fn create_resource(
         ));
     }
     store.validate(pool, project, &spec, None).await?;
+    let spec = store.prepare(pool, &member, spec).await?;
 
     let mut tx = pool.begin().await?;
     if let Some(parent) = body.parent_id {

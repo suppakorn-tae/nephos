@@ -13,6 +13,8 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::auth::ProjectMember;
+
 /// Why a spec could not be saved.
 #[derive(Debug, thiserror::Error)]
 pub enum SpecError {
@@ -24,6 +26,9 @@ pub enum SpecError {
         /// What to do next.
         hint: Option<String>,
     },
+    /// The caller's role may not set something in the spec.
+    #[error("the caller may not set this field")]
+    Forbidden,
     /// The database failed.
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -46,6 +51,20 @@ pub trait KindSpecStore: Send + Sync {
         new: &Value,
         old: Option<&Value>,
     ) -> Result<(), SpecError>;
+
+    /// Turns the client's create spec into the one [`Self::insert`] stores:
+    /// checks what the caller's role may set, resolves references that belong
+    /// to the caller (their saved keys, ...) and hashes secrets so no secret
+    /// reaches the database or a log. Runs after [`Self::validate`]; the
+    /// default keeps the spec as it is.
+    async fn prepare(
+        &self,
+        _pool: &PgPool,
+        _member: &ProjectMember,
+        spec: Value,
+    ) -> Result<Value, SpecError> {
+        Ok(spec)
+    }
 
     /// Inserts the subtype row for the new resource, inside the API's transaction.
     async fn insert(

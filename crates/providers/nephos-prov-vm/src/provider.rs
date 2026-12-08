@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::cloudinit::{CloudInitInput, cloud_init_applied, cloud_init_update};
+use crate::cloudinit::{CloudInitInput, PasswordHash, cloud_init_applied, cloud_init_update};
 use crate::configure::{ConfigureInput, configure_diff};
 use crate::error::{Error, Result};
 use crate::row::{self, VmRow};
@@ -568,7 +568,7 @@ impl VmProvider {
 
     // ---- step 4: cloud-init ------------------------------------------------
 
-    async fn step_cloud_init(
+    pub(crate) async fn step_cloud_init(
         &self,
         ctx: &VmCtx,
         r: &mut Resource<VmSpec, VmStatus>,
@@ -636,9 +636,15 @@ impl VmProvider {
         .bind(r.id.as_uuid())
         .fetch_all(&ctx.pool)
         .await?;
+        let password_hash: Option<String> =
+            sqlx::query_scalar("select password_hash from virtual_machines where id = $1")
+                .bind(r.id.as_uuid())
+                .fetch_one(&ctx.pool)
+                .await?;
         Ok(CloudInitInput {
             login_user: row.spec.login_user.clone(),
             ssh_keys,
+            password_hash: password_hash.map(PasswordHash),
             hostname: r.name.clone(),
             nameserver: gateway_of(cidr),
             search_domain: vpc_name.map(|n| format!("{n}.internal")),

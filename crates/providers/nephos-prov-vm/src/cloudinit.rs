@@ -11,6 +11,17 @@ use std::net::Ipv4Addr;
 
 use pve_client::{Vm, VmConfigUpdate};
 
+/// A salted SHA-512 crypt hash of the login password (KEY-04). Its `Debug`
+/// output is redacted so it never reaches a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PasswordHash(pub String);
+
+impl std::fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasswordHash(<redacted>)")
+    }
+}
+
 /// What cloud-init needs to know; every field comes from the spec or the
 /// subnet/VPC rows, so it is fixed for the life of the VM.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -19,6 +30,9 @@ pub struct CloudInitInput {
     pub login_user: String,
     /// The public keys placed in the VM (`vm_ssh_keys`), in stored order.
     pub ssh_keys: Vec<String>,
+    /// The hash of the login password, if one was set at creation (KEY-04);
+    /// sent as `cipassword`, which Proxmox accepts pre-hashed.
+    pub password_hash: Option<PasswordHash>,
     /// The guest hostname: the resource name.
     pub hostname: String,
     /// The nameserver: the subnet gateway (`.1`).
@@ -31,15 +45,37 @@ pub struct CloudInitInput {
     pub serial_console: bool,
 }
 
+/// Percent-encodes `text` the way Proxmox's `urlencoded` format expects
+/// (only unreserved characters stay as they are).
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// The config keys cloud-init sets, plus the keys to remove.
 ///
 /// Pure: the same input gives the same output, and the output is stable text
 /// (a retry sees an empty diff, which is what makes the step idempotent).
 pub fn cloud_init(input: &CloudInitInput) -> (BTreeMap<String, String>, Vec<String>) {
     let mut set = BTreeMap::new();
+    let mut delete = Vec::new();
     set.insert("ciuser".into(), input.login_user.clone());
     if !input.ssh_keys.is_empty() {
-        set.insert("sshkeys".into(), input.ssh_keys.join(" "));
+        // Proxmox wants one key per line, URL-encoded (`format: urlencoded`).
+        set.insert("sshkeys".into(), url_encode(&input.ssh_keys.join("\n")));
+    }
+    match &input.password_hash {
+        Some(hash) => {
+            set.insert("cipassword".into(), hash.0.clone());
+        }
+        None => delete.push("cipassword".into()),
     }
     // The gateway reserves this MAC's address (AD-06); the guest must ask
     // for DHCP, never a static address.
@@ -55,7 +91,6 @@ pub fn cloud_init(input: &CloudInitInput) -> (BTreeMap<String, String>, Vec<Stri
         "ciupgrade".into(),
         if input.package_upgrade { "1" } else { "0" }.into(),
     );
-    let mut delete = Vec::new();
     if input.serial_console {
         set.insert("serial0".into(), "socket".into());
     } else {
@@ -81,7 +116,9 @@ pub fn cloud_init_update(input: &CloudInitInput) -> VmConfigUpdate {
 /// cloud-init: every key is set to the same text and every removal is done.
 pub fn cloud_init_applied(input: &CloudInitInput, vm: &Vm) -> bool {
     let (set, delete) = cloud_init(input);
+    // Proxmox never echoes `cipassword`, so it cannot be compared.
     set.iter()
+        .filter(|(key, _)| key.as_str() != "cipassword")
         .all(|(key, value)| vm.config_str(key).as_deref() == Some(value.as_str()))
         && delete.iter().all(|key| !vm.config.contains_key(key))
 }
@@ -99,6 +136,7 @@ mod tests {
                 "ssh-ed25519 AAAA test@nephos".into(),
                 "ssh-rsa BBBB other@nephos".into(),
             ],
+            password_hash: None,
             hostname: "web-1".into(),
             nameserver: Some(Ipv4Addr::new(172, 16, 5, 1)),
             search_domain: Some("vpc-1.internal".into()),
@@ -113,7 +151,7 @@ mod tests {
         assert_eq!(set.get("ciuser").unwrap(), "ubuntu");
         assert_eq!(
             set.get("sshkeys").unwrap().as_str(),
-            "ssh-ed25519 AAAA test@nephos ssh-rsa BBBB other@nephos"
+            "ssh-ed25519%20AAAA%20test%40nephos%0Assh-rsa%20BBBB%20other%40nephos"
         );
         assert_eq!(set.get("ipconfig0").unwrap(), "dhcp");
         assert_eq!(set.get("nameserver").unwrap(), "172.16.5.1");
@@ -121,7 +159,31 @@ mod tests {
         assert_eq!(set.get("searchdomain").unwrap(), "vpc-1.internal");
         assert_eq!(set.get("ciupgrade").unwrap(), "1");
         assert_eq!(set.get("serial0").unwrap(), "socket");
-        assert!(delete.is_empty());
+        assert_eq!(delete, vec!["cipassword".to_owned()]);
+    }
+
+    #[test]
+    fn password_hash_is_sent_as_cipassword_and_never_debug_printed() {
+        let mut i = input();
+        i.password_hash = Some(PasswordHash("$6$salt$hashvalue".into()));
+        let (set, delete) = cloud_init(&i);
+        assert_eq!(set.get("cipassword").unwrap(), "$6$salt$hashvalue");
+        assert!(!delete.contains(&"cipassword".to_owned()));
+        assert!(!format!("{i:?}").contains("hashvalue"));
+        // Proxmox hides cipassword on read; it must not block "applied".
+        let (set, _) = cloud_init(&i);
+        let mut vm = vm_with(&[]);
+        for (k, v) in &set {
+            if k != "cipassword" {
+                vm.config
+                    .insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+        }
+        vm.config.insert(
+            "cipassword".into(),
+            serde_json::Value::String("**********".into()),
+        );
+        assert!(cloud_init_applied(&i, &vm));
     }
 
     #[test]
@@ -137,7 +199,7 @@ mod tests {
         assert!(!set.contains_key("nameserver"));
         assert!(!set.contains_key("searchdomain"));
         assert_eq!(set.get("ciupgrade").unwrap(), "0");
-        assert_eq!(delete, vec!["serial0".to_owned()]);
+        assert_eq!(delete, vec!["cipassword".to_owned(), "serial0".to_owned()]);
         assert!(!set.contains_key("serial0"));
     }
 
@@ -175,7 +237,7 @@ mod tests {
         let mut i2 = input();
         i2.serial_console = false;
         let (_, del2) = cloud_init(&i2);
-        assert_eq!(del2, vec!["serial0".to_owned()]);
+        assert!(del2.contains(&"serial0".to_owned()));
         assert!(
             !cloud_init_applied(&i2, &all),
             "serial0 still set: not applied"

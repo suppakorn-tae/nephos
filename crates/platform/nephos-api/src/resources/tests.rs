@@ -810,3 +810,260 @@ async fn real_vm_store_refuses_bad_specs() {
     let g = get_json(&server, &path, Some(&token)).await;
     assert_eq!(g.json()["generation"], 1);
 }
+
+// ---- login keys, password and pinned host on the VM spec (KEY-01..04, VM-08) ----
+
+const KEY_SAVED: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDvqaOcw1cS5tOLE9yq0NsfKcJkuiOQuqKcB1IidWonF k1@nephos";
+const KEY_PASTED: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAaekeIqEnVBZi8AeFsD5kLQFRUXdrgVw0YNm1XJ1yI+ k2@nephos";
+const KEY_MEMBER: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILwbXegY9phl36xsVT3/bXudfF9Fa3zf7f66+fq0RHor k3@nephos";
+
+async fn add_member(pool: &PgPool, project: Uuid, user: Uuid, role: &str) {
+    sqlx::query(
+        "insert into project_members (project_id, user_id, role) values ($1, $2, $3::project_role)",
+    )
+    .bind(project)
+    .bind(user)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("add member");
+}
+
+/// Saves `key` on the profile of `user`, returning the key's id.
+async fn save_key(pool: &PgPool, user: Uuid, name: &str, key: &str, fp: &str) -> Uuid {
+    sqlx::query_scalar(
+        "insert into ssh_keys (user_id, name, public_key, fingerprint) \
+         values ($1, $2, $3, $4) returning id",
+    )
+    .bind(user)
+    .bind(name)
+    .bind(key)
+    .bind(fp)
+    .fetch_one(pool)
+    .await
+    .expect("save key")
+}
+
+#[tokio::test]
+async fn vm_create_with_login_keys_and_password() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (owner, token) = signed_in(&server, "tae", false).await;
+    let (friend, _) = signed_in(&server, "friend", false).await;
+    let p = project(&server, &token).await;
+    add_member(server.pool(), p, friend.id, "member").await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let saved = save_key(
+        server.pool(),
+        owner.id,
+        "laptop",
+        KEY_SAVED,
+        "SHA256:7ZhLSINvkskRJ0QOpNvvvAv/hwX8+Cy+nkz3owif038",
+    )
+    .await;
+    save_key(
+        server.pool(),
+        friend.id,
+        "desk",
+        KEY_MEMBER,
+        "SHA256:3ZYTnWxgnnQ2AKtQHIyf+3jvdM0GjQ5vciVNRHoDXYc",
+    )
+    .await;
+    let base = format!("/api/projects/{p}/vm");
+
+    let mut body = vm_body(&world);
+    body["spec"]["ssh_key_ids"] = json!([saved]);
+    body["spec"]["ssh_public_keys"] = json!([KEY_PASTED, KEY_SAVED]);
+    body["spec"]["member_key_user_ids"] = json!([friend.id]);
+    body["spec"]["password_login"] = json!(true);
+    body["spec"]["password"] = json!("s3cret-pass-phrase");
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let rid = uuid_of(&r.json(), "resource_id");
+
+    // One row per key (the pasted copy of the saved key is deduplicated).
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select source::text, public_key from vm_ssh_keys where vm_id = $1 order by source::text",
+    )
+    .bind(rid)
+    .fetch_all(server.pool())
+    .await
+    .expect("keys");
+    let sources: Vec<&str> = rows.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(sources, ["member", "saved", "uploaded"], "{rows:?}");
+    // Only the hash is stored; the password is not in the row or the answers.
+    let hash: String =
+        sqlx::query_scalar("select password_hash from virtual_machines where id = $1")
+            .bind(rid)
+            .fetch_one(server.pool())
+            .await
+            .expect("hash");
+    assert!(hash.starts_with("$6$"), "{hash}");
+    assert!(!hash.contains("s3cret"));
+    let g = get_json(&server, &format!("{base}/{rid}"), Some(&token)).await;
+    assert!(
+        !g.text.contains("s3cret") && !g.text.contains("$6$"),
+        "{}",
+        g.text
+    );
+    assert_eq!(g.json()["spec"]["password_login"], true);
+    assert!(g.json()["spec"].get("password").is_none());
+}
+
+#[tokio::test]
+async fn vm_create_refuses_bad_login_fields() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let (other, _) = signed_in(&server, "other", false).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let theirs = save_key(
+        server.pool(),
+        other.id,
+        "theirs",
+        KEY_SAVED,
+        "SHA256:theirs",
+    )
+    .await;
+    let base = format!("/api/projects/{p}/vm");
+
+    for (field, value) in [
+        ("ssh_key_ids", json!([theirs])),
+        ("ssh_key_ids", json!([Uuid::now_v7()])),
+        ("ssh_public_keys", json!(["not a key"])),
+        ("member_key_user_ids", json!([other.id])),
+        ("password", json!("longenough")), // password_login is false
+    ] {
+        let mut body = vm_body(&world);
+        body["spec"][field] = value.clone();
+        let r = post_json(&server, &base, body, Some(&token)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}: {}",
+            r.text
+        );
+    }
+    let mut body = vm_body(&world);
+    body["spec"]["password_login"] = json!(true);
+    body["spec"]["password"] = json!("short");
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert!(!r.text.contains("short\""), "{}", r.text);
+    let (n,): (i64,) = sqlx::query_as("select count(*) from virtual_machines")
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(n, 0);
+
+    // Login fields are create-only.
+    let r = post_json(&server, &base, vm_body(&world), Some(&token)).await;
+    let rid = uuid_of(&r.json(), "resource_id");
+    let r = patch_json(
+        &server,
+        &format!("{base}/{rid}"),
+        json!({"spec": {"password": "longenough-pw"}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+}
+
+#[tokio::test]
+async fn pinned_host_is_admin_only() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let (_admin, admin_token) = signed_in(&server, "root", true).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let host: Uuid = sqlx::query_scalar(
+        "insert into hosts (name, pve_node, cpu_threads, memory_mib) \
+         values ('node-1', 'node-1', 16, 32768) returning id",
+    )
+    .fetch_one(server.pool())
+    .await
+    .expect("host");
+    let base = format!("/api/projects/{p}/vm");
+    let mut body = vm_body(&world);
+    body["spec"]["pinned_host_id"] = json!(host);
+
+    let r = post_json(&server, &base, body.clone(), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    let r = post_json(&server, &base, body, Some(&admin_token)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+}
+
+// ---- lists for the Create VM form ----
+
+#[tokio::test]
+async fn create_form_lists_and_their_access() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let (_stranger, stranger) = signed_in(&server, "stranger", false).await;
+    let (_admin, admin) = signed_in(&server, "root", true).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    sqlx::query("update storage_classes set is_default = true where id = $1")
+        .bind(world.class)
+        .execute(server.pool())
+        .await
+        .expect("default class");
+    sqlx::query(
+        "insert into hosts (name, pve_node, cpu_threads, memory_mib) \
+         values ('node-1', 'node-1', 16, 32768)",
+    )
+    .execute(server.pool())
+    .await
+    .expect("host");
+
+    // Anonymous callers get 401 everywhere.
+    for path in ["/api/shapes", "/api/storage-classes", "/api/hosts"] {
+        let r = get_json(&server, path, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let r = get_json(&server, &format!("/api/projects/{p}/subnets"), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Shapes: any signed-in member reads them.
+    let r = get_json(&server, "/api/shapes", Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(!r.json().as_array().expect("series").is_empty());
+
+    // Storage classes with the default marked.
+    let r = get_json(&server, "/api/storage-classes", Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json()[0]["name"], "flex");
+    assert_eq!(r.json()[0]["is_default"], true);
+
+    // Hosts: administrators only.
+    let r = get_json(&server, "/api/hosts", Some(&token)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    let r = get_json(&server, "/api/hosts", Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json()[0]["name"], "node-1");
+    assert_eq!(r.json()[0]["maintenance"], false);
+
+    // Subnets: members read them, non-members get 404.
+    let r = get_json(&server, &format!("/api/projects/{p}/subnets"), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json()[0]["id"], json!(world.subnet));
+    assert_eq!(r.json()[0]["cidr"], "172.16.5.0/24");
+    assert_eq!(r.json()[0]["vpc_name"], "net");
+    let r = get_json(
+        &server,
+        &format!("/api/projects/{p}/subnets"),
+        Some(&stranger),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+}

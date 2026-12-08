@@ -862,6 +862,7 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `private_ip` | `inet` | yes | U |  | DHCP reservation (AD-06) |
 | `login_user` | `text` |  |  |  | image default (KEY-01) |
 | `password_login` | `boolean` |  |  | `false` | KEY-04; password never stored |
+| `password_hash` | `text` | yes |  |  | SHA-512 crypt hash for cloud-init `cipassword` (KEY-04); the password itself is never stored |
 | `package_upgrade` | `boolean` |  |  | `true` | IMG-13 |
 | `serial_console` | `boolean` |  |  | `true` | VM-09 |
 | `power_state` | `vm_power_state` |  |  | `'provisioning'` |  |
@@ -889,6 +890,7 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 - **Check** `cpu_limit > 0`
 - **Check** `cpu_units between 1 and 10000`
 - **Check** `desired_power in ('running', 'stopped', 'restarting')`
+- **Check** `password_hash like '$6$%'`
 - **Check** `masklen(private_ip) = 32`
 - **Check** `login_user ~ '^[a-z_][a-z0-9_-]{0,31}$'`
 - **Index** `(host_id) include (vcpu, memory_mib, power_state)` — — placement and resize: vCPU and memory per host from the index alone (CAP-01..04)
