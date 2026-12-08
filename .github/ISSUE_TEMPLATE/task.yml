@@ -15,6 +15,29 @@ body:
       description: Exact symbols, routes, schemas, error cases, and chosen design (no open-ended options)
     validations: { required: true }
   - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: >-
+        Numbered steps a junior agent can follow without guessing. Each step names one file
+        and what to add, move or change in it (function or type names, signatures).
+      placeholder: |
+        1. Create `crates/x/src/foo.rs` with `//! Foo ...` and move `fn bar(..)` there unchanged.
+        2. In `crates/x/src/lib.rs` add `mod foo;` and `use foo::bar;`.
+        3. Run `cargo test -p x`.
+    validations: { required: true }
+  - type: textarea
+    id: pattern
+    attributes:
+      label: Pattern to copy
+      description: An existing file or PR that already does the same kind of thing. Copy its shape.
+      placeholder: "`crates/platform/nephos-api/src/resources/` (handlers.rs + tests.rs split)"
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope
+      description: Things the agent must NOT do in this PR (behaviour changes, renames, other files).
+  - type: textarea
     id: touches
     attributes: { label: Touches, description: "Exact paths (1-3 files, at most 1 hotspot) this PR may change" }
     validations: { required: true }
