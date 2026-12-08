@@ -1919,6 +1919,7 @@ dependencies = [
  "nephos-engine",
  "nephos-ipam",
  "nephos-prov-image",
+ "nephos-prov-vm",
  "nephos-store",
  "openidconnect",
  "rand 0.10.4",
