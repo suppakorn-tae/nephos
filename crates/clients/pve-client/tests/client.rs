@@ -528,6 +528,126 @@ async fn finishing_a_create_is_refused_unless_every_check_holds() {
 }
 
 #[tokio::test]
+async fn a_spoofed_description_is_refused() {
+    let f = Fake::start().await;
+    f.pool(&[10_050]);
+    f.on("PUT", CONFIG, json!(null));
+    let c = f.client();
+    let upper = token_line().to_uppercase();
+    for spoof in [
+        // token as a substring, with text before or after
+        format!("my notes {}", token_line()),
+        format!("{} and more", token_line()),
+        // several lines: the token on one of them
+        format!("x\n{}", token_line()),
+        format!("{}\nsecond line", token_line()),
+        format!("{}\n\n#extra", token_line()),
+        // upper case, inner whitespace, other prefix
+        upper,
+        token_line().replace('=', " = "),
+        token_line().replace("create-token", "create-token "),
+        format!("nephos-create-token:{TOKEN}"),
+        format!("x-{}", token_line()),
+        String::new(),
+    ] {
+        config(&f, None, Some(&spoof));
+        assert!(
+            refused(c.finish_untagged_create(10_050, TOKEN).await),
+            "{spoof:?}"
+        );
+    }
+    // the exact line with padding around it is the real one
+    config(&f, None, Some(&format!("\n {} \n", token_line())));
+    assert!(c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    assert_eq!(f.mutations().len(), 1, "only the genuine one was tagged");
+}
+
+#[tokio::test]
+async fn tokens_must_be_canonical_uuids_at_both_entry_points() {
+    let f = Fake::start().await;
+    f.pool(&[]);
+    let c = f.client();
+    for bad in [
+        "deadbeef",
+        "--------",
+        "0190E0A0-0000-7000-8000-000000000001",
+        "0190e0a000007000800000000000000001",
+        "{0190e0a0-0000-7000-8000-000000000001}",
+        "0190e0a0-0000-7000-8000-000000000001\n",
+    ] {
+        let mut req = vm_create();
+        req.create_token = bad.into();
+        assert!(
+            matches!(c.create_vm(&req).await, Err(Error::Config(_))),
+            "{bad:?}"
+        );
+        assert!(
+            matches!(
+                c.finish_untagged_create(10_050, bad).await,
+                Err(Error::Config(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert!(f.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_locked_vm_is_not_tagged_and_the_error_is_retryable() {
+    let f = Fake::start().await;
+    f.pool(&[10_050]);
+    f.on("PUT", CONFIG, json!(null));
+    let c = f.client();
+    // the create task is still running: Proxmox shows the VM with lock=create
+    f.on(
+        "GET",
+        CONFIG,
+        json!({"description": token_line(), "lock": "create", "digest": "abc"}),
+    );
+    let err = c.finish_untagged_create(10_050, TOKEN).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Locked { vmid: 10_050, .. }),
+        "not a guard violation: {err}"
+    );
+    assert!(f.mutations().is_empty());
+    // the lock is gone on the next try: it is tagged
+    config(&f, None, Some(&token_line()));
+    assert!(c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn a_digest_conflict_on_the_tag_write_is_an_error_and_the_retry_works() {
+    let f = Fake::start().await;
+    f.pool(&[10_050]);
+    config(&f, None, Some(&token_line()));
+    // Proxmox refuses the write because the config changed after our read
+    f.on_status(
+        "PUT",
+        CONFIG,
+        400,
+        json!({"message": "detected modified configuration - file changed by other user! Try again"}),
+    );
+    let c = f.client();
+    let err = c.finish_untagged_create(10_050, TOKEN).await.unwrap_err();
+    assert!(matches!(err, Error::Api { status: 400, .. }), "{err}");
+    assert!(
+        !matches!(err, Error::Guard(_)),
+        "a conflict is retryable, not a guard violation"
+    );
+    assert_eq!(f.mutations().len(), 1, "not retried blindly");
+    // the retry reads the fresh config (with its new digest) and succeeds
+    f.on("PUT", CONFIG, json!(null));
+    f.on(
+        "GET",
+        CONFIG,
+        json!({"description": token_line(), "digest": "def"}),
+    );
+    assert!(c.finish_untagged_create(10_050, TOKEN).await.unwrap());
+    assert!(f.mutations()[1].body.contains("digest=def"));
+}
+
+#[tokio::test]
 async fn create_vm_is_refused_below_the_vmid_floor_without_any_request() {
     let f = Fake::start().await;
     let mut req = vm_create();

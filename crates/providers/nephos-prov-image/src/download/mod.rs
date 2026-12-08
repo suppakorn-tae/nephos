@@ -13,7 +13,8 @@ pub(crate) mod tests;
 use std::time::Duration;
 
 use pve_client::{
-    CloneRequest, DownloadUrlRequest, Error as PveError, PveClient, StorageContent, Upid, VmCreate,
+    CloneRequest, DownloadUrlRequest, Error as PveError, GuardViolation, PveClient, StorageContent,
+    Upid, VmCreate,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -76,6 +77,9 @@ pub trait ImageOps: Send + Sync {
     /// already in the pool. Wait for the task, then call
     /// [`Self::finish_create`].
     async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>>;
+    /// Whether `vmid` is already a complete Nephos VM (in the pool, tagged, in
+    /// range). A VM that exists untagged, or not at all, is `false`.
+    async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool>;
     /// Add the Nephos tag to the VM [`Self::create_vm_from_import`] made, or
     /// finish an interrupted create; refused unless the VM is provably ours.
     /// Only call it while the database says the create is open for `token`.
@@ -146,6 +150,15 @@ impl ImageOps for PveImageOps {
             spec.create_token.to_string(),
         );
         self.client.create_vm(&req).await
+    }
+
+    async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool> {
+        match self.client.find_vm(vmid).await {
+            Ok(vm) => Ok(vm.is_some()),
+            // in the pool without the tag: an open create, not a complete VM
+            Err(PveError::Guard(GuardViolation::MissingTag { .. })) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     async fn finish_create(&self, vmid: u32, token: Uuid) -> OpsResult<()> {

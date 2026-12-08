@@ -76,6 +76,10 @@ impl ImageOps for Fake {
         }))
     }
 
+    async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool> {
+        Ok(self.state(|s| s.vms.contains_key(&vmid) && !s.untagged.contains_key(&vmid)))
+    }
+
     async fn finish_create(&self, vmid: u32, token: uuid::Uuid) -> OpsResult<()> {
         self.state(|s| {
             if s.fail_finish {
