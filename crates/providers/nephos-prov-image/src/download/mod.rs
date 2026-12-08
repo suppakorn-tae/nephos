@@ -1,0 +1,247 @@
+//! Image download (IMG-06, issue #38): fetch a build's disk image onto shared
+//! storage with Proxmox `download-url`, verified against the source's
+//! checksum. A mismatch is discarded and reported, never kept.
+//!
+//! The Proxmox side goes through [`ImageOps`], which [`PveImageOps`] backs with
+//! the guarded `pve-client` (ARC-01) and the tests script. Every step is safe
+//! to run twice (ARC-03): `download_url` and `delete_volume` return `None`
+//! when there is nothing left to do.
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::time::Duration;
+
+use pve_client::{
+    CloneRequest, DownloadUrlRequest, Error as PveError, PveClient, StorageContent, Upid,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub use pve_client::{Checksum, ChecksumAlgorithm};
+
+/// Why a download did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The database refused a query.
+    #[error("database: {0}")]
+    Sql(#[from] sqlx::Error),
+    /// A Proxmox call failed or a guard refused it (ISO-01/02).
+    #[error("proxmox: {0}")]
+    Pve(#[from] PveError),
+    /// A VMID allocation failed.
+    #[error("allocation: {0}")]
+    Ipam(#[from] nephos_ipam::Error),
+    /// The build has no downloaded image yet.
+    #[error("the build has no downloaded image yet")]
+    NoImage,
+    /// A stored VMID is not a valid Nephos VMID.
+    #[error("vmid {0} is not a Nephos VMID")]
+    BadVmid(i32),
+    /// The file did not match the source's checksum. It was discarded and the
+    /// build is marked failed; the source needs a look.
+    #[error("checksum mismatch for {volid}: expected {algorithm} {expected}; file discarded")]
+    ChecksumMismatch {
+        /// The volume the download would have created.
+        volid: String,
+        /// The algorithm of the expected digest.
+        algorithm: &'static str,
+        /// The expected digest.
+        expected: String,
+    },
+}
+
+/// The result type of the download and template flows.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The result of one Proxmox call on [`ImageOps`].
+pub type OpsResult<T> = std::result::Result<T, PveError>;
+
+/// The Proxmox side of the image flows, as the guarded client offers it. The
+/// mutating calls return `None` instead of a task when there is nothing to do.
+#[async_trait::async_trait]
+pub trait ImageOps: Send + Sync {
+    /// `download-url` onto shared storage; `None` when the volume is there.
+    async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>>;
+    /// Delete a Nephos-written volume; `None` when it is already gone.
+    async fn delete_volume(
+        &self,
+        node: &str,
+        storage: &str,
+        volid: &str,
+    ) -> OpsResult<Option<Upid>>;
+    /// Create a stopped VM whose disk is imported from `import_volid`, with
+    /// the Nephos tag and pool; `None` when the VMID already exists.
+    async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>>;
+    /// Turn a stopped Nephos VM into a template; `None` when it already is.
+    async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>>;
+    /// Full-clone a template; `None` when the new VMID exists.
+    async fn clone_vm(&self, req: &CloneRequest) -> OpsResult<Option<Upid>>;
+    /// Delete a VM; `None` when it is already gone.
+    async fn delete_vm(&self, vmid: u32) -> OpsResult<Option<Upid>>;
+    /// Wait for a task to leave `running`.
+    async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()>;
+}
+
+/// A VM to create from an imported disk image (the template of a build).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportVm {
+    /// The VMID, allocated by the database before the call (ARC-03).
+    pub vmid: u32,
+    /// The VM name.
+    pub name: String,
+    /// The Proxmox node that creates it.
+    pub node: String,
+    /// The storage the disk is imported onto (shared storage, IMG-11).
+    pub storage: String,
+    /// The `import` volume the disk comes from.
+    pub import_volid: String,
+}
+
+/// The real [`ImageOps`] over the guarded `pve-client` (ARC-01).
+#[derive(Debug, Clone)]
+pub struct PveImageOps {
+    client: PveClient,
+}
+
+impl PveImageOps {
+    /// Wrap a client. Nothing is sent yet.
+    pub fn new(client: PveClient) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageOps for PveImageOps {
+    async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>> {
+        self.client.download_url(req).await
+    }
+
+    async fn delete_volume(
+        &self,
+        node: &str,
+        storage: &str,
+        volid: &str,
+    ) -> OpsResult<Option<Upid>> {
+        self.client.delete_volume(node, storage, volid).await
+    }
+
+    async fn create_vm_from_import(&self, _spec: &ImportVm) -> OpsResult<Option<Upid>> {
+        // pve-client has no VM create yet; tracked as its own issue so this
+        // PR stays inside the image provider. Fails closed, sends nothing.
+        Err(PveError::Config(
+            "pve-client cannot create a VM from an imported disk yet".into(),
+        ))
+    }
+
+    async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>> {
+        self.client.make_template(vmid).await
+    }
+
+    async fn clone_vm(&self, req: &CloneRequest) -> OpsResult<Option<Upid>> {
+        self.client.clone_vm(req).await
+    }
+
+    async fn delete_vm(&self, vmid: u32) -> OpsResult<Option<Upid>> {
+        self.client.delete_vm(vmid).await
+    }
+
+    async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()> {
+        self.client.wait_task(upid, timeout).await
+    }
+}
+
+/// One download: where it comes from, what it must hash to, where it lands.
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    /// The build the file belongs to.
+    pub build_id: Uuid,
+    /// The Proxmox node that fetches it.
+    pub node: String,
+    /// Shared storage, e.g. `backup-nfs` (needs `import` content).
+    pub storage: String,
+    /// The source URL.
+    pub url: String,
+    /// The target file name (carries a `.qcow2`/`.raw`/... extension).
+    pub filename: String,
+    /// The checksum the source publishes.
+    pub checksum: Checksum,
+    /// How long the download task may run.
+    pub timeout: Duration,
+}
+
+/// Downloads a build's image and verifies it.
+///
+/// Checks and fixes up in order: `download-url` (skipped when the volume is
+/// already there), wait, then record the volume and checksum on the build.
+/// On a checksum mismatch the volume is deleted, the build is marked failed
+/// and removed (so it is never offered), and [`Error::ChecksumMismatch`] is
+/// returned. Returns the volume ID.
+pub async fn download_build(
+    pool: &PgPool,
+    ops: &dyn ImageOps,
+    req: &DownloadRequest,
+) -> Result<String> {
+    let download = DownloadUrlRequest::new(
+        &req.node,
+        &req.storage,
+        &req.url,
+        StorageContent::Import,
+        &req.filename,
+        req.checksum.clone(),
+    );
+    let volid = download.volume_id();
+    if let Some(upid) = ops.download_url(&download).await? {
+        match ops.wait_task(&upid, req.timeout).await {
+            Ok(()) => {}
+            Err(PveError::TaskFailed { exit_status, .. })
+                if exit_status.to_ascii_lowercase().contains("checksum") =>
+            {
+                discard(pool, ops, req, &volid).await?;
+                return Err(Error::ChecksumMismatch {
+                    volid,
+                    algorithm: req.checksum.algorithm().as_str(),
+                    expected: req.checksum.hex().to_owned(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    sqlx::query(
+        "update image_builds set nas_volid = $2, checksum = $3 \
+         where id = $1 and removed_at is null",
+    )
+    .bind(req.build_id)
+    .bind(&volid)
+    .bind(format!(
+        "{}:{}",
+        req.checksum.algorithm().as_str(),
+        req.checksum.hex()
+    ))
+    .execute(pool)
+    .await?;
+    Ok(volid)
+}
+
+/// Throws a bad download away: the volume goes (Proxmox usually already did
+/// it; deleting twice is a no-op) and the build is marked failed and removed.
+async fn discard(
+    pool: &PgPool,
+    ops: &dyn ImageOps,
+    req: &DownloadRequest,
+    volid: &str,
+) -> Result<()> {
+    tracing::warn!(build_id = %req.build_id, volume = volid, "checksum mismatch; discarding download");
+    if let Some(upid) = ops.delete_volume(&req.node, &req.storage, volid).await? {
+        ops.wait_task(&upid, req.timeout).await?;
+    }
+    sqlx::query(
+        "update image_builds set test_result = 'failed', nas_volid = null, \
+                removed_at = coalesce(removed_at, now()) \
+         where id = $1",
+    )
+    .bind(req.build_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

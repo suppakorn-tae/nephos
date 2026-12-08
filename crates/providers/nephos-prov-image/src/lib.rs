@@ -10,9 +10,16 @@
 //! fresh clone of a build's template, checks cloud-init and the guest agent,
 //! labels the build *Full* or *Basic*, and removes the test VM again
 //! (IMG-09, issue #40).
+//!
+//! The `download` module fetches a build's image onto shared storage and
+//! verifies its checksum (IMG-06); the `templates` module makes one template
+//! per build, trims old builds and keeps the per-host cache (IMG-10/11/21,
+//! issue #38).
 
 pub mod builds;
+pub mod download;
 pub mod sources;
+pub mod templates;
 pub mod testboot;
 pub mod tracker;
 
