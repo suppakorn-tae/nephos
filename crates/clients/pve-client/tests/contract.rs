@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use pve_client::{
     AgentExec, Checksum, ChecksumAlgorithm, CloneRequest, Config, DownloadUrlRequest, Error,
     GuardViolation, IpSetEntrySpec, Policy, PveClient, RuleAction, RuleKind, RuleSpec,
-    StorageContent, SubnetSpec, TlsTrust, VmConfigUpdate, VmCreate, VmFirewallOptions,
-    VnetFirewallOptions, VnetSpec, ZoneSpec,
+    StorageContent, SubnetSpec, SubnetUpdate, TlsTrust, VmConfigUpdate, VmCreate,
+    VmFirewallOptions, VnetFirewallOptions, VnetSpec, ZoneSpec,
 };
 
 fn env(name: &str) -> String {
@@ -183,6 +183,47 @@ async fn sdn_zone_vnet_subnet() {
     assert!(!c.ensure_subnet(&subnet).await.unwrap());
     apply(&c).await;
     apply(&c).await;
+
+    // snat is toggled in place: the subnet is never deleted, and every step
+    // is repeated. (R-02: the ifupdown2 reload that `apply` triggers on the
+    // node is not observable from this harness, which runs no guest.)
+    let cidr = &subnet.cidr;
+    async fn snat_of(c: &PveClient, subnet: &SubnetSpec) -> Option<bool> {
+        let subnets = c.list_subnets(&subnet.vnet).await.unwrap();
+        subnets
+            .into_iter()
+            .find(|s| s.cidr == subnet.cidr)
+            .map(|s| s.snat)
+    }
+    assert_eq!(snat_of(&c, &subnet).await, Some(false));
+    assert_eq!(
+        c.update_subnet(&subnet.vnet, cidr, true).await.unwrap(),
+        SubnetUpdate::Changed
+    );
+    apply(&c).await;
+    assert_eq!(
+        snat_of(&c, &subnet).await,
+        Some(true),
+        "snat on after apply"
+    );
+    assert_eq!(
+        c.update_subnet(&subnet.vnet, cidr, true).await.unwrap(),
+        SubnetUpdate::Unchanged
+    );
+    assert_eq!(
+        c.update_subnet(&subnet.vnet, cidr, false).await.unwrap(),
+        SubnetUpdate::Changed
+    );
+    apply(&c).await;
+    assert_eq!(snat_of(&c, &subnet).await, Some(false), "snat off again");
+    assert_eq!(
+        c.update_subnet(&subnet.vnet, cidr, false).await.unwrap(),
+        SubnetUpdate::Unchanged
+    );
+    assert!(
+        !c.ensure_subnet(&subnet).await.unwrap(),
+        "still the same subnet"
+    );
 
     // the VPC firewall of the VNet (FW-01): options and one forward rule
     let opts = VnetFirewallOptions {

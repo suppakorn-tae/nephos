@@ -52,8 +52,8 @@ pub use firewall::{
 pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
 pub use lxc::{Lxc, LxcCreate, LxcNet};
 pub use sdn::{
-    GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, VNI_MAX, Vnet,
-    VnetSpec, Zone, ZoneSpec,
+    GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
+    Vnet, VnetSpec, Zone, ZoneSpec,
 };
 pub use storage::{Checksum, ChecksumAlgorithm, DownloadUrlRequest, StorageContent, StorageVolume};
 pub use task::Upid;

@@ -15,17 +15,19 @@
 mod sdn;
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ipnet::Ipv4Net;
 use nephos_core::condition::{Condition, ConditionStatus, ConditionType};
 use nephos_core::ids::ResourceId;
 use nephos_core::operation::StepOutcome;
-use nephos_core::provider::{Outcome, Provider, Step, UserError, ValidationFailure};
+use nephos_core::provider::{Outcome, Provider, Step, UserError, ValidationFailure, WaitReason};
 use nephos_core::resource::{Phase, Resource};
 use nephos_core::utoipa::ToSchema;
 use pve_client::PveClient;
-use sdn::Sdn;
+use pve_client::SubnetUpdate;
+use sdn::{ApplyState, Sdn};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -38,6 +40,10 @@ pub use sdn::PveSdn;
 pub const DEFAULT_VPC_RANGE: &str = "172.16.0.0/16";
 /// First octets of the third byte reserved and never allocated (NET-09).
 const RESERVED_OCTETS: u8 = 4;
+/// How long to wait before looking again at a slow or failed SDN call.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long to wait before polling an SDN apply task again.
+const APPLY_POLL: Duration = Duration::from_secs(3);
 /// Largest VXLAN network identifier (24 bits).
 const VNI_MAX: i32 = 16_777_215;
 
@@ -84,6 +90,18 @@ pub struct Status {
     /// Something is staged in Proxmox that has not been applied yet.
     #[serde(default)]
     pub needs_apply: bool,
+    /// The SDN apply task (UPID) issued for what is staged. Ready is marked
+    /// only after it finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_task: Option<String>,
+    /// The SDN subnet vanished while its SNAT flag was being changed and is
+    /// being created again (a failure then waits instead of failing, so a
+    /// running guest keeps its gateway).
+    #[serde(default)]
+    pub recreating: bool,
+    /// The removal staged by `delete` was applied.
+    #[serde(default)]
+    pub removal_applied: bool,
 }
 
 /// Services the provider needs while working. `pool` feeds [`nephos_ipam`]
@@ -121,7 +139,7 @@ impl Provider for SubnetProvider {
     /// Pure shape checks: nothing is mutated (validate runs in the API).
     async fn validate(
         &self,
-        _ctx: &Self::Ctx,
+        ctx: &Self::Ctx,
         new: &Self::Spec,
         old: Option<&Self::Spec>,
     ) -> std::result::Result<(), ValidationFailure> {
@@ -150,6 +168,12 @@ impl Provider for SubnetProvider {
                 return Err(ValidationFailure::new(
                     format!("`{cidr}` is not a /24 network such as 172.16.4.0/24"),
                     Some("pick a whole-octet /24 inside the VPC range".into()),
+                ));
+            }
+            if !in_range(ctx.range, &net) {
+                return Err(ValidationFailure::new(
+                    format!("`{cidr}` is outside the VPC range {}", ctx.range),
+                    Some("pick a /24 from the address map".into()),
                 ));
             }
         }
@@ -190,6 +214,30 @@ impl Provider for SubnetProvider {
             return Outcome::Failed(UserError::new("stale subnet allocation".to_owned(), None));
         };
         let vnet_id = vnet_id.as_str();
+
+        // Step 1b: an apply is in flight. Nothing new is staged until it ends
+        // (so what it covers is exactly what `needs_apply` recorded).
+        if let Some(upid) = r.status.apply_task.clone() {
+            match ctx.sdn.apply_state(&upid).await {
+                Ok(ApplyState::Running) => {
+                    return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
+                }
+                Ok(ApplyState::Done) => {
+                    r.status.apply_task = None;
+                    r.status.needs_apply = false;
+                }
+                Ok(ApplyState::Failed(exit)) => {
+                    // Staged changes stay staged: the next run applies again.
+                    r.status.apply_task = None;
+                    return Outcome::Failed(UserError::new(
+                        format!("failed to apply SDN: {exit}"),
+                        Some("check the Proxmox task log".to_owned()),
+                    ));
+                }
+                // could not ask: the task may be fine, ask again soon
+                Err(_) => return Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER),
+            }
+        }
 
         // Step 2: create the VNet.
         if !r.status.vnet_created {
@@ -234,9 +282,20 @@ impl Provider for SubnetProvider {
                 .await
             {
                 Ok(c) => c,
+                // The subnet was there and is gone: guests may still be using
+                // this gateway, and a Failed state would let another
+                // provider's cluster-wide apply drop it. Look again soon.
+                Err(e) if r.status.recreating => {
+                    tracing::warn!(error = %e, "recreating the subnet failed, will retry");
+                    return Outcome::Wait(
+                        WaitReason::new("recreating the SDN subnet"),
+                        RETRY_AFTER,
+                    );
+                }
                 Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
             };
             r.status.subnet_created = true;
+            r.status.recreating = false;
             // Only record the SNAT flag when we actually created the subnet.
             // When we adopted an existing subnet, `ensure_subnet` did not
             // change its SNAT, so `status.snat` must stay as-is and let step 4
@@ -257,36 +316,58 @@ impl Provider for SubnetProvider {
             });
         }
 
-        // Step 4: the internet switch changed. pve-client has no subnet
-        // update, so the SDN subnet is replaced (delete, then create with the
-        // new flag). Both calls are idempotent, so a retry after a crash in
-        // between simply finishes the job.
+        // Step 4: the internet switch changed. The SDN subnet is updated in
+        // place (never deleted and recreated), so a running guest keeps its
+        // gateway and SNAT while the flag flips (R-02).
         if r.status.snat != r.spec.snat {
-            let step = async {
-                ctx.sdn.delete_subnet(vnet_id, &cidr.to_string()).await?;
-                ctx.sdn
-                    .ensure_subnet(vnet_id, &cidr.to_string(), gateway_of(&cidr), r.spec.snat)
-                    .await
-            };
-            if let Err(e) = step.await {
-                return Outcome::Failed(UserError::new(e.to_string(), None));
+            match ctx
+                .sdn
+                .update_subnet(vnet_id, &cidr.to_string(), r.spec.snat)
+                .await
+            {
+                Ok(SubnetUpdate::Changed) => {
+                    r.status.snat = r.spec.snat;
+                    r.status.needs_apply = true;
+                    return Outcome::Progress(Step {
+                        seq: 3,
+                        name: "snat",
+                        outcome: StepOutcome::Ok,
+                    });
+                }
+                // already right (a lost status write): nothing to stage
+                Ok(SubnetUpdate::Unchanged) => r.status.snat = r.spec.snat,
+                // gone from Proxmox: step 3 creates it again with the new flag
+                Ok(SubnetUpdate::Missing) => {
+                    r.status.subnet_created = false;
+                    r.status.recreating = true;
+                    return Outcome::Progress(Step {
+                        seq: 3,
+                        name: "snat",
+                        outcome: StepOutcome::Skipped,
+                    });
+                }
+                Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
             }
-            r.status.snat = r.spec.snat;
-            r.status.needs_apply = true;
-            return Outcome::Progress(Step {
-                seq: 3,
-                name: "snat",
-                outcome: StepOutcome::Ok,
-            });
         }
 
-        // Step 5: apply what was staged (only when something was) and finish.
-        if r.status.needs_apply {
-            if let Err(e) = ctx.sdn.apply().await {
-                return Outcome::Failed(UserError::new(e.to_string(), None));
-            }
-            r.status.needs_apply = false;
+        // `subnets.internet_access` follows `status.snat` (NET-07).
+        if let Err(e) = sync_internet_access(ctx, r.id, r.status.snat).await {
+            tracing::warn!(error = %e, "writing internet_access failed, will retry");
+            return Outcome::Wait(WaitReason::new("saving internet access"), RETRY_AFTER);
         }
+
+        // Step 5: apply what was staged (only when something was) and keep
+        // the task ID. Ready is marked once the task has finished (step 1b).
+        if r.status.needs_apply {
+            match ctx.sdn.apply().await {
+                Ok(upid) => {
+                    r.status.apply_task = Some(upid);
+                    return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
+                }
+                Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
+            }
+        }
+
         r.mark_observed();
         r.phase = Phase::Ready;
         r.set_condition(Condition::new(
@@ -309,17 +390,43 @@ impl Provider for SubnetProvider {
     /// create and the status write), the targets are re-read from the `subnets`
     /// row — the source of truth — so deletion never orphans a VNet.
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
-        // Resolve what to delete from persisted status, falling back to the
-        // `subnets` row (source of truth) when a status write was lost.
-        let Some((vnet_id, cidr)) = self.delete_targets(ctx, r).await else {
-            return Outcome::Done; // nothing was ever allocated
+        let (vnet_id, cidr) = match self.delete_targets(ctx, r).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return Outcome::Done, // nothing was ever allocated
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the subnet row failed, will retry");
+                return Outcome::Wait(WaitReason::new("reading the subnet"), RETRY_AFTER);
+            }
         };
         let vnet_id = vnet_id.as_str();
         let cidr = cidr.as_str();
 
+        // An apply issued for the removal: wait for it. This comes first, so
+        // nothing is staged while it runs.
+        if let Some(upid) = r.status.apply_task.clone() {
+            match ctx.sdn.apply_state(&upid).await {
+                Ok(ApplyState::Running) | Err(_) => {
+                    return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
+                }
+                Ok(ApplyState::Done) => {
+                    r.status.apply_task = None;
+                    r.status.needs_apply = false;
+                    r.status.removal_applied = true;
+                }
+                Ok(ApplyState::Failed(exit)) => {
+                    r.status.apply_task = None;
+                    return Outcome::Failed(UserError::new(
+                        format!("failed to apply SDN: {exit}"),
+                        Some("check the Proxmox task log".to_owned()),
+                    ));
+                }
+            }
+        }
+
         match ctx.sdn.delete_subnet(vnet_id, cidr).await {
             Ok(false) => {} // already gone
             Ok(true) => {
+                r.status.removal_applied = false;
                 return Outcome::Progress(Step {
                     seq: 0,
                     name: "delete-subnet",
@@ -332,7 +439,7 @@ impl Provider for SubnetProvider {
         match ctx.sdn.delete_vnet(vnet_id).await {
             Ok(false) => {}
             Ok(true) => {
-                r.status.needs_apply = true;
+                r.status.removal_applied = false;
                 return Outcome::Progress(Step {
                     seq: 1,
                     name: "delete-vnet",
@@ -342,24 +449,20 @@ impl Provider for SubnetProvider {
             Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
         }
 
-        // Step: apply whatever was staged (subnet and/or VNet removal). An
-        // apply with nothing staged is harmless, but we only reach it when
-        // something was deleted in this run, so `needs_apply` is the signal.
-        if r.status.needs_apply {
-            if let Err(e) = ctx.sdn.apply().await {
-                return Outcome::Failed(UserError::new(e.to_string(), None));
-            }
-            r.status.needs_apply = false;
-            return Outcome::Progress(Step {
-                seq: 2,
-                name: "apply",
-                outcome: StepOutcome::Ok,
-            });
+        // Both objects are gone from Proxmox's configuration, but whether the
+        // removal went live is not read from there: a lost status write could
+        // hide a staged delete. So apply once for every delete run that has
+        // not recorded a finished apply (applying nothing is harmless).
+        if !r.status.removal_applied {
+            return match ctx.sdn.apply().await {
+                Ok(upid) => {
+                    r.status.apply_task = Some(upid);
+                    Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL)
+                }
+                Err(e) => Outcome::Failed(UserError::new(e.to_string(), None)),
+            };
         }
 
-        // Both objects are gone in Proxmox (or never existed) and nothing is
-        // staged; mark the resource deleted.
-        r.status = Status::default();
         r.phase = Phase::Deleting;
         Outcome::Done
     }
@@ -372,16 +475,14 @@ impl SubnetProvider {
         &self,
         ctx: &Ctx,
         r: &Resource<Spec, Status>,
-    ) -> Option<(String, String)> {
+    ) -> std::result::Result<Option<(String, String)>, sqlx::Error> {
         if let (Some(vnet_id), Some(cidr)) = (r.status.vnet_id.clone(), r.status.cidr.clone()) {
-            return Some((vnet_id, cidr));
+            return Ok(Some((vnet_id, cidr)));
         }
         sqlx::query_as("select vnet_id, cidr::text from subnets where id = $1")
             .bind(r.id.as_uuid())
             .fetch_optional(&ctx.pool)
             .await
-            .ok()
-            .flatten()
     }
 
     /// The SDN zone of the parent VPC (its `sdn_zone` column).
@@ -491,7 +592,7 @@ impl SubnetProvider {
         for _ in 0..8 {
             let cidr = match chosen {
                 Some(n) => n,
-                None => match self.next_free(ctx).await {
+                None => match self.next_free(ctx, r.spec.vni.is_none()).await {
                     Ok(Some(n)) => n,
                     Ok(None) => {
                         return Err(fail(
@@ -545,6 +646,10 @@ impl SubnetProvider {
                 }
                 // "Next free" lost a race (or a VNet id did): pick again.
                 Err(nephos_ipam::Error::SubnetTaken(_) | nephos_ipam::Error::VnetIdTaken(_)) => {}
+                // A derived VNI lost a race with someone's chosen one: the
+                // next pick skips that /24.
+                Err(nephos_ipam::Error::VniTaken(_))
+                    if chosen.is_none() && r.spec.vni.is_none() => {}
                 Err(nephos_ipam::Error::VniTaken(vni)) => {
                     return Err(fail(
                         format!("VNI {vni} is already in use"),
@@ -560,12 +665,29 @@ impl SubnetProvider {
     /// The lowest free /24 in `ctx.range` at or above the reserved octets.
     /// `Ok(None)` when exhausted; database errors are reported, never read
     /// as "full".
-    async fn next_free(&self, ctx: &Ctx) -> std::result::Result<Option<Ipv4Net>, sqlx::Error> {
+    ///
+    /// With `derived_vni` the VNI will be the /24's third octet, so a /24 whose
+    /// octet is already another subnet's (chosen) VNI, or a VPC's VRF VNI, is
+    /// skipped and the next /24 is used.
+    async fn next_free(
+        &self,
+        ctx: &Ctx,
+        derived_vni: bool,
+    ) -> std::result::Result<Option<Ipv4Net>, sqlx::Error> {
         let base = ctx.range.addr();
         let [a, b, _, _] = base.octets();
         let used: Vec<String> = sqlx::query_scalar("select cidr::text from subnets")
             .fetch_all(&ctx.pool)
             .await?;
+        let used_vnis: Vec<i32> = if derived_vni {
+            sqlx::query_scalar(
+                "select vni from subnets union select vrf_vni from vpcs where vrf_vni is not null",
+            )
+            .fetch_all(&ctx.pool)
+            .await?
+        } else {
+            Vec::new()
+        };
         let mut used_octets = std::collections::BTreeSet::new();
         for cidr in &used {
             if let Ok(n) = cidr.parse::<Ipv4Net>()
@@ -575,7 +697,7 @@ impl SubnetProvider {
             }
         }
         for octet in RESERVED_OCTETS..=255u8 {
-            if used_octets.contains(&octet) {
+            if used_octets.contains(&octet) || used_vnis.contains(&i32::from(octet)) {
                 continue;
             }
             let net = Ipv4Net::new_assert(Ipv4Addr::new(a, b, octet, 0), 24);
@@ -585,6 +707,24 @@ impl SubnetProvider {
         }
         Ok(None)
     }
+}
+
+/// Write `subnets.internet_access` (only when it differs, so repeating it
+/// changes nothing).
+async fn sync_internet_access(
+    ctx: &Ctx,
+    id: ResourceId,
+    snat: bool,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query(
+        "update subnets set internet_access = $1 \
+          where id = $2 and internet_access is distinct from $1",
+    )
+    .bind(snat)
+    .bind(id.as_uuid())
+    .execute(&ctx.pool)
+    .await?;
+    Ok(())
 }
 
 /// A free VNet id: `nx` plus six hex characters from the random tail of the
@@ -799,6 +939,7 @@ mod tests {
                 Outcome::Progress(_) => {
                     step_count += 1;
                 }
+                Outcome::Wait(..) => {}
                 other => panic!("unexpected outcome {other:?}"),
             }
         }
@@ -824,10 +965,12 @@ mod tests {
         );
 
         // Second run: already at spec, nothing happens again (ARC-03).
+        let applied = sdn.applied_count();
         let before = r.clone();
         assert_eq!(provider.reconcile(&ctx, &mut r).await, Outcome::Done);
         assert_eq!(provider.reconcile(&ctx, &mut r).await, Outcome::Done);
         assert_eq!(r, before);
+        assert_eq!(sdn.applied_count(), applied, "no second apply");
 
         // VNet and subnet were staged only once each.
         let vnets = sdn.vnets();
@@ -1081,6 +1224,17 @@ mod tests {
         assert!(!sdn.subnets()[0].2, "snat switched off in the SDN");
         assert!(!r.status.snat);
         assert_eq!(sdn.subnets().len(), 1);
+        assert_eq!(sdn.subnet_deletes(), 0, "updated in place, never deleted");
+        assert!(!internet_access(&pool, r.id).await, "column follows snat");
+        // and back on, twice over
+        r.spec.snat = true;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        let settled = r.clone();
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert_eq!(r, settled);
+        assert!(sdn.subnets()[0].2);
+        assert_eq!(sdn.subnet_deletes(), 0);
+        assert!(internet_access(&pool, r.id).await);
     }
 
     #[tokio::test]
@@ -1200,6 +1354,219 @@ mod tests {
             "subnet must be removed"
         );
         assert!(sdn.applied_count() >= 1, "removal must be applied");
+    }
+
+    async fn internet_access(pool: &sqlx::PgPool, id: ResourceId) -> bool {
+        sqlx::query_scalar("select internet_access from subnets where id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(pool)
+            .await
+            .expect("internet_access")
+    }
+
+    async fn new_subnet(
+        pool: &sqlx::PgPool,
+        project: uuid::Uuid,
+        name: &str,
+        spec: Spec,
+    ) -> Resource<Spec, Status> {
+        subnet_resource(pool, project, name, spec, at("2026-12-06T08:00:00Z")).await
+    }
+
+    #[tokio::test]
+    async fn ready_is_marked_only_after_the_apply_task_finished() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+        sdn.apply_runs_for(2);
+        let mut waits = 0;
+        loop {
+            match SubnetProvider.reconcile(&ctx, &mut r).await {
+                Outcome::Done => break,
+                Outcome::Wait(..) => {
+                    waits += 1;
+                    assert_ne!(r.phase, Phase::Ready, "not Ready while the task runs");
+                    assert!(!r.is_current());
+                }
+                Outcome::Progress(_) => {}
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+        assert_eq!(waits, 3, "one wait for the issue, two for the running task");
+        assert_eq!(sdn.applied_count(), 1, "the task is kept, not re-issued");
+        assert_eq!(r.phase, Phase::Ready);
+        assert!(r.status.apply_task.is_none() && !r.status.needs_apply);
+        let settled = r.clone();
+        assert_eq!(SubnetProvider.reconcile(&ctx, &mut r).await, Outcome::Done);
+        assert_eq!(r, settled);
+        assert_eq!(sdn.applied_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_apply_task_is_reported_and_applied_again_on_retry() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+        sdn.apply_task_fails(true);
+        let mut failed = false;
+        for _ in 0..12 {
+            match SubnetProvider.reconcile(&ctx, &mut r).await {
+                Outcome::Failed(_) => {
+                    failed = true;
+                    break;
+                }
+                Outcome::Done => panic!("Ready despite a failed apply"),
+                _ => {}
+            }
+        }
+        assert!(failed);
+        assert!(r.status.needs_apply && r.status.apply_task.is_none());
+        sdn.apply_task_fails(false);
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert_eq!(r.phase, Phase::Ready);
+        assert_eq!(sdn.applied_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failing_recreate_waits_instead_of_failing() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        // the subnet vanishes, then the flag flips and Proxmox refuses
+        let (vnet, cidr) = (
+            r.status.vnet_id.clone().unwrap(),
+            r.status.cidr.clone().unwrap(),
+        );
+        sdn.remove_subnet(&vnet, &cidr);
+        sdn.fail_ensure_subnet(true);
+        r.spec.snat = false;
+        for _ in 0..4 {
+            let out = SubnetProvider.reconcile(&ctx, &mut r).await;
+            assert!(
+                matches!(out, Outcome::Progress(_) | Outcome::Wait(..)),
+                "never Failed, got {out:?}"
+            );
+        }
+        assert!(matches!(
+            SubnetProvider.reconcile(&ctx, &mut r).await,
+            Outcome::Wait(..)
+        ));
+        // Proxmox recovers: the subnet is back with the new flag
+        sdn.fail_ensure_subnet(false);
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert_eq!(sdn.subnets(), vec![(vnet, cidr, false)]);
+        assert!(!r.status.recreating && !r.status.snat);
+        assert_eq!(r.phase, Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn internet_access_is_written_and_a_lost_write_is_repaired() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut spec = spec_for(vpc_id, None);
+        spec.snat = false;
+        let mut r = new_subnet(&pool, project, "sub-1", spec).await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert!(!internet_access(&pool, r.id).await, "private subnet");
+        sqlx::query("update subnets set internet_access = true where id = $1")
+            .bind(r.id.as_uuid())
+            .execute(&pool)
+            .await
+            .expect("tamper");
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert!(
+            !internet_access(&pool, r.id).await,
+            "back in step with status.snat"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_applies_the_removal_even_when_the_status_write_was_lost() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        let before = r.status.clone();
+        // delete the VNet and subnet, then lose everything the status learned
+        let (vnet, cidr) = (
+            r.status.vnet_id.clone().unwrap(),
+            r.status.cidr.clone().unwrap(),
+        );
+        assert!(sdn.delete_subnet(&vnet, &cidr).await.unwrap());
+        assert!(sdn.delete_vnet(&vnet).await.unwrap());
+        let applied = sdn.applied_count();
+        r.status = before;
+        r.status.needs_apply = false;
+        r.status.apply_task = None;
+        r.status.removal_applied = false;
+        let mut done = false;
+        for _ in 0..8 {
+            if matches!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        assert_eq!(sdn.applied_count(), applied + 1, "the removal is applied");
+        // repeating is the same result and applies nothing more
+        let settled = r.clone();
+        assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done);
+        assert_eq!(r, settled);
+        assert_eq!(sdn.applied_count(), applied + 1);
+    }
+
+    #[tokio::test]
+    async fn derived_vni_that_collides_with_a_chosen_one_moves_to_the_next_block() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        // a far-away /24 with the chosen VNI 4: the one the first free /24
+        // (172.16.4.0/24) would derive
+        let mut spec = spec_for(vpc_id, Some("172.16.20.0/24"));
+        spec.vni = Some(4);
+        let mut a = new_subnet(&pool, project, "sub-a", spec).await;
+        run(&SubnetProvider, &ctx, &mut a).await;
+        let mut b = new_subnet(&pool, project, "sub-b", spec_for(vpc_id, None)).await;
+        run(&SubnetProvider, &ctx, &mut b).await;
+        assert_eq!(b.status.cidr.as_deref(), Some("172.16.5.0/24"));
+        assert_eq!(b.status.vni, Some(5));
+        assert_eq!(b.phase, Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn validate_rejects_a_block_outside_the_vpc_range() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let ctx = ctx_for(&pool, &FakeSdn::new());
+        let ok = spec_for(ResourceId::new(), Some("172.16.10.0/24"));
+        assert!(SubnetProvider.validate(&ctx, &ok, None).await.is_ok());
+        let out = spec_for(ResourceId::new(), Some("10.0.5.0/24"));
+        assert!(SubnetProvider.validate(&ctx, &out, None).await.is_err());
     }
 
     #[tokio::test]
