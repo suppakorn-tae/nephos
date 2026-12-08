@@ -21,7 +21,7 @@ Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and go
 
 ## The loop
 
-1. **Pick** an issue on the [Nephos project](https://github.com/users/suppakorn-tae/projects/2): status *Todo*, no assignee, and every issue under **Blocked by** closed. Prefer the lowest phase, then `priority:high`.
+1. **Pick** an issue on the [Nephos project](https://github.com/users/suppakorn-tae/projects/2): status *Todo*, no assignee, and every issue under **Blocked by** closed. Builders pick only issues labelled **`ready`**. An issue without `ready` is waiting for refinement: don't build it, and don't refine it yourself unless you were asked to refine. Prefer the lowest phase, then `priority:high`.
 2. **Claim** it before writing code: assign it to yourself (or add label `claimed` and comment `Claimed by <agent name>`) and move it to *In Progress*. If someone claimed it first, pick another.
 3. **Work in your own git worktree** and branch: `git worktree add ../nephos-<issue> -b <issue>-<short-slug> origin/main`. Never work on `main` and never share a worktree.
 4. **Stay inside the issue's *Touches* list.** If you need a change elsewhere, especially in a hotspot, open a separate small issue/PR for it, or ask on the issue. Don't widen your PR.
@@ -116,6 +116,8 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 | `claimed` | an agent is working on it |
 | `priority:high` | on the critical path |
 | `size:S/M/L` | about ≤ ½ day / 1 day / 2–3 days of agent work |
+| `ready` | refined: `size:S`, real paths, Steps and Pattern to copy filled in. Builders pick only these |
+| `epic` | tracking issue split into `size:S` sub-issues; never built directly |
 
 ## Licence
 
