@@ -204,7 +204,8 @@ pub struct VmStatus {
     /// VM name.
     #[serde(default)]
     pub name: Option<String>,
-    /// Guest uptime in seconds, when the guest agent reports it.
+    /// Uptime in seconds of the running QEMU process (not the guest OS); absent
+    /// while the VM is stopped.
     #[serde(default)]
     pub uptime: Option<u64>,
 }

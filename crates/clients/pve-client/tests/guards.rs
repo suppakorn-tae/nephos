@@ -42,7 +42,7 @@ async fn all_calls(c: &PveClient, vmid: u32) -> Vec<(&'static str, Result<(), Er
         ("status", c.vm_status(vmid).await.map(drop)),
         ("start", c.start_vm(vmid).await.map(drop)),
         ("stop", c.stop_vm(vmid).await.map(drop)),
-        ("shutdown", c.shutdown_vm(vmid).await.map(drop)),
+        ("shutdown", c.shutdown_vm(vmid, 30).await.map(drop)),
         ("delete", c.delete_vm(vmid).await.map(drop)),
         (
             "set_config",
