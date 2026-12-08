@@ -59,6 +59,11 @@ pub trait SdnClient: Send + Sync {
     async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error>;
     /// Apply staged SDN changes cluster-wide.
     async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error>;
+    /// How many times `apply_sdn` has been called (test observability only).
+    async fn apply_count(&self) -> u32 {
+        let _ = self;
+        0
+    }
 }
 
 #[async_trait]
@@ -278,10 +283,16 @@ impl Provider for VpcProvider {
 
         // Step 4: apply the staged SDN changes (AD-05). `apply_sdn` is
         // idempotent: applying with nothing staged is harmless.
+        // `ready` is the persisted terminal state: once the apply has been
+        // issued we mark it, and a resume returns `Done` instead of waiting
+        // again (ARC-03). Only wait while the apply has not been issued yet.
+        if r.status.ready {
+            return Outcome::Done;
+        }
         match ctx.sdn.apply_sdn().await {
-            Ok(upid) => {
-                let reason = format!("sdn apply {upid}");
-                return Outcome::Wait(WaitReason::new(reason), Duration::from_secs(3));
+            Ok(_upid) => {
+                r.status.ready = true;
+                return Outcome::Wait(WaitReason::new("sdn apply"), Duration::from_secs(3));
             }
             Err(e) => {
                 return Outcome::Failed(UserError::new(
@@ -497,19 +508,30 @@ mod tests {
 
     /// A fake SDN client that records calls and returns canned answers.
     struct FakeSdn {
-        zones: std::sync::Mutex<Vec<Zone>>,
-        created: std::sync::Mutex<Vec<String>>,
-        deleted: std::sync::Mutex<Vec<String>>,
-        apply_count: std::sync::Mutex<u32>,
+        zones: std::sync::Arc<std::sync::Mutex<Vec<Zone>>>,
+        created: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        deleted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        apply_count: std::sync::Arc<std::sync::Mutex<u32>>,
+    }
+
+    impl Clone for FakeSdn {
+        fn clone(&self) -> Self {
+            Self {
+                zones: std::sync::Arc::clone(&self.zones),
+                created: std::sync::Arc::clone(&self.created),
+                deleted: std::sync::Arc::clone(&self.deleted),
+                apply_count: std::sync::Arc::clone(&self.apply_count),
+            }
+        }
     }
 
     impl FakeSdn {
         fn new() -> Self {
             Self {
-                zones: std::sync::Mutex::new(Vec::new()),
-                created: std::sync::Mutex::new(Vec::new()),
-                deleted: std::sync::Mutex::new(Vec::new()),
-                apply_count: std::sync::Mutex::new(0),
+                zones: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                created: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                deleted: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                apply_count: std::sync::Arc::new(std::sync::Mutex::new(0)),
             }
         }
 
@@ -564,6 +586,10 @@ mod tests {
         async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error> {
             *self.apply_count.lock().unwrap() += 1;
             Ok(Upid::parse("UPID:node-1:0001:0002:0003:sdn:1:root@pam:").unwrap())
+        }
+
+        async fn apply_count(&self) -> u32 {
+            *self.apply_count.lock().unwrap()
         }
     }
 
@@ -734,6 +760,7 @@ mod tests {
         // here we exercise the SDN zone steps with a fake SDN client.
         let provider = VpcProvider;
         let sdn = Box::new(FakeSdn::new());
+        let sdn_count = sdn.clone();
         let ctx = make_ctx(sdn);
         let mut r = resource();
         r.status.vrf_vni = Some(1000);
@@ -758,6 +785,51 @@ mod tests {
         assert!(
             matches!(outcome, Outcome::Wait { .. }),
             "should wait for SDN apply, got {outcome:?}"
+        );
+        assert!(
+            r.status.ready,
+            "ready must be marked after issuing the apply"
+        );
+        let apply_once = sdn_count.apply_count().await;
+
+        // Fourth call: resume sees `ready` already true and reaches Done
+        // without re-issuing the apply (ARC-03, no endless wait).
+        let outcome = provider.reconcile(&ctx, &mut r).await;
+        assert_eq!(
+            outcome,
+            Outcome::Done,
+            "resume should reach Done, got {outcome:?}"
+        );
+        assert_eq!(
+            sdn_count.apply_count().await,
+            apply_once,
+            "apply must not be re-issued on resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_step4_ready_resume_reaches_done() {
+        // A VPC whose SDN apply was already issued (ready persisted) must
+        // finish immediately on resume instead of waiting again.
+        let provider = VpcProvider;
+        let sdn = Box::new(FakeSdn::new().with_zone("nxabc", Some(1000)));
+        let sdn_count = sdn.clone();
+        let ctx = make_ctx(sdn);
+        let mut r = resource();
+        r.status.vrf_vni = Some(1000);
+        r.status.sdn_zone = Some("nxabc".to_owned());
+        r.status.ready = true;
+
+        let outcome = provider.reconcile(&ctx, &mut r).await;
+        assert_eq!(
+            outcome,
+            Outcome::Done,
+            "ready VPC should reach Done, got {outcome:?}"
+        );
+        assert_eq!(
+            sdn_count.apply_count().await,
+            0,
+            "apply must not be issued when already ready"
         );
     }
 
