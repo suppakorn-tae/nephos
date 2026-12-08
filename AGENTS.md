@@ -25,11 +25,12 @@ Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and go
 2. **Claim** it before writing code: assign it to yourself (or add label `claimed` and comment `Claimed by <agent name>`) and move it to *In Progress*. If someone claimed it first, pick another.
 3. **Work in your own git worktree** and branch: `git worktree add ../nephos-<issue> -b <issue>-<short-slug> origin/main`. Never work on `main` and never share a worktree.
 4. **Stay inside the issue's *Touches* list.** If you need a change elsewhere, especially in a hotspot, open a separate small issue/PR for it, or ask on the issue. Don't widen your PR.
-5. **Open one PR per issue**, titled in Conventional Commits form (`feat(engine): job queue with SKIP LOCKED`), body starting with `Closes #<issue>`. Keep PRs small (aim < 400 changed lines excluding generated files).
+5. **Open one PR per issue**, titled exactly like the issue (Conventional Commits form, `feat(engine): job queue with SKIP LOCKED`), body starting with `Closes #<issue>`. Keep PRs small (aim < 400 changed lines excluding generated files).
 6. **Keep issues `size:S` and explicit.** One issue covers one concern, touches 1–3 files (at most one hotspot), and states exact file paths, symbols/routes/schemas, error cases (no open-ended "such as X or Y"), and concrete test cases. Split `size:M`/`size:L` issues into `size:S` issues before implementing. Fill the template's **Steps** (numbered, one file per step, with names and signatures) and **Pattern to copy**, so a smaller model can build it without guessing.
-7. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
-8. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
-9. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
+7. **Issue title = the PR title.** Write it as `type(scope): subject` (rules under *Commits and PR titles* below), so the builder copies it unchanged. Scope is the crate short name: `core`, `proto`, `api`, `engine`, `store`, `ipam`, `pve-client`, `prov-vm`, `prov-vpc`, `prov-subnet`, `prov-gateway`, `prov-image`, `node` (nephos-node), `nephos` (the server binary), `web`, `ci`, `lab`, `deploy`, `docs`, `repo`. An epic is `epic(<scope>): …` and a spike is `spike: …`; neither becomes a PR.
+8. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
+9. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
+10. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
 10. When it merges, the issue closes; remove your worktree.
 
 ## When the docs don't decide something

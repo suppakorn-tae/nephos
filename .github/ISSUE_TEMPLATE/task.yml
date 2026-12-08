@@ -1,5 +1,6 @@
 name: Task
 description: One small, focused unit of work for one agent (one PR, size:S, <= 400 changed lines)
+title: "feat(<crate>): <lower-case subject, no trailing period>"
 body:
   - type: textarea
     id: goal
