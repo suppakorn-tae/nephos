@@ -9,7 +9,10 @@
 //!
 //! IPAM integration: the VPC's address range (`VpcSpec::range`) is validated
 //! as a /16 network; the actual per-VPC /24 allocation is the subnet
-//! provider's job (issue #34).
+//! provider's job (issue #34). The API writes the `vpcs` row (VRF VNI + SDN
+//! zone) inside its create transaction (issue #188); reconcile adopts it.
+//! When the row is missing (a project's default VPC, created by the engine),
+//! the provider derives the zone and allocates the VNI itself.
 
 use std::result::Result as StdResult;
 use std::time::Duration;
@@ -26,10 +29,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
-/// First VRF VNI handed out. VRF VNIs live in 1..=16_777_215 (pve-client
-/// `VNI_MAX`); starting at 1000 leaves room for future static assignments.
-const VRF_VNI_BASE: i32 = 1_000;
-
 /// How many VRF VNI candidates to try before giving up.
 const MAX_VRF_VNI_ATTEMPTS: usize = 128;
 
@@ -39,13 +38,6 @@ const EVPN_CONTROLLER: &str = "evpn-controller-1";
 
 /// Exit nodes for every VPC zone (NET-04, NET-12).
 const EXIT_NODES: &[&str] = &["node-1", "node-2"];
-
-/// Short SDN ID prefix (pve-client `SDN_PREFIX` = `"nx"`).
-const SDN_PREFIX: &str = "nx";
-/// Characters available for the derived part of a short SDN ID.
-const SDN_ID_HEX: &[u8] = b"0123456789abcdef";
-/// Derived part length: `SDN_PREFIX` (2) + derived (6) = 8 = `SDN_ID_MAX`.
-const SDN_ID_DERIVED_LEN: usize = 6;
 
 /// Abstraction over Proxmox SDN operations so the provider can be unit-tested
 /// with a fake instead of a real cluster.
@@ -170,6 +162,32 @@ impl Provider for VpcProvider {
         r: &mut Resource<Self::Spec, Self::Status>,
     ) -> Outcome {
         r.clear_error();
+
+        // Step 0: the API may have written the `vpcs` row before the first
+        // reconcile (issue #188): adopt the stored VRF VNI and SDN zone —
+        // the row is the source of truth — instead of deriving and
+        // allocating them. Without a row the provider allocates (steps 1-2),
+        // as for a project's default VPC.
+        if r.status.sdn_zone.is_none() || r.status.vrf_vni.is_none() {
+            match stored_vpcs_row(ctx, r.id).await {
+                Ok(Some((zone, vni))) => {
+                    r.status.sdn_zone = Some(zone);
+                    r.status.vrf_vni = Some(vni);
+                    return Outcome::Progress(Step {
+                        seq: 0,
+                        name: "adopt-allocation",
+                        outcome: StepOutcome::Ok,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Outcome::Failed(UserError::new(
+                        format!("failed to read the vpcs row: {e}"),
+                        Some("check the database and try again".to_owned()),
+                    ));
+                }
+            }
+        }
 
         // Step 1: assign a short SDN zone ID (nx + 6 hex chars, NET-08). It
         // comes first because the `vpcs` row is created with the zone and the
@@ -330,12 +348,14 @@ impl Provider for VpcProvider {
     }
 }
 
-/// Allocates the lowest free VRF VNI at or above `VRF_VNI_BASE`, unique per
-/// VPC, and creates the `vpcs` row (`vrf_vni` and `sdn_zone` are NOT NULL, so
-/// the row cannot exist before both are known). The `resources` row must
-/// already exist. A retry reads back any VNI the row already holds (ARC-03).
-/// The `vpcs.vrf_vni` unique constraint is the race backstop: two workers
-/// claiming the same VNI get a unique violation and try the next candidate.
+/// Allocates the lowest free VRF VNI in the same window the API uses
+/// (`[VRF_VNI_BASE, +4095]`, never a subnet's VNI) and creates the `vpcs`
+/// row (`vrf_vni` and `sdn_zone` are NOT NULL, so the row cannot exist
+/// before both are known). The `resources` row must already exist. A retry
+/// reads back any VNI the row already holds (ARC-03). The `vpcs.vrf_vni`
+/// unique constraint is the race backstop: a VNI claimed by another worker
+/// between the pick and the insert surfaces as a unique violation and the
+/// pick is repeated.
 async fn allocate_vrf_vni(ctx: &VpcCtx, id: ResourceId, zone: &str) -> Result<i32> {
     let Some(pool) = &ctx.pool else {
         return Err(Error::InvalidId("no database pool configured".to_owned()));
@@ -352,8 +372,20 @@ async fn allocate_vrf_vni(ctx: &VpcCtx, id: ResourceId, zone: &str) -> Result<i3
         return Ok(vni);
     }
 
-    for attempt in 0..MAX_VRF_VNI_ATTEMPTS {
-        let candidate = VRF_VNI_BASE + attempt as i32;
+    for _ in 0..MAX_VRF_VNI_ATTEMPTS {
+        let candidate: Option<i32> = sqlx::query_scalar(
+            "select c from generate_series($1, $1 + 4095) as c \
+             where not exists (select 1 from vpcs v where v.vrf_vni = c) \
+               and not exists (select 1 from subnets s where s.vni = c) \
+             order by c limit 1",
+        )
+        .bind(nephos_ipam::VRF_VNI_BASE)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        let Some(candidate) = candidate else {
+            return Err(Error::InvalidId("no free VRF VNI available".to_owned()));
+        };
         let inserted = sqlx::query(
             "insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', $2, $3) \
              on conflict (id) do nothing",
@@ -387,11 +419,26 @@ async fn allocate_vrf_vni(ctx: &VpcCtx, id: ResourceId, zone: &str) -> Result<i3
                         "SDN zone `{zone}` is already used"
                     )));
                 }
+                // A racer took the picked VNI: pick again.
             }
             Err(e) => return Err(db_err(e)),
         }
     }
     Err(Error::InvalidId("no free VRF VNI available".to_owned()))
+}
+
+/// The `(sdn_zone, vrf_vni)` the `vpcs` row holds, or `None` when the row
+/// does not exist yet (or no pool is configured). The row the API writes
+/// before the first reconcile (issue #188) is the source of truth.
+async fn stored_vpcs_row(ctx: &VpcCtx, id: ResourceId) -> Result<Option<(String, i32)>> {
+    let Some(pool) = &ctx.pool else {
+        return Ok(None);
+    };
+    sqlx::query_as("select sdn_zone, vrf_vni from vpcs where id = $1")
+        .bind(id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Error::InvalidId(format!("sqlx error: {e}")))
 }
 
 /// Whether `e` is a Postgres unique violation (23505): two workers raced and
@@ -407,27 +454,12 @@ async fn zones_taken(sdn: &dyn SdnClient) -> StdResult<Vec<String>, pve_client::
 }
 
 /// Generates a collision-free short SDN zone ID (`nx` + 6 hex chars).
-/// Derives candidates from the random bytes of a UUIDv7 (bytes 8-13, the
-/// 64-bit random component) and probes for collisions against the supplied
-/// taken set.
+/// [`nephos_ipam::derive_sdn_zone`] derives the candidates (from the random
+/// bytes of the UUIDv7) and probes them against the supplied taken set; the
+/// API's spec store uses the same derivation for the row it writes.
 fn generate_sdn_zone_id(resource_id: ResourceId, taken: &[String]) -> Result<String> {
-    let uuid = resource_id.as_uuid();
-    let bytes = uuid.as_bytes();
-    // UUIDv7's first 6 bytes are a timestamp, so IDs generated close together
-    // share them. Use the random component (bytes 8-13) instead.
-    const RANDOM_BYTE_START: usize = 8;
-    for offset in 0..256u32 {
-        let mut derived = [0u8; SDN_ID_DERIVED_LEN];
-        for i in 0..SDN_ID_DERIVED_LEN {
-            derived[i] =
-                SDN_ID_HEX[(bytes[(RANDOM_BYTE_START + i + offset as usize) % 16] as usize) % 16];
-        }
-        let candidate = format!("{}{}", SDN_PREFIX, String::from_utf8_lossy(&derived));
-        if !taken.iter().any(|t| t == &candidate) {
-            return Ok(candidate);
-        }
-    }
-    Err(Error::InvalidId("no free short SDN zone ID".to_owned()))
+    nephos_ipam::derive_sdn_zone(resource_id.as_uuid(), taken)
+        .ok_or_else(|| Error::InvalidId("no free short SDN zone ID".to_owned()))
 }
 
 /// Parses a VPC range CIDR as a /16 network with host bits zero.
@@ -599,7 +631,8 @@ mod tests {
 
     #[test]
     fn sdn_id_has_prefix_and_fits_eight_characters() {
-        let id = derive_sdn_id(ResourceId::new(), 0);
+        let id = nephos_ipam::derive_sdn_zone(ResourceId::new().as_uuid(), &[])
+            .expect("a free ID exists");
         assert!(id.starts_with("nx"));
         assert_eq!(id.len(), 8);
         assert!(
@@ -608,18 +641,6 @@ mod tests {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
             "{id:?} must be lowercase alphanumeric"
         );
-    }
-
-    fn derive_sdn_id(resource_id: ResourceId, offset: u32) -> String {
-        let uuid = resource_id.as_uuid();
-        let bytes = uuid.as_bytes();
-        const RANDOM_BYTE_START: usize = 8;
-        let mut derived = [0u8; SDN_ID_DERIVED_LEN];
-        for i in 0..SDN_ID_DERIVED_LEN {
-            derived[i] =
-                SDN_ID_HEX[(bytes[(RANDOM_BYTE_START + i + offset as usize) % 16] as usize) % 16];
-        }
-        format!("{}{}", SDN_PREFIX, String::from_utf8_lossy(&derived))
     }
 
     #[test]
@@ -644,7 +665,7 @@ mod tests {
     #[test]
     fn generate_sdn_zone_id_avoids_taken_ids() {
         let rid = ResourceId::new();
-        let base = derive_sdn_id(rid, 0);
+        let base = nephos_ipam::derive_sdn_zone(rid.as_uuid(), &[]).expect("a free ID exists");
         let taken = vec![base.clone()];
         let result = generate_sdn_zone_id(rid, &taken);
         assert!(result.is_ok(), "should find an alternative ID");
@@ -925,7 +946,7 @@ mod tests {
 
     #[test]
     fn vrf_vni_base_is_in_valid_range() {
-        assert!((1..=16_777_215).contains(&VRF_VNI_BASE));
+        assert!((1..=nephos_ipam::VNI_MAX).contains(&nephos_ipam::VRF_VNI_BASE));
     }
 
     #[tokio::test]
@@ -1033,6 +1054,57 @@ mod tests {
             .await
             .expect("vni1 again");
         assert_eq!(again1, vni1, "retry returns the held VNI (ARC-03)");
+    }
+
+    #[tokio::test]
+    async fn reconcile_adopts_the_row_the_api_wrote() {
+        // DB-backed (issue #188, option A): the API's spec store writes the
+        // `vpcs` row before the first reconcile. Reconcile adopts the stored
+        // VNI and zone — it must not re-derive the zone, or the row and
+        // Proxmox would disagree.
+        let Some((_test, pool)) = setup_db().await else {
+            return;
+        };
+        let provider = VpcProvider;
+        let sdn = Box::new(FakeSdn::new());
+        let ctx = VpcCtx {
+            sdn,
+            pool: Some(pool.clone()),
+        };
+        let mut r = resource();
+        insert_resource_row(&pool, r.id, "adopted-vpc")
+            .await
+            .expect("insert resource");
+        sqlx::query(
+            "insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', 1234, 'nxapi188')",
+        )
+        .bind(r.id.as_uuid())
+        .execute(&pool)
+        .await
+        .expect("insert vpcs row");
+
+        // Step 0 adopts both values from the row.
+        let outcome = provider.reconcile(&ctx, &mut r).await;
+        assert!(
+            matches!(outcome, Outcome::Progress(step) if step.name == "adopt-allocation"),
+            "should adopt the stored allocation, got {outcome:?}"
+        );
+        assert_eq!(r.status.sdn_zone.as_deref(), Some("nxapi188"));
+        assert_eq!(r.status.vrf_vni, Some(1234));
+
+        // The zone is created with the adopted id and VRF; the VNI is not
+        // re-allocated.
+        let outcome = provider.reconcile(&ctx, &mut r).await;
+        assert!(
+            matches!(outcome, Outcome::Progress(step) if step.name == "create-zone"),
+            "should create the zone next, got {outcome:?}"
+        );
+        let (vni,): (i32,) = sqlx::query_as("select vrf_vni from vpcs where id = $1")
+            .bind(r.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("vpcs row");
+        assert_eq!(vni, 1234, "the stored VNI must be kept");
     }
 
     #[tokio::test]

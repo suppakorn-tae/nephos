@@ -41,6 +41,9 @@ pub enum Error {
     /// The vnet_id is already used by another subnet (NET-10).
     #[error("vnet {0} is already in use")]
     VnetIdTaken(String),
+    /// The short SDN zone is already used by another VPC (NET-08).
+    #[error("SDN zone {0} is already in use")]
+    ZoneTaken(String),
     /// Lost the race too many times in a row.
     #[error("gave up allocating {0} after repeated conflicts")]
     Contended(&'static str),
