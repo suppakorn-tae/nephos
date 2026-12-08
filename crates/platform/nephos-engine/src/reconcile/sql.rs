@@ -1,0 +1,265 @@
+//! SQL helpers for the reconciler: steps, waits, conditions, operations.
+
+use super::*;
+
+/// Queues a reconcile of `resource_id` for `operation_id`, in the caller's
+/// transaction (the API's write), and wakes the engine on commit.
+///
+/// One job per resource (`reconcile:{id}`). When one is already queued it keeps
+/// its place but takes the newest operation, becomes due now (a write does not
+/// wait out a retry backoff) and gets a fresh retry budget. When a worker holds
+/// it, the swap of `operation_id` tells that worker, at the end of its attempt,
+/// that it must run again ([`Queue::settle`]): the write is not lost.
+pub async fn request_reconcile(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    operation_id: Uuid,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, operation_id)
+         values ('reconcile', $1, $2, $3)
+         on conflict (dedupe_key) do update
+         set operation_id = excluded.operation_id,
+             run_after = least(jobs.run_after, clock_timestamp()),
+             attempts = 0, last_error = null",
+    )
+    .bind(format!("reconcile:{resource_id}"))
+    .bind(resource_id)
+    .bind(operation_id)
+    .execute(&mut *conn)
+    .await?;
+    notify(conn).await
+}
+
+pub(super) async fn notify(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("select pg_notify($1, '')")
+        .bind(DEFAULT_CHANNEL)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn insert_step(
+    conn: &mut PgConnection,
+    operation_id: Uuid,
+    seq: u32,
+    name: &str,
+    started_at: OffsetDateTime,
+    finished_at: OffsetDateTime,
+    outcome: StepOutcome,
+) -> Result<()> {
+    insert_step_with(
+        conn,
+        operation_id,
+        seq,
+        name,
+        started_at,
+        finished_at,
+        outcome,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn insert_step_with(
+    conn: &mut PgConnection,
+    operation_id: Uuid,
+    seq: u32,
+    name: &str,
+    started_at: OffsetDateTime,
+    finished_at: OffsetDateTime,
+    outcome: StepOutcome,
+    detail: Option<String>,
+) -> Result<()> {
+    // `seq` is a smallint: refuse instead of wrapping around.
+    let seq = i16::try_from(seq).map_err(|_| Error::TooManySteps(seq as usize))?;
+    sqlx::query(
+        "insert into operation_steps (operation_id, seq, name, started_at, finished_at, outcome, detail)
+         values ($1, $2, $3, $4, $5, $6::step_outcome, $7::text::jsonb)
+         on conflict (operation_id, seq) do nothing",
+    )
+    .bind(operation_id)
+    .bind(seq)
+    .bind(name)
+    .bind(started_at)
+    .bind(finished_at.max(started_at))
+    .bind(outcome.to_string())
+    .bind(detail)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records a `wait` for `reason` on the operation and returns the `seq` and
+/// repeat count of the step that holds it.
+///
+/// When the operation's last step is already a `wait` for the same reason, that
+/// step is extended (its end moves, its `detail.count` grows) and no row is
+/// added: a provider that waits for hours stays one step. Otherwise a new step
+/// is inserted at `seq`.
+pub(super) async fn record_wait(
+    conn: &mut PgConnection,
+    operation_id: Uuid,
+    seq: u32,
+    started_at: OffsetDateTime,
+    finished_at: OffsetDateTime,
+    reason: &str,
+) -> Result<(u32, i64)> {
+    let extended: Option<(i16, i64)> = sqlx::query_as(
+        "update operation_steps
+         set finished_at = greatest(finished_at, $2),
+             detail = jsonb_build_object(
+                 'reason', $3::text,
+                 'count', coalesce((detail->>'count')::bigint, 1) + 1)
+         where operation_id = $1 and name = 'wait' and detail->>'reason' = $3
+           and seq = (select max(seq) from operation_steps where operation_id = $1)
+         returning seq, (detail->>'count')::bigint",
+    )
+    .bind(operation_id)
+    .bind(finished_at)
+    .bind(reason)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((existing, count)) = extended {
+        return Ok((existing as u32, count));
+    }
+    let detail = serde_json::json!({ "reason": reason, "count": 1 }).to_string();
+    insert_step_with(
+        conn,
+        operation_id,
+        seq,
+        "wait",
+        started_at,
+        finished_at,
+        StepOutcome::Ok,
+        Some(detail),
+    )
+    .await?;
+    Ok((seq, 1))
+}
+
+/// Writes the lifecycle fields a run owns. A write that landed since the
+/// resource was loaded (a newer generation, or a deletion) keeps its phase,
+/// and `observed_generation` never moves backwards.
+pub(super) async fn update_resource(
+    conn: &mut PgConnection,
+    resource: &EngineResource,
+) -> Result<()> {
+    sqlx::query(
+        "update resources set
+                phase = case when deleting_at is not null or generation > $6
+                             then phase else $1::resource_phase end,
+                observed_generation = greatest(observed_generation, $2),
+                error_reason = $3, error_hint = $4,
+                status = $7, updated_at = now()
+         where id = $5",
+    )
+    .bind(resource.phase.to_string())
+    .bind(resource.observed_generation as i64)
+    .bind(&resource.error_reason)
+    .bind(&resource.error_hint)
+    .bind(resource.id)
+    .bind(resource.generation as i64)
+    .bind(&resource.status)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn upsert_condition(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    condition: &nephos_core::condition::Condition,
+) -> Result<()> {
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, message, observed_generation, last_transition_at)
+         values ($1, $2, $3::condition_status, $4, $5, $6, $7)
+         on conflict (resource_id, type) do update set
+             status = excluded.status,
+             reason = excluded.reason,
+             message = excluded.message,
+             observed_generation = excluded.observed_generation,
+             last_transition_at = excluded.last_transition_at",
+    )
+    .bind(resource_id)
+    .bind(condition.kind.as_str())
+    .bind(condition.status.to_string())
+    .bind(&condition.reason)
+    .bind(&condition.message)
+    .bind(condition.observed_generation as i64)
+    .bind(condition.last_transition_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Ends `operation_id` with `status`, and every other open operation of the
+/// resource whose generation this run applied (the job carries only the newest
+/// operation, so the ones it replaced would stay `queued` otherwise).
+/// Deletions are never swept up by a reconcile. Finishing twice changes nothing.
+pub(super) async fn finish_operations(
+    conn: &mut PgConnection,
+    resource: &EngineResource,
+    operation_id: Option<Uuid>,
+    status: OperationStatus,
+    finished_at: OffsetDateTime,
+) -> Result<()> {
+    sqlx::query(
+        "update operations set status = $3::op_status, finished_at = $4,
+                error_message = $5, error_hint = $6
+         where status in ('queued', 'running', 'waiting')
+           and (id = $2 or (resource_id = $1 and action <> 'delete' and target_generation <= $7))",
+    )
+    .bind(resource.id)
+    .bind(operation_id)
+    .bind(status.to_string())
+    .bind(finished_at)
+    .bind(match status {
+        OperationStatus::Failed => resource.error_reason.as_deref(),
+        _ => None,
+    })
+    .bind(match status {
+        OperationStatus::Failed => resource.error_hint.as_deref(),
+        _ => None,
+    })
+    .bind(resource.generation as i64)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Parses a `resource_phase` text value.
+pub(super) fn phase_from_text(s: &str) -> Phase {
+    match s {
+        "pending" => Phase::Pending,
+        "provisioning" => Phase::Provisioning,
+        "ready" => Phase::Ready,
+        "updating" => Phase::Updating,
+        "error" => Phase::Error,
+        "deleting" => Phase::Deleting,
+        _ => Phase::Pending,
+    }
+}
+
+/// Parses a `condition_status` text value.
+pub(super) fn condition_status_from_text(s: &str) -> ConditionStatus {
+    match s {
+        "true" => ConditionStatus::True,
+        "false" => ConditionStatus::False,
+        _ => ConditionStatus::Unknown,
+    }
+}
+
+/// Parses a `resource_conditions.type` text value.
+pub(super) fn condition_type_from_text(s: &str) -> ConditionType {
+    match s {
+        "Placed" => ConditionType::Placed,
+        "Cloned" => ConditionType::Cloned,
+        "Configured" => ConditionType::Configured,
+        "Booted" => ConditionType::Booted,
+        "Ready" => ConditionType::Ready,
+        "SdnApplied" => ConditionType::SdnApplied,
+        other => ConditionType::Other(other.to_owned()),
+    }
+}
