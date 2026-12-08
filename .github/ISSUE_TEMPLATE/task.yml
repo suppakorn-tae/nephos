@@ -1,20 +1,26 @@
 name: Task
-description: One unit of work for one agent (one PR)
+description: One small, focused unit of work for one agent (one PR, size:S, <= 400 changed lines)
 body:
   - type: textarea
     id: goal
-    attributes: { label: Goal, description: What exists when this is done }
+    attributes: { label: Goal, description: Single concern and what exists when this is done }
     validations: { required: true }
   - type: input
     id: reqs
     attributes: { label: Requirements, description: "IDs from docs, e.g. VM-01, AD-06" }
   - type: textarea
+    id: contract
+    attributes:
+      label: Exact spec & contract
+      description: Exact symbols, routes, schemas, error cases, and chosen design (no open-ended options)
+    validations: { required: true }
+  - type: textarea
     id: touches
-    attributes: { label: Touches, description: Paths this PR may change }
+    attributes: { label: Touches, description: "Exact paths (1-3 files, at most 1 hotspot) this PR may change" }
     validations: { required: true }
   - type: textarea
     id: done
-    attributes: { label: Done when, description: Acceptance checks }
+    attributes: { label: Done when, description: Concrete acceptance checks and named test cases that must pass }
     validations: { required: true }
   - type: textarea
     id: blocked
