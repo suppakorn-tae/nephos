@@ -409,6 +409,23 @@ mod tests {
                 .expect("create default resources");
 
         // Add a VM holding a VMID to test VMID release.
+        // image_build_id is NOT NULL (FK -> image_builds), so provision a
+        // minimal image_release + image_build first.
+        let release_id: Uuid = sqlx::query_scalar(
+            "insert into image_releases (distro, release, display_name)
+             values ('debian', '12', 'Debian 12') returning id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("insert image release");
+        let image_build_id: Uuid = sqlx::query_scalar(
+            "insert into image_builds (release_id, serial, reason)
+             values ($1, '1', 'manual') returning id",
+        )
+        .bind(release_id)
+        .fetch_one(pool)
+        .await
+        .expect("insert image build");
         let vm_id = ResourceId::new().as_uuid();
         sqlx::query(
             "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
@@ -422,11 +439,12 @@ mod tests {
         .await
         .expect("insert vm resource");
         sqlx::query(
-            "insert into virtual_machines (id, kind, subnet_id, vmid, power_state, vcpu, memory_mib, boot_disk_gib, cpu_limit, cpu_units, login_user)
-             values ($1, 'vm', $2, 10000, 'provisioning', 1, 1024, 20, 100, 1, 'nephos')",
+            "insert into virtual_machines (id, kind, subnet_id, image_build_id, vmid, power_state, vcpu, memory_mib, boot_disk_gib, cpu_limit, cpu_units, login_user)
+             values ($1, 'vm', $2, $3, 10000, 'provisioning', 1, 1024, 20, 100, 1, 'nephos')",
         )
         .bind(vm_id)
         .bind(subnet_id)
+        .bind(image_build_id)
         .execute(pool)
         .await
         .expect("insert virtual machine");
