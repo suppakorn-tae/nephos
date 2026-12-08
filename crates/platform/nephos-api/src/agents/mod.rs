@@ -130,6 +130,9 @@ impl FromRequestParts<AppState> for AgentHost {
             .extensions
             .get::<ClientCertFingerprint>()
             .ok_or(AgentError::Unauthenticated)?;
+        if fingerprint.0.is_empty() {
+            return Err(AgentError::Unauthenticated);
+        }
         let id: Option<Uuid> =
             sqlx::query_scalar("select id from hosts where agent_cert_fingerprint = $1")
                 .bind(&fingerprint.0)
@@ -203,14 +206,18 @@ async fn enrol(State(state): State<AppState>, body: Bytes) -> Result<Response, A
         .execute(&mut *tx)
         .await
         .map_err(already_enrolled)?;
-    sqlx::query(
-        "update hosts set agent_cert_fingerprint = $2, agent_seen_at = now() where id = $1",
+    let updated = sqlx::query(
+        "update hosts set agent_cert_fingerprint = $2, agent_seen_at = now() \
+         where id = $1 and agent_cert_fingerprint is null",
     )
     .bind(host_id)
     .bind(&issued.fingerprint)
     .execute(&mut *tx)
     .await
     .map_err(already_enrolled)?;
+    if updated.rows_affected() == 0 {
+        return Err(AgentError::AlreadyEnrolled);
+    }
     tx.commit().await?;
     tracing::info!(%host_id, "agent enrolled");
     Ok(Json(response).into_response())

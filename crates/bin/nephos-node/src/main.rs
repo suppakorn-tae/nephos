@@ -45,7 +45,10 @@ enum Command {
         panel_url: String,
         /// The single-use token from the panel.
         #[arg(long, env = "NEPHOS_ENROLMENT_TOKEN", hide_env_values = true)]
-        token: String,
+        token: Option<String>,
+        /// Read the token from this file, or from stdin when `-` (keeps it out of /proc).
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<PathBuf>,
         /// Host name as registered on the panel.
         #[arg(long)]
         hostname: String,
@@ -84,10 +87,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Enrol {
             panel_url,
             token,
+            token_file,
             hostname,
             pve_node,
             ca_file,
         } => {
+            let token = read_token(token, token_file)?;
             let ca_pem = ca_file
                 .map(|path| {
                     std::fs::read(&path).with_context(|| format!("read {}", path.display()))
@@ -134,4 +139,22 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// The token from `--token`/the environment, or from a file (`-` is stdin).
+fn read_token(token: Option<String>, file: Option<PathBuf>) -> anyhow::Result<String> {
+    let raw = match (token, file) {
+        (Some(token), _) => token,
+        (None, Some(path)) if path.as_os_str() == "-" => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .context("read the token from stdin")?;
+            text
+        }
+        (None, Some(path)) => {
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?
+        }
+        (None, None) => bail!("give the token with --token-file (or NEPHOS_ENROLMENT_TOKEN)"),
+    };
+    Ok(raw.trim().to_owned())
 }

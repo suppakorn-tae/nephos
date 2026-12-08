@@ -20,6 +20,15 @@ pub struct EnrolParams {
     pub ca_pem: Option<Vec<u8>>,
 }
 
+/// Refuses a panel URL that is not `https://`, so the one-time token never travels in cleartext.
+pub fn require_https(panel_url: &str) -> anyhow::Result<()> {
+    if panel_url.starts_with("https://") {
+        Ok(())
+    } else {
+        bail!("the panel URL must start with https:// (got {panel_url:?})")
+    }
+}
+
 /// A fresh private key (PEM) and the CSR (PEM) for `hostname`. The key never leaves the host.
 pub fn generate_key_and_csr(hostname: &str) -> anyhow::Result<(String, String)> {
     let key = rcgen::KeyPair::generate().context("generate key pair")?;
@@ -35,6 +44,7 @@ pub async fn enrol(state: &StateDir, params: &EnrolParams) -> anyhow::Result<()>
         tracing::info!("already enrolled; nothing to do");
         return Ok(());
     }
+    require_https(&params.panel_url)?;
     let (key_pem, csr_pem) = generate_key_and_csr(&params.hostname)?;
     let request = EnrolmentRequest {
         protocol_version: PROTOCOL_VERSION,
@@ -46,9 +56,13 @@ pub async fn enrol(state: &StateDir, params: &EnrolParams) -> anyhow::Result<()>
     };
     request.validate()?;
 
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30));
     if let Some(ca) = &params.ca_pem {
-        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(ca)?);
+        // With `--ca-file`, trust only that file. Without it the system roots are used.
+        builder = builder.tls_certs_only(reqwest::Certificate::from_pem_bundle(ca)?);
     }
     let url = format!("{}{ENROL_PATH}", params.panel_url.trim_end_matches('/'));
     let response = builder
@@ -80,6 +94,19 @@ pub async fn enrol(state: &StateDir, params: &EnrolParams) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_https_panel_urls_are_accepted() {
+        assert!(require_https("https://cloud.example.com").is_ok());
+        for bad in [
+            "http://cloud.example.com",
+            "cloud.example.com",
+            "ftp://x",
+            "",
+        ] {
+            assert!(require_https(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_csr_is_pem_and_the_key_stays_separate() {

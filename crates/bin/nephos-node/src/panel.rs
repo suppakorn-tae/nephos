@@ -48,8 +48,11 @@ impl HttpPanel {
     /// Builds the client from the enrolled identity and the panel CA bundle.
     pub fn new(base_url: &str, identity_pem: &[u8], ca_pem: &[u8]) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            // Trust only the enrolled panel CA, never the system roots.
+            .tls_certs_only(reqwest::Certificate::from_pem_bundle(ca_pem)?)
             .identity(reqwest::Identity::from_pem(identity_pem)?)
-            .add_root_certificate(reqwest::Certificate::from_pem(ca_pem)?)
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

@@ -1,6 +1,6 @@
 # nephos-node: the Nephos host agent (AD-03). Install as /etc/systemd/system/nephos-node.service.
 # Enrol once before starting:  nephos-node enrol --panel-url https://cloud.example.com \
-#   --hostname node-1 --pve-node node-1   (token in NEPHOS_ENROLMENT_TOKEN)
+#   --hostname node-1 --pve-node node-1   (token via --token-file, '-' for stdin)
 [Unit]
 Description=Nephos host agent
 Documentation=https://github.com/suppakorn-tae/nephos
@@ -25,7 +25,17 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/nephos-node
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+PrivateDevices=true
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target

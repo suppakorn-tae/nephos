@@ -104,7 +104,15 @@ impl StateDir {
 
     /// Remembers `config` as the last fully applied config.
     pub fn save_last_config(&self, config: &DesiredHostConfig) -> Result<(), StateError> {
-        write_json(&self.path("last-config.json"), config)
+        let path = self.path("last-config.json");
+        let bytes = serde_json::to_vec_pretty(config).map_err(|source| StateError::Corrupt {
+            path: path.clone(),
+            source,
+        })?;
+        if fs::read(&path).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
+        }
+        write_atomic(&path, &bytes, 0o644)
     }
 }
 
