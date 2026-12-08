@@ -646,7 +646,15 @@ mod tests {
             } else if method == Method::POST
                 && let Some(base) = path.strip_suffix("/status/stop").or(path
                     .strip_suffix("/status/shutdown")
-                    .filter(|_| !guard.hold_shutdown))
+                    .filter(|_| {
+                        // Only an accepted request powers the guest off.
+                        let accepted = guard
+                            .routes
+                            .get(&("POST".to_owned(), path.clone()))
+                            .and_then(|a| a.front())
+                            .is_some_and(|(st, _)| *st == 200);
+                        accepted && !guard.hold_shutdown
+                    }))
             {
                 let body =
                     json!({"data": {"status": "stopped", "qmpstatus": "stopped", "uptime": null}});
