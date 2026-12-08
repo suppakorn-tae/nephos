@@ -4,6 +4,7 @@
 //! OpenAPI document the dashboard's client is generated from. `nephos serve`
 //! mounts [`router`]; `nephos openapi` prints [`openapi`].
 
+pub mod address_map;
 pub mod auth;
 pub mod config;
 pub mod health;
@@ -112,6 +113,7 @@ pub fn router(state: AppState) -> Router {
         .route(sse::EVENTS_PATH, get(sse::events))
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
+        .merge(address_map::router(state.clone()))
         .merge(images::router(state.clone()))
         .merge(resources::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))

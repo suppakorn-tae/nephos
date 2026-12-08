@@ -55,3 +55,4 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 - **UI base**: React Aria Components + Tailwind; pnpm.
 - **Agent protocol crate**: `nephos-proto` added to the architecture's crate list.
 - **Database**: design v0.1 accepted as the baseline; `0001_init.sql` generated from it and checked by loading it into PostgreSQL.
+- **Address map visibility (lead decision, Tae can override)**: `GET /api/address-map` shows project and subnet names of a used /24 only to members of that project and to admins; other signed-in users see the /24 as "used" without names. The range must equal the configured `network.vpc_range`.

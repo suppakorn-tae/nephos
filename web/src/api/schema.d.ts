@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/address-map": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/address-map` — the address map of a VPC range (NET-10). */
+        get: operations["address_map"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/shapes": {
         parameters: {
             query?: never;
@@ -755,6 +772,38 @@ export interface components {
             name: string;
             /** @description The public key in OpenSSH format (for example `ssh-ed25519 AAAA...`). */
             public_key: string;
+        };
+        /** @description One row of the address map: the third octet and its state (NET-10). */
+        AddressMapEntry: {
+            /**
+             * Format: int32
+             * @description The third octet of the /24 (0..=255).
+             */
+            octet: number;
+            /** @description The state of the /24. */
+            state: components["schemas"]["AddressMapState"];
+        };
+        /** @description The state of one /24 in the address map (NET-10). */
+        AddressMapState: {
+            /** @enum {string} */
+            state: "Reserved";
+        } | {
+            /** @enum {string} */
+            state: "Free";
+        } | {
+            /**
+             * @description Allocated to a subnet. The names are present only for projects the
+             *     caller is a member of (or for an administrator); otherwise they are
+             *     left out so no other project's names leak.
+             */
+            detail: {
+                /** @description The project that owns the subnet. */
+                project?: string | null;
+                /** @description The subnet's name. */
+                subnet?: string | null;
+            };
+            /** @enum {string} */
+            state: "Used";
         };
         /** @description A tested image build as the API returns it. */
         BuildView: {
@@ -1556,6 +1605,47 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    address_map: {
+        parameters: {
+            query?: {
+                /** @description VPC range as a /16 CIDR, defaults to 172.16.0.0/16 */
+                range?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The address map of the range */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressMapEntry"][];
+                };
+            };
+            /** @description The range is not the configured /16 VPC range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     list_shapes: {
         parameters: {
             query?: never;
