@@ -1,0 +1,31 @@
+# nephos-node: the Nephos host agent (AD-03). Install as /etc/systemd/system/nephos-node.service.
+# Enrol once before starting:  nephos-node enrol --panel-url https://cloud.example.com \
+#   --hostname node-1 --pve-node node-1   (token in NEPHOS_ENROLMENT_TOKEN)
+[Unit]
+Description=Nephos host agent
+Documentation=https://github.com/suppakorn-tae/nephos
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/nephos-node/enrolled.json
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nephos-node run --interval 30
+Environment=RUST_LOG=info
+# Keep running (and keep the data plane as it is) whatever the panel does.
+Restart=always
+RestartSec=5
+StateDirectory=nephos-node
+StateDirectoryMode=0700
+# The agent edits nftables, routes and keepalived; it needs network admin, not full root.
+User=root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/nephos-node
+
+[Install]
+WantedBy=multi-user.target

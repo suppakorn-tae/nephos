@@ -5,6 +5,7 @@
 //! mounts [`router`]; `nephos openapi` prints [`openapi`].
 
 pub mod address_map;
+pub mod agents;
 pub mod auth;
 pub mod config;
 pub mod console;
@@ -50,6 +51,9 @@ pub struct AppState {
     /// How the console proxy reaches Proxmox (VM-07). `None` until the
     /// server installs one; the console route then answers `503`.
     console: Option<Arc<dyn console::ConsoleBackend>>,
+    /// Signs agent certificate requests at enrolment (AD-03). `None` until
+    /// the server installs one; enrolment then answers `503`.
+    agent_ca: Option<Arc<dyn agents::AgentCa>>,
 }
 
 impl AppState {
@@ -65,6 +69,7 @@ impl AppState {
             secrets: SecretStore::from_env().ok(),
             kind_specs: resources::KindSpecs::new(),
             console: None,
+            agent_ca: None,
         }
     }
 
@@ -132,6 +137,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(address_map::router(state.clone()))
+        .merge(agents::router(state.clone()))
         .merge(console::router(state.clone()))
         .merge(images::router(state.clone()))
         .merge(resources::router(state.clone()))

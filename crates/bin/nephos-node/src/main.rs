@@ -1,5 +1,137 @@
-//! Host agent on each Proxmox node: nftables NAT + egress guard, VRF routes, keepalived, gateway containers.
+//! `nephos-node`: the host agent. Enrols with the panel, pulls desired config and applies it.
 
-fn main() {
-    println!("nephos-node {}", env!("CARGO_PKG_VERSION"));
+mod cycle;
+mod dataplane;
+mod enrol;
+mod panel;
+mod state;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+
+use crate::cycle::{Agent, CycleOutcome, print_plan};
+use crate::dataplane::FileDataPlane;
+use crate::enrol::EnrolParams;
+use crate::panel::HttpPanel;
+use crate::state::StateDir;
+
+#[derive(Parser)]
+#[command(version, about = "Nephos host agent")]
+struct Cli {
+    /// Where the agent keeps its identity and last config.
+    #[arg(
+        long,
+        env = "NEPHOS_NODE_STATE_DIR",
+        default_value = "/var/lib/nephos-node",
+        global = true
+    )]
+    state_dir: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Join the panel with a one-time token (run once per host).
+    Enrol {
+        /// Panel base URL, e.g. https://cloud.example.com
+        #[arg(long, env = "NEPHOS_PANEL_URL")]
+        panel_url: String,
+        /// The single-use token from the panel.
+        #[arg(long, env = "NEPHOS_ENROLMENT_TOKEN", hide_env_values = true)]
+        token: String,
+        /// Host name as registered on the panel.
+        #[arg(long)]
+        hostname: String,
+        /// Proxmox node name.
+        #[arg(long)]
+        pve_node: String,
+        /// PEM file with the CA to trust for this call (private panel CA).
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+    },
+    /// Pull, apply and report; repeats until stopped.
+    Run {
+        /// Print the planned changes once and exit; touches nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run one cycle and exit.
+        #[arg(long)]
+        once: bool,
+        /// Seconds between cycles.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let cli = Cli::parse();
+    let state = StateDir::new(cli.state_dir);
+    match cli.command {
+        Command::Enrol {
+            panel_url,
+            token,
+            hostname,
+            pve_node,
+            ca_file,
+        } => {
+            let ca_pem = ca_file
+                .map(|path| {
+                    std::fs::read(&path).with_context(|| format!("read {}", path.display()))
+                })
+                .transpose()?;
+            enrol::enrol(
+                &state,
+                &EnrolParams {
+                    panel_url,
+                    token,
+                    hostname,
+                    pve_node,
+                    ca_pem,
+                },
+            )
+            .await
+        }
+        Command::Run {
+            dry_run,
+            once,
+            interval,
+        } => {
+            let Some(enrolled) = state.load_enrolled()? else {
+                bail!("not enrolled: run `nephos-node enrol` first");
+            };
+            let identity = std::fs::read(state.identity_pem_path()).context("read identity")?;
+            let ca = std::fs::read(state.ca_pem_path()).context("read CA bundle")?;
+            let agent = Agent {
+                panel: HttpPanel::new(&enrolled.panel_url, &identity, &ca)?,
+                dataplane: FileDataPlane::new(state.rendered_dir()),
+                state,
+            };
+            if dry_run {
+                match agent.run_once(true).await? {
+                    CycleOutcome::DryRun(plan) => print_plan(&plan),
+                    CycleOutcome::PanelUnreachable => println!("panel unreachable; no plan"),
+                    other => println!("no plan: {other:?}"),
+                }
+            } else if once {
+                agent.run_once(false).await?;
+            } else {
+                agent.run_forever(Duration::from_secs(interval)).await;
+            }
+            Ok(())
+        }
+    }
 }
