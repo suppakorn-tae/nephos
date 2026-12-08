@@ -54,6 +54,8 @@ pub struct AppState {
     /// Signs agent certificate requests at enrolment (AD-03). `None` until
     /// the server installs one; enrolment then answers `503`.
     agent_ca: Option<Arc<dyn agents::AgentCa>>,
+    /// The engine's cluster gate (NFR-06). `None` when no Proxmox is wired.
+    cluster_gate: Option<nephos_engine::gate::ClusterGate>,
 }
 
 impl AppState {
@@ -70,6 +72,7 @@ impl AppState {
             kind_specs: resources::KindSpecs::new(),
             console: None,
             agent_ca: None,
+            cluster_gate: None,
         }
     }
 
@@ -89,6 +92,21 @@ impl AppState {
     pub fn with_console(mut self, backend: Arc<dyn console::ConsoleBackend>) -> Self {
         self.console = Some(backend);
         self
+    }
+
+    /// Shares the engine's cluster gate so `/readyz` can report a read-only
+    /// cluster.
+    #[must_use]
+    pub fn with_cluster_gate(mut self, gate: nephos_engine::gate::ClusterGate) -> Self {
+        self.cluster_gate = Some(gate);
+        self
+    }
+
+    /// Whether Proxmox has no quorum and mutating jobs are paused.
+    pub fn cluster_read_only(&self) -> bool {
+        self.cluster_gate
+            .as_ref()
+            .is_some_and(nephos_engine::gate::ClusterGate::is_read_only)
     }
 
     /// The console backend, if one is installed.

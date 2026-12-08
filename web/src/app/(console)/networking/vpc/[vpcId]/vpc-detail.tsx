@@ -57,7 +57,7 @@ export function VpcDetail() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-1">
         <Link
-          href="/vpc-networks"
+          href="/networking/vpc"
           className="text-sm text-accent-text outline-none hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
           ← All VPC networks
@@ -100,7 +100,7 @@ export function VpcDetail() {
       {!state.error && !state.loading && !vpc ? (
         <p className="text-sm text-fg-secondary" role="status">
           No VPC network with that id was found in this project.{' '}
-          <Link href="/vpc-networks" className="text-accent-text hover:underline">
+          <Link href="/networking/vpc" className="text-accent-text hover:underline">
             Go back to the list
           </Link>
           .

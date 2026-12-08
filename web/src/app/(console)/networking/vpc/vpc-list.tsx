@@ -63,7 +63,7 @@ export function VpcList() {
       isRowHeader: true,
       cell: (row) => (
         <Link
-          href={`/vpc-networks/${encodeURIComponent(row.id)}`}
+          href={`/networking/vpc/${encodeURIComponent(row.id)}`}
           className="font-medium text-accent-text outline-none hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
           {row.name}
@@ -149,7 +149,7 @@ export function VpcList() {
           emptyState={empty}
           isLoading={state.loading}
           defaultSort={{ column: 'name', direction: 'ascending' }}
-          onRowAction={(row) => router.push(`/vpc-networks/${encodeURIComponent(row.id)}`)}
+          onRowAction={(row) => router.push(`/networking/vpc/${encodeURIComponent(row.id)}`)}
         />
       ) : null}
     </div>

@@ -115,11 +115,14 @@ async fn stop_and_shutdown_are_noops_when_stopped() {
     );
     let c = f.client();
     assert_eq!(c.stop_vm(10004).await.unwrap(), None);
-    assert_eq!(c.shutdown_vm(10004).await.unwrap(), None);
+    assert_eq!(c.shutdown_vm(10004, 30).await.unwrap(), None);
     assert!(f.mutations().is_empty());
     assert!(c.stop_vm(10001).await.unwrap().is_some());
-    assert!(c.shutdown_vm(10001).await.unwrap().is_some());
-    assert_eq!(f.mutations().len(), 2);
+    assert!(c.shutdown_vm(10001, 30).await.unwrap().is_some());
+    let m = f.mutations();
+    assert_eq!(m.len(), 2);
+    assert!(m[0].body.contains("overrule-shutdown=1"), "{}", m[0].body);
+    assert!(m[1].body.contains("timeout=30"), "{}", m[1].body);
 }
 
 #[tokio::test]
@@ -129,11 +132,12 @@ async fn vm_status_reports_power_and_lock() {
     f.on(
         "GET",
         "/nodes/node-1/qemu/10001/status/current",
-        json!({"status": "running", "qmpstatus": "running", "lock": "clone", "name": "vm-10001"}),
+        json!({"status": "running", "qmpstatus": "running", "lock": "clone", "name": "vm-10001", "uptime": 12345}),
     );
     let s = f.client().vm_status(10001).await.unwrap();
     assert_eq!(s.power(), PowerState::Running);
     assert_eq!(s.lock.as_deref(), Some("clone"));
+    assert_eq!(s.uptime, Some(12345));
 }
 
 #[tokio::test]
