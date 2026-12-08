@@ -1250,6 +1250,11 @@ export interface components {
         };
         /** @description Body of `GET /readyz`. */
         Ready: {
+            /**
+             * @description `true` while Proxmox has no quorum: Nephos still answers reads, but
+             *     jobs that change Proxmox wait until quorum is back (NFR-06).
+             */
+            cluster_read_only: boolean;
             /** @description `"ok"`, or what failed and what to do about it. */
             database: string;
             /** @description `"ready"` when every dependency is reachable, otherwise `"not ready"`. */
