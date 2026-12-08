@@ -12,7 +12,7 @@ import type { LiveEvent } from './live-events';
 import type { Project, ShellUser } from './shell-types';
 
 const navigation = vi.hoisted(() => ({
-  pathname: '/virtual-machines',
+  pathname: '/compute/virtual-machines',
   push: vi.fn(),
   refresh: vi.fn(),
 }));
@@ -49,7 +49,7 @@ function renderShell(props: { user?: ShellUser; initialProjectId?: string } = {}
 beforeEach(() => {
   FakeEventSource.reset();
   vi.stubGlobal('EventSource', FakeEventSource);
-  navigation.pathname = '/virtual-machines';
+  navigation.pathname = '/compute/virtual-machines';
   navigation.push.mockClear();
   navigation.refresh.mockClear();
   localStorage.clear();
