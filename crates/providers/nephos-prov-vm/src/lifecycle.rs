@@ -596,6 +596,13 @@ mod tests {
             .await
             .expect("insert image release");
 
+        sqlx::query(
+            "insert into vmids (vmid, purpose) values (9001, 'template') on conflict do nothing",
+        )
+        .execute(pool)
+        .await
+        .expect("insert template vmid");
+
         let image_build_id = Uuid::now_v7();
         sqlx::query(
             "insert into image_builds (id, release_id, serial, reason, test_result, nas_volid, template_vmid) values ($1, $2, '1', 'manual', 'full', 'nas:import/u.qcow2', 9001)",
