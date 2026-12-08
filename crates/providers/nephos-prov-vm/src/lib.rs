@@ -414,7 +414,8 @@ async fn quota(
          left join resources r on r.project_id = q.project_id \
              and r.kind = 'vm' and r.deleting_at is null \
          left join virtual_machines v on v.id = r.id \
-         where q.project_id = $1",
+         where q.project_id = $1 \
+         group by q.project_id",
     )
     .bind(project)
     .fetch_optional(pool)
