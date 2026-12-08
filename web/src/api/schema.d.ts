@@ -705,6 +705,28 @@ export interface paths {
         patch: operations["update_resource"];
         trace?: never;
     };
+    "/console/{vm}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Open the serial or graphical console of a Virtual Machine.
+         * @description Upgrades to a WebSocket. Serial: binary frames are terminal input and
+         *     output, a text frame `{"type":"resize","cols":80,"rows":24}` resizes the
+         *     terminal. Graphical: binary frames carry RFB (noVNC), no password needed.
+         */
+        get: operations["open_console"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -862,6 +884,11 @@ export interface components {
             /** @description The condition type, e.g. `Ready`. */
             type: string;
         };
+        /**
+         * @description Which console to open.
+         * @enum {string}
+         */
+        ConsoleKind: "serial" | "graphical";
         /** @description Body of `POST /api/projects`. */
         CreateProjectRequest: {
             /** @description Optional description. */
@@ -4154,6 +4181,87 @@ export interface operations {
             };
             /** @description The server cannot change this kind yet */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    open_console: {
+        parameters: {
+            query?: {
+                /**
+                 * @description `serial` (the default when the Virtual Machine has a serial port) or
+                 *     `graphical`.
+                 */
+                kind?: components["schemas"]["ConsoleKind"] | null;
+            };
+            header?: never;
+            path: {
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching protocols: the console WebSocket */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A Viewer, or a cross-origin request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No such Virtual Machine in a project you belong to */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The Virtual Machine is not running or has no serial console */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not open the console */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The console proxy is not configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

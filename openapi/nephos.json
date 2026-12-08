@@ -3202,6 +3202,109 @@
         }
       }
     },
+    "/console/{vm}": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "summary": "Open the serial or graphical console of a Virtual Machine.",
+        "description": "Upgrades to a WebSocket. Serial: binary frames are terminal input and\noutput, a text frame `{\"type\":\"resize\",\"cols\":80,\"rows\":24}` resizes the\nterminal. Graphical: binary frames carry RFB (noVNC), no password needed.",
+        "operationId": "open_console",
+        "parameters": [
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "`serial` (the default when the Virtual Machine has a serial port) or\n`graphical`.",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ConsoleKind"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching protocols: the console WebSocket"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A Viewer, or a cross-origin request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such Virtual Machine in a project you belong to",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Virtual Machine is not running or has no serial console",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox could not open the console",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The console proxy is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "tags": [
@@ -3498,6 +3601,14 @@
             "description": "The condition type, e.g. `Ready`."
           }
         }
+      },
+      "ConsoleKind": {
+        "type": "string",
+        "description": "Which console to open.",
+        "enum": [
+          "serial",
+          "graphical"
+        ]
       },
       "CreateProjectRequest": {
         "type": "object",

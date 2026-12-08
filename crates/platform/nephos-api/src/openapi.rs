@@ -72,6 +72,7 @@ use utoipa::OpenApi;
         crate::resources::update_resource,
         crate::resources::delete_resource,
         crate::resources::get_operation,
+        crate::console::open_console,
     ),
     components(schemas(
         crate::health::Ready,
@@ -109,6 +110,7 @@ use utoipa::OpenApi;
         crate::resources::Accepted,
         crate::resources::OperationView,
         crate::resources::StepView,
+        crate::console::ConsoleKind,
     ))
 )]
 pub struct ApiDoc;
