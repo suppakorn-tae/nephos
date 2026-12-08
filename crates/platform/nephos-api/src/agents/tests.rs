@@ -1,0 +1,355 @@
+//! Agent endpoint tests through the real router and a real database.
+//!
+//! Each test starts its own database and returns early when no test PostgreSQL is reachable.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{Next, from_fn};
+use axum::response::Response;
+use nephos_store::{Database, TestDatabase};
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+use super::{AgentCa, CaError, ClientCertFingerprint, IssuedCertificate};
+use crate::AppState;
+
+struct FakeCa;
+
+#[async_trait]
+impl AgentCa for FakeCa {
+    async fn sign(&self, _csr: &str, hostname: &str) -> Result<IssuedCertificate, CaError> {
+        Ok(IssuedCertificate {
+            certificate_pem: format!("CERT-FOR-{hostname}"),
+            ca_certificate_pem: "CA".into(),
+            fingerprint: format!("fp-{hostname}"),
+        })
+    }
+}
+
+/// Stands in for the TLS layer: a request with `x-test-fingerprint` has a "verified" certificate.
+async fn fake_tls(mut request: Request, next: Next) -> Response {
+    if let Some(fp) = request.headers().get("x-test-fingerprint") {
+        let fp = ClientCertFingerprint(fp.to_str().unwrap_or_default().to_owned());
+        request.extensions_mut().insert(fp);
+    }
+    next.run(request).await
+}
+
+struct Server {
+    app: Router,
+    pool: sqlx::PgPool,
+    _db: TestDatabase,
+}
+
+impl Server {
+    async fn start(with_ca: bool) -> Option<Self> {
+        let db = TestDatabase::new().await.ok()?;
+        let database = Database::connect(db.url()).await.ok()?;
+        let pool = database.pool().clone();
+        let mut state = AppState::new(database);
+        state.public_url = Some("https://cloud.example.com".into());
+        if with_ca {
+            state = state.with_agent_ca(Arc::new(FakeCa));
+        }
+        let app = crate::router(state).layer(from_fn(fake_tls));
+        Some(Self { app, pool, _db: db })
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        fingerprint: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(fp) = fingerprint {
+            builder = builder.header("x-test-fingerprint", fp);
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn add_host(&self, name: &str) -> Uuid {
+        sqlx::query_scalar(
+            "insert into hosts (name, pve_node, cpu_threads, memory_mib, config_version) \
+             values ($1, $1, 8, 32768, 4) returning id",
+        )
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn add_token(&self, token: &str, expires_in_minutes: i32) {
+        use sha2::{Digest as _, Sha256};
+        sqlx::query(
+            "insert into agent_enrolment_tokens (token_hash, expires_at) \
+             values ($1, now() + make_interval(mins => $2))",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(expires_in_minutes)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+}
+
+fn enrol_body(token: &str, host: &str) -> Value {
+    json!({
+        "protocol_version": {"major": 1, "minor": 0},
+        "token": token,
+        "hostname": host,
+        "pve_node": host,
+        "agent_version": "0.0.0",
+        "certificate_signing_request_pem": "CSR"
+    })
+}
+
+fn report_body(host: Uuid, applied: u64, vrrp: Option<&str>) -> Value {
+    let keepalived = vrrp.map_or(
+        json!([]),
+        |state| json!([{"instance": "VI_1", "state": state, "held_addresses": []}]),
+    );
+    json!({
+        "protocol_version": {"major": 1, "minor": 0},
+        "host_id": host.to_string(),
+        "agent_version": "0.0.0",
+        "applied_version": applied,
+        "outcome": "applied",
+        "refused_version": null,
+        "messages": [],
+        "keepalived": keepalived,
+        "arp_probes": [],
+        "gateways": []
+    })
+}
+
+#[tokio::test]
+async fn enrolment_redeems_the_token_once_and_stores_the_fingerprint() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let host = server.add_host("node-1").await;
+    server.add_token("good-token", 15).await;
+
+    let (status, body) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("good-token", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["client_certificate_pem"], "CERT-FOR-node-1");
+    assert_eq!(body["panel_url"], "https://cloud.example.com");
+
+    let fingerprint: Option<String> =
+        sqlx::query_scalar("select agent_cert_fingerprint from hosts where id = $1")
+            .bind(host)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(fingerprint.as_deref(), Some("fp-node-1"));
+
+    // The same token cannot be replayed.
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("good-token", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn enrolment_refuses_expired_unknown_and_unregistered() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    server.add_host("node-1").await;
+    server.add_token("old", -1).await;
+    server.add_token("ok", 15).await;
+
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("old", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("nope", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // An unregistered host does not burn the token.
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("ok", "node-9")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("ok", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn enrolment_without_a_ca_is_unavailable_and_keeps_the_token() {
+    let Some(server) = Server::start(false).await else {
+        return;
+    };
+    server.add_host("node-1").await;
+    server.add_token("t", 15).await;
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("t", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let used: i64 =
+        sqlx::query_scalar("select count(*) from agent_enrolment_tokens where used_at is not null")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(used, 0);
+}
+
+#[tokio::test]
+async fn config_and_report_need_a_verified_certificate() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let host = server.add_host("node-1").await;
+    for fp in [None, Some("unknown")] {
+        let (status, _) = server.call(Method::GET, super::CONFIG_PATH, fp, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = server
+            .call(
+                Method::POST,
+                super::REPORT_PATH,
+                fp,
+                Some(report_body(host, 1, None)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn pull_then_report_records_the_applied_version() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let host = server.add_host("node-1").await;
+    server.add_token("t", 15).await;
+    server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("t", "node-1")),
+        )
+        .await;
+    let fp = Some("fp-node-1");
+
+    let (status, config) = server.call(Method::GET, super::CONFIG_PATH, fp, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(config["version"], 4);
+    assert_eq!(config["host_id"], host.to_string());
+    assert_eq!(config["nat_rules"], json!([]));
+
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::REPORT_PATH,
+            fp,
+            Some(report_body(host, 4, Some("MASTER"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (applied, vrrp, seen): (i64, Option<String>, bool) = sqlx::query_as(
+        "select applied_version, vrrp_state, agent_seen_at is not null from hosts where id = $1",
+    )
+    .bind(host)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!((applied, vrrp.as_deref(), seen), (4, Some("MASTER"), true));
+
+    // Reporting twice is the same as once; a version beyond what the panel wrote is clamped.
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::REPORT_PATH,
+            fp,
+            Some(report_body(host, 99, None)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let applied: i64 = sqlx::query_scalar("select applied_version from hosts where id = $1")
+        .bind(host)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(applied, 4);
+
+    // A report for another host is refused.
+    let other = Uuid::now_v7();
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::REPORT_PATH,
+            fp,
+            Some(report_body(other, 1, None)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
