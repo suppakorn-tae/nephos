@@ -1,0 +1,201 @@
+//! Tests for the download (IMG-06): a scripted Proxmox, plus a real database.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::{
+    Checksum, ChecksumAlgorithm, DownloadRequest, Error, ImageOps, ImportVm, OpsResult,
+    download_build,
+};
+use crate::testutil::{Seed, fresh_db, seed_build, seed_release};
+use pve_client::{CloneRequest, DownloadUrlRequest, Error as PveError, Upid};
+
+pub(crate) fn upid(task: &str) -> Upid {
+    Upid::parse(&format!(
+        "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:{task}:10001:nephos@pve!panel:"
+    ))
+    .expect("valid task id in tests")
+}
+
+/// What the fake Proxmox holds and was asked.
+#[derive(Default)]
+pub(crate) struct State {
+    pub volumes: BTreeSet<String>,
+    /// VMID -> is a template.
+    pub vms: std::collections::BTreeMap<u32, bool>,
+    pub downloads: u32,
+    pub creates: u32,
+    pub clones: Vec<(u32, u32, Option<String>)>,
+    pub fail_download_with: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Fake(pub Mutex<State>);
+
+impl Fake {
+    pub fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        f(&mut self.0.lock().expect("fake state"))
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageOps for Fake {
+    async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>> {
+        self.state(|s| {
+            if s.volumes.contains(&req.volume_id()) {
+                return Ok(None);
+            }
+            s.downloads += 1;
+            if s.fail_download_with.is_none() {
+                s.volumes.insert(req.volume_id());
+            }
+            Ok(Some(upid("download")))
+        })
+    }
+
+    async fn delete_volume(&self, _n: &str, _s: &str, volid: &str) -> OpsResult<Option<Upid>> {
+        Ok(self
+            .state(|s| s.volumes.remove(volid))
+            .then(|| upid("imgdel")))
+    }
+
+    async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>> {
+        Ok(self.state(|s| {
+            if s.vms.contains_key(&spec.vmid) {
+                return None;
+            }
+            s.creates += 1;
+            s.vms.insert(spec.vmid, false);
+            Some(upid("qmcreate"))
+        }))
+    }
+
+    async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>> {
+        Ok(self.state(|s| match s.vms.insert(vmid, true) {
+            Some(false) => Some(upid("qmtemplate")),
+            _ => None,
+        }))
+    }
+
+    async fn clone_vm(&self, req: &CloneRequest) -> OpsResult<Option<Upid>> {
+        Ok(self.state(|s| {
+            if s.vms.contains_key(&req.new_vmid) {
+                return None;
+            }
+            s.vms.insert(req.new_vmid, false);
+            s.clones
+                .push((req.source_vmid, req.new_vmid, req.target_node.clone()));
+            Some(upid("qmclone"))
+        }))
+    }
+
+    async fn delete_vm(&self, vmid: u32) -> OpsResult<Option<Upid>> {
+        Ok(self
+            .state(|s| s.vms.remove(&vmid))
+            .map(|_| upid("qmdestroy")))
+    }
+
+    async fn wait_task(&self, upid: &Upid, _timeout: Duration) -> OpsResult<()> {
+        let fail = self.state(|s| s.fail_download_with.clone());
+        match fail {
+            Some(exit_status) if upid.to_string().contains(":download:") => {
+                Err(PveError::TaskFailed {
+                    upid: upid.to_string(),
+                    exit_status,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn request(build_id: uuid::Uuid) -> DownloadRequest {
+    DownloadRequest {
+        build_id,
+        node: "node-1".into(),
+        storage: "backup-nfs".into(),
+        url: "https://203.0.113.10/ubuntu.qcow2".into(),
+        filename: "ubuntu-24.04-20261203.qcow2".into(),
+        checksum: Checksum::new(ChecksumAlgorithm::Sha256, &"ab".repeat(32)).expect("checksum"),
+        timeout: Duration::from_secs(1),
+    }
+}
+
+#[tokio::test]
+async fn download_records_the_volume_and_is_safe_to_repeat() {
+    let Some((_t, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let rel = seed_release(pool, "dl-ok").await;
+    let build = seed_build(pool, rel, &Seed::default()).await;
+    let fake = Fake::default();
+    let req = request(build);
+
+    let first = download_build(pool, &fake, &req).await.expect("download");
+    let second = download_build(pool, &fake, &req).await.expect("again");
+    assert_eq!(first, "backup-nfs:import/ubuntu-24.04-20261203.qcow2");
+    assert_eq!(first, second);
+    assert_eq!(fake.state(|s| s.downloads), 1, "second run starts nothing");
+    let (volid, sum): (String, String) =
+        sqlx::query_as("select nas_volid, checksum from image_builds where id = $1")
+            .bind(build)
+            .fetch_one(pool)
+            .await
+            .expect("row");
+    assert_eq!(volid, first);
+    assert_eq!(sum, format!("sha256:{}", "ab".repeat(32)));
+}
+
+#[tokio::test]
+async fn checksum_mismatch_discards_the_file_and_fails_the_build() {
+    let Some((_t, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let rel = seed_release(pool, "dl-bad").await;
+    let build = seed_build(pool, rel, &Seed::default()).await;
+    let fake = Fake::default();
+    fake.state(|s| s.fail_download_with = Some("checksum mismatch".into()));
+    let req = request(build);
+
+    for _ in 0..2 {
+        let err = download_build(pool, &fake, &req)
+            .await
+            .expect_err("mismatch");
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err}");
+    }
+    assert!(fake.state(|s| s.volumes.is_empty()), "nothing kept");
+    let (label, removed, volid): (String, bool, Option<String>) = sqlx::query_as(
+        "select test_result::text, removed_at is not null, nas_volid from image_builds where id = $1",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .expect("row");
+    assert_eq!((label.as_str(), removed, volid), ("failed", true, None));
+}
+
+#[tokio::test]
+async fn other_task_failures_are_not_a_mismatch_and_keep_the_build() {
+    let Some((_t, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let rel = seed_release(pool, "dl-net").await;
+    let build = seed_build(pool, rel, &Seed::default()).await;
+    let fake = Fake::default();
+    fake.state(|s| s.fail_download_with = Some("connection timed out".into()));
+    let err = download_build(pool, &fake, &request(build))
+        .await
+        .expect_err("fails");
+    assert!(matches!(err, Error::Pve(_)), "{err}");
+    let removed: bool =
+        sqlx::query_scalar("select removed_at is not null from image_builds where id = $1")
+            .bind(build)
+            .fetch_one(pool)
+            .await
+            .expect("row");
+    assert!(!removed, "a network error can be retried");
+}
