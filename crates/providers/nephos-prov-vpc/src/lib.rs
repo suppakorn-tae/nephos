@@ -166,28 +166,9 @@ impl Provider for VpcProvider {
     ) -> Outcome {
         r.clear_error();
 
-        // Step 1: allocate a VRF VNI (unique per VPC, NET-01).
-        let vrf_vni = match r.status.vrf_vni {
-            Some(v) => v,
-            None => match allocate_vrf_vni(ctx, r.id).await {
-                Ok(v) => {
-                    r.status.vrf_vni = Some(v);
-                    return Outcome::Progress(Step {
-                        seq: 0,
-                        name: "allocate-vrf",
-                        outcome: StepOutcome::Ok,
-                    });
-                }
-                Err(e) => {
-                    return Outcome::Failed(UserError::new(
-                        format!("failed to allocate VRF VNI: {e}"),
-                        Some("check the database and try again".to_owned()),
-                    ));
-                }
-            },
-        };
-
-        // Step 2: assign a short SDN zone ID (nx + 6 hex chars, NET-08).
+        // Step 1: assign a short SDN zone ID (nx + 6 hex chars, NET-08). It
+        // comes first because the `vpcs` row is created with the zone and the
+        // VRF VNI together (both columns are NOT NULL).
         let sdn_zone = match &r.status.sdn_zone {
             Some(z) => z.clone(),
             None => {
@@ -204,7 +185,7 @@ impl Provider for VpcProvider {
                     Ok(z) => {
                         r.status.sdn_zone = Some(z.clone());
                         return Outcome::Progress(Step {
-                            seq: 1,
+                            seq: 0,
                             name: "assign-zone",
                             outcome: StepOutcome::Ok,
                         });
@@ -217,6 +198,28 @@ impl Provider for VpcProvider {
                     }
                 }
             }
+        };
+
+        // Step 2: allocate a VRF VNI (unique per VPC, NET-01) and persist the
+        // `vpcs` row with it.
+        let vrf_vni = match r.status.vrf_vni {
+            Some(v) => v,
+            None => match allocate_vrf_vni(ctx, r.id, &sdn_zone).await {
+                Ok(v) => {
+                    r.status.vrf_vni = Some(v);
+                    return Outcome::Progress(Step {
+                        seq: 1,
+                        name: "allocate-vrf",
+                        outcome: StepOutcome::Ok,
+                    });
+                }
+                Err(e) => {
+                    return Outcome::Failed(UserError::new(
+                        format!("failed to allocate VRF VNI: {e}"),
+                        Some("check the database and try again".to_owned()),
+                    ));
+                }
+            },
         };
 
         // Step 3: create the EVPN zone with its own VRF (NET-01).
@@ -317,40 +320,64 @@ impl Provider for VpcProvider {
 }
 
 /// Allocates the lowest free VRF VNI at or above `VRF_VNI_BASE`, unique per
-/// VPC. A retry reads back any VNI the row already holds (ARC-03). The
-/// `vpcs.vrf_vni` unique constraint is the race backstop: two workers
+/// VPC, and creates the `vpcs` row (`vrf_vni` and `sdn_zone` are NOT NULL, so
+/// the row cannot exist before both are known). The `resources` row must
+/// already exist. A retry reads back any VNI the row already holds (ARC-03).
+/// The `vpcs.vrf_vni` unique constraint is the race backstop: two workers
 /// claiming the same VNI get a unique violation and try the next candidate.
-async fn allocate_vrf_vni(ctx: &VpcCtx, id: ResourceId) -> Result<i32> {
+async fn allocate_vrf_vni(ctx: &VpcCtx, id: ResourceId, zone: &str) -> Result<i32> {
     let Some(pool) = &ctx.pool else {
         return Err(Error::InvalidId("no database pool configured".to_owned()));
     };
+    let db_err = |e: sqlx::Error| Error::InvalidId(format!("sqlx error: {e}"));
 
     // Adopt a VRF VNI the row already holds (a retry or a crash-recovery).
     let current: Option<i32> = sqlx::query_scalar("select vrf_vni from vpcs where id = $1")
         .bind(id.as_uuid())
         .fetch_optional(pool)
         .await
-        .map_err(|e| Error::InvalidId(format!("sqlx error: {e}")))?;
+        .map_err(db_err)?;
     if let Some(vni) = current {
         return Ok(vni);
     }
 
     for attempt in 0..MAX_VRF_VNI_ATTEMPTS {
         let candidate = VRF_VNI_BASE + attempt as i32;
-        let updated = sqlx::query("update vpcs set vrf_vni = $1 where id = $2 and vrf_vni is null")
-            .bind(candidate)
-            .bind(id.as_uuid())
-            .execute(pool)
-            .await;
-        match updated {
+        let inserted = sqlx::query(
+            "insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', $2, $3) \
+             on conflict (id) do nothing",
+        )
+        .bind(id.as_uuid())
+        .bind(candidate)
+        .bind(zone)
+        .execute(pool)
+        .await;
+        match inserted {
             Ok(rows) if rows.rows_affected() == 1 => return Ok(candidate),
-            Ok(_) => continue, // unique violation or already claimed
-            Err(e) => {
-                if is_unique_violation(&e) {
-                    continue; // another VPC took this VNI first
+            // Another worker created this row meanwhile: adopt its VNI.
+            Ok(_) => {
+                let held: Option<i32> =
+                    sqlx::query_scalar("select vrf_vni from vpcs where id = $1")
+                        .bind(id.as_uuid())
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(db_err)?;
+                if let Some(vni) = held {
+                    return Ok(vni);
                 }
-                return Err(Error::InvalidId(format!("sqlx error: {e}")));
             }
+            Err(e) if is_unique_violation(&e) => {
+                // A taken zone will not get free by trying other VNIs.
+                if e.as_database_error()
+                    .and_then(|d| d.constraint())
+                    .is_some_and(|c| c.contains("sdn_zone"))
+                {
+                    return Err(Error::InvalidId(format!(
+                        "SDN zone `{zone}` is already used"
+                    )));
+                }
+            }
+            Err(e) => return Err(db_err(e)),
         }
     }
     Err(Error::InvalidId("no free VRF VNI available".to_owned()))
@@ -843,28 +870,41 @@ mod tests {
             pool: Some(pool.clone()),
         };
 
-        // Insert resource rows into the vpcs table so allocate_vrf_vni can
-        // claim a VNI.
+        // Insert the resource rows the vpcs rows hang off.
         let mut vpc1 = resource();
         vpc1.spec.name = "vpc-a".to_owned();
         let mut vpc2 = resource();
         vpc2.spec.name = "vpc-b".to_owned();
 
-        insert_vpc_row(&pool, vpc1.id).await.expect("insert vpc1");
-        insert_vpc_row(&pool, vpc2.id).await.expect("insert vpc2");
+        insert_resource_row(&pool, vpc1.id, "vpc-a")
+            .await
+            .expect("insert vpc1");
+        insert_resource_row(&pool, vpc2.id, "vpc-b")
+            .await
+            .expect("insert vpc2");
 
         // Both go through allocate-vrf and get different VRF VNIs.
+        let z1 = provider.reconcile(&ctx, &mut vpc1).await;
+        assert!(
+            matches!(z1, Outcome::Progress(step) if step.name == "assign-zone"),
+            "first step should be assign-zone"
+        );
         let o1 = provider.reconcile(&ctx, &mut vpc1).await;
         assert!(
             matches!(o1, Outcome::Progress(step) if step.name == "allocate-vrf"),
-            "first step should be allocate-vrf"
+            "second step should be allocate-vrf"
         );
         assert!(vpc1.status.vrf_vni.is_some());
 
+        let z2 = provider.reconcile(&ctx, &mut vpc2).await;
+        assert!(
+            matches!(z2, Outcome::Progress(step) if step.name == "assign-zone"),
+            "first step should be assign-zone"
+        );
         let o2 = provider.reconcile(&ctx, &mut vpc2).await;
         assert!(
             matches!(o2, Outcome::Progress(step) if step.name == "allocate-vrf"),
-            "first step should be allocate-vrf"
+            "second step should be allocate-vrf"
         );
         assert!(vpc2.status.vrf_vni.is_some());
         assert_ne!(
@@ -873,15 +913,24 @@ mod tests {
         );
     }
 
-    async fn insert_vpc_row(pool: &PgPool, id: ResourceId) -> Result<()> {
+    /// Inserts the `resources` row (and its project) a `vpcs` row hangs off.
+    async fn insert_resource_row(pool: &PgPool, id: ResourceId, name: &str) -> Result<()> {
+        let db_err = |e: sqlx::Error| Error::InvalidId(format!("sqlx error: {e}"));
+        let project: uuid::Uuid =
+            sqlx::query_scalar("insert into projects (name) values ($1) returning id")
+                .bind(format!("p-{name}"))
+                .fetch_one(pool)
+                .await
+                .map_err(db_err)?;
         sqlx::query(
-            "insert into vpcs (id, kind) values ($1, 'vpc') \
-             on conflict (id) do nothing",
+            "insert into resources (id, project_id, kind, name) values ($1, $2, 'vpc', $3)",
         )
         .bind(id.as_uuid())
+        .bind(project)
+        .bind(name)
         .execute(pool)
         .await
-        .map_err(|e| Error::InvalidId(format!("sqlx error: {e}")))?;
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -896,15 +945,21 @@ mod tests {
         };
         let id1 = ResourceId::new();
         let id2 = ResourceId::new();
-        insert_vpc_row(&pool, id1).await.expect("insert vpc1");
-        insert_vpc_row(&pool, id2).await.expect("insert vpc2");
+        insert_resource_row(&pool, id1, "vpc-a")
+            .await
+            .expect("insert vpc1");
+        insert_resource_row(&pool, id2, "vpc-b")
+            .await
+            .expect("insert vpc2");
 
-        let vni1 = allocate_vrf_vni(&ctx, id1).await.expect("vni1");
-        let vni2 = allocate_vrf_vni(&ctx, id2).await.expect("vni2");
+        let vni1 = allocate_vrf_vni(&ctx, id1, "nxaaaaaa").await.expect("vni1");
+        let vni2 = allocate_vrf_vni(&ctx, id2, "nxbbbbbb").await.expect("vni2");
         assert_ne!(vni1, vni2, "different VPCs get different VRF VNIs");
 
         // A retry returns the same VNI (read back from the row).
-        let again1 = allocate_vrf_vni(&ctx, id1).await.expect("vni1 again");
+        let again1 = allocate_vrf_vni(&ctx, id1, "nxaaaaaa")
+            .await
+            .expect("vni1 again");
         assert_eq!(again1, vni1, "retry returns the held VNI (ARC-03)");
     }
 
