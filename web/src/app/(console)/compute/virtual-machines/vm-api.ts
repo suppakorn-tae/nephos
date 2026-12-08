@@ -33,7 +33,7 @@ export interface VmApi {
 }
 
 function ok<T>(data: T): ApiResult<T> {
-  return ok(data);
+  return { data, error: null };
 }
 
 function failure(status: number, error: unknown, fallback: string): ApiResult<never> {

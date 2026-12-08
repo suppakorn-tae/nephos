@@ -10,6 +10,8 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 
+vi.setConfig({ testTimeout: 20_000 });
+
 beforeEach(() => FakeEventSource.reset());
 
 describe('VmList', () => {

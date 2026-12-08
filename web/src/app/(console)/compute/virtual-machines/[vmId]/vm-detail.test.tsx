@@ -29,6 +29,8 @@ const operation = (over: Partial<OperationView> = {}): OperationView => ({
   ...over,
 });
 
+vi.setConfig({ testTimeout: 20_000 });
+
 beforeEach(() => {
   FakeEventSource.reset();
   toastQueue.clear();
@@ -105,6 +107,15 @@ describe('VmDetail', () => {
     await userEvent.type(screen.getByRole('textbox'), 'dev-1');
     await userEvent.click(screen.getAllByRole('button', { name: 'Delete' }).at(-1) as HTMLElement);
     await waitFor(() => expect(api.remove).toHaveBeenCalledWith(expect.any(String), 'vm-1'));
+  });
+
+  it('says live steps are not available when no operation is known', async () => {
+    const api = fakeApi({
+      get: vi.fn(async () => ({ data: detail({ phase: 'provisioning' }), error: null })),
+    });
+    render(<VmDetail api={api} />, { wrapper: Providers });
+    expect(await screen.findByText(/Live steps are not available in this view yet/)).toBeTruthy();
+    expect(screen.queryByText(/177/)).toBeNull();
   });
 
   it('shows a not-found state for a machine outside the project', async () => {

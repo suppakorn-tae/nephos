@@ -2,7 +2,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useProject } from '@/components/shell/project-provider';
@@ -33,12 +33,16 @@ export function VmList({ api = defaultApi }: { api?: VmApi }) {
   const [vms, setVms] = useState<readonly ResourceView[]>([]);
   const [error, setError] = useState<ApiError | null>(null);
 
+  const loadSeq = useRef(0);
+
   const load = useCallback(async () => {
     if (!projectId) {
       setLoading(false);
       return;
     }
+    const seq = ++loadSeq.current;
     const result = await api.list(projectId);
+    if (seq !== loadSeq.current) return;
     setVms(result.data ?? []);
     setError(result.error);
     setLoading(false);

@@ -58,13 +58,17 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const operationId = useRef<string | null>(null);
   const vmDeleted = useRef(false);
+  /** Ordering guard: only the newest `load` may write state. */
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
     if (!projectId || !vmId) {
       setLoading(false);
       return;
     }
+    const seq = ++loadSeq.current;
     const result = await api.get(projectId, vmId);
+    if (seq !== loadSeq.current) return;
     if (result.error) {
       if (result.error.status === 404 && (vmDeleted.current || operationId.current)) {
         setGone(true);
@@ -81,7 +85,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
     const id = operationId.current ?? searchOperation ?? recalledOperation(vmId);
     if (id) {
       const op = await api.operation(id);
-      if (op.data) setOperation(op.data);
+      if (seq === loadSeq.current && op.data) setOperation(op.data);
     }
   }, [api, projectId, vmId, searchOperation]);
 
@@ -106,9 +110,10 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
     const result = await api.setPower(projectId, vmId, next);
     setPower(null);
     if (result.error) {
+      // 501: the server has no Virtual Machine spec writer yet (#177).
       if (result.error.status === 501) {
         const message =
-          'Power actions are not available yet on this server. They arrive with the Virtual Machine spec writer (#177).';
+          'Power actions are not available yet on this server. This server cannot change power yet.';
         setPowerNote(message);
         toast.info('Power actions are not available yet', message);
       } else {
@@ -253,7 +258,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
         </section>
       ) : vm && isBusy(phase) ? (
         <p role="status" className="text-sm text-fg-secondary">
-          Working on it. Steps appear here as they start.
+          Live steps are not available in this view yet. Check the status and the overview below for where this Virtual Machine is.
         </p>
       ) : null}
 
