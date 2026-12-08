@@ -7,6 +7,7 @@
 pub mod address_map;
 pub mod auth;
 pub mod config;
+pub mod console;
 pub mod health;
 pub mod images;
 pub mod openapi;
@@ -15,6 +16,8 @@ pub mod projects;
 pub mod resources;
 pub mod sse;
 pub mod ssh_keys;
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::get;
@@ -44,6 +47,9 @@ pub struct AppState {
     secrets: Option<SecretStore>,
     /// Per-kind spec writers for the generic resource routes (ARC-06).
     kind_specs: resources::KindSpecs,
+    /// How the console proxy reaches Proxmox (VM-07). `None` until the
+    /// server installs one; the console route then answers `503`.
+    console: Option<Arc<dyn console::ConsoleBackend>>,
 }
 
 impl AppState {
@@ -58,6 +64,7 @@ impl AppState {
             public_url: std::env::var("NEPHOS_PUBLIC_URL").ok(),
             secrets: SecretStore::from_env().ok(),
             kind_specs: resources::KindSpecs::new(),
+            console: None,
         }
     }
 
@@ -71,6 +78,17 @@ impl AppState {
     /// The spec writers of the generic resource routes.
     pub fn kind_specs(&self) -> &resources::KindSpecs {
         &self.kind_specs
+    }
+
+    /// Installs the backend the console proxy reaches Proxmox through.
+    pub fn with_console(mut self, backend: Arc<dyn console::ConsoleBackend>) -> Self {
+        self.console = Some(backend);
+        self
+    }
+
+    /// The console backend, if one is installed.
+    pub fn console(&self) -> Option<&Arc<dyn console::ConsoleBackend>> {
+        self.console.as_ref()
     }
 
     /// The database handle.
@@ -114,6 +132,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(address_map::router(state.clone()))
+        .merge(console::router(state.clone()))
         .merge(images::router(state.clone()))
         .merge(resources::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
