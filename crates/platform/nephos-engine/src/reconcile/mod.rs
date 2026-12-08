@@ -1076,7 +1076,7 @@ async fn update_resource(conn: &mut PgConnection, resource: &EngineResource) -> 
                              then phase else $1::resource_phase end,
                 observed_generation = greatest(observed_generation, $2),
                 error_reason = $3, error_hint = $4,
-                spec = $7, status = $8, updated_at = now()
+                status = $7, updated_at = now()
          where id = $5",
     )
     .bind(resource.phase.to_string())
@@ -1085,7 +1085,6 @@ async fn update_resource(conn: &mut PgConnection, resource: &EngineResource) -> 
     .bind(&resource.error_hint)
     .bind(resource.id)
     .bind(resource.generation as i64)
-    .bind(&resource.spec)
     .bind(&resource.status)
     .execute(conn)
     .await?;

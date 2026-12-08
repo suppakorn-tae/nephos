@@ -131,8 +131,12 @@ async fn serve() -> anyhow::Result<()> {
             // Wire the typed providers (VPC, subnet, VM) into the engine,
             // registered by kind, and run the reconcile loop until
             // SIGINT/SIGTERM.
-            let secrets =
-                SecretStore::from_env().context("load the master keys (NEPHOS_MASTER_KEY_FILE)")?;
+            let secrets = SecretStore::from_file(&config.master_key_file).with_context(|| {
+                format!(
+                    "load the master keys from {}",
+                    config.master_key_file.display()
+                )
+            })?;
             let engine = build_engine(db.pool().clone(), &secrets).await?;
             info!(
                 role = "worker",

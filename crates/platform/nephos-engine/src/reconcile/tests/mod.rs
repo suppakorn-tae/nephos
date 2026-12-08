@@ -15,6 +15,7 @@ mod basic;
 mod generations;
 mod operations;
 mod settle;
+mod spec_writes;
 mod typed;
 mod typed_fakes;
 mod waits;
