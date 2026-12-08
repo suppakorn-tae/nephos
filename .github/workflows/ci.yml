@@ -143,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Source files stay <= 400 lines (no growth above 400)
+      - name: Source files stay <= 400 lines, test files <= 800 (no growth above the limit)
         run: |
           git fetch --depth=1 origin "${{ github.base_ref }}"
           fail=0
@@ -154,18 +154,23 @@ jobs:
               *) continue ;;
             esac
             [ -f "$f" ] || continue
+            # Test files are flat lists of independent cases: they get 800.
+            limit=400
+            case "$f" in
+              */tests/*|*/tests.rs|*_tests.rs|*/tests_*.rs|*.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx) limit=800 ;;
+            esac
             new_lines=$(wc -l < "$f")
-            if [ "$new_lines" -le 400 ]; then
+            if [ "$new_lines" -le "$limit" ]; then
               continue
             fi
             if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then
               old_lines=$(git show "FETCH_HEAD:$f" | wc -l)
               if [ "$new_lines" -gt "$old_lines" ]; then
-                echo "::error file=$f::File is $new_lines lines (limit 400, was $old_lines). Split into smaller modules instead of growing it."
+                echo "::error file=$f::File is $new_lines lines (limit $limit, was $old_lines). Split into smaller modules instead of growing it."
                 fail=1
               fi
             else
-              echo "::error file=$f::New file is $new_lines lines (limit 400). Split into smaller modules."
+              echo "::error file=$f::New file is $new_lines lines (limit $limit). Split into smaller modules."
               fail=1
             fi
           done < <(git diff --name-only -z --diff-filter=AM FETCH_HEAD -- crates web/src)
