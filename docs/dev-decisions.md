@@ -8,6 +8,13 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 - **Retry safety**: each step commits in one transaction with the resource's conditions, so a re-run resumes at `max(seq)+1` and never repeats a step. `Wait` queues a job (`reconcile:wait:{resource}:{operation}:{seq}`) that carries the operation.
 - **No lost write**: the worker ends a job with `Queue::settle`, which keeps it (due now, fresh retry budget) when its `operation_id` changed or the resource's generation moved past the applied one while it ran. A write on a queued job also resets `run_after` and `attempts`. The SQL lives in `nephos_engine::reconcile::request_reconcile`, which the API calls.
 
+## 2026-12-08 — creating a VM: untagged first, then tagged (issue #160, decided by Tae)
+
+- **Decision**: `PveClient::create_vm` creates the VM in the Nephos pool **without tags**, with a create token in its description; then `finish_untagged_create` adds the Nephos tag. Why: setting `tags` at create needs `VM.Config.Options` on `/vms/<id>`, which a pool-scoped ACL cannot grant before the VM is in the pool (proved on the nested Proxmox: the create task fails with 403 only because of `tags`). Widening the ACL would weaken ISO-02.
+- **Intent first**: the caller records the VMID and a random create token in its database *before* asking Proxmox (for image templates: `image_builds.template_vmid` and `template_create_token`; `template_created_at` stays null until the VM is tagged).
+- **Narrow recovery, separate from `find_vm`** (which still refuses every untagged VM): `finish_untagged_create(vmid, token)` tags only if all five hold: VMID in the Nephos range; the VM is a member of the Nephos pool; it has no tags at all (or already the Nephos tag: then it is a no-op); the database says the create is open for that VMID (the caller only passes the token while it is); the description token equals the database token. Any mismatch is a guard error and nothing is changed. Nothing is ever deleted automatically.
+- **Who is affected**: every future caller of `create_vm` (the image template flow today) follows the same sequence: record token, create, wait, finish, mark done.
+
 ## 2026-12-08 — where a kind's spec is written (issue #21, decided by Tae)
 
 - **Option 1**: the API crate defines the object-safe `KindSpecStore` trait (validate, insert, update, read of the kind's subtype row) and registers one per kind on `AppState`. The generic routes own the `resources` row, generation bump, operation and reconcile job. Each provider crate adds one implementation; a kind without one answers 501 on create and spec change.

@@ -63,9 +63,14 @@ struct BuildRow {
 
 /// Makes the template of a downloaded build and returns its VMID.
 ///
-/// The VMID is stored on the build before the VM exists, so a retry reuses it
-/// instead of allocating another. Creating a VM that exists, and turning a
-/// template into a template, are no-ops.
+/// The VMID and a random create token are stored on the build before the VM
+/// exists, so a retry reuses them instead of allocating more. The VM is made
+/// in the Nephos pool without tags (a pool-scoped token cannot set tags at
+/// create), with the token in its description; then it is tagged, and only
+/// then does the database say the create is done. A run that died in between
+/// finds the open create, and the token proves the untagged VM is ours.
+/// Creating a VM that exists, and turning a template into a template, are
+/// no-ops.
 pub async fn make_build_template(
     pool: &PgPool,
     ops: &dyn ImageOps,
@@ -88,21 +93,58 @@ pub async fn make_build_template(
         None => claim_template_vmid(pool, build_id, shared.vmid_min).await?,
     };
     let vmid = to_vmid(vmid)?;
-    let spec = ImportVm {
-        vmid,
-        name: format!("nephos-{}-{}", row.distro, row.serial),
-        node: shared.node.clone(),
-        storage: shared.storage.clone(),
-        import_volid,
-    };
-    finish(
-        ops,
-        ops.create_vm_from_import(&spec).await?,
-        shared.task_timeout,
-    )
-    .await?;
+    let (token, created) = claim_create_token(pool, build_id).await?;
+    if !created {
+        let spec = ImportVm {
+            vmid,
+            name: format!("nephos-{}-{}", row.distro, row.serial),
+            node: shared.node.clone(),
+            storage: shared.storage.clone(),
+            import_volid,
+            create_token: token,
+        };
+        finish(
+            ops,
+            ops.create_vm_from_import(&spec).await?,
+            shared.task_timeout,
+        )
+        .await?;
+        // the database says this create is open for `token`: the tag step
+        // checks the VM carries exactly that token before it tags anything
+        ops.finish_create(vmid, token).await?;
+        mark_created(pool, build_id).await?;
+    }
     finish(ops, ops.make_template(vmid).await?, shared.task_timeout).await?;
     Ok(vmid)
+}
+
+/// Stores a random create token on the build unless it has one, and returns
+/// the stored token and whether the create is already done. Writing the token
+/// before Proxmox is asked is what makes an interrupted create recognisable.
+async fn claim_create_token(pool: &PgPool, build_id: Uuid) -> Result<(Uuid, bool)> {
+    let (token, created): (Uuid, bool) = sqlx::query_as(
+        "update image_builds \
+         set template_create_token = coalesce(template_create_token, $2) \
+         where id = $1 \
+         returning template_create_token, template_created_at is not null",
+    )
+    .bind(build_id)
+    .bind(Uuid::now_v7())
+    .fetch_one(pool)
+    .await?;
+    Ok((token, created))
+}
+
+/// Says the template VM exists and carries the Nephos tag.
+async fn mark_created(pool: &PgPool, build_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "update image_builds set template_created_at = now() \
+         where id = $1 and template_created_at is null",
+    )
+    .bind(build_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Allocates a VMID and stores it on the build; when another run stored one

@@ -19,6 +19,9 @@
 //! [`PveClient::download_url`]), LXC containers for the VPC gateway (NET-11),
 //! the QEMU guest agent (MON-03), console tickets (VM-07/09) and RRD statistics
 //! (MON-01).
+//!
+//! A new VM is created untagged and then tagged ([`PveClient::create_vm`],
+//! [`PveClient::finish_untagged_create`]): a pool-scoped token cannot set tags at create.
 
 mod agent;
 mod client;
