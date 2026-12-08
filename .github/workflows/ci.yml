@@ -138,10 +138,43 @@ jobs:
       - run: pnpm run --if-present test
       - run: pnpm run build
 
+  modularity:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Source files stay <= 400 lines (no growth above 400)
+        run: |
+          git fetch --depth=1 origin "${{ github.base_ref }}"
+          fail=0
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              web/src/api/*) continue ;;
+              *.rs|*.ts|*.tsx) ;;
+              *) continue ;;
+            esac
+            [ -f "$f" ] || continue
+            new_lines=$(wc -l < "$f")
+            if [ "$new_lines" -le 400 ]; then
+              continue
+            fi
+            if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then
+              old_lines=$(git show "FETCH_HEAD:$f" | wc -l)
+              if [ "$new_lines" -gt "$old_lines" ]; then
+                echo "::error file=$f::File is $new_lines lines (limit 400, was $old_lines). Split into smaller modules instead of growing it."
+                fail=1
+              fi
+            else
+              echo "::error file=$f::New file is $new_lines lines (limit 400). Split into smaller modules."
+              fail=1
+            fi
+          done < <(git diff --name-only -z --diff-filter=AM FETCH_HEAD -- crates web/src)
+          exit "$fail"
+
   # The one required status check. Skipped jobs count as passed.
   ci-ok:
     if: always()
-    needs: [changes, rust, migrations, web]
+    needs: [changes, rust, migrations, web, modularity]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs passed or were skipped

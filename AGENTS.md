@@ -25,11 +25,12 @@ Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and go
 2. **Claim** it before writing code: assign it to yourself (or add label `claimed` and comment `Claimed by <agent name>`) and move it to *In Progress*. If someone claimed it first, pick another.
 3. **Work in your own git worktree** and branch: `git worktree add ../nephos-<issue> -b <issue>-<short-slug> origin/main`. Never work on `main` and never share a worktree.
 4. **Stay inside the issue's *Touches* list.** If you need a change elsewhere, especially in a hotspot, open a separate small issue/PR for it, or ask on the issue. Don't widen your PR.
-5. **Open one PR per issue**, titled in Conventional Commits form (`feat(engine): job queue with SKIP LOCKED`), body starting with `Closes #<issue>`. Keep PRs small (aim < 600 changed lines excluding generated files).
-6. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
-7. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
-8. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
-9. When it merges, the issue closes; remove your worktree.
+5. **Open one PR per issue**, titled in Conventional Commits form (`feat(engine): job queue with SKIP LOCKED`), body starting with `Closes #<issue>`. Keep PRs small (aim < 400 changed lines excluding generated files).
+6. **Keep issues `size:S` and explicit.** One issue covers one concern, touches 1–3 files (at most one hotspot), and states exact file paths, symbols/routes/schemas, error cases (no open-ended "such as X or Y"), and concrete test cases. Split `size:M`/`size:L` issues into `size:S` issues before implementing.
+7. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
+8. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
+9. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
+10. When it merges, the issue closes; remove your worktree.
 
 ## When the docs don't decide something
 
@@ -90,10 +91,14 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - The dashboard reads data only through the public API (ARC-01).
 
 **Tests**
-- Unit tests next to the code. Proxmox contract tests run against a nested PVE 9 in CI (`pve-contract` workflow, label `needs-pve`).
+- Keep inline `#[cfg(test)]` blocks small (<= 150 lines); put larger unit test suites in a sibling `tests.rs` (`#[cfg(test)] mod tests;`) or the crate's `tests/` directory.
+- Proxmox contract tests run against a nested PVE 9 in CI (`pve-contract` workflow, label `needs-pve`).
 - Never run anything against the real home-lab hosts (node-1, node-2) from CI or from an agent. Spikes on real hosts are done by Tae, step by step.
 
-**Files**: every new source file starts with a one-line comment saying what it does (Rust: `//!`).
+**Files and modularity**:
+- Every new source file starts with a one-line comment saying what it does (Rust: `//!`).
+- Keep source files focused on one responsibility and **<= 400 lines** (excluding generated files such as `web/src/api/schema.d.ts`).
+- Never append new features to a file already over 400 lines; extract a submodule (`foo/mod.rs` + `foo/bar.rs`, or separate `.ts`/`.tsx` modules) first. CI blocks new files over 400 lines and any growth of existing files over 400 lines.
 
 **Commits and PR titles**: [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/). Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `ci`, `revert`; scope = crate or area (optional); subject starts lower-case, no trailing period. PRs are squash-merged and the **PR title becomes the commit on `main`**, so the required `pr-title` check fails any PR whose title doesn't follow this. Breaking changes: `feat(api)!: …`.
 
