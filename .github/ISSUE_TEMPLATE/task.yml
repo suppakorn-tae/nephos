@@ -20,7 +20,8 @@ body:
       label: Steps
       description: >-
         Numbered steps a junior agent can follow without guessing. Each step names one file
-        and what to add, move or change in it (function or type names, signatures).
+        and what to add, move or change in it (function or type names, signatures). For a docs or chore
+        task one or two steps are enough; never write N/A.
       placeholder: |
         1. Create `crates/x/src/foo.rs` with `//! Foo ...` and move `fn bar(..)` there unchanged.
         2. In `crates/x/src/lib.rs` add `mod foo;` and `use foo::bar;`.
