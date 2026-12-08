@@ -672,3 +672,35 @@ async fn release_vmid_is_refused_while_a_vm_references_it() {
         .expect("delete vm");
     assert!(release_vmid(&strict, vmid).await.expect("released"));
 }
+
+#[tokio::test]
+async fn release_vmid_in_follows_the_callers_transaction() {
+    let Some((test, _replica)) = setup().await else {
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(test.url())
+        .await
+        .expect("pool");
+    let vmid = allocate_vmid(&pool, VmidPurpose::Vm, DEFAULT_VMID_MIN)
+        .await
+        .expect("allocate");
+    // Rolled back: the VMID stays allocated.
+    let mut tx = pool.begin().await.expect("begin");
+    assert!(release_vmid_in(&mut tx, vmid).await.expect("release"));
+    tx.rollback().await.expect("rollback");
+    let count: i64 = sqlx::query_scalar("select count(*) from vmids where vmid = $1")
+        .bind(vmid)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 1, "rollback keeps the vmid");
+    // Committed: gone, and a second release reports nothing to free.
+    let mut tx = pool.begin().await.expect("begin");
+    assert!(release_vmid_in(&mut tx, vmid).await.expect("release"));
+    tx.commit().await.expect("commit");
+    let mut tx = pool.begin().await.expect("begin");
+    assert!(!release_vmid_in(&mut tx, vmid).await.expect("twice"));
+    tx.commit().await.expect("commit");
+}

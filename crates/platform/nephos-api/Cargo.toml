@@ -19,7 +19,9 @@ nephos-core = { workspace = true }
 nephos-engine = { workspace = true }
 ipnet = { workspace = true }
 nephos-prov-image = { workspace = true }
+nephos-prov-vm = { workspace = true }
 nephos-ipam = { workspace = true }
+nephos-proto = { workspace = true }
 nephos-store = { workspace = true }
 openidconnect = { workspace = true, features = ["reqwest"] }
 rand = { workspace = true }

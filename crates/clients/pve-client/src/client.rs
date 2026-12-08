@@ -445,20 +445,42 @@ impl PveClient {
 
     /// Start a Nephos VM. `None` when it is already running.
     pub async fn start_vm(&self, vmid: u32) -> Result<Option<Upid>> {
-        self.power(vmid, "start", PowerState::Running).await
+        self.power(vmid, "start", PowerState::Running, &[]).await
     }
 
     /// Power off a Nephos VM immediately. `None` when it is already stopped.
+    /// Sends `overrule-shutdown=1`, so it also ends a guest shutdown task
+    /// that is still running.
     pub async fn stop_vm(&self, vmid: u32) -> Result<Option<Upid>> {
-        self.power(vmid, "stop", PowerState::Stopped).await
+        self.power(
+            vmid,
+            "stop",
+            PowerState::Stopped,
+            &[("overrule-shutdown", "1".into())],
+        )
+        .await
     }
 
-    /// Ask a Nephos VM's guest to shut down. `None` when it is already stopped.
-    pub async fn shutdown_vm(&self, vmid: u32) -> Result<Option<Upid>> {
-        self.power(vmid, "shutdown", PowerState::Stopped).await
+    /// Ask a Nephos VM's guest to shut down (ACPI). Proxmox ends the task
+    /// itself with an error after `timeout_secs` if the guest is still up.
+    /// `None` when it is already stopped.
+    pub async fn shutdown_vm(&self, vmid: u32, timeout_secs: u32) -> Result<Option<Upid>> {
+        self.power(
+            vmid,
+            "shutdown",
+            PowerState::Stopped,
+            &[("timeout", timeout_secs.to_string())],
+        )
+        .await
     }
 
-    async fn power(&self, vmid: u32, action: &str, done_when: PowerState) -> Result<Option<Upid>> {
+    async fn power(
+        &self,
+        vmid: u32,
+        action: &str,
+        done_when: PowerState,
+        form: &[(&str, String)],
+    ) -> Result<Option<Upid>> {
         let vm = self.require_vm(vmid).await?;
         if self.status_of(&vm).await?.power() == done_when {
             return Ok(None);
@@ -475,7 +497,7 @@ impl PveClient {
                     action,
                 ],
                 &[],
-                &[],
+                form,
             )
             .await?;
         Ok(Some(upid_from(&upid)?))
