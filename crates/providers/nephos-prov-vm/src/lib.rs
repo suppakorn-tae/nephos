@@ -152,7 +152,7 @@ impl Provider for VmProvider {
         new: &Self::Spec,
         old: Option<&Self::Spec>,
     ) -> std::result::Result<(), ValidationFailure> {
-        self.validate_inner(ctx, new, old).await
+        Self::validate_spec(ctx.pool(), new, old).await
     }
 
     async fn reconcile(
@@ -202,9 +202,10 @@ impl Provider for VmProvider {
 impl VmProvider {
     /// The spec checks (shape, referential, project quotas). Runs in the API
     /// before anything is saved, so it reads the world but never writes.
-    async fn validate_inner(
-        &self,
-        ctx: &VmCtx,
+    ///
+    /// Public so the API can run the same checks without a Proxmox client.
+    pub async fn validate_spec(
+        pool: &PgPool,
         new: &VmSpec,
         old: Option<&VmSpec>,
     ) -> std::result::Result<(), ValidationFailure> {
@@ -251,7 +252,7 @@ impl VmProvider {
              join resources r on r.id = s.id where s.id = $1",
         )
         .bind(new.subnet_id)
-        .fetch_optional(ctx.pool())
+        .fetch_optional(pool)
         .await
         .map_err(|e| ValidationFailure::new("database error", Some(e.to_string())))?;
         let Some((_, project)) = sub else {
@@ -272,7 +273,7 @@ impl VmProvider {
              where b.id = $1",
         )
         .bind(new.image_build_id)
-        .fetch_optional(ctx.pool())
+        .fetch_optional(pool)
         .await
         .map_err(|e| ValidationFailure::new("database error", Some(e.to_string())))?;
         let Some((test_result, removed, offered, release_project)) = build else {
@@ -301,17 +302,17 @@ impl VmProvider {
 
         // The optional references exist.
         if let Some(shape) = new.shape_id
-            && !exists(ctx, "select 1 from shapes where id = $1", &shape).await?
+            && !exists(pool, "select 1 from shapes where id = $1", &shape).await?
         {
             return bad("the shape does not exist", "pick another shape");
         }
         if let Some(host) = new.pinned_host_id
-            && !exists(ctx, "select 1 from hosts where id = $1", &host).await?
+            && !exists(pool, "select 1 from hosts where id = $1", &host).await?
         {
             return bad("the chosen host does not exist", "pick another host");
         }
         if !exists(
-            ctx,
+            pool,
             "select 1 from storage_classes where id = $1",
             &new.boot_storage_class_id,
         )
@@ -326,7 +327,7 @@ impl VmProvider {
         // Project quotas (PRJ-04): the used totals already include this VM's
         // old values when it exists, so an update nets out against `old`.
         if let Some((max_vcpu, used_vcpu, max_mem, used_mem, max_disk, used_disk)) =
-            quota(ctx, uuid::Uuid::from(new.project_id)).await?
+            quota(pool, uuid::Uuid::from(new.project_id)).await?
         {
             let over = |used: i64, max: Option<i64>, new_v: u64, old_v: Option<u64>| -> bool {
                 let Some(max) = max else {
@@ -386,13 +387,13 @@ fn valid_login_user(user: &str) -> bool {
 
 /// Whether `select 1 …` finds a row.
 async fn exists(
-    ctx: &VmCtx,
+    pool: &PgPool,
     query: &'static str,
     id: &uuid::Uuid,
 ) -> std::result::Result<bool, ValidationFailure> {
     let found: Option<i32> = sqlx::query_scalar(query)
         .bind(id)
-        .fetch_optional(ctx.pool())
+        .fetch_optional(pool)
         .await
         .map_err(|e| ValidationFailure::new("database error", Some(e.to_string())))?;
     Ok(found.is_some())
@@ -402,7 +403,7 @@ async fn exists(
 /// `(max_vcpu, used_vcpu, max_memory_mib, used_memory_mib, max_disk_gib, used_disk_gib)`.
 /// `None` when the project has no quota row (unlimited).
 async fn quota(
-    ctx: &VmCtx,
+    pool: &PgPool,
     project: uuid::Uuid,
 ) -> std::result::Result<Option<ProjectQuota>, ValidationFailure> {
     let row: Option<ProjectQuota> = sqlx::query_as(
@@ -416,7 +417,7 @@ async fn quota(
          where q.project_id = $1",
     )
     .bind(project)
-    .fetch_optional(ctx.pool())
+    .fetch_optional(pool)
     .await
     .map_err(|e| ValidationFailure::new("database error", Some(e.to_string())))?;
     Ok(row.map(|r| (r.0, r.1, r.2, r.3, r.4, r.5)))

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool};
 
-use super::{KindSpecStore, KindSpecs, SpecError};
+use super::{KindSpecStore, KindSpecs, SpecError, VmSpecStore};
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 
@@ -32,9 +32,19 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Option<Self> {
+        Self::start_with(|_| Arc::new(FakeVm)).await
+    }
+
+    /// A server whose `vm` store is the real [`VmSpecStore`].
+    async fn start_real() -> Option<Self> {
+        Self::start_with(|pool| Arc::new(VmSpecStore::new(pool.clone()))).await
+    }
+
+    async fn start_with(vm: impl FnOnce(&PgPool) -> Arc<dyn KindSpecStore>) -> Option<Self> {
         let database = TestDatabase::new().await.ok()?;
         let db = Database::connect(database.url()).await.ok()?;
-        let state = AppState::new(db).with_kind_specs(KindSpecs::new().with(Arc::new(FakeVm)));
+        let store = vm(db.pool());
+        let state = AppState::new(db).with_kind_specs(KindSpecs::new().with(store));
         let app = crate::router(state.clone());
         Some(Self {
             app,
@@ -600,4 +610,202 @@ async fn admin_on_a_missing_project_gets_404() {
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+}
+
+/// What a VM spec points at: a subnet, a finished image build and a storage class.
+struct VmWorld {
+    subnet: Uuid,
+    build: Uuid,
+    class: Uuid,
+}
+
+async fn seed_vm_world(pool: &PgPool, project: Uuid) -> VmWorld {
+    let vpc = Uuid::now_v7();
+    let subnet = Uuid::now_v7();
+    for (id, kind, name) in [(vpc, "vpc", "net"), (subnet, "subnet", "sub")] {
+        sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, $3, $4)")
+            .bind(id)
+            .bind(project)
+            .bind(kind)
+            .bind(name)
+            .execute(pool)
+            .await
+            .expect("insert resource");
+    }
+    sqlx::query(
+        "insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', 1000, 'nxtest01')",
+    )
+    .bind(vpc)
+    .execute(pool)
+    .await
+    .expect("insert vpc");
+    sqlx::query(
+        "insert into subnets (id, kind, vpc_id, cidr, vni, vnet_id) \
+         values ($1, 'subnet', $2, '172.16.5.0/24', 1001, 'nxsub001')",
+    )
+    .bind(subnet)
+    .bind(vpc)
+    .execute(pool)
+    .await
+    .expect("insert subnet");
+    let release: Uuid = sqlx::query_scalar(
+        "insert into image_releases (distro, release, display_name, offered) \
+         values ('debian', '12', 'Debian 12', true) returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("insert release");
+    let build: Uuid = sqlx::query_scalar(
+        "insert into image_builds (release_id, serial, reason, test_result) \
+         values ($1, '1', 'manual', 'full') returning id",
+    )
+    .bind(release)
+    .fetch_one(pool)
+    .await
+    .expect("insert build");
+    let class: Uuid =
+        sqlx::query_scalar("insert into storage_classes (name) values ('flex') returning id")
+            .fetch_one(pool)
+            .await
+            .expect("insert class");
+    VmWorld {
+        subnet,
+        build,
+        class,
+    }
+}
+
+fn vm_body(world: &VmWorld) -> Value {
+    json!({
+        "name": "web",
+        "spec": {
+            "image_build_id": world.build,
+            "subnet_id": world.subnet,
+            "vcpu": 2,
+            "memory_mib": 2048,
+            "boot_disk_gib": 20,
+            "boot_storage_class_id": world.class,
+            "login_user": "debian",
+        }
+    })
+}
+
+#[tokio::test]
+async fn real_vm_store_creates_row_and_patches_desired_power() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_u, token) = signed_in(&server, "tae", false).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let base = format!("/api/projects/{p}/vm");
+
+    // Create writes the virtual_machines row (with defaults) and an operation.
+    let r = post_json(&server, &base, vm_body(&world), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let rid = uuid_of(&r.json(), "resource_id");
+    let op = uuid_of(&r.json(), "operation_id");
+    let (vmid, power, vcpu): (i32, String, i16) =
+        sqlx::query_as("select vmid, desired_power, vcpu from virtual_machines where id = $1")
+            .bind(rid)
+            .fetch_one(server.pool())
+            .await
+            .expect("vm row");
+    assert!(vmid >= 10_000);
+    assert_eq!((power.as_str(), vcpu), ("running", 2));
+    let o = get_json(&server, &format!("/api/operations/{op}"), Some(&token)).await;
+    assert_eq!(o.json()["action"], "create");
+
+    // PATCH with only desired_power stores it and queues an update.
+    let path = format!("{base}/{rid}");
+    let r = patch_json(
+        &server,
+        &path,
+        json!({"spec": {"desired_power": "stopped"}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let power: String =
+        sqlx::query_scalar("select desired_power from virtual_machines where id = $1")
+            .bind(rid)
+            .fetch_one(server.pool())
+            .await
+            .expect("power");
+    assert_eq!(power, "stopped");
+    let g = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(g.json()["spec"]["desired_power"], "stopped");
+    assert_eq!(g.json()["spec"]["vcpu"], 2);
+    assert_eq!(g.json()["generation"], 2);
+
+    // A resize keeps the other fields.
+    let r = patch_json(&server, &path, json!({"spec": {"vcpu": 4}}), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let g = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(g.json()["spec"]["vcpu"], 4);
+    assert_eq!(g.json()["spec"]["desired_power"], "stopped");
+}
+
+#[tokio::test]
+async fn real_vm_store_refuses_bad_specs() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_u, token) = signed_in(&server, "tae", false).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let base = format!("/api/projects/{p}/vm");
+
+    let mut body = vm_body(&world);
+    body["spec"]["vcpu"] = json!(64);
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    let mut body = vm_body(&world);
+    body["spec"]["desired_power"] = json!("sideways");
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    let mut body = vm_body(&world);
+    body["spec"]["colour"] = json!("red");
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    let mut body = vm_body(&world);
+    body["spec"]["subnet_id"] = json!(Uuid::now_v7());
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    let mut body = vm_body(&world);
+    body["spec"].as_object_mut().expect("object").remove("vcpu");
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    // Nothing was created.
+    let (n,): (i64,) = sqlx::query_as("select count(*) from virtual_machines")
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(n, 0);
+
+    // PATCH errors on an existing VM.
+    let r = post_json(&server, &base, vm_body(&world), Some(&token)).await;
+    let rid = uuid_of(&r.json(), "resource_id");
+    let path = format!("{base}/{rid}");
+    for spec in [
+        json!({"desired_power": "sideways"}),
+        json!({"vcpu": 0}),
+        json!({"boot_disk_gib": 10}),
+        json!({"subnet_id": Uuid::now_v7()}),
+    ] {
+        let r = patch_json(&server, &path, json!({ "spec": spec }), Some(&token)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{spec}: {}",
+            r.text
+        );
+    }
+    let g = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(g.json()["generation"], 1);
 }
