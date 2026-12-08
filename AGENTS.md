@@ -21,12 +21,12 @@ Current scope: **phases 1–4**. Phases 5–6 (object storage, functions) and go
 
 ## The loop
 
-1. **Pick** an issue on the [Nephos project](https://github.com/users/suppakorn-tae/projects/2): status *Todo*, no assignee, and every issue under **Blocked by** closed. Prefer the lowest phase, then `priority:high`.
+1. **Pick** an issue on the [Nephos project](https://github.com/users/suppakorn-tae/projects/2): status *Todo*, no assignee, and every issue under **Blocked by** closed. Builders pick only issues labelled **`ready`**. An issue without `ready` is waiting for refinement: don't build it, and don't refine it yourself unless you were asked to refine. Prefer the lowest phase, then `priority:high`.
 2. **Claim** it before writing code: assign it to yourself (or add label `claimed` and comment `Claimed by <agent name>`) and move it to *In Progress*. If someone claimed it first, pick another.
 3. **Work in your own git worktree** and branch: `git worktree add ../nephos-<issue> -b <issue>-<short-slug> origin/main`. Never work on `main` and never share a worktree.
 4. **Stay inside the issue's *Touches* list.** If you need a change elsewhere, especially in a hotspot, open a separate small issue/PR for it, or ask on the issue. Don't widen your PR.
 5. **Open one PR per issue**, titled in Conventional Commits form (`feat(engine): job queue with SKIP LOCKED`), body starting with `Closes #<issue>`. Keep PRs small (aim < 400 changed lines excluding generated files).
-6. **Keep issues `size:S` and explicit.** One issue covers one concern, touches 1–3 files (at most one hotspot), and states exact file paths, symbols/routes/schemas, error cases (no open-ended "such as X or Y"), and concrete test cases. Split `size:M`/`size:L` issues into `size:S` issues before implementing.
+6. **Keep issues `size:S` and explicit.** One issue covers one concern, touches 1–3 files (at most one hotspot), and states exact file paths, symbols/routes/schemas, error cases (no open-ended "such as X or Y"), and concrete test cases. Split `size:M`/`size:L` issues into `size:S` issues before implementing. Fill the template's **Steps** (numbered, one file per step, with names and signatures) and **Pattern to copy**, so a smaller model can build it without guessing.
 7. **Get CI green.** Rebase on `main` when it moves; don't merge `main` into your branch.
 8. Normal PRs **auto-merge** (squash) on green CI. Enable it: `gh pr merge --auto --squash`.
 9. **Hotspot** PRs (below) also need a review by a *different* agent. See [Hotspot review](#hotspot-review).
@@ -99,6 +99,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Every new source file starts with a one-line comment saying what it does (Rust: `//!`).
 - Keep source files focused on one responsibility and **<= 400 lines** (excluding generated files such as `web/src/api/schema.d.ts`).
 - Never append new features to a file already over 400 lines; extract a submodule (`foo/mod.rs` + `foo/bar.rs`, or separate `.ts`/`.tsx` modules) first. CI blocks new files over 400 lines and any growth of existing files over 400 lines.
+- Split-up PRs (`refactor(...)`) only move code: no behaviour change, no renames of public items, tests unchanged except their location. Make one split per PR so the diff reads as moves. Lines that only move do not count toward the 400 changed-line cap. New files still must be <= 400 lines, test files included; a split PR may create as many new files as that needs inside the split module's folder.
 
 **Commits and PR titles**: [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/). Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `ci`, `revert`; scope = crate or area (optional); subject starts lower-case, no trailing period. PRs are squash-merged and the **PR title becomes the commit on `main`**, so the required `pr-title` check fails any PR whose title doesn't follow this. Breaking changes: `feat(api)!: …`.
 
@@ -115,6 +116,8 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 | `claimed` | an agent is working on it |
 | `priority:high` | on the critical path |
 | `size:S/M/L` | about ≤ ½ day / 1 day / 2–3 days of agent work |
+| `ready` | refined: `size:S`, real paths, Steps and Pattern to copy filled in. Builders pick only these |
+| `epic` | tracking issue split into `size:S` sub-issues; never built directly |
 
 ## Licence
 
