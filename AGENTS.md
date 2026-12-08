@@ -99,7 +99,7 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 - Every new source file starts with a one-line comment saying what it does (Rust: `//!`).
 - Keep source files focused on one responsibility and **<= 400 lines** (excluding generated files such as `web/src/api/schema.d.ts`).
 - Never append new features to a file already over 400 lines; extract a submodule (`foo/mod.rs` + `foo/bar.rs`, or separate `.ts`/`.tsx` modules) first. CI blocks new files over 400 lines and any growth of existing files over 400 lines.
-- Split-up PRs (`refactor(...)`) only move code: no behaviour change, no renames of public items, tests unchanged except their location. Make one split per PR so the diff reads as moves. Lines that only move do not count toward the 400 changed-line cap. New files still must be <= 400 lines, test files included; a split PR may create as many new files as that needs inside the split module's folder.
+- Split-up PRs (`refactor(...)`) only move code: no behaviour change, no renames of public items, tests unchanged except their location. Make one split per PR so the diff reads as moves. Lines that only move do not count toward the 400 changed-line cap. New files still must be <= 400 lines, test files included; a split PR may create as many new files as that needs inside the split module's folder. Its issue lists that folder in **Touches** (e.g. `crates/x/src/foo/**`): the one exception to the 1–3 files rule. Show the moves with `git diff --color-moved=zebra origin/main` and write "pure move" in the PR description.
 
 **Commits and PR titles**: [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/). Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `ci`, `revert`; scope = crate or area (optional); subject starts lower-case, no trailing period. PRs are squash-merged and the **PR title becomes the commit on `main`**, so the required `pr-title` check fails any PR whose title doesn't follow this. Breaking changes: `feat(api)!: …`.
 
@@ -116,8 +116,8 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 | `claimed` | an agent is working on it |
 | `priority:high` | on the critical path |
 | `size:S/M/L` | about ≤ ½ day / 1 day / 2–3 days of agent work |
-| `ready` | refined: `size:S`, real paths, Steps and Pattern to copy filled in. Builders pick only these |
-| `epic` | tracking issue split into `size:S` sub-issues; never built directly |
+| `ready` | refined: `size:S`, real paths, Steps and Pattern to copy filled in. Added only by Tae or an agent asked to refine. Builders pick only these |
+| `epic` | tracking issue split into `size:S` sub-issues; never built directly: build its sub-issues, and it closes when they are done |
 
 ## Licence
 
