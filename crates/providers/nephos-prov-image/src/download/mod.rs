@@ -13,7 +13,8 @@ pub(crate) mod tests;
 use std::time::Duration;
 
 use pve_client::{
-    CloneRequest, DownloadUrlRequest, Error as PveError, PveClient, StorageContent, Upid,
+    CloneRequest, DownloadUrlRequest, Error as PveError, GuardViolation, PveClient, StorageContent,
+    Upid, VmCreate,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -70,9 +71,19 @@ pub trait ImageOps: Send + Sync {
         storage: &str,
         volid: &str,
     ) -> OpsResult<Option<Upid>>;
-    /// Create a stopped VM whose disk is imported from `import_volid`, with
-    /// the Nephos tag and pool; `None` when the VMID already exists.
+    /// Create a stopped VM whose disk is imported from `import_volid`, in the
+    /// Nephos pool and carrying `spec.create_token`, but not yet tagged (a
+    /// pool-scoped token cannot set tags at create); `None` when the VMID is
+    /// already in the pool. Wait for the task, then call
+    /// [`Self::finish_create`].
     async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>>;
+    /// Whether `vmid` is already a complete Nephos VM (in the pool, tagged, in
+    /// range). A VM that exists untagged, or not at all, is `false`.
+    async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool>;
+    /// Add the Nephos tag to the VM [`Self::create_vm_from_import`] made, or
+    /// finish an interrupted create; refused unless the VM is provably ours.
+    /// Only call it while the database says the create is open for `token`.
+    async fn finish_create(&self, vmid: u32, token: Uuid) -> OpsResult<()>;
     /// Turn a stopped Nephos VM into a template; `None` when it already is.
     async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>>;
     /// Full-clone a template; `None` when the new VMID exists.
@@ -96,6 +107,9 @@ pub struct ImportVm {
     pub storage: String,
     /// The `import` volume the disk comes from.
     pub import_volid: String,
+    /// The token the database recorded for this create; it goes into the VM
+    /// description and is what proves the VM is ours afterwards.
+    pub create_token: Uuid,
 }
 
 /// The real [`ImageOps`] over the guarded `pve-client` (ARC-01).
@@ -126,12 +140,32 @@ impl ImageOps for PveImageOps {
         self.client.delete_volume(node, storage, volid).await
     }
 
-    async fn create_vm_from_import(&self, _spec: &ImportVm) -> OpsResult<Option<Upid>> {
-        // pve-client has no VM create yet; tracked as its own issue so this
-        // PR stays inside the image provider. Fails closed, sends nothing.
-        Err(PveError::Config(
-            "pve-client cannot create a VM from an imported disk yet".into(),
-        ))
+    async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>> {
+        let req = VmCreate::new(
+            &spec.node,
+            spec.vmid,
+            &spec.name,
+            &spec.storage,
+            &spec.import_volid,
+            spec.create_token.to_string(),
+        );
+        self.client.create_vm(&req).await
+    }
+
+    async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool> {
+        match self.client.find_vm(vmid).await {
+            Ok(vm) => Ok(vm.is_some()),
+            // in the pool without the tag: an open create, not a complete VM
+            Err(PveError::Guard(GuardViolation::MissingTag { .. })) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn finish_create(&self, vmid: u32, token: Uuid) -> OpsResult<()> {
+        self.client
+            .finish_untagged_create(vmid, &token.to_string())
+            .await
+            .map(|_| ())
     }
 
     async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>> {

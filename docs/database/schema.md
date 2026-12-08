@@ -1164,6 +1164,8 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 | `size_bytes` | `bigint` | yes |  |  |  |
 | `nas_volid` | `text` | yes | U |  | template on backup-nfs |
 | `template_vmid` | `integer` | yes | FK U |  |  |
+| `template_create_token` | `uuid` | yes |  |  | random token written to the template VM description; set before Proxmox is asked (issue #160) |
+| `template_created_at` | `timestamptz` | yes |  |  | null while the template VM is being created; set once it exists and carries the Nephos tag |
 | `from_vm_id` | `uuid` | yes | FK |  | IMG-08 |
 | `pulled_at` | `timestamptz` |  |  | `now()` |  |
 | `tested_at` | `timestamptz` | yes |  |  |  |

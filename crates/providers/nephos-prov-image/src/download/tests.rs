@@ -26,6 +26,10 @@ pub(crate) struct State {
     pub vms: std::collections::BTreeMap<u32, bool>,
     pub downloads: u32,
     pub creates: u32,
+    /// VMID -> the create token in its description, until it is tagged.
+    pub untagged: std::collections::BTreeMap<u32, uuid::Uuid>,
+    /// Stop after the create task, as if the process died before tagging.
+    pub fail_finish: bool,
     pub clones: Vec<(u32, u32, Option<String>)>,
     pub fail_download_with: Option<String>,
 }
@@ -67,8 +71,28 @@ impl ImageOps for Fake {
             }
             s.creates += 1;
             s.vms.insert(spec.vmid, false);
+            s.untagged.insert(spec.vmid, spec.create_token);
             Some(upid("qmcreate"))
         }))
+    }
+
+    async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool> {
+        Ok(self.state(|s| s.vms.contains_key(&vmid) && !s.untagged.contains_key(&vmid)))
+    }
+
+    async fn finish_create(&self, vmid: u32, token: uuid::Uuid) -> OpsResult<()> {
+        self.state(|s| {
+            if s.fail_finish {
+                return Err(PveError::Config("process died before tagging".into()));
+            }
+            match s.untagged.get(&vmid) {
+                Some(t) if *t != token => Err(PveError::Config("token mismatch".into())),
+                _ => {
+                    s.untagged.remove(&vmid);
+                    Ok(())
+                }
+            }
+        })
     }
 
     async fn make_template(&self, vmid: u32) -> OpsResult<Option<Upid>> {

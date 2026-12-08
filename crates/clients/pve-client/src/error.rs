@@ -38,6 +38,15 @@ pub enum GuardViolation {
         /// The tag that must stay.
         tag: String,
     },
+    /// Finishing an interrupted create was refused: the VM is not provably the
+    /// one Nephos was creating, so nothing was changed.
+    #[error("refused to finish the create of VM {vmid}: {why}")]
+    CreateRecoveryRefused {
+        /// The VMID the recovery was asked about.
+        vmid: u32,
+        /// The check that failed.
+        why: String,
+    },
     /// An SDN or firewall object is not a Nephos object (wrong ID prefix, or an
     /// existing object that is not what Nephos creates).
     #[error("{kind} `{id}` is not a Nephos object: {why}")]
@@ -74,6 +83,15 @@ pub enum Error {
     /// The isolation guard refused the call; nothing was sent.
     #[error("refused by isolation guard: {0}")]
     Guard(#[from] GuardViolation),
+    /// The VM is locked (a task such as its create is still running on it).
+    /// Nothing was changed; try again later.
+    #[error("VM {vmid} is locked (`{lock}`); try again later")]
+    Locked {
+        /// The VM.
+        vmid: u32,
+        /// The lock Proxmox reports (`create`, `backup`, ...).
+        lock: String,
+    },
     /// A string is not a valid task ID (UPID).
     #[error("invalid task ID: {0}")]
     InvalidUpid(String),

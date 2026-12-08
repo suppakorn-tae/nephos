@@ -11,6 +11,7 @@
 //! PVE_CONTRACT_NEW_VMID=19000        # a free VMID for the lifecycle test
 //! PVE_CONTRACT_SDN_CONTROLLER=evpn1  # an existing EVPN controller (SDN test)
 //! PVE_CONTRACT_AGENT_VMID=19001      # a free VMID for the guest-agent test
+//! PVE_CONTRACT_CREATE_VMID=19002     # a free VMID for the create-from-import test
 //! PVE_CONTRACT_IMPORT_STORAGE=backup-nfs
 //! PVE_CONTRACT_IMPORT_URL=https://example.com/tiny.qcow2
 //! PVE_CONTRACT_IMPORT_SHA256=<checksum of that file>
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant};
 use pve_client::{
     AgentExec, Checksum, ChecksumAlgorithm, CloneRequest, Config, DownloadUrlRequest, Error,
     GuardViolation, IpSetEntrySpec, Policy, PveClient, RuleAction, RuleKind, RuleSpec,
-    StorageContent, SubnetSpec, TlsTrust, VmConfigUpdate, VmFirewallOptions, VnetFirewallOptions,
-    VnetSpec, ZoneSpec,
+    StorageContent, SubnetSpec, TlsTrust, VmConfigUpdate, VmCreate, VmFirewallOptions,
+    VnetFirewallOptions, VnetSpec, ZoneSpec,
 };
 
 fn env(name: &str) -> String {
@@ -534,5 +535,102 @@ async fn guest_agent_ping_and_exec() {
     let upid = c.stop_vm(new).await.unwrap().expect("stop");
     c.wait_task(&upid, WAIT).await.unwrap();
     let upid = c.delete_vm(new).await.unwrap().expect("delete");
+    c.wait_task(&upid, WAIT).await.unwrap();
+}
+
+#[tokio::test]
+async fn create_vm_from_an_imported_disk() {
+    let (Some(node), Some(storage), Some(new)) = (
+        env_opt("PVE_CONTRACT_NODE"),
+        env_opt("PVE_CONTRACT_IMPORT_STORAGE"),
+        env_opt("PVE_CONTRACT_CREATE_VMID").map(|v| {
+            v.parse::<u32>()
+                .unwrap_or_else(|_| panic!("PVE_CONTRACT_CREATE_VMID must be a VMID"))
+        }),
+    ) else {
+        eprintln!(
+            "skip: set PVE_CONTRACT_NODE, PVE_CONTRACT_IMPORT_STORAGE and PVE_CONTRACT_CREATE_VMID"
+        );
+        return;
+    };
+    if env_opt("PVE_CONTRACT_IMPORT_URL").is_none()
+        || env_opt("PVE_CONTRACT_IMPORT_SHA256").is_none()
+    {
+        eprintln!("skip: set PVE_CONTRACT_IMPORT_URL and PVE_CONTRACT_IMPORT_SHA256");
+        return;
+    }
+    let c = client();
+    let filename = "nephos-contract-create.qcow2";
+    let volid = format!("{storage}:import/{filename}");
+
+    // start clean, so a previous failed run does not matter
+    if let Some(upid) = c.delete_vm(new).await.unwrap() {
+        c.wait_task(&upid, WAIT).await.unwrap();
+    }
+    if let Some(upid) = c.delete_volume(&node, &storage, &volid).await.unwrap() {
+        c.wait_task(&upid, WAIT).await.unwrap();
+    }
+    let dl = DownloadUrlRequest::new(
+        &node,
+        &storage,
+        env("PVE_CONTRACT_IMPORT_URL"),
+        StorageContent::Import,
+        filename,
+        Checksum::new(
+            ChecksumAlgorithm::Sha256,
+            &env("PVE_CONTRACT_IMPORT_SHA256"),
+        )
+        .unwrap(),
+    );
+    let upid = c.download_url(&dl).await.unwrap().expect("download starts");
+    c.wait_task(&upid, WAIT).await.unwrap();
+
+    let token = "0190e0a0-0000-7000-8000-0000000000c1";
+    let req =
+        VmCreate::new(&node, new, "contract-create", &storage, &volid, token).resources(1, 256);
+    let upid = c.create_vm(&req).await.unwrap().expect("create starts");
+    c.wait_task(&upid, WAIT).await.unwrap();
+
+    // a pool-scoped token cannot set tags at create (VM.Config.Options on
+    // /vms/<id>), so the VM is untagged until the tag step; the strict reader
+    // refuses it meanwhile
+    assert!(matches!(
+        c.find_vm(new).await,
+        Err(Error::Guard(GuardViolation::MissingTag { .. }))
+    ));
+    // simulated crash here: the retry creates nothing and finishes the job,
+    // but only for the token that was recorded
+    assert_eq!(
+        c.create_vm(&req).await.unwrap(),
+        None,
+        "second create is a no-op"
+    );
+    assert!(matches!(
+        c.finish_untagged_create(new, "0190e0a0-0000-7000-8000-0000000000c2")
+            .await,
+        Err(Error::Guard(GuardViolation::CreateRecoveryRefused { .. }))
+    ));
+    assert!(c.finish_untagged_create(new, token).await.unwrap());
+    assert!(!c.finish_untagged_create(new, token).await.unwrap());
+
+    // now it is a Nephos VM: pool and tag read back through the guard
+    let vm = c.find_vm(new).await.unwrap().expect("in the Nephos pool");
+    assert!(vm.tags.contains("nephos-managed"), "{}", vm.tags);
+    let config = |key: &str| vm.config.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    assert!(config("scsi0").contains(&storage), "{:?}", vm.config);
+    assert!(config("ide2").contains("cloudinit"), "{:?}", vm.config);
+    assert!(
+        config("agent").starts_with('1') || config("agent").contains("enabled=1"),
+        "{:?}",
+        vm.config
+    );
+
+    let upid = c.delete_vm(new).await.unwrap().expect("delete");
+    c.wait_task(&upid, WAIT).await.unwrap();
+    let upid = c
+        .delete_volume(&node, &storage, &volid)
+        .await
+        .unwrap()
+        .expect("delete volume");
     c.wait_task(&upid, WAIT).await.unwrap();
 }
