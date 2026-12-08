@@ -166,14 +166,12 @@ impl PveClient {
                 tags.push(tag.clone());
             }
         }
-        let _ = &tags; // diag
         let cloudinit = req.cloudinit_storage.as_deref().unwrap_or(&req.storage);
         let mut form: Vec<(String, String)> = vec![
             ("vmid".into(), req.vmid.to_string()),
             ("name".into(), req.name.clone()),
             ("pool".into(), self.guard().pool().to_owned()),
-            // diag: tags dropped to test the 403
-            // ("tags".into(), tags.join(";")),
+            ("tags".into(), tags.join(";")),
             ("agent".into(), "1".into()),
             ("scsihw".into(), "virtio-scsi-pci".into()),
             (
