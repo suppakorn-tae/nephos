@@ -206,6 +206,7 @@ fn vrf_vni_base_is_in_valid_range() {
     assert!((1..=nephos_ipam::VNI_MAX).contains(&nephos_ipam::VRF_VNI_BASE));
 }
 
+/// Inserts the `resources` row (and its project) a `vpcs` row hangs off.
 pub(super) async fn insert_resource_row(pool: &PgPool, id: ResourceId, name: &str) -> Result<()> {
     let db_err = |e: sqlx::Error| Error::InvalidId(format!("sqlx error: {e}"));
     let project: uuid::Uuid =
