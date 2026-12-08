@@ -1090,17 +1090,6 @@ mod tests {
             .await
             .expect("storage class");
 
-        let host_id: Uuid = sqlx::query_scalar("select id from hosts limit 1")
-            .fetch_one(pool)
-            .await
-            .expect("host");
-        let storage_id: Uuid =
-            sqlx::query_scalar("select id from host_storages where host_id = $1")
-                .bind(host_id)
-                .fetch_one(pool)
-                .await
-                .expect("host storage");
-
         let project_id: Uuid = sqlx::query_scalar("select project_id from resources limit 1")
             .fetch_one(pool)
             .await
