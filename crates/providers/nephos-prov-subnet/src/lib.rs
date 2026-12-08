@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
-pub use sdn::{FakeSdn, PveSdn};
+#[cfg(any(test, feature = "test-util"))]
+pub use sdn::FakeSdn;
+pub use sdn::PveSdn;
 
 /// The default VPC range subnets are allocated from (NET-02).
 pub const DEFAULT_VPC_RANGE: &str = "172.16.0.0/16";
@@ -79,6 +81,9 @@ pub struct Status {
     /// Effective SNAT / internet access.
     #[serde(default)]
     pub snat: bool,
+    /// Something is staged in Proxmox that has not been applied yet.
+    #[serde(default)]
+    pub needs_apply: bool,
 }
 
 /// Services the provider needs while working. `pool` feeds [`nephos_ipam`]
@@ -118,8 +123,25 @@ impl Provider for SubnetProvider {
         &self,
         _ctx: &Self::Ctx,
         new: &Self::Spec,
-        _old: Option<&Self::Spec>,
+        old: Option<&Self::Spec>,
     ) -> std::result::Result<(), ValidationFailure> {
+        if let Some(old) = old {
+            let immutable = if new.vpc_id != old.vpc_id {
+                Some("vpc_id")
+            } else if new.cidr != old.cidr {
+                Some("cidr")
+            } else if new.vni != old.vni {
+                Some("vni")
+            } else {
+                None
+            };
+            if let Some(field) = immutable {
+                return Err(ValidationFailure::new(
+                    format!("`{field}` cannot change after the subnet is created"),
+                    Some("only `snat` can be changed; create a new subnet instead".into()),
+                ));
+            }
+        }
         if let Some(cidr) = &new.cidr {
             let net: Ipv4Net = cidr.parse().map_err(|_| {
                 ValidationFailure::new(format!("`{cidr}` is not a valid CIDR"), None)
@@ -157,14 +179,17 @@ impl Provider for SubnetProvider {
             return self.allocate(ctx, r, now).await;
         }
 
-        let cidr = match r.status.cidr.as_deref().unwrap().parse::<Ipv4Net>() {
-            Ok(n) => n,
-            Err(_) => {
-                return Outcome::Failed(UserError::new("stale subnet allocation".to_owned(), None));
-            }
+        let (Some(cidr_text), Some(vni), Some(vnet_id)) = (
+            r.status.cidr.clone(),
+            r.status.vni,
+            r.status.vnet_id.clone(),
+        ) else {
+            return Outcome::Failed(UserError::new("stale subnet allocation".to_owned(), None));
         };
-        let vni = r.status.vni.expect("allocated with a cidr");
-        let vnet_id = r.status.vnet_id.as_deref().expect("allocated with a cidr");
+        let Ok(cidr) = cidr_text.parse::<Ipv4Net>() else {
+            return Outcome::Failed(UserError::new("stale subnet allocation".to_owned(), None));
+        };
+        let vnet_id = vnet_id.as_str();
 
         // Step 2: create the VNet.
         if !r.status.vnet_created {
@@ -181,6 +206,7 @@ impl Provider for SubnetProvider {
                 Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
             };
             r.status.vnet_created = true;
+            r.status.needs_apply = true;
             r.set_condition(Condition::new(
                 ConditionType::Configured,
                 ConditionStatus::True,
@@ -198,7 +224,8 @@ impl Provider for SubnetProvider {
             });
         }
 
-        // Step 3: create the SDN subnet with its gateway.
+        // Step 3: create the SDN subnet with its gateway. It is created with
+        // the spec's SNAT flag, which `status.snat` then records.
         if !r.status.subnet_created {
             let gateway = gateway_of(&cidr);
             let created = match ctx
@@ -210,6 +237,8 @@ impl Provider for SubnetProvider {
                 Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
             };
             r.status.subnet_created = true;
+            r.status.snat = r.spec.snat;
+            r.status.needs_apply = true;
             return Outcome::Progress(Step {
                 seq: 2,
                 name: "subnet",
@@ -221,11 +250,36 @@ impl Provider for SubnetProvider {
             });
         }
 
-        // Step 4: apply the staged SDN changes and finalize.
-        if let Err(e) = ctx.sdn.apply().await {
-            return Outcome::Failed(UserError::new(e.to_string(), None));
+        // Step 4: the internet switch changed. pve-client has no subnet
+        // update, so the SDN subnet is replaced (delete, then create with the
+        // new flag). Both calls are idempotent, so a retry after a crash in
+        // between simply finishes the job.
+        if r.status.snat != r.spec.snat {
+            let step = async {
+                ctx.sdn.delete_subnet(vnet_id, &cidr.to_string()).await?;
+                ctx.sdn
+                    .ensure_subnet(vnet_id, &cidr.to_string(), gateway_of(&cidr), r.spec.snat)
+                    .await
+            };
+            if let Err(e) = step.await {
+                return Outcome::Failed(UserError::new(e.to_string(), None));
+            }
+            r.status.snat = r.spec.snat;
+            r.status.needs_apply = true;
+            return Outcome::Progress(Step {
+                seq: 3,
+                name: "snat",
+                outcome: StepOutcome::Ok,
+            });
         }
-        r.status.snat = r.spec.snat;
+
+        // Step 5: apply what was staged (only when something was) and finish.
+        if r.status.needs_apply {
+            if let Err(e) = ctx.sdn.apply().await {
+                return Outcome::Failed(UserError::new(e.to_string(), None));
+            }
+            r.status.needs_apply = false;
+        }
         r.mark_observed();
         r.phase = Phase::Ready;
         r.set_condition(Condition::new(
@@ -239,17 +293,20 @@ impl Provider for SubnetProvider {
 
     /// Remove what this subnet created in the real world (ARC-08). Children
     /// are already gone; the engine frees the IPAM allocation and the row.
+    ///
+    /// The VNet and subnet are looked up in Proxmox rather than trusted from
+    /// the status flags (a status write can be lost after a create), and the
+    /// removal is applied. Every call is idempotent.
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
-        let Some(vnet_id) = r.status.vnet_id.as_deref() else {
+        let Some(vnet_id) = r.status.vnet_id.clone() else {
             return Outcome::Done;
         };
 
-        if r.status.subnet_created
-            && let Some(cidr) = r.status.cidr.as_deref()
-        {
-            match ctx.sdn.delete_subnet(vnet_id, cidr).await {
+        if let Some(cidr) = r.status.cidr.as_deref() {
+            match ctx.sdn.delete_subnet(&vnet_id, cidr).await {
                 Ok(false) => {} // already gone
                 Ok(true) => {
+                    r.status.needs_apply = true;
                     return Outcome::Progress(Step {
                         seq: 0,
                         name: "delete-subnet",
@@ -260,18 +317,29 @@ impl Provider for SubnetProvider {
             }
         }
 
-        if r.status.vnet_created {
-            match ctx.sdn.delete_vnet(vnet_id).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Outcome::Progress(Step {
-                        seq: 1,
-                        name: "delete-vnet",
-                        outcome: StepOutcome::Ok,
-                    });
-                }
-                Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
+        match ctx.sdn.delete_vnet(&vnet_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                r.status.needs_apply = true;
+                return Outcome::Progress(Step {
+                    seq: 1,
+                    name: "delete-vnet",
+                    outcome: StepOutcome::Ok,
+                });
             }
+            Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
+        }
+
+        if r.status.needs_apply {
+            if let Err(e) = ctx.sdn.apply().await {
+                return Outcome::Failed(UserError::new(e.to_string(), None));
+            }
+            r.status.needs_apply = false;
+            return Outcome::Progress(Step {
+                seq: 2,
+                name: "apply",
+                outcome: StepOutcome::Ok,
+            });
         }
 
         r.status = Status::default();
@@ -293,86 +361,39 @@ impl SubnetProvider {
 
     /// Allocate the /24 (chosen or next free), VNI and VNet id, then record
     /// them in the status.
+    ///
+    /// A retry after a lost status write adopts the row IPAM already holds
+    /// for this subnet: what is stored is always what the database says.
     async fn allocate(
         &self,
         ctx: &Ctx,
         r: &mut Resource<Spec, Status>,
         now: OffsetDateTime,
     ) -> Outcome {
-        let vnet_id = vnet_id_of(r.id);
-        let (cidr, vni) = match &r.spec.cidr {
-            Some(want) => {
-                let net: Ipv4Net = match want.parse() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return Outcome::Failed(UserError::new(
-                            format!("`{want}` is not a valid CIDR"),
-                            None,
-                        ));
-                    }
-                };
-                let n = net;
-                if n.prefix_len() != 24 || n.network() != n.addr() {
-                    return Outcome::Failed(UserError::new(
-                        format!("`{want}` is not a /24 network"),
-                        Some("pick a whole-octet /24 inside the VPC range".into()),
-                    ));
-                }
-                if !in_range(ctx.range, &n) {
-                    return Outcome::Failed(UserError::new(
-                        format!("`{want}` is outside the VPC range {}", ctx.range),
-                        Some("pick a /24 from the address map".into()),
-                    ));
-                }
-                let vni = r.spec.vni.unwrap_or(third_octet(&n) as i32);
-                (n, vni)
-            }
-            None => match self.next_free(ctx).await {
-                Some((n, vni)) => (n, vni),
-                None => {
-                    return Outcome::Failed(UserError::new(
-                        "no free /24 left in the VPC range".to_owned(),
-                        Some("free an unused subnet or enlarge the VPC range".into()),
-                    ));
-                }
+        let fail = |msg: String, hint: Option<&str>| {
+            Outcome::Failed(UserError::new(msg, hint.map(ToOwned::to_owned)))
+        };
+        let db_err = |e: sqlx::Error| fail(format!("allocation failed: {e}"), None);
+
+        let held: Option<(String, i32, String)> =
+            match sqlx::query_as("select cidr::text, vni, vnet_id from subnets where id = $1")
+                .bind(r.id.as_uuid())
+                .fetch_optional(&ctx.pool)
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => return db_err(e),
+            };
+
+        let (cidr, vni, vnet_id) = match held {
+            Some((cidr, vni, vnet_id)) => (cidr, vni, vnet_id),
+            None => match self.allocate_new(ctx, r).await {
+                Ok(t) => t,
+                Err(outcome) => return outcome,
             },
         };
 
-        let new = nephos_ipam::NewSubnet {
-            id: r.id.as_uuid(),
-            vpc_id: r.spec.vpc_id.as_uuid(),
-            vni,
-            vnet_id: &vnet_id,
-        };
-        let allocated = match nephos_ipam::allocate_subnet_at(&ctx.pool, ctx.range, &new, cidr)
-            .await
-        {
-            Ok(c) => c,
-            Err(nephos_ipam::Error::SubnetTaken(_)) => {
-                return Outcome::Failed(UserError::new(
-                    format!("`{cidr}` is already allocated"),
-                    Some("pick another free /24 from the address map".into()),
-                ));
-            }
-            Err(nephos_ipam::Error::VniTaken(vni)) => {
-                return Outcome::Failed(UserError::new(
-                    format!("VNI {vni} is already in use"),
-                    Some("pick another VNI".into()),
-                ));
-            }
-            Err(nephos_ipam::Error::VnetIdTaken(vnet_id)) => {
-                return Outcome::Failed(UserError::new(
-                    format!("vnet {vnet_id} is already in use"),
-                    None,
-                ));
-            }
-            Err(e) => {
-                return Outcome::Failed(UserError::new(format!("allocation failed: {e}"), None));
-            }
-        };
-        debug_assert_eq!(allocated, cidr, "IPAM returned the requested /24");
-
-        r.status.cidr = Some(cidr.to_string());
+        r.status.cidr = Some(cidr);
         r.status.vni = Some(vni);
         r.status.vnet_id = Some(vnet_id);
         r.set_condition(Condition::new(
@@ -388,46 +409,159 @@ impl SubnetProvider {
         })
     }
 
-    /// Find the lowest free /24 in `ctx.range` at or above the reserved
-    /// octets, plus its derived VNI (third octet). `None` when exhausted.
-    async fn next_free(&self, ctx: &Ctx) -> Option<(Ipv4Net, i32)> {
+    /// Insert a new IPAM row. Returns the stored `(cidr, vni, vnet_id)`, or
+    /// the failure to report.
+    async fn allocate_new(
+        &self,
+        ctx: &Ctx,
+        r: &Resource<Spec, Status>,
+    ) -> std::result::Result<(String, i32, String), Outcome> {
+        let fail = |msg: String, hint: Option<&str>| {
+            Outcome::Failed(UserError::new(msg, hint.map(ToOwned::to_owned)))
+        };
+        let db_err = |e: sqlx::Error| fail(format!("allocation failed: {e}"), None);
+
+        let chosen: Option<Ipv4Net> = match &r.spec.cidr {
+            Some(want) => {
+                let net: Ipv4Net = want
+                    .parse()
+                    .map_err(|_| fail(format!("`{want}` is not a valid CIDR"), None))?;
+                if net.prefix_len() != 24 || net.network() != net.addr() {
+                    return Err(fail(
+                        format!("`{want}` is not a /24 network"),
+                        Some("pick a whole-octet /24 inside the VPC range"),
+                    ));
+                }
+                if !in_range(ctx.range, &net) {
+                    return Err(fail(
+                        format!("`{want}` is outside the VPC range {}", ctx.range),
+                        Some("pick a /24 from the address map"),
+                    ));
+                }
+                Some(net)
+            }
+            None => None,
+        };
+
+        // A VNI must not collide with a VPC's VRF VNI (separate constraint).
+        let vni_ok = |vni: i32| async move {
+            sqlx::query_scalar::<_, bool>(
+                "select not exists (select 1 from vpcs where vrf_vni = $1)",
+            )
+            .bind(vni)
+            .fetch_one(&ctx.pool)
+            .await
+        };
+
+        for _ in 0..8 {
+            let cidr = match chosen {
+                Some(n) => n,
+                None => match self.next_free(ctx).await {
+                    Ok(Some(n)) => n,
+                    Ok(None) => {
+                        return Err(fail(
+                            "no free /24 left in the VPC range".to_owned(),
+                            Some("free an unused subnet or enlarge the VPC range"),
+                        ));
+                    }
+                    Err(e) => return Err(db_err(e)),
+                },
+            };
+            let vni = r.spec.vni.unwrap_or_else(|| third_octet(&cidr) as i32);
+            if !vni_ok(vni).await.map_err(db_err)? {
+                return Err(fail(
+                    format!("VNI {vni} is used by a VPC"),
+                    Some("pick another VNI"),
+                ));
+            }
+            let taken: Vec<String> = sqlx::query_scalar("select vnet_id from subnets")
+                .fetch_all(&ctx.pool)
+                .await
+                .map_err(db_err)?;
+            let Some(vnet_id) = pick_vnet_id(r.id, &taken) else {
+                return Err(fail("no free VNet id".to_owned(), None));
+            };
+            let new = nephos_ipam::NewSubnet {
+                id: r.id.as_uuid(),
+                vpc_id: r.spec.vpc_id.as_uuid(),
+                vni,
+                vnet_id: &vnet_id,
+            };
+            match nephos_ipam::allocate_subnet_at(&ctx.pool, ctx.range, &new, cidr).await {
+                Ok(got) => {
+                    // Read back what the row holds (a concurrent retry of
+                    // this same subnet may have inserted it first).
+                    let row: (String, i32, String) = sqlx::query_as(
+                        "select cidr::text, vni, vnet_id from subnets where id = $1",
+                    )
+                    .bind(r.id.as_uuid())
+                    .fetch_one(&ctx.pool)
+                    .await
+                    .map_err(db_err)?;
+                    debug_assert_eq!(row.0, got.to_string());
+                    return Ok(row);
+                }
+                // The user's choice is gone: tell them.
+                Err(nephos_ipam::Error::SubnetTaken(_)) if chosen.is_some() => {
+                    return Err(fail(
+                        format!("`{cidr}` is already allocated"),
+                        Some("pick another free /24 from the address map"),
+                    ));
+                }
+                // "Next free" lost a race (or a VNet id did): pick again.
+                Err(nephos_ipam::Error::SubnetTaken(_) | nephos_ipam::Error::VnetIdTaken(_)) => {}
+                Err(nephos_ipam::Error::VniTaken(vni)) => {
+                    return Err(fail(
+                        format!("VNI {vni} is already in use"),
+                        Some("pick another VNI"),
+                    ));
+                }
+                Err(e) => return Err(fail(format!("allocation failed: {e}"), None)),
+            }
+        }
+        Err(fail("allocation kept racing; try again".to_owned(), None))
+    }
+
+    /// The lowest free /24 in `ctx.range` at or above the reserved octets.
+    /// `Ok(None)` when exhausted; database errors are reported, never read
+    /// as "full".
+    async fn next_free(&self, ctx: &Ctx) -> std::result::Result<Option<Ipv4Net>, sqlx::Error> {
         let base = ctx.range.addr();
         let [a, b, _, _] = base.octets();
         let used: Vec<String> = sqlx::query_scalar("select cidr::text from subnets")
             .fetch_all(&ctx.pool)
-            .await
-            .ok()?;
+            .await?;
         let mut used_octets = std::collections::BTreeSet::new();
         for cidr in &used {
             if let Ok(n) = cidr.parse::<Ipv4Net>()
                 && n.prefix_len() == 24
             {
-                let [_, _, o, _] = n.addr().octets();
-                used_octets.insert(o);
+                used_octets.insert(n.addr().octets()[2]);
             }
         }
         for octet in RESERVED_OCTETS..=255u8 {
             if used_octets.contains(&octet) {
                 continue;
             }
-            let ip = Ipv4Addr::new(a, b, octet, 0);
-            let net = Ipv4Net::new_assert(ip, 24);
-            if !in_range(ctx.range, &net) {
-                continue;
+            let net = Ipv4Net::new_assert(Ipv4Addr::new(a, b, octet, 0), 24);
+            if in_range(ctx.range, &net) {
+                return Ok(Some(net));
             }
-            return Some((net, third_octet(&net) as i32));
         }
-        None
+        Ok(None)
     }
 }
 
-/// The VNet id derived from the resource uuid: `nx` plus six hex characters
-/// (SDN ids are at most 8 characters, NET-08). The characters come from the
-/// random tail of the UUIDv7: its head is a millisecond timestamp, so ids
-/// created close together would share it and collide.
-fn vnet_id_of(id: ResourceId) -> String {
+/// A free VNet id: `nx` plus six hex characters from the random tail of the
+/// UUIDv7 (its head is a millisecond timestamp, so ids created close
+/// together would share it). Candidates slide back through the random part;
+/// the first one not in `taken` wins, so the same inputs give the same id
+/// (SDN ids are at most 8 characters, NET-08).
+fn pick_vnet_id(id: ResourceId, taken: &[String]) -> Option<String> {
     let hex = id.as_uuid().simple().to_string();
-    format!("nx{}", &hex[hex.len() - 6..])
+    (0..=10usize)
+        .map(|offset| format!("nx{}", &hex[26 - offset..32 - offset]))
+        .find(|c| !taken.contains(c))
 }
 
 /// Whether `cidr` sits inside `range` (used to reject a user-chosen /24
@@ -499,9 +633,18 @@ mod tests {
 
     #[test]
     fn vnet_id_has_prefix_and_fits() {
-        let id = vnet_id_of(ResourceId::new());
+        let id = pick_vnet_id(ResourceId::new(), &[]).unwrap();
         assert!(id.starts_with("nx"));
         assert!(id.len() <= 8);
+    }
+
+    #[test]
+    fn vnet_id_probes_past_taken_candidates_deterministically() {
+        let rid = ResourceId::new();
+        let first = pick_vnet_id(rid, &[]).unwrap();
+        let second = pick_vnet_id(rid, std::slice::from_ref(&first)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(pick_vnet_id(rid, &[]).unwrap(), first, "deterministic");
     }
 
     #[test]
@@ -642,7 +785,7 @@ mod tests {
         assert!(
             sdn.subnets()
                 .iter()
-                .any(|(v, c)| v == &vnet_id && c == &cidr)
+                .any(|(v, c, _)| v == &vnet_id && c == &cidr)
         );
 
         // Second run: already at spec, nothing happens again (ARC-03).
@@ -787,5 +930,193 @@ mod tests {
             }
         }
         assert!(got_error, "the taken block must be refused");
+    }
+
+    fn ctx_for(pool: &sqlx::PgPool, sdn: &FakeSdn) -> Ctx {
+        Ctx {
+            pool: pool.clone(),
+            sdn: Box::new(sdn.clone()),
+            range: "172.16.0.0/16".parse().unwrap(),
+        }
+    }
+
+    async fn run(provider: &SubnetProvider, ctx: &Ctx, r: &mut Resource<Spec, Status>) {
+        for _ in 0..12 {
+            if matches!(provider.reconcile(ctx, r).await, Outcome::Done) {
+                return;
+            }
+        }
+        panic!("did not settle");
+    }
+
+    #[tokio::test]
+    async fn retry_after_lost_status_write_adopts_the_held_row() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let provider = SubnetProvider;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-1",
+            spec_for(vpc_id, None),
+            at("2026-12-06T08:00:00Z"),
+        )
+        .await;
+        assert!(matches!(
+            provider.reconcile(&ctx, &mut r).await,
+            Outcome::Progress(_)
+        ));
+        let first = r.status.clone();
+        // Another subnet is created meanwhile, then the status write is lost.
+        let mut other = subnet_resource(
+            &pool,
+            project,
+            "sub-2",
+            spec_for(vpc_id, None),
+            at("2026-12-06T08:00:01Z"),
+        )
+        .await;
+        run(&provider, &ctx, &mut other).await;
+        r.status = Status::default();
+        assert!(matches!(
+            provider.reconcile(&ctx, &mut r).await,
+            Outcome::Progress(_)
+        ));
+        assert_eq!(r.status, first, "the held /24, VNI and VNet id are adopted");
+    }
+
+    #[tokio::test]
+    async fn chosen_vni_is_honored_without_a_cidr() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut spec = spec_for(vpc_id, None);
+        spec.vni = Some(5000);
+        let mut r =
+            subnet_resource(&pool, project, "sub-1", spec, at("2026-12-06T08:00:00Z")).await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert_eq!(r.status.vni, Some(5000));
+    }
+
+    #[tokio::test]
+    async fn vni_of_a_vpc_is_refused() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await; // vrf_vni 1000
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut spec = spec_for(vpc_id, None);
+        spec.vni = Some(1000);
+        let mut r =
+            subnet_resource(&pool, project, "sub-1", spec, at("2026-12-06T08:00:00Z")).await;
+        assert!(matches!(
+            SubnetProvider.reconcile(&ctx, &mut r).await,
+            Outcome::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn snat_change_reaches_the_sdn() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-1",
+            spec_for(vpc_id, None),
+            at("2026-12-06T08:00:00Z"),
+        )
+        .await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert!(sdn.subnets()[0].2, "created with snat on");
+        r.spec.snat = false;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert!(!sdn.subnets()[0].2, "snat switched off in the SDN");
+        assert!(!r.status.snat);
+        assert_eq!(sdn.subnets().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_by_lookup_applies_and_is_idempotent() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-1",
+            spec_for(vpc_id, None),
+            at("2026-12-06T08:00:00Z"),
+        )
+        .await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        // The create flags were lost: delete must still find the objects.
+        r.status.vnet_created = false;
+        r.status.subnet_created = false;
+        for _ in 0..2 {
+            for _ in 0..8 {
+                if matches!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done) {
+                    break;
+                }
+            }
+            assert!(sdn.vnets().is_empty());
+            assert!(sdn.subnets().is_empty());
+        }
+        assert!(sdn.applied_count() >= 2, "removal was applied");
+    }
+
+    #[tokio::test]
+    async fn validate_rejects_immutable_changes() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let ctx = ctx_for(&pool, &FakeSdn::new());
+        let old = spec_for(ResourceId::new(), Some("172.16.10.0/24"));
+        let mut new = old.clone();
+        new.snat = !new.snat;
+        assert!(
+            SubnetProvider
+                .validate(&ctx, &new, Some(&old))
+                .await
+                .is_ok()
+        );
+        new.cidr = Some("172.16.11.0/24".to_owned());
+        assert!(
+            SubnetProvider
+                .validate(&ctx, &new, Some(&old))
+                .await
+                .is_err()
+        );
+        let mut new = old.clone();
+        new.vni = Some(77);
+        assert!(
+            SubnetProvider
+                .validate(&ctx, &new, Some(&old))
+                .await
+                .is_err()
+        );
+        let mut new = old.clone();
+        new.vpc_id = ResourceId::new();
+        assert!(
+            SubnetProvider
+                .validate(&ctx, &new, Some(&old))
+                .await
+                .is_err()
+        );
     }
 }

@@ -127,7 +127,8 @@ impl Sdn for PveSdn {
     }
 }
 
-/// An in-memory fake SDN for unit tests.
+/// An in-memory fake SDN for unit tests (feature `test-util`).
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default, Clone)]
 pub struct FakeSdn {
     vnets: VnetStore,
@@ -135,20 +136,29 @@ pub struct FakeSdn {
     applied: AppliedStore,
 }
 
+#[cfg(any(test, feature = "test-util"))]
 type VnetStore = std::sync::Arc<std::sync::Mutex<Vec<(String, String, u32, String)>>>;
-type SubnetStore = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
-type AppliedStore = std::sync::Arc<std::sync::Mutex<bool>>;
+#[cfg(any(test, feature = "test-util"))]
+type SubnetStore = std::sync::Arc<std::sync::Mutex<Vec<(String, String, bool)>>>;
+#[cfg(any(test, feature = "test-util"))]
+type AppliedStore = std::sync::Arc<std::sync::Mutex<u32>>;
 
+#[cfg(any(test, feature = "test-util"))]
 impl FakeSdn {
     pub fn new() -> Self {
         Self {
             vnets: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             subnets: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            applied: std::sync::Arc::new(std::sync::Mutex::new(false)),
+            applied: std::sync::Arc::new(std::sync::Mutex::new(0)),
         }
     }
 
     pub fn applied(&self) -> bool {
+        self.applied_count() > 0
+    }
+
+    /// How many times `apply` ran.
+    pub fn applied_count(&self) -> u32 {
         *self.applied.lock().expect("fake sdn lock")
     }
 
@@ -156,11 +166,13 @@ impl FakeSdn {
         self.vnets.lock().expect("fake sdn lock").clone()
     }
 
-    pub fn subnets(&self) -> Vec<(String, String)> {
+    /// `(vnet, cidr, snat)` of every staged subnet.
+    pub fn subnets(&self) -> Vec<(String, String, bool)> {
         self.subnets.lock().expect("fake sdn lock").clone()
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 #[async_trait::async_trait]
 impl Sdn for FakeSdn {
     async fn ensure_vnet(
@@ -188,20 +200,20 @@ impl Sdn for FakeSdn {
         vnet_id: &str,
         cidr: &str,
         _gateway: Ipv4Addr,
-        _snat: bool,
+        snat: bool,
     ) -> Result<bool, SdnError> {
         let mut subnets = self.subnets.lock().expect("fake sdn lock");
-        if subnets.iter().any(|(v, c)| v == vnet_id && c == cidr) {
+        if subnets.iter().any(|(v, c, _)| v == vnet_id && c == cidr) {
             return Ok(false);
         }
-        subnets.push((vnet_id.to_owned(), cidr.to_owned()));
+        subnets.push((vnet_id.to_owned(), cidr.to_owned(), snat));
         Ok(true)
     }
 
     async fn delete_subnet(&self, vnet_id: &str, cidr: &str) -> Result<bool, SdnError> {
         let mut subnets = self.subnets.lock().expect("fake sdn lock");
         let before = subnets.len();
-        subnets.retain(|(v, c)| !(v == vnet_id && c == cidr));
+        subnets.retain(|(v, c, _)| !(v == vnet_id && c == cidr));
         Ok(subnets.len() < before)
     }
 
@@ -213,7 +225,7 @@ impl Sdn for FakeSdn {
     }
 
     async fn apply(&self) -> Result<(), SdnError> {
-        *self.applied.lock().expect("fake sdn lock") = true;
+        *self.applied.lock().expect("fake sdn lock") += 1;
         Ok(())
     }
 }

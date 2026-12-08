@@ -791,12 +791,16 @@ export interface components {
             /** @enum {string} */
             state: "Free";
         } | {
-            /** @description Allocated to a subnet. */
+            /**
+             * @description Allocated to a subnet. The names are present only for projects the
+             *     caller is a member of (or for an administrator); otherwise they are
+             *     left out so no other project's names leak.
+             */
             detail: {
                 /** @description The project that owns the subnet. */
-                project: string;
+                project?: string | null;
                 /** @description The subnet's name. */
-                subnet: string;
+                subnet?: string | null;
             };
             /** @enum {string} */
             state: "Used";
@@ -1622,7 +1626,7 @@ export interface operations {
                     "application/json": components["schemas"]["AddressMapEntry"][];
                 };
             };
-            /** @description The range is not a /16 network */
+            /** @description The range is not the configured /16 VPC range */
             400: {
                 headers: {
                     [name: string]: unknown;

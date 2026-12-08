@@ -7,6 +7,10 @@ license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Export the in-memory `FakeSdn` for other crates' tests.
+test-util = []
+
 [dependencies]
 async-trait = { workspace = true }
 ipnet = { workspace = true }

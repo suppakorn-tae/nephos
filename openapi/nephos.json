@@ -43,7 +43,7 @@
             }
           },
           "400": {
-            "description": "The range is not a /16 network",
+            "description": "The range is not the configured /16 VPC range",
             "content": {
               "application/json": {
                 "schema": {
@@ -3346,7 +3346,7 @@
           },
           {
             "type": "object",
-            "description": "Allocated to a subnet.",
+            "description": "Allocated to a subnet. The names are present only for projects the\ncaller is a member of (or for an administrator); otherwise they are\nleft out so no other project's names leak.",
             "required": [
               "detail",
               "state"
@@ -3354,18 +3354,20 @@
             "properties": {
               "detail": {
                 "type": "object",
-                "description": "Allocated to a subnet.",
-                "required": [
-                  "project",
-                  "subnet"
-                ],
+                "description": "Allocated to a subnet. The names are present only for projects the\ncaller is a member of (or for an administrator); otherwise they are\nleft out so no other project's names leak.",
                 "properties": {
                   "project": {
-                    "type": "string",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "description": "The project that owns the subnet."
                   },
                   "subnet": {
-                    "type": "string",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "description": "The subnet's name."
                   }
                 }
