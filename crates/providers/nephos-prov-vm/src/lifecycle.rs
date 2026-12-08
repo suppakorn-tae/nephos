@@ -986,7 +986,9 @@ mod tests {
             matches!(outcome, Outcome::Progress(step) if step.name == "stop" && step.outcome == StepOutcome::Skipped)
         );
         assert_eq!(r.status.power_state, before);
-        assert_eq!(f.mutation_count(), 1);
+        // Shutdown is unrouted here (refused), then the hard stop; the
+        // skipped second call adds nothing.
+        assert_eq!(f.mutation_count(), 2);
     }
 
     #[tokio::test]
