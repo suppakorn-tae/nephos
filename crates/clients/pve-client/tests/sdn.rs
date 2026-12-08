@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Fake, Req};
-use pve_client::{Error, GuardViolation, SubnetSpec, VnetSpec, ZoneSpec};
+use pve_client::{Error, GuardViolation, SubnetSpec, SubnetUpdate, VnetSpec, ZoneSpec};
 use serde_json::{Value, json};
 
 fn form(r: &Req) -> BTreeMap<String, String> {
@@ -107,6 +107,11 @@ async fn foreign_ids_are_refused_without_any_request() {
         not_owned(c.delete_vnet(id).await.unwrap_err());
         not_owned(c.list_subnets(id).await.unwrap_err());
         not_owned(c.delete_subnet(id, "172.16.1.0/24").await.unwrap_err());
+        not_owned(
+            c.update_subnet(id, "172.16.1.0/24", true)
+                .await
+                .unwrap_err(),
+        );
         let mut z = zone();
         z.id = id.into();
         not_owned(c.ensure_zone(&z).await.unwrap_err());
@@ -417,4 +422,90 @@ async fn deleting_a_subnet_of_a_missing_vnet_is_a_no_op() {
     let c = f.client();
     assert!(!c.delete_subnet("nxvnet1", "172.16.1.0/24").await.unwrap());
     assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn subnet_snat_is_updated_in_place_once() {
+    let f = Fake::start().await;
+    let id = "nxvpc1-172.16.1.0-24";
+    f.on(
+        "GET",
+        "/cluster/sdn/vnets",
+        json!([vnet_json("nxvnet1", "nxvpc1", 5)]),
+    )
+    .on_seq(
+        "GET",
+        "/cluster/sdn/vnets/nxvnet1/subnets",
+        vec![
+            json!([{"id": id, "cidr": "172.16.1.0/24", "snat": 0}]),
+            json!([{"id": id, "cidr": "172.16.1.0/24", "snat": 1}]),
+            json!([{"id": id, "cidr": "172.16.1.0/24", "snat": 1}]),
+            json!([]),
+        ],
+    )
+    .on(
+        "PUT",
+        &format!("/cluster/sdn/vnets/nxvnet1/subnets/{id}"),
+        Value::Null,
+    );
+    let c = f.client();
+    let cidr = "172.16.1.0/24";
+    assert_eq!(
+        c.update_subnet("nxvnet1", cidr, true).await.unwrap(),
+        SubnetUpdate::Changed
+    );
+    // the same call again changes nothing and sends nothing
+    assert_eq!(
+        c.update_subnet("nxvnet1", cidr, true).await.unwrap(),
+        SubnetUpdate::Unchanged
+    );
+    let puts = f.mutations();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(
+        form(&puts[0]),
+        BTreeMap::from([("snat".into(), "1".into())])
+    );
+    // switching back is a change again
+    assert_eq!(
+        c.update_subnet("nxvnet1", cidr, false).await.unwrap(),
+        SubnetUpdate::Changed
+    );
+    assert_eq!(form(&f.mutations()[1])["snat"], "0");
+    // a subnet that is gone is reported, not created
+    assert_eq!(
+        c.update_subnet("nxvnet1", cidr, true).await.unwrap(),
+        SubnetUpdate::Missing
+    );
+    assert_eq!(f.mutations().len(), 2);
+}
+
+#[tokio::test]
+async fn subnet_update_refuses_a_foreign_zone_and_missing_vnet_is_a_no_op() {
+    let f = Fake::start().await;
+    f.on(
+        "GET",
+        "/cluster/sdn/vnets",
+        json!([vnet_json("nxvnet1", "home", 5)]),
+    );
+    let c = f.client();
+    not_owned(
+        c.update_subnet("nxvnet1", "172.16.1.0/24", true)
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        c.update_subnet("nxvnet1", "172.16.1.1/24", true)
+            .await
+            .is_err()
+    );
+    assert!(f.mutations().is_empty());
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/sdn/vnets", json!([]));
+    assert_eq!(
+        f.client()
+            .update_subnet("nxvnet1", "172.16.1.0/24", true)
+            .await
+            .unwrap(),
+        SubnetUpdate::Missing
+    );
 }
