@@ -427,6 +427,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/kinds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/kinds` the registered kinds, for the dashboard's service list (ARC-11). */
+        get: operations["list_kinds"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/operations/{id}` an operation with its steps, for live progress (UX-02).
+         * @description Visible to members of the operation's project; an admin action
+         *     (no project) only to administrators.
+         */
+        get: operations["get_operation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/profile": {
         parameters: {
             query?: never;
@@ -605,6 +643,51 @@ export interface paths {
         patch: operations["change_member_role"];
         trace?: never;
     };
+    "/api/projects/{id}/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/projects/{id}/{kind}` the project's resources of one kind. */
+        get: operations["list_resources"];
+        put?: never;
+        /** `POST /api/projects/{id}/{kind}` create a resource; answers `202` with the operation. */
+        post: operations["create_resource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/{kind}/{resource_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/projects/{id}/{kind}/{resource_id}` one resource with spec and conditions. */
+        get: operations["get_resource"];
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/projects/{id}/{kind}/{resource_id}` request deletion; answers `202`.
+         * @description The engine deletes owned children first (ARC-08). Asking twice returns
+         *     the first delete operation.
+         */
+        delete: operations["delete_resource"];
+        options?: never;
+        head?: never;
+        /**
+         * `PATCH /api/projects/{id}/{kind}/{resource_id}` rename and/or change the spec.
+         * @description A rename answers `200` and never touches Proxmox (PRJ-05). A spec change
+         *     bumps the generation, creates an operation and answers `202`.
+         */
+        patch: operations["update_resource"];
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -652,6 +735,20 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description The answer to a write: the operation to watch (VM-03). */
+        Accepted: {
+            /**
+             * Format: uuid
+             * @description The operation applying the change; `null` for a rename, which has
+             *     nothing to apply.
+             */
+            operation_id?: string | null;
+            /**
+             * Format: uuid
+             * @description The resource the write changed.
+             */
+            resource_id: string;
+        };
         /** @description Body of `POST /api/profile/ssh-keys`. */
         AddSshKeyRequest: {
             /** @description A name for the key, unique per user. */
@@ -694,6 +791,27 @@ export interface components {
             current: string;
             /** @description The new password. */
             new: string;
+        };
+        /** @description One observed condition of a resource. */
+        ConditionView: {
+            /**
+             * Format: date-time
+             * @description When the status last changed, UTC.
+             */
+            last_transition_at: string;
+            /** @description A sentence for people. */
+            message?: string | null;
+            /**
+             * Format: int64
+             * @description The generation it was observed at.
+             */
+            observed_generation: number;
+            /** @description A short machine-friendly reason. */
+            reason?: string | null;
+            /** @description `true`, `false` or `unknown`. */
+            status: string;
+            /** @description The condition type, e.g. `Ready`. */
+            type: string;
         };
         /** @description Body of `POST /api/projects`. */
         CreateProjectRequest: {
@@ -870,6 +988,20 @@ export interface components {
             /** @description The public key in OpenSSH format. */
             public_key: string;
         };
+        /** @description A registered resource kind, for the dashboard's service list (ARC-11). */
+        KindView: {
+            /** @description The name shown in the dashboard, e.g. `Virtual Machines`. */
+            display_name: string;
+            /** @description The kind, e.g. `vm`; also the path segment of its routes. */
+            kind: string;
+            /** @description The service it belongs to: `Compute`, `Networking`, `Storage`. */
+            service: string;
+            /**
+             * @description Whether users can create it through the API; `false` when the server
+             *     has no spec writer for the kind yet.
+             */
+            writable: boolean;
+        };
         /** @description Body of `POST /api/auth/login`. */
         LoginRequest: {
             /** @description The password. */
@@ -888,6 +1020,53 @@ export interface components {
             user_id: string;
             /** @description The member's username. */
             username: string;
+        };
+        /** @description An operation with its steps. */
+        OperationView: {
+            /** @description `create`, `update`, `delete`, ... */
+            action: string;
+            /**
+             * Format: date-time
+             * @description Queued at, UTC.
+             */
+            created_at: string;
+            /** @description What to do next. */
+            error_hint?: string | null;
+            /** @description What failed, in user words. */
+            error_message?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished at, UTC.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The operation id.
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description The project, `null` for an admin action.
+             */
+            project_id?: string | null;
+            /**
+             * Format: uuid
+             * @description The resource, `null` once it is gone.
+             */
+            resource_id?: string | null;
+            /** @description The resource's kind at the time. */
+            resource_kind: string;
+            /** @description The resource's name at the time. */
+            resource_name: string;
+            /** @description `queued`, `running`, `waiting`, `succeeded`, `failed` or `cancelled`. */
+            status: string;
+            /** @description The steps recorded so far, in order. */
+            steps: components["schemas"]["StepView"][];
+            /**
+             * Format: int64
+             * @description The generation the operation applies.
+             */
+            target_generation?: number | null;
         };
         /** @description Response body for `PATCH /api/profile` and `GET /api/auth/me`. */
         ProfileView: {
@@ -1004,6 +1183,71 @@ export interface components {
              */
             password: string;
         };
+        /** @description One resource with its spec and conditions. */
+        ResourceDetail: components["schemas"]["ResourceView"] & {
+            /** @description What the reconciler observed. */
+            conditions: components["schemas"]["ConditionView"][];
+            /** @description What the user asked for; the shape depends on the kind. */
+            spec?: unknown;
+        };
+        /** @description One resource as a list row. */
+        ResourceView: {
+            /**
+             * Format: date-time
+             * @description Creation time, UTC.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Who created it.
+             */
+            created_by?: string | null;
+            /**
+             * Format: date-time
+             * @description When deletion was requested.
+             */
+            deleting_at?: string | null;
+            /** @description What to do next. */
+            error_hint?: string | null;
+            /** @description What failed, in user words. */
+            error_reason?: string | null;
+            /**
+             * Format: int64
+             * @description Bumped on every spec change.
+             */
+            generation: number;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7).
+             */
+            id: string;
+            /** @description The kind, e.g. `vm`. */
+            kind: string;
+            /** @description Name, unique per project and kind. Renaming never touches Proxmox. */
+            name: string;
+            /**
+             * Format: int64
+             * @description The generation the reconciler has applied.
+             */
+            observed_generation: number;
+            /**
+             * Format: uuid
+             * @description The owning resource, if any.
+             */
+            parent_id?: string | null;
+            /** @description Lifecycle phase: `pending`, `provisioning`, `ready`, `updating`, `error`, `deleting`. */
+            phase: string;
+            /**
+             * Format: uuid
+             * @description The project that owns it.
+             */
+            project_id: string;
+            /**
+             * Format: date-time
+             * @description Last change, UTC.
+             */
+            updated_at: string;
+        };
         /** @description Body of `POST /api/admin/shapes/default`. */
         SetDefaultShapeRequest: {
             /**
@@ -1114,6 +1358,28 @@ export interface components {
             name: string;
             /** @description The public key in OpenSSH format. */
             public_key: string;
+        };
+        /** @description One step of an operation (UX-02). */
+        StepView: {
+            /**
+             * Format: date-time
+             * @description When it finished, UTC; `null` while it runs.
+             */
+            finished_at?: string | null;
+            /** @description Step name, e.g. `clone`. */
+            name: string;
+            /** @description `ok`, `failed` or `skipped`; `null` while it runs. */
+            outcome?: string | null;
+            /**
+             * Format: int32
+             * @description Position in the operation, from 0.
+             */
+            seq: number;
+            /**
+             * Format: date-time
+             * @description When it started, UTC.
+             */
+            started_at: string;
         };
         /**
          * @description Theme preference. Mirrors the `theme_mode` enum.
@@ -1262,6 +1528,24 @@ export interface components {
             timezone?: string | null;
             /** @description Unique, lower-case username. */
             username: string;
+        };
+        /** @description Body of `POST` and `PATCH` on a resource. */
+        WriteResourceRequest: {
+            /**
+             * @description The name. On create an empty or missing name is generated; on update
+             *     it renames the resource without touching Proxmox (PRJ-05).
+             */
+            name?: string | null;
+            /**
+             * Format: uuid
+             * @description The owning resource, on create.
+             */
+            parent_id?: string | null;
+            /**
+             * @description The kind-specific spec. Required on create; on update a change bumps
+             *     the generation and starts an operation.
+             */
+            spec?: unknown;
         };
     };
     responses: never;
@@ -2730,6 +3014,76 @@ export interface operations {
             };
         };
     };
+    list_kinds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The kinds users can list and create */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KindView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_operation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The operation's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No such operation, or not visible */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     update_profile: {
         parameters: {
             query?: never;
@@ -3400,6 +3754,316 @@ export interface operations {
             };
             /** @description Not a member of the project, or the user or project does not exist */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_resources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The resource kind, e.g. vm */
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The resources */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or unknown kind */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The resource kind, e.g. vm */
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WriteResourceRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted; watch the operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot create */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or unknown kind */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The spec is refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The server cannot create this kind yet */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The resource kind, e.g. vm */
+                kind: string;
+                /** @description The resource's id */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The resource */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceDetail"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, unknown kind or resource */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The resource kind, e.g. vm */
+                kind: string;
+                /** @description The resource's id */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted; watch the operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Viewers cannot delete */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, unknown kind or resource */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    update_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The resource kind, e.g. vm */
+                kind: string;
+                /** @description The resource's id */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WriteResourceRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed; nothing to apply */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Accepted; watch the operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot change */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, unknown kind or resource */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name is taken, or the resource is being deleted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The spec is refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The server cannot change this kind yet */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

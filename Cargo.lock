@@ -1908,10 +1908,13 @@ name = "nephos-api"
 version = "0.0.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "axum",
  "axum-extra",
  "base64 0.22.1",
  "futures",
+ "nephos-core",
+ "nephos-engine",
  "nephos-prov-image",
  "nephos-store",
  "openidconnect",
