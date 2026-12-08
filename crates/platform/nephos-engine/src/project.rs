@@ -422,10 +422,11 @@ mod tests {
         .await
         .expect("insert vm resource");
         sqlx::query(
-            "insert into virtual_machines (id, kind, vmid, power_state, vcpu, memory_mib, boot_disk_gib, cpu_limit, cpu_units, login_user)
-             values ($1, 'vm', 10000, 'provisioning', 1, 1024, 20, 100, 1, 'nephos')",
+            "insert into virtual_machines (id, kind, subnet_id, vmid, power_state, vcpu, memory_mib, boot_disk_gib, cpu_limit, cpu_units, login_user)
+             values ($1, 'vm', $2, 10000, 'provisioning', 1, 1024, 20, 100, 1, 'nephos')",
         )
         .bind(vm_id)
+        .bind(subnet_id)
         .execute(pool)
         .await
         .expect("insert virtual machine");
