@@ -16,6 +16,9 @@ pub use render::{CONFIG_PATH, render_dnsmasq};
 /// duplicated because this crate does not depend on `pve-client`).
 pub const MIN_VMID_FLOOR: u32 = 10_000;
 
+/// Temp file for the write-test-move sequence; a dot-file, which dnsmasq ignores.
+const TMP_PATH: &str = "/etc/dnsmasq.d/.nephos.conf.tmp";
+
 /// The Proxmox tag that marks a container as Nephos-owned.
 pub const MANAGED_TAG: &str = "nephos-managed";
 
@@ -171,34 +174,41 @@ pub fn apply_gateway(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, Gat
             &["mkdir", "-p", "/etc/dnsmasq.d"],
             None,
         )?;
+        // dnsmasq ignores dot-files in conf-dir, so a stale temp file cannot
+        // duplicate dhcp-host lines. Any failure below removes it.
+        let tmp = TMP_PATH;
+        let conf = format!("--conf-file={tmp}");
         // Fixed script: the rendered text travels on stdin, never in the command line.
-        let script = format!("cat > {CONFIG_PATH}.tmp");
-        exec_ok(
+        let script = format!("cat > {tmp}");
+        let result = exec_ok(
             pct,
             vmid,
             "write dnsmasq config",
             &["sh", "-c", &script],
             Some(wanted.as_bytes()),
-        )?;
-        let tmp = format!("{CONFIG_PATH}.tmp");
-        let conf = format!("--conf-file={tmp}");
-        if let Err(error) = exec_ok(
-            pct,
-            vmid,
-            "dnsmasq --test",
-            &["dnsmasq", "--test", &conf],
-            None,
-        ) {
-            let _ = exec(pct, vmid, &["rm", "-f", &tmp], None);
+        )
+        .and_then(|_| {
+            exec_ok(
+                pct,
+                vmid,
+                "dnsmasq --test",
+                &["dnsmasq", "--test", &conf],
+                None,
+            )
+        })
+        .and_then(|_| {
+            exec_ok(
+                pct,
+                vmid,
+                "install dnsmasq config",
+                &["mv", tmp, CONFIG_PATH],
+                None,
+            )
+        });
+        if let Err(error) = result {
+            let _ = exec(pct, vmid, &["rm", "-f", tmp], None);
             return Err(error);
         }
-        exec_ok(
-            pct,
-            vmid,
-            "install dnsmasq config",
-            &["mv", &tmp, CONFIG_PATH],
-            None,
-        )?;
     }
     exec_ok(
         pct,

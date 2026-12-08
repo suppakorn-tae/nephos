@@ -11,7 +11,7 @@ use crate::dataplane::FileDataPlane;
 use crate::state::StateDir;
 use crate::tests::{FakePanel, HOST};
 
-const WRITE_SCRIPT: &str = "cat > /etc/dnsmasq.d/nephos.conf.tmp";
+const WRITE_SCRIPT: &str = "cat > /etc/dnsmasq.d/.nephos.conf.tmp";
 
 #[derive(Default)]
 struct FakePct {
@@ -370,4 +370,26 @@ async fn one_bad_gateway_does_not_stop_the_cycle_or_the_report() {
     let message = &reports[0].messages[0];
     assert_eq!(message.section, ConfigSection::Gateways);
     assert_eq!(message.severity, Severity::Error);
+}
+
+#[test]
+fn a_failed_move_removes_the_temp_file() {
+    struct FailMv(FakePct);
+    impl Pct for FailMv {
+        fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GatewayError> {
+            if args.get(3) == Some(&"mv") {
+                self.0.calls.lock().unwrap().push((args.join(" "), None));
+                return Ok(Output::default());
+            }
+            self.0.run(args, stdin)
+        }
+    }
+    let pct = FailMv(FakePct::with_managed(&[10_500]));
+    assert!(apply_gateway(&pct, &gateway()).is_err());
+    let calls = pct.0.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|(c, _)| c.ends_with("rm -f /etc/dnsmasq.d/.nephos.conf.tmp"))
+    );
 }
