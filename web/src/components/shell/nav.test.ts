@@ -56,6 +56,16 @@ describe('buildNav', () => {
   });
 });
 
+describe('service page urls', () => {
+  it('puts every service link at /<service>/<page>', () => {
+    for (const group of buildServiceGroups(STATIC_KINDS)) {
+      for (const item of group.items) {
+        expect(item.href.startsWith(`/${group.id}/`), item.href).toBe(true);
+      }
+    }
+  });
+});
+
 describe('isActivePath', () => {
   it('matches a page and the pages below it, but the Dashboard only itself', () => {
     expect(isActivePath('/virtual-machines', '/virtual-machines')).toBe(true);
