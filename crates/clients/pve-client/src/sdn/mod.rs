@@ -19,7 +19,7 @@ use std::net::Ipv4Addr;
 use reqwest::Method;
 use serde::Deserialize;
 
-use self::names::{Form, flag, flex_u32, split_list};
+use self::names::{Form, flag, flex_bool, flex_u32, split_list};
 pub use self::names::{GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, VNI_MAX};
 use crate::client::PveClient;
 use crate::error::{Error, GuardViolation, Result};
@@ -153,6 +153,19 @@ pub struct Subnet {
     pub cidr: String,
     /// The gateway, when set.
     pub gateway: Option<String>,
+    /// SNAT switched on (`false` when Proxmox does not say).
+    pub snat: bool,
+}
+
+/// What [`PveClient::update_subnet`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubnetUpdate {
+    /// The SNAT flag was changed (staged, not applied yet).
+    Changed,
+    /// The subnet already has that SNAT flag; nothing was sent.
+    Unchanged,
+    /// The VNet has no such subnet; nothing was sent.
+    Missing,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +177,8 @@ struct SubnetRaw {
     #[serde(default, deserialize_with = "flex_u32")]
     mask: Option<u32>,
     gateway: Option<String>,
+    #[serde(default, deserialize_with = "flex_bool")]
+    snat: bool,
 }
 
 impl From<SubnetRaw> for Subnet {
@@ -176,6 +191,7 @@ impl From<SubnetRaw> for Subnet {
             id: r.id,
             cidr,
             gateway: r.gateway,
+            snat: r.snat,
         }
     }
 }
@@ -420,6 +436,42 @@ impl PveClient {
         )
         .await?;
         Ok(true)
+    }
+
+    /// Stage an in-place change of a subnet's SNAT flag in a Nephos VNet, so a
+    /// subnet in use is not deleted and recreated. Only SNAT can change: the
+    /// gateway and the CIDR are never sent. Repeating it is a no-op
+    /// ([`SubnetUpdate::Unchanged`]); a missing subnet or VNet is
+    /// [`SubnetUpdate::Missing`]. The caller applies the SDN afterwards.
+    pub async fn update_subnet(&self, vnet: &str, cidr: &str, snat: bool) -> Result<SubnetUpdate> {
+        names::owned_vnet(vnet)?;
+        names::network(cidr)?;
+        if self.find_owned_vnet(vnet).await?.is_none() {
+            return Ok(SubnetUpdate::Missing);
+        }
+        let Some(found) = self
+            .subnets_of(vnet)
+            .await?
+            .into_iter()
+            .find(|s| s.cidr == cidr)
+        else {
+            return Ok(SubnetUpdate::Missing);
+        };
+        if found.snat == snat {
+            return Ok(SubnetUpdate::Unchanged);
+        }
+        // the ID comes from Proxmox but ends up in a path: check it anyway
+        names::name("subnet ID", &found.id)?;
+        let mut form = Form::new();
+        form.put("snat", flag(snat));
+        self.send(
+            Method::PUT,
+            &["cluster", "sdn", "vnets", vnet, "subnets", &found.id],
+            &[],
+            form.as_slice(),
+        )
+        .await?;
+        Ok(SubnetUpdate::Changed)
     }
 
     /// Stage the removal of a subnet of a Nephos VNet. `false` when it is gone.

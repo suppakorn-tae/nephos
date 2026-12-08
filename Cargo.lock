@@ -2142,6 +2142,7 @@ dependencies = [
  "sqlx",
  "time",
  "tokio",
+ "tracing",
  "utoipa",
  "uuid",
 ]
