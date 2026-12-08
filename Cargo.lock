@@ -2195,6 +2195,7 @@ dependencies = [
  "async-trait",
  "ipnet",
  "nephos-core",
+ "nephos-ipam",
  "nephos-store",
  "pve-client",
  "serde",

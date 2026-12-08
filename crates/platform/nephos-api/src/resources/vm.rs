@@ -26,7 +26,7 @@ use sha_crypt::{PasswordHasher as _, ShaCrypt};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::spec::{KindSpecStore, SpecError};
+use super::spec::{KindSpecStore, SpecError, invalid, merged, object};
 use crate::auth::ProjectMember;
 
 /// The fields a client may send; anything else is refused instead of ignored.
@@ -111,21 +111,8 @@ impl VmSpecStore {
     }
 }
 
-fn invalid(reason: impl Into<String>, hint: &str) -> SpecError {
-    SpecError::Invalid {
-        reason: reason.into(),
-        hint: Some(hint.to_owned()),
-    }
-}
-
 fn too_large(what: &str) -> SpecError {
     invalid(format!("{what} is too large"), "pick a smaller size")
-}
-
-fn object(value: &Value) -> Result<&Map<String, Value>, SpecError> {
-    value
-        .as_object()
-        .ok_or_else(|| invalid("the spec must be a JSON object", "send {\"vcpu\": 2, ...}"))
 }
 
 /// Refuses unknown keys, so a typo is not silently dropped.
@@ -391,15 +378,6 @@ fn stored(spec: &VmSpec) -> Result<Map<String, Value>, SpecError> {
             "contact an admin",
         )),
     }
-}
-
-/// `old` with the keys of `patch` replaced.
-fn merged(old: &Map<String, Value>, patch: &Map<String, Value>) -> Map<String, Value> {
-    let mut out = old.clone();
-    for (k, v) in patch {
-        out.insert(k.clone(), v.clone());
-    }
-    out
 }
 
 fn to_spec_error(error: nephos_prov_vm::Error) -> SpecError {

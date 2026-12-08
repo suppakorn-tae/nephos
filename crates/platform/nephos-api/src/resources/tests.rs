@@ -10,11 +10,9 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use nephos_store::users::{self, NewUser};
 use nephos_store::{Database, TestDatabase};
 use serde_json::{Value, json};
-use sqlx;
+use std::sync::Arc;
 use tower::ServiceExt as _;
 use uuid::Uuid;
-
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool};
@@ -22,6 +20,8 @@ use sqlx::{PgConnection, PgPool};
 use super::{KindSpecStore, KindSpecs, SpecError, VmSpecStore};
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
+mod subnet;
+mod vpc;
 
 /// A running API router with its own fresh, migrated database.
 struct TestServer {

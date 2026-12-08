@@ -10,7 +10,7 @@ use anyhow::Context;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use nephos_api::resources::{KindSpecs, VmSpecStore};
+use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
 use nephos_store::Database;
 use tokio::net::TcpListener;
@@ -102,8 +102,12 @@ async fn serve() -> anyhow::Result<()> {
                 role = config.role.as_str(),
                 "HTTP API listening"
             );
-            // Generic create and PATCH need one spec store per kind (#21, #177).
-            let kind_specs = KindSpecs::new().with(Arc::new(VmSpecStore::new(db.pool().clone())));
+            // Generic create and PATCH need one spec store per kind
+            // (#21, #177, #188).
+            let kind_specs = KindSpecs::new()
+                .with(Arc::new(VmSpecStore::new(db.pool().clone())))
+                .with(Arc::new(VpcSpecStore::new(db.pool().clone())))
+                .with(Arc::new(SubnetSpecStore::new(db.pool().clone())));
             let state = AppState::new(db).with_kind_specs(kind_specs);
             axum::serve(listener, nephos_api::router(state))
                 .with_graceful_shutdown(shutdown_signal())

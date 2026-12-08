@@ -18,7 +18,10 @@ use crate::AppState;
 
 mod handlers;
 mod spec;
+mod subnet;
+mod subnet_parse;
 mod vm;
+mod vpc;
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +40,9 @@ pub use handlers::{
     update_resource,
 };
 pub use spec::{KindSpecStore, KindSpecs, SpecError};
+pub use subnet::SubnetSpecStore;
 pub use vm::VmSpecStore;
+pub use vpc::VpcSpecStore;
 
 /// Builds the generic resource sub-router; every route needs a signed-in caller.
 pub fn router(state: AppState) -> Router<AppState> {

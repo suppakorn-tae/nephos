@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -35,6 +35,33 @@ pub enum SpecError {
     /// The database failed.
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+}
+
+/// A [`SpecError`] for a spec the kind refuses, with a hint (UX-03).
+pub(crate) fn invalid(reason: impl Into<String>, hint: &str) -> SpecError {
+    SpecError::Invalid {
+        reason: reason.into(),
+        hint: Some(hint.to_owned()),
+    }
+}
+
+/// The spec body as a JSON object; a non-object is refused.
+pub(crate) fn object(value: &Value) -> Result<&Map<String, Value>, SpecError> {
+    value.as_object().ok_or_else(|| {
+        invalid(
+            "the spec must be a JSON object",
+            "send a JSON object, e.g. {\"vcpu\": 2}",
+        )
+    })
+}
+
+/// `old` with the keys of `patch` replaced.
+pub(crate) fn merged(old: &Map<String, Value>, patch: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = old.clone();
+    for (k, v) in patch {
+        out.insert(k.clone(), v.clone());
+    }
+    out
 }
 
 /// Validates and stores the spec of one resource kind.

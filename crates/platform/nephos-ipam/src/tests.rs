@@ -9,7 +9,7 @@ use super::*;
 
 /// A migrated test database whose connections skip foreign-key checks, so a
 /// test inserts only the rows IPAM reads (the keys are not what is tested).
-async fn setup() -> Option<(TestDatabase, PgPool)> {
+pub(crate) async fn setup() -> Option<(TestDatabase, PgPool)> {
     let test = match TestDatabase::new().await {
         Ok(t) => t,
         Err(e) => {

@@ -174,7 +174,7 @@ impl Provider for SubnetProvider {
                     Some("pick a whole-octet /24 inside the VPC range".into()),
                 ));
             }
-            if !in_range(ctx.range, &net) {
+            if !nephos_ipam::in_range(&ctx.range, &net) {
                 return Err(ValidationFailure::new(
                     format!("`{cidr}` is outside the VPC range {}", ctx.range),
                     Some("pick a /24 from the address map".into()),
@@ -593,7 +593,7 @@ impl SubnetProvider {
                         Some("pick a whole-octet /24 inside the VPC range"),
                     ));
                 }
-                if !in_range(ctx.range, &net) {
+                if !nephos_ipam::in_range(&ctx.range, &net) {
                     return Err(fail(
                         format!("`{want}` is outside the VPC range {}", ctx.range),
                         Some("pick a /24 from the address map"),
@@ -726,7 +726,7 @@ impl SubnetProvider {
                 continue;
             }
             let net = Ipv4Net::new_assert(Ipv4Addr::new(a, b, octet, 0), 24);
-            if in_range(ctx.range, &net) {
+            if nephos_ipam::in_range(&ctx.range, &net) {
                 return Ok(Some(net));
             }
         }
@@ -752,26 +752,12 @@ async fn sync_internet_access(
     Ok(())
 }
 
-/// A free VNet id: `nx` plus six hex characters from the random tail of the
-/// UUIDv7 (its head is a millisecond timestamp, so ids created close
-/// together would share it). Candidates slide back through the random part;
-/// the first one not in `taken` wins, so the same inputs give the same id
-/// (SDN ids are at most 8 characters, NET-08).
+/// A free VNet id: [`nephos_ipam::derive_vnet_id`] — `nx` plus six hex
+/// characters from the random tail of the UUIDv7, the first candidate not in
+/// `taken` (SDN ids are at most 8 characters, NET-08). The API's spec store
+/// derives the same id for the row it writes (issue #188).
 fn pick_vnet_id(id: ResourceId, taken: &[String]) -> Option<String> {
-    let hex = id.as_uuid().simple().to_string();
-    (0..=10usize)
-        .map(|offset| format!("nx{}", &hex[26 - offset..32 - offset]))
-        .find(|c| !taken.contains(c))
-}
-
-/// Whether `cidr` sits inside `range` (used to reject a user-chosen /24
-/// outside the VPC range).
-fn in_range(range: Ipv4Net, cidr: &Ipv4Net) -> bool {
-    let rlo = u32::from(range.addr());
-    let rhi = rlo | (u32::MAX >> u32::from(range.prefix_len()));
-    let clo = u32::from(cidr.addr());
-    let chi = clo | (u32::MAX >> u32::from(cidr.prefix_len()));
-    clo >= rlo && chi <= rhi
+    nephos_ipam::derive_vnet_id(id.as_uuid(), taken)
 }
 
 /// The VNI derived from a /24's third octet: unique because each /24 is
@@ -852,8 +838,8 @@ mod tests {
         let range: Ipv4Net = "172.16.0.0/16".parse().unwrap();
         let inside: Ipv4Net = "172.16.4.0/24".parse().unwrap();
         let outside: Ipv4Net = "10.0.0.0/24".parse().unwrap();
-        assert!(in_range(range, &inside));
-        assert!(!in_range(range, &outside));
+        assert!(nephos_ipam::in_range(&range, &inside));
+        assert!(!nephos_ipam::in_range(&range, &outside));
     }
 
     /// A migrated test database, or `None` when no test Postgres is reachable.

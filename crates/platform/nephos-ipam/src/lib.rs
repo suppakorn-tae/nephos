@@ -5,11 +5,10 @@
 //! A unique violation means another worker won the race, so the function
 //! picks again. No lock is held, and nothing here talks to Proxmox.
 //!
-//! Every function takes a `&PgPool` and commits on its own (a retry after a
-//! unique violation cannot run inside a caller's transaction, which Postgres
-//! would have aborted). Calls are retry-safe: allocating for an owner that
-//! already holds a value returns that value, and every release is a no-op
-//! when nothing is held.
+//! Every function takes a `&PgPool` and commits on its own (a retry after a unique violation cannot
+//! run inside a caller's transaction, which Postgres would have aborted); the `*_in` functions of
+//! the `network` module are the exception. Calls are retry-safe: allocating for an owner that
+//! already holds a value returns that value, and every release is a no-op when nothing is held.
 //!
 //! The caller creates the owning `resources` row (and the subtype's other
 //! parents) first, as the foreign keys require.
@@ -20,8 +19,9 @@
 //! `allocate_vmid` and the caller's insert comes back.
 
 mod error;
-
+mod network;
 pub use error::{Error, Result};
+pub use network::*;
 
 use std::net::Ipv4Addr;
 
