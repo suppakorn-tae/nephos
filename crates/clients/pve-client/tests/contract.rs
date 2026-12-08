@@ -121,6 +121,7 @@ async fn vm_lifecycle() {
     )
     .await
     .unwrap();
+    cloud_init_keys_and_hash_round_trip(&c, new).await;
     assert!(c.add_vm_tag(new, "contract-test").await.unwrap());
     assert!(!c.add_vm_tag(new, "contract-test").await.unwrap());
 
@@ -133,6 +134,72 @@ async fn vm_lifecycle() {
     let upid = c.delete_vm(new).await.unwrap().expect("delete");
     c.wait_task(&upid, WAIT).await.unwrap();
     assert_eq!(c.delete_vm(new).await.unwrap(), None);
+}
+
+/// Percent-encodes everything except `A-Za-z0-9-._~`, as the provider does for `sshkeys`.
+fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| {
+                text.get(i + 1..i + 3)
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .flatten();
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Multi-line `sshkeys` (with `(`, `!` and `'` in a comment) and a pre-hashed
+/// `cipassword` are accepted by Proxmox; the keys round-trip through the
+/// config read and the password is masked on read.
+async fn cloud_init_keys_and_hash_round_trip(c: &PveClient, vmid: u32) {
+    let keys = [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDvqaOcw1cS5tOLE9yq0NsfKcJkuiOQuqKcB1IidWonF a(b)!c'd*@nephos",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAaekeIqEnVBZi8AeFsD5kLQFRUXdrgVw0YNm1XJ1yI+ second@nephos",
+    ];
+    let hash = "$6$rounds=100000$contractsalt$Wq3ZyXk4oLq1bT0b8s7mEr9c5vJdQnY2uHf6aPzRtG1KiVxCwDeAhSlNjMo.UBg/yO8pFtZ5rE4nXkWcL7qJv0";
+    let update = VmConfigUpdate::new()
+        .set("ciuser", "ubuntu")
+        .set("sshkeys", url_encode(&keys.join("\n")))
+        .set("cipassword", hash);
+    c.set_vm_config(vmid, &update).await.unwrap();
+
+    let vm = c.find_vm(vmid).await.unwrap().expect("vm");
+    let stored = vm.config_str("sshkeys").expect("sshkeys stored");
+    assert_eq!(
+        url_decode(&stored).trim_end(),
+        keys.join("\n"),
+        "sshkeys round-trip: {stored}"
+    );
+    let masked = vm.config_str("cipassword").expect("cipassword present");
+    assert!(
+        !masked.contains("contractsalt"),
+        "cipassword is masked: {masked}"
+    );
 }
 
 /// Zone, VNet and subnet are created, applied, found again, applied again and

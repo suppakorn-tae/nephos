@@ -13,7 +13,7 @@
 //! | `place`    | host + storage (nephos-sched), the MAC (`mac_for`), the address     |
 //! | `clone`    | full clone of the build's template, VMID and name from the row      |
 //! | `configure`| vCPU, memory, CPU, hotplug, NIC on the subnet VNet, identity, disk  |
-//! | `cloud-init`| `ciuser`, `sshkeys`, DHCP, nameserver, hostname, `ciupgrade` (VM-01) |
+//! | `cloud-init`| `ciuser`, `sshkeys`, `cipassword`, DHCP, nameserver, hostname, `ciupgrade` (VM-01) |
 //! | `start`    | power on, power state to `booting`                                  |
 //! | `ready`    | power `running` and the guest agent reports the reserved address    |
 //! | `start`/`stop`/`restart` | reconcile operations driven by `desired_power` (VM-07) |
@@ -41,7 +41,9 @@ mod provider;
 pub mod row;
 pub mod spec;
 
-pub use cloudinit::{CloudInitInput, cloud_init, cloud_init_applied, cloud_init_update};
+pub use cloudinit::{
+    CloudInitInput, PasswordHash, cloud_init, cloud_init_applied, cloud_init_update,
+};
 pub use configure::{ConfigureInput, configure_diff};
 pub use error::{Error, Result};
 pub(crate) use lifecycle::sync_power_state;

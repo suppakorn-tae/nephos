@@ -7,6 +7,7 @@
 pub mod address_map;
 pub mod agents;
 pub mod auth;
+pub mod catalog;
 pub mod config;
 pub mod console;
 pub mod health;
@@ -153,6 +154,7 @@ pub fn router(state: AppState) -> Router {
         .route(health::READYZ_PATH, get(health::readyz))
         .route(sse::EVENTS_PATH, get(sse::events))
         .merge(auth::router(state.clone()))
+        .merge(catalog::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(address_map::router(state.clone()))
         .merge(agents::router(state.clone()))

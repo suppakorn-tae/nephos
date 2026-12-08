@@ -350,6 +350,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/hosts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/hosts` the hosts a VM can be pinned to (administrators only). */
+        get: operations["list_hosts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/images/builds": {
         parameters: {
             query?: never;
@@ -663,6 +680,23 @@ export interface paths {
         patch: operations["change_member_role"];
         trace?: never;
     };
+    "/api/projects/{id}/subnets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/projects/{id}/subnets` the project's subnets with VPC and range. */
+        get: operations["list_subnets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/{kind}": {
         parameters: {
             query?: never;
@@ -706,6 +740,40 @@ export interface paths {
          *     bumps the generation, creates an operation and answers `202`.
          */
         patch: operations["update_resource"];
+        trace?: never;
+    };
+    "/api/shapes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/shapes` shapes and their series, for any signed-in user. */
+        get: operations["list_shapes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/storage-classes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/storage-classes` the storage classes, default marked. */
+        get: operations["list_storage_classes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/console/{vm}": {
@@ -837,6 +905,12 @@ export interface components {
              * @description Permanent id (UUIDv7, AD-09).
              */
             id: string;
+            /**
+             * @description What will not work in a VM made from this build (IMG-09): empty for a
+             *     full build, a list of plain-words notes for a basic one. Show them
+             *     before the user creates the VM.
+             */
+            limitations: string[];
             /**
              * Format: date-time
              * @description When the build was pulled, in UTC.
@@ -1048,6 +1122,8 @@ export interface components {
             is_default: boolean;
             /** @description The default login user for images built from this release. */
             login_user?: string | null;
+            /** @description The logo key the picker shows: the distro name, lower-case (`ubuntu`, `debian`, ...). */
+            logo: string;
             /** @description Whether the release is offered for Create VM. */
             offered: boolean;
             /** @description The release version (`26.04`, `24.04`, ...). */
@@ -1066,6 +1142,28 @@ export interface components {
             private_key: string;
             /** @description The public key in OpenSSH format. */
             public_key: string;
+        };
+        /** @description A host the "Advanced" picker may offer (VM-10). */
+        HostView: {
+            /**
+             * Format: int32
+             * @description Hardware threads.
+             */
+            cpu_threads: number;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7); the value of `pinned_host_id`.
+             */
+            id: string;
+            /** @description Whether the host is in maintenance and takes no new VMs. */
+            maintenance: boolean;
+            /**
+             * Format: int64
+             * @description Physical memory, MiB.
+             */
+            memory_mib: number;
+            /** @description The host name. */
+            name: string;
         };
         /** @description A registered resource kind, for the dashboard's service list (ARC-11). */
         KindView: {
@@ -1465,6 +1563,43 @@ export interface components {
              * @description When it started, UTC.
              */
             started_at: string;
+        };
+        /** @description A storage class a boot disk can go on (STO-09). */
+        StorageClassView: {
+            /** @description What the class is for, if described. */
+            description?: string | null;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7).
+             */
+            id: string;
+            /** @description Whether Create VM pre-selects it. */
+            is_default: boolean;
+            /** @description The class name (`fast`, `bulk`, ...). */
+            name: string;
+        };
+        /** @description A subnet of a project, for the network picker. */
+        SubnetView: {
+            /** @description The subnet's range, e.g. `172.16.5.0/24`. */
+            cidr: string;
+            /**
+             * Format: uuid
+             * @description The subnet's resource id; the value of the VM's `subnet_id`.
+             */
+            id: string;
+            /** @description Whether VMs on it can reach the internet. */
+            internet_access: boolean;
+            /** @description The subnet's name. */
+            name: string;
+            /** @description Lifecycle phase of the subnet resource. */
+            phase: string;
+            /**
+             * Format: uuid
+             * @description The VPC it belongs to.
+             */
+            vpc_id: string;
+            /** @description The VPC's name. */
+            vpc_name: string;
         };
         /**
          * @description Theme preference. Mirrors the `theme_mode` enum.
@@ -2764,6 +2899,44 @@ export interface operations {
             };
         };
     };
+    list_hosts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The hosts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     list_builds: {
         parameters: {
             query?: never;
@@ -3889,6 +4062,47 @@ export interface operations {
             };
         };
     };
+    list_subnets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The project's subnets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubnetView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member of the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     list_resources: {
         parameters: {
             query?: never;
@@ -3968,7 +4182,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Viewers cannot create */
+            /** @description Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -4190,6 +4404,64 @@ export interface operations {
             };
             /** @description The server cannot change this kind yet */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_shapes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All series and shapes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShapeSeriesView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_storage_classes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The storage classes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClassView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

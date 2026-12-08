@@ -588,6 +588,7 @@ mod tests {
     struct Req {
         method: Method,
         path: String,
+        body: String,
     }
 
     impl FakePve {
@@ -621,7 +622,8 @@ mod tests {
             headers: HeaderMap,
             body: Bytes,
         ) -> Response {
-            let _ = (headers, body);
+            let _ = headers;
+            let body = String::from_utf8_lossy(&body).into_owned();
             let path = uri
                 .path()
                 .strip_prefix("/api2/json")
@@ -630,6 +632,7 @@ mod tests {
             state.lock().unwrap().log.push(Req {
                 method: method.clone(),
                 path: path.clone(),
+                body,
             });
             let mut guard = state.lock().unwrap();
             // Model Proxmox: a power POST flips what `status/current` reports.
@@ -967,6 +970,76 @@ mod tests {
             now(),
         )
         .expect("valid resource")
+    }
+
+    // ---- cloud-init ------------------------------------------------------
+
+    #[tokio::test]
+    async fn cloud_init_sends_login_keys_and_password_hash() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        for (fp, key) in [
+            ("SHA256:a", "ssh-ed25519 AAAA test@nephos"),
+            ("SHA256:b", "ssh-rsa BBBB other@nephos"),
+        ] {
+            sqlx::query(
+                "insert into vm_ssh_keys (vm_id, fingerprint, public_key, source) \
+                 values ($1, $2, $3, 'uploaded')",
+            )
+            .bind(id)
+            .bind(fp)
+            .bind(key)
+            .execute(pool)
+            .await
+            .expect("insert key");
+        }
+        sqlx::query(
+            "update virtual_machines set password_hash = $2, password_login = true where id = $1",
+        )
+        .bind(id)
+        .bind("$6$salt$hashvalue")
+        .execute(pool)
+        .await
+        .expect("set hash");
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        f.on(
+            "PUT",
+            &format!("/nodes/{NODE}/qemu/{vmid}/config"),
+            Value::Null,
+        );
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vm = ctx.pve.find_vm(vmid).await.expect("find").expect("vm");
+        let mut row = row::load(pool, id).await.expect("load").expect("row");
+        let mut r = stopped_resource(id);
+
+        let outcome = VmProvider
+            .step_cloud_init(&ctx, &mut r, &mut row, &vm, now())
+            .await
+            .expect("cloud-init");
+        assert!(matches!(outcome, Outcome::Progress(step) if step.name == "cloud-init"));
+
+        let puts: Vec<Req> = f
+            .mutations()
+            .into_iter()
+            .filter(|q| q.method == Method::PUT)
+            .collect();
+        assert_eq!(puts.len(), 1, "one config write");
+        let body = &puts[0].body;
+        assert!(body.contains("ciuser=ubuntu"), "{body}");
+        assert!(
+            body.contains("sshkeys=ssh-ed25519%2520AAAA%2520test%2540nephos%250Assh-rsa%2520BBBB"),
+            "both keys, one per line, URL-encoded: {body}"
+        );
+        assert!(
+            body.contains("cipassword=%246%24salt%24hashvalue"),
+            "{body}"
+        );
     }
 
     // ---- start -----------------------------------------------------------

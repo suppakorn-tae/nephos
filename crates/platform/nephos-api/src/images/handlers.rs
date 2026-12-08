@@ -172,6 +172,8 @@ pub struct FamilyView {
     /// The default login user for images built from this release.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_user: Option<String>,
+    /// The logo key the picker shows: the distro name, lower-case (`ubuntu`, `debian`, ...).
+    pub logo: String,
 }
 
 impl TryFrom<(ImageRelease, bool)> for FamilyView {
@@ -183,7 +185,7 @@ impl TryFrom<(ImageRelease, bool)> for FamilyView {
             source_id: release
                 .source_id
                 .ok_or(Error::Internal("image release has no source".to_string()))?,
-            distro: release.distro,
+            distro: release.distro.clone(),
             release: release.release,
             codename: release.codename,
             display_name: release.display_name,
@@ -191,6 +193,7 @@ impl TryFrom<(ImageRelease, bool)> for FamilyView {
             offered: release.offered,
             is_default,
             login_user: release.login_user,
+            logo: release.distro,
         })
     }
 }
@@ -211,6 +214,24 @@ pub struct BuildView {
     /// When the build was pulled, in UTC.
     #[serde(with = "time::serde::rfc3339")]
     pub pulled_at: OffsetDateTime,
+    /// What will not work in a VM made from this build (IMG-09): empty for a
+    /// full build, a list of plain-words notes for a basic one. Show them
+    /// before the user creates the VM.
+    pub limitations: Vec<String>,
+}
+
+/// What a basic build (boots, console only) cannot do (IMG-09).
+fn limitations_for(test_result: &str) -> Vec<String> {
+    if test_result != "basic" {
+        return Vec::new();
+    }
+    [
+        "Cloud-init was not confirmed to work: the login user, SSH keys and password may not be set.",
+        "The guest agent was not confirmed to work: the IP address, graceful shutdown and password changes may not work.",
+        "Use the serial or graphical console to log in.",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 #[derive(FromRow)]
@@ -537,9 +558,22 @@ pub async fn list_builds(
                 release_id: r.release_id,
                 serial: r.serial.clone(),
                 reason: r.reason.clone(),
+                limitations: limitations_for(&r.test_result),
                 test_result: r.test_result.clone(),
                 pulled_at: r.pulled_at,
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod limitation_tests {
+    use super::limitations_for;
+
+    #[test]
+    fn only_basic_builds_carry_limitations() {
+        assert!(limitations_for("full").is_empty());
+        assert!(limitations_for("failed").is_empty());
+        assert!(!limitations_for("basic").is_empty());
+    }
 }
