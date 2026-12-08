@@ -6,13 +6,25 @@
 //! - `nephos openapi` prints the OpenAPI 3.1 document as JSON and exits
 //!   without reading any configuration or touching a database.
 
-use anyhow::Context;
 use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
+use ipnet::Ipv4Net;
 use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
+use nephos_engine::gate::{ClusterGate, POLL_INTERVAL, QuorumSource};
+use nephos_engine::operations::Registry;
+use nephos_engine::operations::adapter::TypedProvider;
+use nephos_engine::queue::Queue;
+use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
+use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
+use nephos_prov_vm::{VmCtx, VmProvider};
+use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
 use nephos_store::Database;
+use nephos_store::secrets::SecretStore;
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -116,19 +128,123 @@ async fn serve() -> anyhow::Result<()> {
             info!("HTTP API drained; exiting");
         }
         Role::Worker => {
-            // Honest about the current state: there is no engine to run yet,
-            // so the worker only proves configuration and start-up work.
+            // Wire the typed providers (VPC, subnet, VM) into the engine,
+            // registered by kind, and run the reconcile loop until
+            // SIGINT/SIGTERM.
+            let secrets = SecretStore::from_file(&config.master_key_file).with_context(|| {
+                format!(
+                    "load the master keys from {}",
+                    config.master_key_file.display()
+                )
+            })?;
+            let engine = build_engine(db.pool().clone(), &secrets).await?;
             info!(
                 role = "worker",
-                "the engine is not wired up yet, so there is no work to do; \
-                 waiting for SIGINT/SIGTERM"
+                providers = engine.registry().len(),
+                "engine running"
             );
-            shutdown_signal().await;
-            info!("worker shutting down");
+            loop {
+                match engine.run_once().await {
+                    Ok(None) => {
+                        // Nothing due: wait for a wake-up from the queue.
+                        engine
+                            .queue()
+                            .listener()
+                            .await
+                            .context("listen for job wake-ups")?
+                            .wait(Duration::from_secs(30))
+                            .await
+                            .ok();
+                    }
+                    Ok(Some(outcome)) => {
+                        info!(outcome = ?outcome, "reconcile job finished");
+                    }
+                    Err(err) => {
+                        warn!(%err, "reconcile job errored");
+                    }
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+/// Builds the engine with the typed providers registered by kind (VPC,
+/// subnet, VM), and starts the cluster-gate poll task (NFR-06).
+///
+/// The guarded Proxmox client comes from the `proxmox_connections` row and
+/// the secrets store (DB-09); ARC-01 keeps Proxmox traffic inside
+/// `pve-client`.
+async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Engine> {
+    let vm_ctx = VmCtx::connect(&pool, secrets)
+        .await
+        .context("build the guarded Proxmox client (proxmox_connections)")?;
+    let pve = vm_ctx.pve.clone();
+    let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
+    let registry = {
+        let mut r = Registry::new();
+        r.register(Box::new(TypedProvider::new(
+            VpcProvider,
+            VpcCtx {
+                sdn,
+                pool: Some(pool.clone()),
+            },
+        )));
+        r.register(Box::new(TypedProvider::new(
+            SubnetProvider,
+            SubnetCtx::new(pool.clone(), pve.clone(), default_vpc_range()),
+        )));
+        r.register(Box::new(TypedProvider::new(VmProvider, vm_ctx)));
+        r
+    };
+    let gate = ClusterGate::new();
+    let quorum_source: Arc<dyn QuorumSource> = Arc::new(pve);
+    let gate_poller = gate.clone();
+    tokio::spawn(async move {
+        gate_poller.run(quorum_source, POLL_INTERVAL).await;
+    });
+    Ok(Engine::new(pool, registry, gate))
+}
+
+/// The engine the worker role runs: queue, reconciler (with the cluster
+/// gate), registry.
+struct Engine {
+    queue: Queue,
+    reconciler: Reconciler,
+}
+
+impl Engine {
+    fn new(pool: PgPool, registry: Registry, gate: ClusterGate) -> Self {
+        let queue = Queue::new(&pool);
+        let reconciler = Reconciler::new(pool, queue.clone(), registry).with_gate(gate);
+        Self { queue, reconciler }
+    }
+
+    /// Runs one due reconcile job.
+    async fn run_once(&self) -> anyhow::Result<Option<ReconcileOutcome>> {
+        self.reconciler
+            .run_once()
+            .await
+            .context("run one reconcile job")
+    }
+
+    /// The job queue.
+    fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// The provider registry (for introspection/logging).
+    fn registry(&self) -> &Registry {
+        self.reconciler.registry()
+    }
+}
+
+/// The default VPC /16 subnets are allocated from (NET-02).
+fn default_vpc_range() -> Ipv4Net {
+    "172.16.0.0/16"
+        .parse()
+        .expect("default VPC range is a valid /16")
 }
 
 /// Installs the JSON logger on stdout: UTC timestamps (AD-11) and an

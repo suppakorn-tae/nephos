@@ -299,6 +299,8 @@ Supertype of every project resource: identity, name, owner tree, lifecycle and g
 | `observed_generation` | `bigint` |  |  | `0` | set by reconciler |
 | `error_reason` | `text` | yes |  |  | what failed |
 | `error_hint` | `text` | yes |  |  | what to do next (UX-03) |
+| `spec` | `jsonb` |  |  | `'{}'` | the kind's typed spec, as JSON |
+| `status` | `jsonb` |  |  | `'{}'` | the kind's typed status, as JSON |
 | `created_by` | `uuid` | yes | FK |  |  |
 | `created_at` | `timestamptz` |  |  | `now()` |  |
 | `updated_at` | `timestamptz` |  |  | `now()` |  |
