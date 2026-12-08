@@ -422,10 +422,12 @@ impl SubnetProvider {
 }
 
 /// The VNet id derived from the resource uuid: `nx` plus six hex characters
-/// (SDN ids are at most 8 characters, NET-08).
+/// (SDN ids are at most 8 characters, NET-08). The characters come from the
+/// random tail of the UUIDv7: its head is a millisecond timestamp, so ids
+/// created close together would share it and collide.
 fn vnet_id_of(id: ResourceId) -> String {
     let hex = id.as_uuid().simple().to_string();
-    format!("nx{}", &hex[..6])
+    format!("nx{}", &hex[hex.len() - 6..])
 }
 
 /// Whether `cidr` sits inside `range` (used to reject a user-chosen /24
