@@ -33,6 +33,7 @@ use time::Duration as TimeDuration;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::gate::{ClusterGate, READ_ONLY_REASON, RECHECK_AFTER};
 use super::operations::{EngineResource, Operation, OperationStatus, Registry, Step, StepOutcome};
 use super::queue::{DEFAULT_CHANNEL, FailOutcome, Queue, RetryPolicy, Settle, Settled, WorkerId};
 use nephos_core::condition::{ConditionStatus, ConditionType};
@@ -67,6 +68,8 @@ pub struct Reconciler {
     registry: Registry,
     /// Context handed to every provider call (downcast by the provider).
     ctx: Box<dyn Any + Send + Sync>,
+    /// Pauses provider steps while Proxmox has no quorum (NFR-06).
+    gate: Option<ClusterGate>,
 }
 
 impl Reconciler {
@@ -84,7 +87,21 @@ impl Reconciler {
             queue,
             registry,
             ctx: Box::new(ctx),
+            gate: None,
         }
+    }
+
+    /// Pauses every provider step and delete while `gate` says the cluster is
+    /// read-only; the job waits (`Wait("cluster is read-only")`) and runs
+    /// again on its own once quorum is back.
+    #[must_use]
+    pub fn with_gate(mut self, gate: ClusterGate) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn read_only(&self) -> bool {
+        self.gate.as_ref().is_some_and(ClusterGate::is_read_only)
     }
 
     /// The connection pool.
@@ -135,6 +152,10 @@ impl Reconciler {
 
         // Deletion: owned children first, then the resource itself (ARC-08).
         if resource.deleting_at.is_some() {
+            if self.read_only() {
+                let outcome = self.wait_read_only(&resource, adopt).await?;
+                return Ok(Run::new(outcome, None));
+            }
             let outcome = self.delete_resource(&mut resource, adopt).await?;
             return Ok(Run::new(outcome, None));
         }
@@ -162,7 +183,12 @@ impl Reconciler {
 
         let mut terminal: Option<(OperationStatus, Option<OffsetDateTime>)> = None;
         for _ in 0..MAX_STEPS {
-            let step = provider.reconcile(self.ctx.as_ref(), &mut resource).await;
+            let step = if self.read_only() {
+                tracing::info!(resource = %resource.id, reason = READ_ONLY_REASON, "job waits");
+                Step::Wait(RECHECK_AFTER)
+            } else {
+                provider.reconcile(self.ctx.as_ref(), &mut resource).await
+            };
             let started = OffsetDateTime::now_utc();
             match step {
                 Step::Done => {
@@ -311,6 +337,31 @@ impl Reconciler {
                 Err(err)
             }
         }
+    }
+
+    /// Records a wait on `operation` and re-queues the job, without touching
+    /// Proxmox: the cluster is read-only.
+    async fn wait_read_only(
+        &self,
+        resource: &EngineResource,
+        adopt: Option<Uuid>,
+    ) -> Result<ReconcileOutcome> {
+        tracing::info!(resource = %resource.id, reason = READ_ONLY_REASON, "job waits");
+        let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
+        let started = OffsetDateTime::now_utc();
+        let run_after =
+            started + TimeDuration::try_from(RECHECK_AFTER).unwrap_or(TimeDuration::ZERO);
+        self.commit_step(
+            resource,
+            operation_id,
+            seq,
+            "wait",
+            started,
+            StepOutcome::Ok,
+            Tail::Wait(run_after),
+        )
+        .await?;
+        Ok(ReconcileOutcome::Waiting { run_after })
     }
 
     // --- database access -------------------------------------------------
@@ -1020,6 +1071,54 @@ mod tests {
         assert!(matches!(outcome, ReconcileOutcome::Current));
         let after = read_resource(pool, id).await;
         assert_eq!(after, before, "second run changes nothing (ARC-03)");
+    }
+
+    #[tokio::test]
+    async fn quorum_loss_pauses_the_job_and_it_resumes_on_its_own() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Counting(Arc<AtomicU32>);
+        #[async_trait::async_trait]
+        impl Provider for Counting {
+            fn kind(&self) -> &str {
+                "fake"
+            }
+            async fn reconcile(&self, _ctx: &dyn Any, _resource: &mut EngineResource) -> Step {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Step::Done
+            }
+        }
+
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 2, 0, None).await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let gate = ClusterGate::new();
+        let mut registry = Registry::new();
+        registry.register(Box::new(Counting(calls.clone())));
+        let reconciler =
+            Reconciler::new(pool.clone(), Queue::new(pool), registry, Ctx).with_gate(gate.clone());
+
+        // No quorum: the job waits, the provider is never called, nothing fails.
+        gate.set_quorate(false);
+        for _ in 0..2 {
+            let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
+            assert!(matches!(outcome, ReconcileOutcome::Waiting { .. }));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no mutating step ran");
+        let r = read_resource(pool, id).await;
+        assert!(!r.is_current());
+        assert_ne!(r.phase, Phase::Error);
+
+        // Quorum is back: the same resource now reconciles.
+        gate.set_quorate(true);
+        let outcome = reconciler.reconcile_resource(id).await.expect("reconcile");
+        assert!(matches!(outcome, ReconcileOutcome::Current));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(read_resource(pool, id).await.is_current());
     }
 
     #[tokio::test]

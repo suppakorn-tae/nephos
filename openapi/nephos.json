@@ -4335,9 +4335,14 @@
         "description": "Body of `GET /readyz`.",
         "required": [
           "status",
-          "database"
+          "database",
+          "cluster_read_only"
         ],
         "properties": {
+          "cluster_read_only": {
+            "type": "boolean",
+            "description": "`true` while Proxmox has no quorum: Nephos still answers reads, but\njobs that change Proxmox wait until quorum is back (NFR-06)."
+          },
           "database": {
             "type": "string",
             "description": "`\"ok\"`, or what failed and what to do about it."
