@@ -400,9 +400,17 @@ pub async fn allocate_vmid(pool: &PgPool, purpose: VmidPurpose, min: i32) -> Res
 /// Frees a VMID. Returns whether it was allocated. Refused by the database
 /// while a VM or gateway still references it.
 pub async fn release_vmid(pool: &PgPool, vmid: i32) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    release_vmid_in(&mut conn, vmid).await
+}
+
+/// [`release_vmid`] on a caller-owned connection or transaction (pass
+/// `&mut *tx`), so the release commits or rolls back with the caller's other
+/// writes. The one place the `vmids` delete lives.
+pub async fn release_vmid_in(conn: &mut sqlx::PgConnection, vmid: i32) -> Result<bool> {
     let done = sqlx::query("delete from vmids where vmid = $1")
         .bind(vmid)
-        .execute(pool)
+        .execute(conn)
         .await?;
     Ok(done.rows_affected() > 0)
 }
