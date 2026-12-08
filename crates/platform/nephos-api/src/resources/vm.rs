@@ -213,22 +213,38 @@ fn password_of(map: &Map<String, Value>) -> Result<Option<&str>, SpecError> {
     }
 }
 
-/// The OpenSSH text and SHA-256 fingerprint of a pasted public key.
-fn parse_public_key(text: &str) -> Result<(String, String), SpecError> {
-    let key = ssh_key::PublicKey::from_openssh(text.trim()).map_err(|_| {
+/// The longest key text accepted (a 16384-bit RSA key is about 3 KiB).
+const MAX_KEY_LEN: usize = 8192;
+/// The longest comment kept on a key line.
+const MAX_COMMENT_LEN: usize = 100;
+
+/// The canonical one-line form and SHA-256 fingerprint of a public key.
+///
+/// The line is built only from the parsed key: `algorithm base64`, plus the
+/// comment when it is short and free of control characters. Raw text (a
+/// newline in a comment, trailing data) never reaches `vm_ssh_keys` or
+/// Proxmox, so one key cannot smuggle in a second `authorized_keys` line.
+fn canonical_key(text: &str) -> Result<(String, String), SpecError> {
+    let bad = || {
         invalid(
-            "a pasted key is not a valid OpenSSH public key",
-            "paste the whole line of a .pub file",
+            "a key is not a valid OpenSSH public key",
+            "use the whole line of a .pub file",
         )
-    })?;
+    };
+    if text.len() > MAX_KEY_LEN {
+        return Err(bad());
+    }
+    let mut key = ssh_key::PublicKey::from_openssh(text.trim()).map_err(|_| bad())?;
+    let comment = key.comment().to_string();
+    if comment.chars().any(char::is_control) || comment.chars().count() > MAX_COMMENT_LEN {
+        key.set_comment("");
+    }
     let fingerprint = ssh_key::Fingerprint::new(ssh_key::HashAlg::Sha256, key.key_data());
-    let openssh = key.to_openssh().map_err(|_| {
-        invalid(
-            "a pasted key is not a valid OpenSSH public key",
-            "paste the whole line of a .pub file",
-        )
-    })?;
-    Ok((openssh, fingerprint.to_string()))
+    let line = key.to_openssh().map_err(|_| bad())?;
+    if line.chars().any(char::is_control) {
+        return Err(bad());
+    }
+    Ok((line, fingerprint.to_string()))
 }
 
 /// Shape checks of the login fields on a create (no database).
@@ -236,7 +252,7 @@ fn check_login(map: &Map<String, Value>) -> Result<(), SpecError> {
     uuid_list(map, "ssh_key_ids")?;
     uuid_list(map, "member_key_user_ids")?;
     for key in string_list(map, "ssh_public_keys")? {
-        parse_public_key(key)?;
+        canonical_key(key)?;
     }
     if password_of(map)?.is_some() && map.get("password_login") != Some(&Value::Bool(true)) {
         return Err(invalid(
@@ -265,8 +281,8 @@ async fn resolve_keys(
     let mut rows: Vec<KeyRow> = Vec::new();
     let saved = uuid_list(map, "ssh_key_ids")?;
     if !saved.is_empty() {
-        let found: Vec<(Uuid, String, String)> = sqlx::query_as(
-            "select id, public_key, fingerprint from ssh_keys \
+        let found: Vec<(Uuid, String)> = sqlx::query_as(
+            "select id, public_key from ssh_keys \
              where id = any($1) and user_id = $2 order by created_at, id",
         )
         .bind(&saved)
@@ -280,7 +296,8 @@ async fn resolve_keys(
                 "pick keys from your own profile",
             ));
         }
-        for (id, public_key, fingerprint) in found {
+        for (id, text) in found {
+            let (public_key, fingerprint) = canonical_key(&text)?;
             rows.push(KeyRow {
                 fingerprint,
                 public_key,
@@ -306,14 +323,18 @@ async fn resolve_keys(
                 "pick project members",
             ));
         }
-        let found: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
-            "select id, user_id, public_key, fingerprint from ssh_keys \
+        let found: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "select id, user_id, public_key from ssh_keys \
              where user_id = any($1) order by created_at, id",
         )
         .bind(&users)
         .fetch_all(pool)
         .await?;
-        for (id, user_id, public_key, fingerprint) in found {
+        for (id, user_id, text) in found {
+            // A member's stored key that no longer parses is skipped, not trusted.
+            let Ok((public_key, fingerprint)) = canonical_key(&text) else {
+                continue;
+            };
             rows.push(KeyRow {
                 fingerprint,
                 public_key,
@@ -324,7 +345,7 @@ async fn resolve_keys(
         }
     }
     for text in string_list(map, "ssh_public_keys")? {
-        let (public_key, fingerprint) = parse_public_key(text)?;
+        let (public_key, fingerprint) = canonical_key(text)?;
         rows.push(KeyRow {
             fingerprint,
             public_key,
@@ -338,12 +359,23 @@ async fn resolve_keys(
     Ok(rows)
 }
 
-/// The salted SHA-512 crypt hash of `password` (`$6$...`).
-fn hash_password(password: &str) -> Result<String, SpecError> {
-    ShaCrypt::default()
-        .hash_password(password.as_bytes())
-        .map(|h| h.to_string())
-        .map_err(|_| invalid("the password could not be hashed", "try again"))
+/// SHA-crypt rounds: well above the library default of 5000.
+const HASH_ROUNDS: u32 = 100_000;
+
+/// The salted SHA-512 crypt hash of `password` (`$6$rounds=...`), computed off
+/// the async threads; the plaintext is wiped when the work is done.
+async fn hash_password(password: zeroize::Zeroizing<String>) -> Result<String, SpecError> {
+    let failed = || invalid("the password could not be hashed", "try again");
+    let params = sha_crypt::Params::new(HASH_ROUNDS).map_err(|_| failed())?;
+    let hasher = ShaCrypt::new(sha_crypt::Algorithm::Sha512Crypt, params);
+    tokio::task::spawn_blocking(move || {
+        hasher
+            .hash_password(password.as_bytes())
+            .map(|h| h.to_string())
+    })
+    .await
+    .map_err(|_| failed())?
+    .map_err(|_| failed())
 }
 
 /// The stored spec as a JSON object without `project_id`.
@@ -441,17 +473,32 @@ impl KindSpecStore for VmSpecStore {
             .map_err(from_failure)
     }
 
+    fn authorize(&self, member: &ProjectMember, spec: &Value) -> Result<(), SpecError> {
+        // Who may pin a VM to a host is open (#190); admins only until decided.
+        // Checked before `validate`, so a refusal does not reveal whether the host exists.
+        let pins = spec.get("pinned_host_id").is_some_and(|v| !v.is_null());
+        if pins && !member.caller.is_admin() {
+            return Err(SpecError::Forbidden);
+        }
+        Ok(())
+    }
+
     async fn prepare(
         &self,
         pool: &PgPool,
         member: &ProjectMember,
         spec: Value,
     ) -> Result<Value, SpecError> {
-        let mut map = object(&spec)?.clone();
-        // Who may pin a VM to a host is open (#190); admins only until decided.
-        if map.get("pinned_host_id").is_some_and(|v| !v.is_null()) && !member.caller.is_admin() {
-            return Err(SpecError::Forbidden);
-        }
+        let Value::Object(mut map) = spec else {
+            return Err(invalid(
+                "the spec must be a JSON object",
+                "send {\"vcpu\": 2, ...}",
+            ));
+        };
+        let password = match map.remove("password") {
+            Some(Value::String(p)) => Some(zeroize::Zeroizing::new(p)),
+            _ => None,
+        };
         let keys: Vec<Value> = resolve_keys(pool, member, &map)
             .await?
             .into_iter()
@@ -465,7 +512,10 @@ impl KindSpecStore for VmSpecStore {
                 })
             })
             .collect();
-        let password_hash = password_of(&map)?.map(hash_password).transpose()?;
+        let password_hash = match password {
+            Some(p) => Some(hash_password(p).await?),
+            None => None,
+        };
         for key in LOGIN_FIELDS {
             map.remove(*key);
         }
@@ -553,7 +603,14 @@ impl KindSpecStore for VmSpecStore {
             .bind(id("ssh_key_id"))
             .bind(id("for_user_id"))
             .execute(&mut *conn)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // A saved key deleted between `prepare` and here.
+                sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+                    SpecError::Conflict("a saved key was removed while the VM was being created")
+                }
+                e => SpecError::Database(e),
+            })?;
         }
         Ok(())
     }
@@ -577,7 +634,8 @@ impl KindSpecStore for VmSpecStore {
             "update virtual_machines set shape_id = $2, vcpu = $3, memory_mib = $4, \
              boot_disk_gib = $5, cpu_type = $6::cpu_type, cpu_limit = $7::float8::numeric, \
              cpu_units = $8, login_user = $9, password_login = $10, package_upgrade = $11, \
-             serial_console = $12, desired_power = $13 \
+             serial_console = $12, desired_power = $13, \
+             password_hash = case when $10 then password_hash end \
              where id = $1",
         )
         .bind(resource_id)
@@ -603,5 +661,40 @@ impl KindSpecStore for VmSpecStore {
             return Ok(None);
         };
         Ok(Some(Value::Object(stored(&row.spec)?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDvqaOcw1cS5tOLE9yq0NsfKcJkuiOQuqKcB1IidWonF";
+
+    #[test]
+    fn canonical_key_keeps_a_clean_comment() {
+        let (line, fp) = canonical_key(&format!("{KEY} laptop@nephos\n")).expect("key");
+        assert_eq!(line, format!("{KEY} laptop@nephos"));
+        assert!(fp.starts_with("SHA256:"));
+    }
+
+    #[test]
+    fn canonical_key_never_emits_a_second_line() {
+        for text in [
+            format!("{KEY} a\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC evil"),
+            format!("{KEY} a\r\nb"),
+            format!("{KEY} a\u{7}b"),
+        ] {
+            if let Ok((line, _)) = canonical_key(&text) {
+                assert!(!line.chars().any(char::is_control), "{line:?}");
+                assert!(!line.contains("evil"), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_key_refuses_junk_and_huge_input() {
+        assert!(canonical_key("not a key").is_err());
+        assert!(canonical_key(&format!("{KEY} {}", "x".repeat(MAX_KEY_LEN))).is_err());
     }
 }

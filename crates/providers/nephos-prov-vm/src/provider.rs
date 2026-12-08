@@ -631,16 +631,18 @@ impl VmProvider {
                 .fetch_optional(&ctx.pool)
                 .await?;
         let ssh_keys: Vec<String> = sqlx::query_scalar(
-            "select public_key from vm_ssh_keys where vm_id = $1 order by added_at",
+            "select public_key from vm_ssh_keys where vm_id = $1 order by added_at, fingerprint",
         )
         .bind(r.id.as_uuid())
         .fetch_all(&ctx.pool)
         .await?;
-        let password_hash: Option<String> =
-            sqlx::query_scalar("select password_hash from virtual_machines where id = $1")
-                .bind(r.id.as_uuid())
-                .fetch_one(&ctx.pool)
-                .await?;
+        let password_hash: Option<String> = sqlx::query_scalar(
+            "select case when password_login then password_hash end \
+                 from virtual_machines where id = $1",
+        )
+        .bind(r.id.as_uuid())
+        .fetch_one(&ctx.pool)
+        .await?;
         Ok(CloudInitInput {
             login_user: row.spec.login_user.clone(),
             ssh_keys,

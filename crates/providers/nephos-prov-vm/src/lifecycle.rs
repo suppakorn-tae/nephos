@@ -998,12 +998,14 @@ mod tests {
             .await
             .expect("insert key");
         }
-        sqlx::query("update virtual_machines set password_hash = $2 where id = $1")
-            .bind(id)
-            .bind("$6$salt$hashvalue")
-            .execute(pool)
-            .await
-            .expect("set hash");
+        sqlx::query(
+            "update virtual_machines set password_hash = $2, password_login = true where id = $1",
+        )
+        .bind(id)
+        .bind("$6$salt$hashvalue")
+        .execute(pool)
+        .await
+        .expect("set hash");
         pool_member(&f, vmid);
         vm_config(&f, vmid);
         f.on(

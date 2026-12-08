@@ -226,6 +226,7 @@ impl From<SpecError> for ApiError {
     fn from(e: SpecError) -> Self {
         match e {
             SpecError::Invalid { reason, hint } => Self::InvalidSpec(reason, hint),
+            SpecError::Conflict(m) => Self::Common(Error::Conflict(m)),
             SpecError::Forbidden => Self::Common(Error::Forbidden),
             SpecError::Database(e) => Self::Common(e.into()),
         }
@@ -483,6 +484,7 @@ pub async fn create_resource(
             "a name is 1-63 characters: lower-case letters, digits and dashes, not starting or ending with a dash",
         ));
     }
+    store.authorize(&member, &spec)?;
     store.validate(pool, project, &spec, None).await?;
     let spec = store.prepare(pool, &member, spec).await?;
 

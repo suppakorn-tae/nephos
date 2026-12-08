@@ -29,6 +29,9 @@ pub enum SpecError {
     /// The caller's role may not set something in the spec.
     #[error("the caller may not set this field")]
     Forbidden,
+    /// The spec clashes with the current state (HTTP 409).
+    #[error("{0}")]
+    Conflict(&'static str),
     /// The database failed.
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -51,6 +54,13 @@ pub trait KindSpecStore: Send + Sync {
         new: &Value,
         old: Option<&Value>,
     ) -> Result<(), SpecError>;
+
+    /// Whether the caller's role may set everything in a create spec. Runs
+    /// before [`Self::validate`], so a refusal reveals nothing about the world.
+    /// The default allows everything.
+    fn authorize(&self, _member: &ProjectMember, _spec: &Value) -> Result<(), SpecError> {
+        Ok(())
+    }
 
     /// Turns the client's create spec into the one [`Self::insert`] stores:
     /// checks what the caller's role may set, resolves references that belong

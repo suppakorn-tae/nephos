@@ -861,8 +861,8 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `mac_address` | `macaddr` |  | U |  | chosen before create |
 | `private_ip` | `inet` | yes | U |  | DHCP reservation (AD-06) |
 | `login_user` | `text` |  |  |  | image default (KEY-01) |
-| `password_login` | `boolean` |  |  | `false` | KEY-04; password never stored |
-| `password_hash` | `text` | yes |  |  | SHA-512 crypt hash for cloud-init `cipassword` (KEY-04); the password itself is never stored |
+| `password_login` | `boolean` |  |  | `false` | KEY-04; the password is never stored, its hash is (`password_hash`) |
+| `password_hash` | `text` | yes |  |  | SHA-512 crypt hash for cloud-init `cipassword` (KEY-04); the password is never stored; its hash is. Cleared when `password_login` is turned off |
 | `package_upgrade` | `boolean` |  |  | `true` | IMG-13 |
 | `serial_console` | `boolean` |  |  | `true` | VM-09 |
 | `power_state` | `vm_power_state` |  |  | `'provisioning'` |  |

@@ -50,7 +50,7 @@ pub struct CloudInitInput {
 fn url_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(char::from(b));
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -69,7 +69,14 @@ pub fn cloud_init(input: &CloudInitInput) -> (BTreeMap<String, String>, Vec<Stri
     set.insert("ciuser".into(), input.login_user.clone());
     if !input.ssh_keys.is_empty() {
         // Proxmox wants one key per line, URL-encoded (`format: urlencoded`).
-        set.insert("sshkeys".into(), url_encode(&input.ssh_keys.join("\n")));
+        // One line per key; a key holding a control character is dropped.
+        let lines: Vec<&str> = input
+            .ssh_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| !k.chars().any(char::is_control))
+            .collect();
+        set.insert("sshkeys".into(), url_encode(&lines.join("\n")));
     }
     match &input.password_hash {
         Some(hash) => {

@@ -1067,3 +1067,67 @@ async fn create_form_lists_and_their_access() {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
 }
+
+#[tokio::test]
+async fn vm_create_never_places_a_key_with_a_newline() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (owner, token) = signed_in(&server, "tae", false).await;
+    let (friend, _) = signed_in(&server, "friend", false).await;
+    let p = project(&server, &token).await;
+    add_member(server.pool(), p, friend.id, "member").await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let evil = format!("{KEY_SAVED}\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC evil@x");
+    let saved = save_key(server.pool(), owner.id, "bad", &evil, "SHA256:bad1").await;
+    save_key(server.pool(), friend.id, "bad", &evil, "SHA256:bad2").await;
+    let base = format!("/api/projects/{p}/vm");
+
+    // A pasted key whose comment holds a newline is cleaned or refused.
+    let mut body = vm_body(&world);
+    body["spec"]["ssh_public_keys"] = json!([format!("{KEY_PASTED}\nssh-rsa AAAAB3 evil")]);
+    body["spec"]["member_key_user_ids"] = json!([friend.id]);
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert!(
+        r.status == StatusCode::ACCEPTED || r.status == StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        r.text
+    );
+    // A saved key with a newline in its stored text is cleaned or refused.
+    let mut body = vm_body(&world);
+    body["name"] = json!("web2");
+    body["spec"]["ssh_key_ids"] = json!([saved]);
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert!(
+        r.status == StatusCode::ACCEPTED || r.status == StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        r.text
+    );
+    let bad: i64 = sqlx::query_scalar(
+        "select count(*) from vm_ssh_keys where public_key ~ '[[:cntrl:]]' or public_key like '%evil%'",
+    )
+    .fetch_one(server.pool())
+    .await
+    .expect("count");
+    assert_eq!(bad, 0, "no stored key line holds a control character");
+}
+
+#[tokio::test]
+async fn pinned_host_refusal_does_not_reveal_whether_the_host_exists() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let mut body = vm_body(&world);
+    body["spec"]["pinned_host_id"] = json!(Uuid::now_v7());
+    let r = post_json(
+        &server,
+        &format!("/api/projects/{p}/vm"),
+        body,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+}
