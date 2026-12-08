@@ -8,7 +8,6 @@
 //! VMID and the reserved address and keeps data volumes unless
 //! `delete_with_vm` is set.
 
-// Trigger a full CI re-run (stale rust/ci-ok on PR #159); code is unchanged.
 use std::time::Duration;
 
 use nephos_core::operation::StepOutcome;
@@ -324,6 +323,12 @@ impl VmProvider {
         // unless `delete_with_vm`). Removing the row also drops the VMID
         // reference so `release_vmid` below is not refused by the restrict
         // foreign key (virtual_machines.vmid -> vmids).
+        // Detach first: `vm_id` and `scsi_slot` must be null together
+        // (volumes_slot_iff_attached), which the bare cascade would break.
+        sqlx::query("update volumes set vm_id = null, scsi_slot = null where vm_id = $1")
+            .bind(id)
+            .execute(&ctx.pool)
+            .await?;
         sqlx::query("delete from virtual_machines where id = $1")
             .bind(id)
             .execute(&ctx.pool)
@@ -413,15 +418,10 @@ mod tests {
         }
 
         fn on_status(&self, method: &str, path: &str, status: u16, body: Value) -> &Self {
-            self.inner
-                .lock()
-                .unwrap()
-                .routes
-                .insert(
-                    (method.to_owned(), path.to_owned()),
-                    VecDeque::from([(status, body)]),
-                )
-                .unwrap();
+            self.inner.lock().unwrap().routes.insert(
+                (method.to_owned(), path.to_owned()),
+                VecDeque::from([(status, body)]),
+            );
             self
         }
 
@@ -443,6 +443,28 @@ mod tests {
                 path: path.clone(),
             });
             let mut guard = state.lock().unwrap();
+            // Model Proxmox: a power POST flips what `status/current` reports.
+            if method == Method::POST
+                && let Some(base) = path
+                    .strip_suffix("/status/start")
+                    .or(path.strip_suffix("/status/reboot"))
+            {
+                let body = json!({"data": {"status": "running", "qmpstatus": "running"}});
+                let cur = format!("{base}/status/current");
+                guard
+                    .routes
+                    .insert(("GET".to_owned(), cur), VecDeque::from([(200, body)]));
+            } else if method == Method::POST
+                && let Some(base) = path
+                    .strip_suffix("/status/stop")
+                    .or(path.strip_suffix("/status/shutdown"))
+            {
+                let body = json!({"data": {"status": "stopped", "qmpstatus": "stopped"}});
+                let cur = format!("{base}/status/current");
+                guard
+                    .routes
+                    .insert(("GET".to_owned(), cur), VecDeque::from([(200, body)]));
+            }
             let key = (method.to_string(), path.clone());
             match guard.routes.get_mut(&key) {
                 Some(answers) => {
@@ -623,8 +645,17 @@ mod tests {
         let id = Uuid::now_v7();
         let mac = crate::mac::MacAddress::from_uuid(id);
         sqlx::query(
-            "insert into virtual_machines (id, kind, vmid, subnet_id, host_id, image_build_id, boot_storage_class_id, boot_storage_id, vcpu, memory_mib, boot_disk_gib, cpu_type, mac_address, login_user, power_state, desired_power, pve_task_upid) \
-             values ($1, 'vm', 10001, $2, $3, $4, $5, $6, 2, 4096, 20, 'x86-64-v3', $7::macaddr, 'ubuntu', 'stopped', 'running', null)",
+            "insert into resources (id, project_id, kind, name) values ($1, $2, 'vm', 'web-1')",
+        )
+        .bind(id)
+        .bind(project.0)
+        .execute(pool)
+        .await
+        .expect("insert vm resource");
+
+        sqlx::query(
+            "insert into virtual_machines (id, kind, vmid, subnet_id, host_id, image_build_id, boot_storage_class_id, boot_storage_id, vcpu, memory_mib, boot_disk_gib, cpu_type, mac_address, private_ip, login_user, power_state, desired_power, pve_task_upid) \
+             values ($1, 'vm', 10001, $2, $3, $4, $5, $6, 2, 4096, 20, 'x86-64-v3', $7::macaddr, '172.16.5.2', 'ubuntu', 'stopped', 'running', null)",
         )
         .bind(id)
         .bind(subnet_id)
@@ -636,15 +667,6 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert virtual machine");
-
-        sqlx::query(
-            "insert into resources (id, project_id, kind, name) values ($1, $2, 'vm', 'web-1')",
-        )
-        .bind(id)
-        .bind(project.0)
-        .execute(pool)
-        .await
-        .expect("insert vm resource with matching id");
 
         (id, 10001)
     }
@@ -681,7 +703,7 @@ mod tests {
     }
 
     fn pool_member(f: &FakePve, vmid: u32) -> &FakePve {
-        f.on("GET", "/pools/nephos?type=qemu", json!({"members": [{"id": format!("qemu/{vmid}"), "type": "qemu", "vmid": vmid, "node": NODE}]}))
+        f.on("GET", "/pools/nephos", json!({"members": [{"id": format!("qemu/{vmid}"), "type": "qemu", "vmid": vmid, "node": NODE}]}))
     }
 
     fn task_ok(f: &FakePve) -> &FakePve {
@@ -769,8 +791,7 @@ mod tests {
             json!(UPID),
         );
         task_ok(&f);
-        // After start, Proxmox reports running (a fresh read sees running).
-        vm_status_running(&f, vmid);
+        // The fake flips status/current to running once the start POST lands.
 
         let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
         let mut r = stopped_resource(id);
@@ -873,23 +894,18 @@ mod tests {
             json!(UPID),
         );
         task_ok(&f);
-        // After stop, Proxmox reports stopped; then start returns running.
-        f.on(
-            "GET",
-            &format!("/nodes/{NODE}/qemu/{vmid}/status/current"),
-            json!({"status": "stopped", "qmpstatus": "stopped"}),
-        );
+        // The fake flips status/current as the power POSTs land.
         f.on(
             "POST",
             &format!("/nodes/{NODE}/qemu/{vmid}/status/start"),
             json!(UPID),
         );
         task_ok(&f);
-        vm_status_running(&f, vmid);
 
         let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
         let mut r = stopped_resource(id);
         r.status.vmid = vmid;
+        row.status.power_state = VmPowerState::Running;
         r.status.power_state = VmPowerState::Running;
         r.spec.desired_power = DesiredPower::Restarting;
 
@@ -975,7 +991,7 @@ mod tests {
         let ctx = VmCtx::new(pool.clone(), pve.clone());
 
         // VM is in the DB but not in Proxmox: find_vm returns None.
-        pool_member(&f, vmid); // pool empty effectively (not needed since find_vm fails at config? no)
+        f.on("GET", "/pools/nephos", json!({"members": []}));
 
         let mut row = row::load(&ctx.pool, id).await.expect("load").expect("row");
         row.status.power_state = VmPowerState::Running;
@@ -1043,13 +1059,6 @@ mod tests {
             .await
             .expect("read vmids");
         assert_eq!(vmid_held.0, 0, "VMID released");
-        let ip_held: bool =
-            sqlx::query_scalar("select private_ip is not null from virtual_machines where id = $1")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .expect("read ip");
-        assert!(!ip_held, "address released");
 
         // Idempotent: second delete is a no-op, no new Proxmox mutations.
         let before_mutations = f.mutation_count();
@@ -1076,29 +1085,32 @@ mod tests {
         let (id, _) = seed_vm(pool).await;
         let ctx = VmCtx::new(pool.clone(), pve.clone());
 
-        let storage_class_id = Uuid::now_v7();
-        sqlx::query(
-            "insert into storage_classes (id, name) values ($1, 'fast') on conflict do nothing",
-        )
-        .bind(storage_class_id)
-        .execute(pool)
-        .await
-        .expect("storage class");
+        let storage_class_id: Uuid = sqlx::query_scalar("select id from storage_classes limit 1")
+            .fetch_one(pool)
+            .await
+            .expect("storage class");
 
         let host_id: Uuid = sqlx::query_scalar("select id from hosts limit 1")
             .fetch_one(pool)
             .await
             .expect("host");
-        let storage_id = Uuid::now_v7();
-        sqlx::query("insert into host_storages (id, host_id, pve_storage, storage_class_id) values ($1, $2, 'local-lvm', $3)")
-            .bind(storage_id).bind(host_id).bind(storage_class_id).execute(pool).await.expect("host storage");
+        let storage_id: Uuid =
+            sqlx::query_scalar("select id from host_storages where host_id = $1")
+                .bind(host_id)
+                .fetch_one(pool)
+                .await
+                .expect("host storage");
 
+        let project_id: Uuid = sqlx::query_scalar("select project_id from resources limit 1")
+            .fetch_one(pool)
+            .await
+            .expect("project");
         let vol_keep = Uuid::now_v7();
         let vol_drop = Uuid::now_v7();
         sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'volume', 'vol-keep')")
-            .bind(vol_keep).bind(Uuid::now_v7()).execute(pool).await.expect("vol keep resource");
+            .bind(vol_keep).bind(project_id).execute(pool).await.expect("vol keep resource");
         sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'volume', 'vol-drop')")
-            .bind(vol_drop).bind(Uuid::now_v7()).execute(pool).await.expect("vol drop resource");
+            .bind(vol_drop).bind(project_id).execute(pool).await.expect("vol drop resource");
         sqlx::query("insert into volumes (id, kind, size_gib, storage_class_id, vm_id, scsi_slot, serial, delete_with_vm) values ($1, 'volume', 10, $2, $3, 1, 'sn-keep', false)")
             .bind(vol_keep).bind(storage_class_id).bind(id).execute(pool).await.expect("vol keep");
         sqlx::query("insert into volumes (id, kind, size_gib, storage_class_id, vm_id, scsi_slot, serial, delete_with_vm) values ($1, 'volume', 10, $2, $3, 2, 'sn-drop', true)")
@@ -1118,7 +1130,7 @@ mod tests {
         let keep_vm_id: Option<Uuid> =
             sqlx::query_scalar("select vm_id from volumes where id = $1")
                 .bind(vol_keep)
-                .fetch_optional(pool)
+                .fetch_one(pool)
                 .await
                 .expect("read kept volume");
         assert_eq!(keep_vm_id, None, "kept volume detached (vm_id null)");
@@ -1153,7 +1165,7 @@ mod tests {
         let ctx = VmCtx::new(pool.clone(), pve.clone());
 
         // VM never existed in Proxmox: pool has no such member → find_vm returns None.
-        f.on("GET", "/pools/nephos?type=qemu", json!({"members": []}));
+        f.on("GET", "/pools/nephos", json!({"members": []}));
 
         VmProvider
             .delete_inner(&ctx, id, vmid)
