@@ -14,23 +14,24 @@
 //! When the row is missing (a project's default VPC, created by the engine),
 //! the provider derives the zone and allocates the VNI itself.
 
-use std::result::Result as StdResult;
 use std::time::Duration;
 
+mod alloc;
+mod sdn;
+
+pub use sdn::SdnClient;
+
+use alloc::{allocate_vrf_vni, generate_sdn_zone_id, stored_vpcs_row, zones_taken};
 use async_trait::async_trait;
 use ipnet::Ipv4Net;
 use nephos_core::error::{Error, Result};
-use nephos_core::ids::ResourceId;
 use nephos_core::operation::StepOutcome;
 use nephos_core::provider::{Outcome, Provider, Step, UserError, ValidationFailure, WaitReason};
 use nephos_core::resource::{Resource, is_valid_name};
-use pve_client::{Upid, Zone, ZoneSpec};
+use pve_client::ZoneSpec;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::ToSchema;
-
-/// How many VRF VNI candidates to try before giving up.
-const MAX_VRF_VNI_ATTEMPTS: usize = 128;
 
 /// The EVPN controller that every zone references. It is cluster-wide and
 /// pre-created; Nephos never creates or changes it.
@@ -38,44 +39,6 @@ const EVPN_CONTROLLER: &str = "evpn-controller-1";
 
 /// Exit nodes for every VPC zone (NET-04, NET-12).
 const EXIT_NODES: &[&str] = &["node-1", "node-2"];
-
-/// Abstraction over Proxmox SDN operations so the provider can be unit-tested
-/// with a fake instead of a real cluster.
-#[async_trait]
-pub trait SdnClient: Send + Sync {
-    /// List Nephos-owned EVPN zones.
-    async fn list_zones(&self) -> StdResult<Vec<Zone>, pve_client::Error>;
-    /// Stage (or adopt) an EVPN zone. `false` when it already exists.
-    async fn ensure_zone(&self, spec: &ZoneSpec) -> StdResult<bool, pve_client::Error>;
-    /// Stage removal of an EVPN zone. `false` when it is already gone.
-    async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error>;
-    /// Apply staged SDN changes cluster-wide.
-    async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error>;
-    /// How many times `apply_sdn` has been called (test observability only).
-    async fn apply_count(&self) -> u32 {
-        let _ = self;
-        0
-    }
-}
-
-#[async_trait]
-impl SdnClient for pve_client::PveClient {
-    async fn list_zones(&self) -> StdResult<Vec<Zone>, pve_client::Error> {
-        self.list_zones().await
-    }
-
-    async fn ensure_zone(&self, spec: &ZoneSpec) -> StdResult<bool, pve_client::Error> {
-        self.ensure_zone(spec).await
-    }
-
-    async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error> {
-        self.delete_zone(id).await
-    }
-
-    async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error> {
-        self.apply_sdn().await
-    }
-}
 
 /// Context handed to the provider on every reconcile call.
 pub struct VpcCtx {
@@ -348,120 +311,6 @@ impl Provider for VpcProvider {
     }
 }
 
-/// Allocates the lowest free VRF VNI in the same window the API uses
-/// (`[VRF_VNI_BASE, +4095]`, never a subnet's VNI) and creates the `vpcs`
-/// row (`vrf_vni` and `sdn_zone` are NOT NULL, so the row cannot exist
-/// before both are known). The `resources` row must already exist. A retry
-/// reads back any VNI the row already holds (ARC-03). The `vpcs.vrf_vni`
-/// unique constraint is the race backstop: a VNI claimed by another worker
-/// between the pick and the insert surfaces as a unique violation and the
-/// pick is repeated.
-async fn allocate_vrf_vni(ctx: &VpcCtx, id: ResourceId, zone: &str) -> Result<i32> {
-    let Some(pool) = &ctx.pool else {
-        return Err(Error::InvalidId("no database pool configured".to_owned()));
-    };
-    let db_err = |e: sqlx::Error| Error::InvalidId(format!("sqlx error: {e}"));
-
-    // Adopt a VRF VNI the row already holds (a retry or a crash-recovery).
-    let current: Option<i32> = sqlx::query_scalar("select vrf_vni from vpcs where id = $1")
-        .bind(id.as_uuid())
-        .fetch_optional(pool)
-        .await
-        .map_err(db_err)?;
-    if let Some(vni) = current {
-        return Ok(vni);
-    }
-
-    for _ in 0..MAX_VRF_VNI_ATTEMPTS {
-        let candidate: Option<i32> = sqlx::query_scalar(
-            "select c from generate_series($1, $1 + 4095) as c \
-             where not exists (select 1 from vpcs v where v.vrf_vni = c) \
-               and not exists (select 1 from subnets s where s.vni = c) \
-             order by c limit 1",
-        )
-        .bind(nephos_ipam::VRF_VNI_BASE)
-        .fetch_optional(pool)
-        .await
-        .map_err(db_err)?;
-        let Some(candidate) = candidate else {
-            return Err(Error::InvalidId("no free VRF VNI available".to_owned()));
-        };
-        let inserted = sqlx::query(
-            "insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', $2, $3) \
-             on conflict (id) do nothing",
-        )
-        .bind(id.as_uuid())
-        .bind(candidate)
-        .bind(zone)
-        .execute(pool)
-        .await;
-        match inserted {
-            Ok(rows) if rows.rows_affected() == 1 => return Ok(candidate),
-            // Another worker created this row meanwhile: adopt its VNI.
-            Ok(_) => {
-                let held: Option<i32> =
-                    sqlx::query_scalar("select vrf_vni from vpcs where id = $1")
-                        .bind(id.as_uuid())
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(db_err)?;
-                if let Some(vni) = held {
-                    return Ok(vni);
-                }
-            }
-            Err(e) if is_unique_violation(&e) => {
-                // A taken zone will not get free by trying other VNIs.
-                if e.as_database_error()
-                    .and_then(|d| d.constraint())
-                    .is_some_and(|c| c.contains("sdn_zone"))
-                {
-                    return Err(Error::InvalidId(format!(
-                        "SDN zone `{zone}` is already used"
-                    )));
-                }
-                // A racer took the picked VNI: pick again.
-            }
-            Err(e) => return Err(db_err(e)),
-        }
-    }
-    Err(Error::InvalidId("no free VRF VNI available".to_owned()))
-}
-
-/// The `(sdn_zone, vrf_vni)` the `vpcs` row holds, or `None` when the row
-/// does not exist yet (or no pool is configured). The row the API writes
-/// before the first reconcile (issue #188) is the source of truth.
-async fn stored_vpcs_row(ctx: &VpcCtx, id: ResourceId) -> Result<Option<(String, i32)>> {
-    let Some(pool) = &ctx.pool else {
-        return Ok(None);
-    };
-    sqlx::query_as("select sdn_zone, vrf_vni from vpcs where id = $1")
-        .bind(id.as_uuid())
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| Error::InvalidId(format!("sqlx error: {e}")))
-}
-
-/// Whether `e` is a Postgres unique violation (23505): two workers raced and
-/// one lost.
-fn is_unique_violation(e: &sqlx::Error) -> bool {
-    e.as_database_error()
-        .is_some_and(|d| d.code().as_deref() == Some("23505"))
-}
-
-/// Returns the set of SDN zone IDs already taken by Nephos zones.
-async fn zones_taken(sdn: &dyn SdnClient) -> StdResult<Vec<String>, pve_client::Error> {
-    Ok(sdn.list_zones().await?.into_iter().map(|z| z.id).collect())
-}
-
-/// Generates a collision-free short SDN zone ID (`nx` + 6 hex chars).
-/// [`nephos_ipam::derive_sdn_zone`] derives the candidates (from the random
-/// bytes of the UUIDv7) and probes them against the supplied taken set; the
-/// API's spec store uses the same derivation for the row it writes.
-fn generate_sdn_zone_id(resource_id: ResourceId, taken: &[String]) -> Result<String> {
-    nephos_ipam::derive_sdn_zone(resource_id.as_uuid(), taken)
-        .ok_or_else(|| Error::InvalidId("no free short SDN zone ID".to_owned()))
-}
-
 /// Parses a VPC range CIDR as a /16 network with host bits zero.
 fn parse_vpc_range(range: &str) -> Result<Ipv4Net> {
     let net: Ipv4Net = range
@@ -478,9 +327,12 @@ fn parse_vpc_range(range: &str) -> Result<Ipv4Net> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nephos_core::ids::{ProjectId, UserId};
+    use async_trait::async_trait;
+    use nephos_core::ids::{ProjectId, ResourceId, UserId};
     use nephos_core::kinds::Kind;
     use nephos_core::resource::Phase;
+    use pve_client::{Upid, Zone};
+    use std::result::Result as StdResult;
     use time::OffsetDateTime;
 
     fn at(s: &str) -> OffsetDateTime {
