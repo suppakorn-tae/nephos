@@ -217,12 +217,12 @@ pub async fn create_project(
     let project =
         store_projects::create_project(pool, &body.name, body.description.as_deref(), caller.id())
             .await?;
-    // Create the project's default VPC and subnet as child resources. Best-effort:
-    // the project exists even if provisioning is deferred; the reconcile jobs are
-    // deduped so retries are safe (ARC-03).
+    // Create the project's default VPC and subnet as child resources.
+    // Provisioning failure is surfaced to the client (a 500) so it is not
+    // silently masked: the reconcile jobs are deduped so retries are safe
+    // (ARC-03).
     let queue = Queue::new(pool);
-    let _ = project::create_default_resources(pool, &queue, project.id, OffsetDateTime::now_utc())
-        .await;
+    project::create_default_resources(pool, &queue, project.id, OffsetDateTime::now_utc()).await?;
     Ok((StatusCode::CREATED, Json(ProjectView::from(project))))
 }
 

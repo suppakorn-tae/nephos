@@ -207,6 +207,7 @@ impl From<nephos_engine::project::Error> for Error {
     fn from(error: nephos_engine::project::Error) -> Self {
         match error {
             nephos_engine::project::Error::Sql(e) => Self::Internal(e.to_string()),
+            nephos_engine::project::Error::Queue(e) => Self::Internal(e.to_string()),
         }
     }
 }

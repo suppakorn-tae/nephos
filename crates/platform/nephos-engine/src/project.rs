@@ -36,13 +36,42 @@ pub async fn create_default_resources(
     project_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<(Uuid, Uuid)> {
-    // Adopt existing default resources if any (idempotent re-create).
-    let (vpc_id, subnet_id) = match existing_default_resources(pool, project_id).await? {
-        Some((v, s)) => (v, s),
+    // Adopt each default resource independently so a retry after partial
+    // failure (e.g. VPC committed but subnet insert failed) does not
+    // hard-error on the unique(project_id, kind, name) constraint
+    // (ARC-03).
+    let vpc_id = find_or_create_default_vpc(pool, project_id, now).await?;
+    let subnet_id = find_or_create_default_subnet(pool, project_id, vpc_id, now).await?;
+
+    // Enqueue reconcile jobs so the engine provisions the VPC and subnet.
+    // Dedupe keys make retries safe (ARC-03). Provisioning failure is
+    // surfaced to the caller instead of being silently swallowed.
+    queue
+        .enqueue(
+            &crate::queue::NewJob::new("reconcile", format!("reconcile:vpc:{vpc_id}"))
+                .for_resource(vpc_id),
+        )
+        .await?;
+    queue
+        .enqueue(
+            &crate::queue::NewJob::new("reconcile", format!("reconcile:subnet:{subnet_id}"))
+                .for_resource(subnet_id),
+        )
+        .await?;
+
+    Ok((vpc_id, subnet_id))
+}
+
+/// Returns the id of the project's default VPC, inserting it if missing.
+async fn find_or_create_default_vpc(
+    pool: &PgPool,
+    project_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<Uuid> {
+    match existing_default_vpc(pool, project_id).await? {
+        Some(id) => Ok(id),
         None => {
             let vpc_id = ResourceId::new();
-            let subnet_id = ResourceId::new();
-
             // VPC resource row: top-level within the project.
             sqlx::query(
                 "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
@@ -54,7 +83,23 @@ pub async fn create_default_resources(
             .bind(now)
             .execute(pool)
             .await?;
+            Ok(vpc_id.as_uuid())
+        }
+    }
+}
 
+/// Returns the id of the project's default subnet, inserting it if missing.
+/// The subnet is owned by `vpc_id` (`parent_id = vpc_id`).
+async fn find_or_create_default_subnet(
+    pool: &PgPool,
+    project_id: Uuid,
+    vpc_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<Uuid> {
+    match existing_default_subnet(pool, project_id).await? {
+        Some(id) => Ok(id),
+        None => {
+            let subnet_id = ResourceId::new();
             // Subnet resource row: owned by the VPC.
             sqlx::query(
                 "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
@@ -63,57 +108,37 @@ pub async fn create_default_resources(
             .bind(subnet_id.as_uuid())
             .bind(project_id)
             .bind(DEFAULT_SUBNET_NAME)
-            .bind(vpc_id.as_uuid())
+            .bind(vpc_id)
             .bind(now)
             .execute(pool)
             .await?;
-
-            (vpc_id.as_uuid(), subnet_id.as_uuid())
+            Ok(subnet_id.as_uuid())
         }
-    };
-
-    // Enqueue reconcile jobs so the engine provisions the VPC and subnet.
-    // Dedupe keys make retries safe (ARC-03).
-    let _ = queue
-        .enqueue(
-            &crate::queue::NewJob::new("reconcile", format!("reconcile:vpc:{vpc_id}"))
-                .for_resource(vpc_id),
-        )
-        .await;
-    let _ = queue
-        .enqueue(
-            &crate::queue::NewJob::new("reconcile", format!("reconcile:subnet:{subnet_id}"))
-                .for_resource(subnet_id),
-        )
-        .await;
-
-    Ok((vpc_id, subnet_id))
+    }
 }
 
-/// Returns the ids of the project's default VPC and subnet, if they already
-/// exist.
-async fn existing_default_resources(
-    pool: &PgPool,
-    project_id: Uuid,
-) -> Result<Option<(Uuid, Uuid)>> {
-    let vpc_id: Option<Uuid> = sqlx::query_scalar(
+/// Returns the id of the project's default VPC, if it already exists.
+async fn existing_default_vpc(pool: &PgPool, project_id: Uuid) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
         "select id from resources where project_id = $1 and kind = 'vpc' and name = $2",
     )
     .bind(project_id)
     .bind(DEFAULT_VPC_NAME)
     .fetch_optional(pool)
-    .await?;
-    let subnet_id: Option<Uuid> = sqlx::query_scalar(
+    .await
+    .map_err(Error::Sql)
+}
+
+/// Returns the id of the project's default subnet, if it already exists.
+async fn existing_default_subnet(pool: &PgPool, project_id: Uuid) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
         "select id from resources where project_id = $1 and kind = 'subnet' and name = $2",
     )
     .bind(project_id)
     .bind(DEFAULT_SUBNET_NAME)
     .fetch_optional(pool)
-    .await?;
-    Ok(match (vpc_id, subnet_id) {
-        (Some(v), Some(s)) => Some((v, s)),
-        _ => None,
-    })
+    .await
+    .map_err(Error::Sql)
 }
 
 /// Deletes every resource owned by the project and releases its VMID
@@ -292,6 +317,80 @@ mod tests {
         .await
         .expect("count subnets");
         assert_eq!(count, 1, "exactly one default subnet");
+    }
+
+    #[tokio::test]
+    async fn create_default_resources_adopts_partial_defaults() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let project_id = insert_project(pool, "test-project-partial").await;
+        let queue = crate::queue::Queue::new(pool);
+        let now = now();
+
+        // Pre-create only the default VPC, simulating a partial failure after
+        // the VPC insert committed but before the subnet insert.
+        let preexisting_vpc_id = ResourceId::new().as_uuid();
+        sqlx::query(
+            "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
+             values ($1, $2, 'vpc', $3, null, 1, 0, $4, $4)",
+        )
+        .bind(preexisting_vpc_id)
+        .bind(project_id)
+        .bind(DEFAULT_VPC_NAME)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("insert preexisting vpc");
+
+        let (vpc_id, subnet_id) = create_default_resources(pool, &queue, project_id, now)
+            .await
+            .expect("create default resources");
+
+        // The existing default VPC is adopted (stable id) and a subnet is
+        // created underneath it.
+        assert_eq!(
+            vpc_id, preexisting_vpc_id,
+            "existing default vpc adopted on re-create"
+        );
+        assert_ne!(
+            subnet_id, preexisting_vpc_id,
+            "subnet is a distinct resource from the vpc"
+        );
+
+        let (sub_kind, sub_parent): (String, Uuid) =
+            sqlx::query_as("select kind, parent_id from resources where id = $1")
+                .bind(subnet_id)
+                .fetch_one(pool)
+                .await
+                .expect("read subnet");
+        assert_eq!(sub_kind, "subnet");
+        assert_eq!(sub_parent, vpc_id, "subnet owned by the adopted vpc");
+
+        // Exactly one default VPC and one default subnet after the partial
+        // re-create (no duplicates).
+        let (count,): (i64,) = sqlx::query_as(
+            "select count(*) from resources where project_id = $1 and kind = 'vpc' and name = $2",
+        )
+        .bind(project_id)
+        .bind(DEFAULT_VPC_NAME)
+        .fetch_one(pool)
+        .await
+        .expect("count vpcs");
+        assert_eq!(count, 1, "exactly one default VPC after partial re-create");
+        let (count,): (i64,) = sqlx::query_as(
+            "select count(*) from resources where project_id = $1 and kind = 'subnet' and name = $2",
+        )
+        .bind(project_id)
+        .bind(DEFAULT_SUBNET_NAME)
+        .fetch_one(pool)
+        .await
+        .expect("count subnets");
+        assert_eq!(
+            count, 1,
+            "exactly one default subnet after partial re-create"
+        );
     }
 
     #[tokio::test]
