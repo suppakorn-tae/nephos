@@ -183,7 +183,7 @@ impl Provider for VmProvider {
     }
 
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
-        match self.delete_inner(ctx, r.id.as_uuid(), r.status.vmid).await {
+        match self.delete_inner(ctx, r.id.as_uuid()).await {
             Ok(()) => Outcome::Done,
             Err(e) => {
                 if provider::transient(&e) {

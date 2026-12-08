@@ -816,6 +816,12 @@ impl VmProvider {
     /// never useful). A completed clone is kept so the user can open the
     /// console and see what failed.
     pub(crate) async fn rollback(&self, ctx: &VmCtx, r: &Resource<VmSpec, VmStatus>) -> Result<()> {
+        // Create-time cleanup only: once the VM is Ready it is live and its
+        // address is in use. A failed power operation then only drops the
+        // task checkpoint so a dead task is not waited on forever.
+        if condition_true(r, &ConditionType::Ready) {
+            return row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await;
+        }
         let vmid = r.status.vmid;
         let cloned = condition_true(r, &ConditionType::Cloned);
         if !cloned && let Ok(Some(upid)) = ctx.pve.delete_vm(vmid).await {

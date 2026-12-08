@@ -191,10 +191,13 @@ impl VmProvider {
         r: &mut Resource<VmSpec, VmStatus>,
         row: &mut VmRow,
     ) -> Result<()> {
+        // Settle first: a crash between the two writes then leaves a running
+        // VM that is wanted running, never one that restarts again.
+        self.settle_restart(ctx, r).await?;
         row::set_power(&ctx.pool, r.id.as_uuid(), VmPowerState::Running).await?;
         row.status.power_state = VmPowerState::Running;
         r.status.power_state = VmPowerState::Running;
-        self.settle_restart(ctx, r).await
+        Ok(())
     }
 
     // ---- power lifecycle: stop --------------------------------------------
@@ -371,18 +374,15 @@ impl VmProvider {
     /// in Proxmox purges every disk in its config, so a kept volume that is
     /// still attached there makes the delete fail closed
     /// ([`Error::KeptVolumeAttached`]); there is no detach code yet (#69).
-    /// The VMID comes from the row; `vmid_hint` is used only when the row is
-    /// already gone.
-    pub(crate) async fn delete_inner(
-        &self,
-        ctx: &VmCtx,
-        id: uuid::Uuid,
-        vmid_hint: u32,
-    ) -> Result<()> {
-        let vmid = match row::load(&ctx.pool, id).await? {
-            Some(row) => row.status.vmid,
-            None => vmid_hint,
+    /// The VMID comes from the row. A missing row means an earlier call
+    /// finished (the Proxmox phase ran first and the VMID was released in the
+    /// same transaction as the row), so there is nothing to do, and nothing
+    /// may be touched: the VMID may already belong to another VM.
+    pub(crate) async fn delete_inner(&self, ctx: &VmCtx, id: uuid::Uuid) -> Result<()> {
+        let Some(row) = row::load(&ctx.pool, id).await? else {
+            return Ok(());
         };
+        let vmid = row.status.vmid;
 
         // Proxmox phase. A VM that was never cloned, or is already gone, is
         // skipped: delete works from every state.
@@ -1148,10 +1148,7 @@ mod tests {
                 .expect("read private_ip");
         assert!(held);
 
-        VmProvider
-            .delete_inner(&ctx, id, vmid)
-            .await
-            .expect("delete");
+        VmProvider.delete_inner(&ctx, id).await.expect("delete");
 
         // VM gone from Proxmox, row removed, VMID and address released.
         let gone: bool =
@@ -1170,7 +1167,7 @@ mod tests {
         // Idempotent: second delete is a no-op, no new Proxmox mutations.
         let before_mutations = f.mutation_count();
         VmProvider
-            .delete_inner(&ctx, id, vmid)
+            .delete_inner(&ctx, id)
             .await
             .expect("delete again");
         assert_eq!(
@@ -1217,10 +1214,7 @@ mod tests {
         f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
         task_ok(&f);
 
-        VmProvider
-            .delete_inner(&ctx, id, vmid)
-            .await
-            .expect("delete");
+        VmProvider.delete_inner(&ctx, id).await.expect("delete");
 
         // Kept volume survives with vm_id nulled.
         let keep_vm_id: Option<Uuid> =
@@ -1256,7 +1250,6 @@ mod tests {
         let pool = db.pool();
         let (f, addr) = FakePve::start().await;
         let pve = client_for(addr);
-        let vmid = 10001u32;
         let (id, _) = seed_vm(pool).await;
         let ctx = VmCtx::new(pool.clone(), pve.clone());
 
@@ -1264,7 +1257,7 @@ mod tests {
         f.on("GET", "/pools/nephos", json!({"members": []}));
 
         VmProvider
-            .delete_inner(&ctx, id, vmid)
+            .delete_inner(&ctx, id)
             .await
             .expect("delete never-cloned");
         // No Proxmox mutations (nothing to stop or delete).
@@ -1631,8 +1624,7 @@ mod tests {
         .await
         .expect("trigger");
 
-        // The row's VMID wins over a wrong hint.
-        let first = VmProvider.delete_inner(&ctx, id, 12345).await;
+        let first = VmProvider.delete_inner(&ctx, id).await;
         assert!(first.is_err(), "the injected failure is propagated");
         // All or nothing: nothing was changed by the failed attempt.
         assert_eq!(
@@ -1658,7 +1650,7 @@ mod tests {
             .await
             .expect("drop trigger");
         VmProvider
-            .delete_inner(&ctx, id, 12345)
+            .delete_inner(&ctx, id)
             .await
             .expect("retry finishes the cleanup");
 
@@ -1720,7 +1712,7 @@ mod tests {
         f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
         task_ok(&f);
 
-        let out = VmProvider.delete_inner(&ctx, id, vmid).await;
+        let out = VmProvider.delete_inner(&ctx, id).await;
         assert!(
             matches!(out, Err(Error::KeptVolumeAttached { .. })),
             "{out:?}"
@@ -1735,5 +1727,135 @@ mod tests {
             .await,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn delete_retry_never_touches_a_vm_that_reused_the_vmid() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
+        task_ok(&f);
+        VmProvider.delete_inner(&ctx, id).await.expect("delete");
+
+        // The VMID is free, so a new VM gets it, in the database and in
+        // Proxmox (the fake lists it again).
+        sqlx::query("insert into vmids (vmid, purpose) values (10001, 'vm')")
+            .execute(pool)
+            .await
+            .expect("new vm takes the vmid");
+        pool_member(&f, vmid);
+        vm_config(&f, vmid);
+        let before = f.inner.lock().unwrap().log.len();
+
+        VmProvider
+            .delete_inner(&ctx, id)
+            .await
+            .expect("the retried delete is a no-op");
+        assert_eq!(
+            f.inner.lock().unwrap().log.len(),
+            before,
+            "no Proxmox request"
+        );
+        assert_eq!(f.mutation_count(), 1, "only the first delete's call");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("select count(*) from vmids where vmid = 10001")
+                .fetch_one(pool)
+                .await
+                .expect("count"),
+            1,
+            "the new VM keeps its VMID"
+        );
+    }
+
+    /// `reconcile` end to end (through `reconcile_inner`) for a VM that is
+    /// Ready and wanted stopped, while its stop task fails for good.
+    #[tokio::test]
+    async fn failed_power_op_on_a_ready_vm_keeps_its_address_and_vmid() {
+        use nephos_core::condition::{Condition, ConditionStatus, ConditionType};
+        use nephos_core::provider::Provider;
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let (f, addr) = FakePve::start().await;
+        let ctx = VmCtx::new(pool.clone(), client_for(addr));
+        let vmid = 10001u32;
+        let (id, _) = seed_vm(pool).await;
+        sqlx::query("update virtual_machines set power_state = 'running', desired_power = 'stopped' where id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("running, wanted stopped");
+        let mac = crate::mac::MacAddress::from_uuid(id);
+        pool_member(&f, vmid);
+        // A config that already matches the spec, so reconcile gets to the
+        // power step.
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/qemu/{vmid}/config"),
+            json!({
+                "name": "web-1", "cores": 2, "memory": 4096, "cpu": "x86-64-v3",
+                "hotplug": 1, "tags": format!("{TAG};nephos-uid-{id}"),
+                "description": format!("nephos-uid-{id}"),
+                "net0": format!("vnet=nxsub1,macaddr={mac}"),
+            }),
+        );
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/storage/local-lvm/content"),
+            json!([]),
+        );
+        vm_status_running(&f, vmid);
+        f.on(
+            "POST",
+            &format!("/nodes/{NODE}/qemu/{vmid}/status/stop"),
+            json!(UPID),
+        );
+        f.on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{UPID}/status"),
+            json!({"status": "stopped", "exitstatus": "ERROR: boom"}),
+        );
+
+        let mut r = stopped_resource(id);
+        let now = now();
+        for ty in [
+            ConditionType::Placed,
+            ConditionType::Cloned,
+            ConditionType::Configured,
+            ConditionType::Ready,
+        ] {
+            r.set_condition(Condition::new(ty, ConditionStatus::True, r.generation, now));
+        }
+        let out = VmProvider.reconcile(&ctx, &mut r).await;
+        assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+        let (ip, held): (Option<String>, i64) = (
+            sqlx::query_scalar("select private_ip::text from virtual_machines where id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("ip"),
+            sqlx::query_scalar("select count(*) from vmids where vmid = 10001")
+                .fetch_one(pool)
+                .await
+                .expect("vmid"),
+        );
+        assert_eq!(ip.as_deref(), Some("172.16.5.2/32"), "address kept");
+        assert_eq!(held, 1, "VMID kept");
+        let upid: Option<String> =
+            sqlx::query_scalar("select pve_task_upid from virtual_machines where id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("upid");
+        assert_eq!(upid, None, "the dead task is not waited on again");
     }
 }
