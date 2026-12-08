@@ -17,7 +17,7 @@
 //!    error and nothing is changed. This is a separate path: [`PveClient::find_vm`]
 //!    keeps refusing every untagged VM, and nothing is ever deleted here.
 
-use crate::client::{PveClient, upid_from};
+use crate::client::{GuestKind, PveClient, upid_from};
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 
@@ -110,8 +110,9 @@ impl VmCreate {
         if !valid_vm_name(&self.name) {
             return Err(Error::Config(format!("invalid VM name `{}`", self.name)));
         }
-        // the disk must come from an `import` volume on the same storage:
-        // `import-from` of anything else would copy an arbitrary volume
+        // the disk must come from an `import` volume: `import-from` of any
+        // other volume would copy an arbitrary disk (the storage may differ
+        // from `storage`; import volumes live on shared storage)
         if !valid_volume_id(&self.import_volid)
             || !self
                 .import_volid
@@ -145,12 +146,15 @@ impl VmCreate {
 /// Description line that carries the create token.
 const TOKEN_PREFIX: &str = "nephos-create-token=";
 
-/// A create token: a UUID (or any hex-and-hyphen string of sane length).
+/// A create token: a canonical (lower-case, hyphenated) UUID, nothing else.
+/// It is the only proof that an untagged pool member is ours, so it must not be
+/// a short or guessable string.
 fn validate_token(token: &str) -> Result<()> {
-    if (8..=64).contains(&token.len()) && token.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        Ok(())
-    } else {
-        Err(Error::Config("invalid create token".into()))
+    match uuid::Uuid::try_parse(token) {
+        Ok(id) if id.hyphenated().to_string() == token => Ok(()),
+        _ => Err(Error::Config(
+            "create token must be a canonical UUID".into(),
+        )),
     }
 }
 
@@ -179,7 +183,11 @@ impl PveClient {
     pub async fn create_vm(&self, req: &VmCreate) -> Result<Option<Upid>> {
         self.guard().check_vmid(req.vmid)?;
         req.validate()?;
-        if self.pool_member_node(req.vmid).await?.is_some() {
+        if self
+            .pool_member_node(GuestKind::Vm, req.vmid)
+            .await?
+            .is_some()
+        {
             return Ok(None);
         }
         let cloudinit = req.cloudinit_storage.as_deref().unwrap_or(&req.storage);
@@ -229,14 +237,18 @@ impl PveClient {
     /// 1. the VMID is in the Nephos range,
     /// 2. the VM is a member of the Nephos pool,
     /// 3. it has no tags at all (or already carries the Nephos tag),
-    /// 4. its description holds exactly `nephos-create-token=<create_token>`.
+    /// 4. its description is exactly `nephos-create-token=<create_token>`
+    ///    (surrounding whitespace aside; no other line, no other case).
+    ///
+    /// A VM that carries a Proxmox `lock` (the create task still running) is
+    /// not tagged: [`Error::Locked`], retry later.
     ///
     /// This is deliberately not [`Self::find_vm`]: that keeps refusing every
     /// untagged VM. Nothing is deleted, ever.
     pub async fn finish_untagged_create(&self, vmid: u32, create_token: &str) -> Result<bool> {
         self.guard().check_vmid(vmid)?;
         validate_token(create_token)?;
-        let Some(node) = self.pool_member_node(vmid).await? else {
+        let Some(node) = self.pool_member_node(GuestKind::Vm, vmid).await? else {
             return Err(GuardViolation::NotInPool {
                 vmid,
                 pool: self.guard().pool().to_owned(),
@@ -267,6 +279,15 @@ impl PveClient {
         if parse_tags(&tags).next().is_some() {
             return Err(refuse("it already has tags that are not the Nephos tag"));
         }
+        // the create task may still be running (a retry after a crash between
+        // the POST and the wait): do not tag, and do not turn into a template,
+        // a half-built VM. Retryable, not a guard violation.
+        if let Some(lock) = config.get("lock") {
+            return Err(Error::Locked {
+                vmid,
+                lock: lock.as_str().unwrap_or("unknown").to_owned(),
+            });
+        }
         let vm = crate::types::Vm {
             vmid,
             node,
@@ -279,25 +300,6 @@ impl PveClient {
         )
         .await?;
         Ok(true)
-    }
-
-    /// The node of a QEMU VM that is a member of the Nephos pool, whatever its
-    /// tags. Only for decisions that send nothing to the VM.
-    async fn pool_member_node(&self, vmid: u32) -> Result<Option<String>> {
-        let pool = self.pool_members("qemu").await?;
-        let Some(member) = pool
-            .members
-            .iter()
-            .find(|m| m.kind == "qemu" && m.vmid == Some(vmid))
-        else {
-            return Ok(None);
-        };
-        member
-            .node
-            .clone()
-            .filter(|n| valid_name(n))
-            .map(Some)
-            .ok_or_else(|| Error::Decode(format!("pool member {vmid} has no valid node")))
     }
 }
 

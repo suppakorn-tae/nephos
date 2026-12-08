@@ -148,6 +148,50 @@ async fn a_crash_between_create_and_tag_is_finished_with_the_same_token() {
     assert_eq!(fake.state(|s| s.creates), 1);
 }
 
+#[tokio::test]
+async fn a_template_that_predates_the_create_token_counts_as_done() {
+    let Some((_t, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let rel = seed_release(pool, "tpl-old").await;
+    // a build row from before migration 0006: it owns a VMID whose VM exists
+    // and is tagged, with no create token and no created-at
+    let build = seed_build(
+        pool,
+        rel,
+        &Seed {
+            serial: "20261101",
+            label: "full",
+            template_vmid: Some(10_500),
+            ..Seed::default()
+        },
+    )
+    .await;
+    let fake = Fake::default();
+    fake.state(|s| {
+        s.vms.insert(10_500, false);
+    });
+
+    let vmid = make_build_template(pool, &fake, &shared(), build)
+        .await
+        .expect("an existing tagged template is not refused");
+    assert_eq!(vmid, 10_500);
+    let done: bool = sqlx::query_scalar(
+        "select template_created_at is not null from image_builds where id = $1",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .expect("row");
+    assert!(done);
+    assert_eq!(
+        fake.state(|s| (s.creates, s.vms.get(&10_500).copied())),
+        (0, Some(true)),
+        "no second create; it is made a template"
+    );
+}
+
 async fn put_template(pool: &PgPool, fake: &Fake, build: Uuid) -> u32 {
     make_build_template(pool, fake, &shared(), build)
         .await

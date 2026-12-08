@@ -209,18 +209,9 @@ impl PveClient {
     /// retried delete wants to see. A member without the tag is an error.
     pub(crate) async fn find_guest(&self, kind: GuestKind, vmid: u32) -> Result<Option<Guest>> {
         self.guard.check_vmid(vmid)?;
-        let pool = self.pool_members(kind.api()).await?;
-        let Some(node) = pool
-            .members
-            .iter()
-            .find(|m| m.kind == kind.api() && m.vmid == Some(vmid))
-            .map(|m| m.node.clone())
-        else {
+        let Some(node) = self.pool_member_node(kind, vmid).await? else {
             return Ok(None);
         };
-        let node = node
-            .filter(|n| valid_name(n))
-            .ok_or_else(|| Error::Decode(format!("pool member {vmid} has no valid node")))?;
         let config: BTreeMap<String, Value> = self
             .get(
                 &["nodes", &node, kind.api(), &vmid.to_string(), "config"],
@@ -238,6 +229,32 @@ impl PveClient {
             tags,
             config,
         }))
+    }
+
+    /// The node of a guest of `kind` that is a member of the Nephos pool,
+    /// from a fresh pool read, whatever its tags. The one pool lookup: the
+    /// guard ([`Self::find_guest`]) and the create recovery both use it. It
+    /// reads only; callers that change something must also pass the tag check
+    /// (or, for the create recovery, its own stricter checks).
+    pub(crate) async fn pool_member_node(
+        &self,
+        kind: GuestKind,
+        vmid: u32,
+    ) -> Result<Option<String>> {
+        let pool = self.pool_members(kind.api()).await?;
+        let Some(member) = pool
+            .members
+            .iter()
+            .find(|m| m.kind == kind.api() && m.vmid == Some(vmid))
+        else {
+            return Ok(None);
+        };
+        member
+            .node
+            .clone()
+            .filter(|n| valid_name(n))
+            .map(Some)
+            .ok_or_else(|| Error::Decode(format!("pool member {vmid} has no valid node")))
     }
 
     pub(crate) async fn require_guest(&self, kind: GuestKind, vmid: u32) -> Result<Guest> {
@@ -391,6 +408,10 @@ impl PveClient {
         Ok(true)
     }
 
+    /// Write config keys of `vm`. **Unguarded**: it does not check the VMID,
+    /// the pool or the tag. The caller must have passed the guard (or the
+    /// create recovery's own checks) and must pass the config it just read, so
+    /// the `digest` makes Proxmox refuse the write if the VM changed since.
     pub(crate) async fn put_config(&self, vm: &Vm, update: &VmConfigUpdate) -> Result<()> {
         // `digest` makes Proxmox refuse the write when the config changed since
         // our guard read, so the tag check cannot be raced.

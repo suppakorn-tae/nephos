@@ -238,7 +238,7 @@ Every 60 s the drift loop lists the `nephos` pool and the Nephos SDN zones and c
 
 - **Authorization** in one place: every route declares `project role >= X`; the store adds `project_id` to every query, so a missing check returns nothing rather than someone else’s data.
 
-- **Guard layer** in `pve-client`: mutating calls on a VM require tag, pool and ID range, checked against a fresh read — a second check behind the pool-scoped token (ISO-01/02).
+- **Guard layer** in `pve-client`: mutating calls on a VM require tag, pool and ID range, checked against a fresh read — a second check behind the pool-scoped token (ISO-01/02). One documented exception: `finish_untagged_create` tags a VM that `create_vm` just made (pool-scoped tokens cannot set tags at create). It needs ID range, pool membership, no tags, and a create token in the VM description that matches the caller's database; any mismatch changes nothing (`docs/dev-decisions.md`, 2026-12-08).
 
 - **Audit** (NFR-04): one row per operation and per admin change, written in the same transaction.
 

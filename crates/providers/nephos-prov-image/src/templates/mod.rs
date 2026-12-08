@@ -94,7 +94,12 @@ pub async fn make_build_template(
     };
     let vmid = to_vmid(vmid)?;
     let (token, created) = claim_create_token(pool, build_id).await?;
-    if !created {
+    if !created && ops.nephos_vm_exists(vmid).await? {
+        // a complete Nephos template that predates the create token (rows from
+        // before migration 0006, IMG-08), or a run that died after tagging
+        // and before marking: nothing to create or recover
+        mark_created(pool, build_id).await?;
+    } else if !created {
         let spec = ImportVm {
             vmid,
             name: format!("nephos-{}-{}", row.distro, row.serial),
