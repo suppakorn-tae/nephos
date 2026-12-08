@@ -140,6 +140,10 @@ Every resource is one row with a *spec* (what the user wants) and a *status* (wh
 
 5.  **Failure is a state.** `Failed` moves the resource to *Error* with the reason and next step, and releases allocations it no longer needs (VM-06).
 
+6.  **Persist after every step, resume from persisted state.** Each step is committed in one transaction: the step row, the resource's phase and conditions, and whatever ends the run (the operation's final status, or the next wait job). A run keeps nothing in memory that a re-run cannot read back. After a crash the next worker loads the resource and its open operation, and carries on at the next `seq`; a run that already ended in *Error* is reported again, not repeated. A job that cannot finish (retries spent, or its worker kept dying and the reaper dead-lettered it) fails its operation and moves the resource to *Error* in the same transaction that deletes the job. Workers renew their lease while a job runs and reap expired ones, so a dead worker's job comes back within one lease (60 s).
+
+7.  **A wait is one step.** A `Wait` for the same reason as the operation's last step updates that step (its end time and a repeat count) instead of adding a row, so a long wait, such as a cluster without quorum, does not grow the operation.
+
 ### Things that need a single lane
 
 |                  |                                                                                                                                                                                                                                                   |
