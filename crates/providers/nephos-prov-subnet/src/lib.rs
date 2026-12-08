@@ -237,7 +237,14 @@ impl Provider for SubnetProvider {
                 Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
             };
             r.status.subnet_created = true;
-            r.status.snat = r.spec.snat;
+            // Only record the SNAT flag when we actually created the subnet.
+            // When we adopted an existing subnet, `ensure_subnet` did not
+            // change its SNAT, so `status.snat` must stay as-is and let step 4
+            // enforce the desired flag (otherwise a lost status write would
+            // make step 4 think the switch already happened and miss it).
+            if created {
+                r.status.snat = r.spec.snat;
+            }
             r.status.needs_apply = true;
             return Outcome::Progress(Step {
                 seq: 2,
@@ -297,27 +304,32 @@ impl Provider for SubnetProvider {
     /// The VNet and subnet are looked up in Proxmox rather than trusted from
     /// the status flags (a status write can be lost after a create), and the
     /// removal is applied. Every call is idempotent.
+    ///
+    /// If the persisted status lost `vnet_id`/`cidr` (a crash between the
+    /// create and the status write), the targets are re-read from the `subnets`
+    /// row — the source of truth — so deletion never orphans a VNet.
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
-        let Some(vnet_id) = r.status.vnet_id.clone() else {
-            return Outcome::Done;
+        // Resolve what to delete from persisted status, falling back to the
+        // `subnets` row (source of truth) when a status write was lost.
+        let Some((vnet_id, cidr)) = self.delete_targets(ctx, r).await else {
+            return Outcome::Done; // nothing was ever allocated
         };
+        let vnet_id = vnet_id.as_str();
+        let cidr = cidr.as_str();
 
-        if let Some(cidr) = r.status.cidr.as_deref() {
-            match ctx.sdn.delete_subnet(&vnet_id, cidr).await {
-                Ok(false) => {} // already gone
-                Ok(true) => {
-                    r.status.needs_apply = true;
-                    return Outcome::Progress(Step {
-                        seq: 0,
-                        name: "delete-subnet",
-                        outcome: StepOutcome::Ok,
-                    });
-                }
-                Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
+        match ctx.sdn.delete_subnet(vnet_id, cidr).await {
+            Ok(false) => {} // already gone
+            Ok(true) => {
+                return Outcome::Progress(Step {
+                    seq: 0,
+                    name: "delete-subnet",
+                    outcome: StepOutcome::Ok,
+                });
             }
+            Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
         }
 
-        match ctx.sdn.delete_vnet(&vnet_id).await {
+        match ctx.sdn.delete_vnet(vnet_id).await {
             Ok(false) => {}
             Ok(true) => {
                 r.status.needs_apply = true;
@@ -330,6 +342,9 @@ impl Provider for SubnetProvider {
             Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
         }
 
+        // Step: apply whatever was staged (subnet and/or VNet removal). An
+        // apply with nothing staged is harmless, but we only reach it when
+        // something was deleted in this run, so `needs_apply` is the signal.
         if r.status.needs_apply {
             if let Err(e) = ctx.sdn.apply().await {
                 return Outcome::Failed(UserError::new(e.to_string(), None));
@@ -342,6 +357,8 @@ impl Provider for SubnetProvider {
             });
         }
 
+        // Both objects are gone in Proxmox (or never existed) and nothing is
+        // staged; mark the resource deleted.
         r.status = Status::default();
         r.phase = Phase::Deleting;
         Outcome::Done
@@ -349,6 +366,24 @@ impl Provider for SubnetProvider {
 }
 
 impl SubnetProvider {
+    /// The `(vnet_id, cidr)` to delete, resolved from persisted status and, when
+    /// a status write was lost, from the `subnets` row (the source of truth).
+    async fn delete_targets(
+        &self,
+        ctx: &Ctx,
+        r: &Resource<Spec, Status>,
+    ) -> Option<(String, String)> {
+        if let (Some(vnet_id), Some(cidr)) = (r.status.vnet_id.clone(), r.status.cidr.clone()) {
+            return Some((vnet_id, cidr));
+        }
+        sqlx::query_as("select vnet_id, cidr::text from subnets where id = $1")
+            .bind(r.id.as_uuid())
+            .fetch_optional(&ctx.pool)
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// The SDN zone of the parent VPC (its `sdn_zone` column).
     async fn zone_of(ctx: &Ctx, vpc_id: ResourceId) -> std::result::Result<String, String> {
         let zone: Option<String> = sqlx::query_scalar("select sdn_zone from vpcs where id = $1")
@@ -1078,6 +1113,93 @@ mod tests {
             assert!(sdn.subnets().is_empty());
         }
         assert!(sdn.applied_count() >= 2, "removal was applied");
+    }
+
+    #[tokio::test]
+    async fn snat_toggle_not_missed_when_subnet_created_lost() {
+        // Simulate a crash that lost the `subnet_created` flag (and with it
+        // the recorded `snat`) after the subnet already exists in the SDN.
+        // Step 3 must adopt the existing subnet without pretending its SNAT is
+        // already the desired one, so step 4 still performs the toggle.
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-1",
+            spec_for(vpc_id, None),
+            at("2026-12-06T08:00:00Z"),
+        )
+        .await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        assert!(sdn.subnets()[0].2, "created with snat on");
+
+        // Flip the desired SNAT and lose the recorded flags, as a crash would.
+        r.spec.snat = false;
+        r.status.subnet_created = false;
+        r.status.snat = true; // stale: claims the switch already happened
+
+        run(&SubnetProvider, &ctx, &mut r).await;
+        // The real SDN subnet must reflect the new flag, not the stale status.
+        assert!(
+            !sdn.subnets()[0].2,
+            "snat switched off in the SDN even though flags were lost"
+        );
+        assert!(!r.status.snat, "status.snat reconciled to the spec");
+    }
+
+    #[tokio::test]
+    async fn delete_rebuilds_targets_from_db_when_status_lost() {
+        // A subnet was created, then its status lost `vnet_id`/`cidr`. Delete
+        // must re-read the targets from the `subnets` row and remove the VNet
+        // instead of returning `Done` and orphaning it.
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-1",
+            spec_for(vpc_id, None),
+            at("2026-12-06T08:00:00Z"),
+        )
+        .await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        let vnet_id = r.status.vnet_id.clone().expect("vnet id");
+        assert!(!sdn.vnets().is_empty(), "VNet staged");
+        assert!(!sdn.subnets().is_empty(), "subnet staged");
+
+        // Lose the status identifiers (and the create/apply flags).
+        r.status.vnet_id = None;
+        r.status.cidr = None;
+        r.status.vnet_created = false;
+        r.status.subnet_created = false;
+        r.status.needs_apply = false;
+
+        let mut done = false;
+        for _ in 0..10 {
+            if matches!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "delete should settle to Done");
+        assert!(
+            sdn.vnets().iter().all(|(_, id, _, _)| id != &vnet_id),
+            "VNet must be removed, not orphaned"
+        );
+        assert!(
+            sdn.subnets().iter().all(|(v, _, _)| v != &vnet_id),
+            "subnet must be removed"
+        );
+        assert!(sdn.applied_count() >= 1, "removal must be applied");
     }
 
     #[tokio::test]
