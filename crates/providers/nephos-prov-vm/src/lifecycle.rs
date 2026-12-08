@@ -624,7 +624,7 @@ mod tests {
         let mac = crate::mac::MacAddress::from_uuid(id);
         sqlx::query(
             "insert into virtual_machines (id, kind, vmid, subnet_id, host_id, image_build_id, boot_storage_class_id, boot_storage_id, vcpu, memory_mib, boot_disk_gib, cpu_type, mac_address, login_user, power_state, desired_power, pve_task_upid) \
-             values ($1, 'vm', 10001, $2, $3, $4, $5, $6, 2, 4096, 20, 'x86-64-v3', $7, 'ubuntu', 'stopped', 'running', null)",
+             values ($1, 'vm', 10001, $2, $3, $4, $5, $6, 2, 4096, 20, 'x86-64-v3', $7::macaddr, 'ubuntu', 'stopped', 'running', null)",
         )
         .bind(id)
         .bind(subnet_id)
