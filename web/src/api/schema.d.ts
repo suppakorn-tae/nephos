@@ -601,9 +601,12 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * `DELETE /api/projects/{id}` — mark the project as deleting.
-         * @description Only the project's Owner may do this; the cascade of its resources lands
-         *     with issue #36. `Owner`-only.
+         * `DELETE /api/projects/{id}` — mark the project as deleting and cascade
+         *     delete all of its child resources.
+         * @description Only the project's Owner may do this. The cascade removes every resource
+         *     owned by the project (VMs, volumes, VPCs, subnets, IPs, VMIDs) and releases
+         *     their IPAM allocations. Idempotent: deleting an already-deleting project
+         *     succeeds. `Owner`-only.
          */
         delete: operations["delete_project"];
         options?: never;
@@ -1169,7 +1172,8 @@ export interface components {
             created_by: string;
             /**
              * Format: date-time
-             * @description Set when the project has been deleted; the cascade lands with #36.
+             * @description Set when the project has been deleted; its child resources are cascaded
+             *     by issue #36.
              */
             deleting_at?: string | null;
             /** @description Optional description. */

@@ -14,6 +14,8 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use nephos_engine::project;
+use nephos_engine::queue::Queue;
 use nephos_store::projects as store_projects;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -77,7 +79,8 @@ pub struct ProjectView {
     /// When the project was created, in UTC.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
-    /// Set when the project has been deleted; the cascade lands with #36.
+    /// Set when the project has been deleted; its child resources are cascaded
+    /// by issue #36.
     #[serde(with = "time::serde::rfc3339::option")]
     pub deleting_at: Option<OffsetDateTime>,
 }
@@ -214,6 +217,12 @@ pub async fn create_project(
     let project =
         store_projects::create_project(pool, &body.name, body.description.as_deref(), caller.id())
             .await?;
+    // Create the project's default VPC and subnet as child resources. Best-effort:
+    // the project exists even if provisioning is deferred; the reconcile jobs are
+    // deduped so retries are safe (ARC-03).
+    let queue = Queue::new(pool);
+    let _ = project::create_default_resources(pool, &queue, project.id, OffsetDateTime::now_utc())
+        .await;
     Ok((StatusCode::CREATED, Json(ProjectView::from(project))))
 }
 
@@ -303,10 +312,13 @@ pub async fn update_project(
     Ok(Json(ProjectView::from(project)))
 }
 
-/// `DELETE /api/projects/{id}` — mark the project as deleting.
+/// `DELETE /api/projects/{id}` — mark the project as deleting and cascade
+/// delete all of its child resources.
 ///
-/// Only the project's Owner may do this; the cascade of its resources lands
-/// with issue #36. `Owner`-only.
+/// Only the project's Owner may do this. The cascade removes every resource
+/// owned by the project (VMs, volumes, VPCs, subnets, IPs, VMIDs) and releases
+/// their IPAM allocations. Idempotent: deleting an already-deleting project
+/// succeeds. `Owner`-only.
 #[utoipa::path(
     delete,
     path = "/api/projects/{id}",
@@ -328,6 +340,9 @@ pub async fn delete_project(
     let member = project_member(pool, &caller, id).await?;
     member.require_owner()?;
     store_projects::delete_project(pool, id).await?;
+    // Cascade delete all child resources and release IPAM/VMID allocations.
+    // Idempotent: safe to retry on partial failure (ARC-03).
+    project::cascade_delete_project(pool, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
