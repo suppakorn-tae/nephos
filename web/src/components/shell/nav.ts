@@ -34,7 +34,7 @@ const KIND_ORDER = ['vm', 'volume', 'vpc', 'subnet', 'secgroup', 'ip', 'route', 
 
 /** Page of each known kind. A kind added later falls back to `/<kind>`. */
 const KIND_ROUTES: Record<string, string> = {
-  vm: '/virtual-machines',
+  vm: '/compute/virtual-machines',
   volume: '/block-volumes',
   vpc: '/vpc-networks',
   subnet: '/subnets',
