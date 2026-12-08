@@ -102,6 +102,10 @@ pub struct Status {
     /// The removal staged by `delete` was applied.
     #[serde(default)]
     pub removal_applied: bool,
+    /// `apply_task` was issued by `delete` for the removal (not a task left
+    /// over from `reconcile`, which does not cover it).
+    #[serde(default)]
+    pub removal_task: bool,
 }
 
 /// Services the provider needs while working. `pool` feeds [`nephos_ipam`]
@@ -251,6 +255,10 @@ impl Provider for SubnetProvider {
                 .await
             {
                 Ok(c) => c,
+                Err(e) if r.status.recreating => {
+                    tracing::warn!(error = %e, "recreating the vnet failed, will retry");
+                    return Outcome::Wait(WaitReason::new("recreating the SDN vnet"), RETRY_AFTER);
+                }
                 Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
             };
             r.status.vnet_created = true;
@@ -338,6 +346,8 @@ impl Provider for SubnetProvider {
                 Ok(SubnetUpdate::Unchanged) => r.status.snat = r.spec.snat,
                 // gone from Proxmox: step 3 creates it again with the new flag
                 Ok(SubnetUpdate::Missing) => {
+                    // the VNet may be gone too; ensuring it is a no-op if not
+                    r.status.vnet_created = false;
                     r.status.subnet_created = false;
                     r.status.recreating = true;
                     return Outcome::Progress(Step {
@@ -364,7 +374,11 @@ impl Provider for SubnetProvider {
                     r.status.apply_task = Some(upid);
                     return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
                 }
-                Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
+                // the cluster-wide apply can collide with another provider's
+                Err(e) => {
+                    tracing::warn!(error = %e, "sdn apply failed, will retry");
+                    return Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER);
+                }
             }
         }
 
@@ -409,12 +423,18 @@ impl Provider for SubnetProvider {
                     return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
                 }
                 Ok(ApplyState::Done) => {
+                    // Only an apply issued after the removal covers it; one
+                    // left over from reconcile may predate the delete.
+                    if r.status.removal_task {
+                        r.status.removal_applied = true;
+                    }
                     r.status.apply_task = None;
+                    r.status.removal_task = false;
                     r.status.needs_apply = false;
-                    r.status.removal_applied = true;
                 }
                 Ok(ApplyState::Failed(exit)) => {
                     r.status.apply_task = None;
+                    r.status.removal_task = false;
                     return Outcome::Failed(UserError::new(
                         format!("failed to apply SDN: {exit}"),
                         Some("check the Proxmox task log".to_owned()),
@@ -457,9 +477,14 @@ impl Provider for SubnetProvider {
             return match ctx.sdn.apply().await {
                 Ok(upid) => {
                     r.status.apply_task = Some(upid);
+                    r.status.removal_task = true;
                     Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL)
                 }
-                Err(e) => Outcome::Failed(UserError::new(e.to_string(), None)),
+                // the cluster-wide apply can collide with another provider's
+                Err(e) => {
+                    tracing::warn!(error = %e, "sdn apply failed, will retry");
+                    Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER)
+                }
             };
         }
 
@@ -1534,6 +1559,38 @@ mod tests {
         assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done);
         assert_eq!(r, settled);
         assert_eq!(sdn.applied_count(), applied + 1);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_apply_task_does_not_count_as_the_removal_apply() {
+        let Some((_test, pool)) = setup().await else {
+            return;
+        };
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let sdn = FakeSdn::new();
+        let ctx = ctx_for(&pool, &sdn);
+        let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+        run(&SubnetProvider, &ctx, &mut r).await;
+        // a create-time apply task is still recorded when the delete starts
+        r.status.apply_task =
+            Some("UPID:node-1:00000001:00000000:00000000:reloadnetwork::root@pam:".into());
+        let lost = r.status.clone();
+        // delete stages the subnet removal, then the status write is lost
+        assert!(matches!(
+            SubnetProvider.delete(&ctx, &mut r).await,
+            Outcome::Progress(_)
+        ));
+        r.status = lost;
+        let applied = sdn.applied_count();
+        let mut done = false;
+        for _ in 0..8 {
+            if matches!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        assert_eq!(sdn.applied_count(), applied + 1, "the removal is applied");
     }
 
     #[tokio::test]
