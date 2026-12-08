@@ -536,6 +536,7 @@ mod tests {
             .await
             .expect("project");
         let vpc_id = ResourceId::new();
+        insert_resource(pool, project, vpc_id, "vpc", "vpc-1").await;
         sqlx::query(
             "insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', 1000, 'nxaabbcc')",
         )
@@ -544,6 +545,39 @@ mod tests {
         .await
         .expect("vpc");
         (project, vpc_id)
+    }
+
+    /// A `resources` row: `vpcs` and `subnets` rows have an FK on `(id, kind)`.
+    async fn insert_resource(
+        pool: &sqlx::PgPool,
+        project: uuid::Uuid,
+        id: ResourceId,
+        kind: &str,
+        name: &str,
+    ) {
+        sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, $3, $4)")
+            .bind(id.as_uuid())
+            .bind(project)
+            .bind(kind)
+            .bind(name)
+            .execute(pool)
+            .await
+            .expect("resource");
+    }
+
+    /// A subnet resource with its backing `resources` row.
+    async fn subnet_resource(
+        pool: &sqlx::PgPool,
+        project: uuid::Uuid,
+        name: &str,
+        spec: Spec,
+        now: OffsetDateTime,
+    ) -> Resource<Spec, Status> {
+        let mut r = resource(spec, Status::default(), now);
+        r.project_id = ProjectId::from_uuid(project);
+        r.name = name.to_owned();
+        insert_resource(pool, project, r.id, "subnet", name).await;
+        r
     }
 
     fn spec_for(vpc_id: ResourceId, cidr: Option<&str>) -> Spec {
@@ -560,7 +594,7 @@ mod tests {
         let Some((_test, pool)) = setup().await else {
             return;
         };
-        let (_project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
         let provider = SubnetProvider;
         let sdn = FakeSdn::new();
         let ctx = Ctx {
@@ -568,11 +602,14 @@ mod tests {
             sdn: Box::new(sdn.clone()),
             range: "172.16.0.0/16".parse().unwrap(),
         };
-        let mut r = resource(
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-1",
             spec_for(vpc_id, None),
-            Status::default(),
             at("2026-12-06T08:00:00Z"),
-        );
+        )
+        .await;
 
         // First run: allocate, then stage VNet + subnet, then apply and Ready.
         let mut step_count = 0;
@@ -626,7 +663,7 @@ mod tests {
         let Some((_test, pool)) = setup().await else {
             return;
         };
-        let (_project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
         let provider = SubnetProvider;
         let sdn = FakeSdn::new();
         let ctx = Ctx {
@@ -635,16 +672,22 @@ mod tests {
             range: "172.16.0.0/16".parse().unwrap(),
         };
 
-        let mut r1 = resource(
+        let mut r1 = subnet_resource(
+            &pool,
+            project,
+            "sub-2",
             spec_for(vpc_id, None),
-            Status::default(),
             at("2026-12-06T08:00:00Z"),
-        );
-        let mut r2 = resource(
+        )
+        .await;
+        let mut r2 = subnet_resource(
+            &pool,
+            project,
+            "sub-3",
             spec_for(vpc_id, None),
-            Status::default(),
             at("2026-12-06T08:00:01Z"),
-        );
+        )
+        .await;
         for r in [&mut r1, &mut r2] {
             for _ in 0..10 {
                 if matches!(provider.reconcile(&ctx, r).await, Outcome::Done) {
@@ -668,7 +711,7 @@ mod tests {
         let Some((_test, pool)) = setup().await else {
             return;
         };
-        let (_project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
         let provider = SubnetProvider;
         let sdn = FakeSdn::new();
         let ctx = Ctx {
@@ -676,11 +719,14 @@ mod tests {
             sdn: Box::new(sdn.clone()),
             range: "172.16.0.0/16".parse().unwrap(),
         };
-        let mut r = resource(
+        let mut r = subnet_resource(
+            &pool,
+            project,
+            "sub-11",
             spec_for(vpc_id, Some("172.16.10.0/24")),
-            Status::default(),
             at("2026-12-06T08:00:00Z"),
-        );
+        )
+        .await;
         for _ in 0..10 {
             if matches!(provider.reconcile(&ctx, &mut r).await, Outcome::Done) {
                 break;
@@ -695,7 +741,7 @@ mod tests {
         let Some((_test, pool)) = setup().await else {
             return;
         };
-        let (_project, vpc_id) = insert_project_and_vpc(&pool).await;
+        let (project, vpc_id) = insert_project_and_vpc(&pool).await;
         let provider = SubnetProvider;
         let sdn = FakeSdn::new();
         let ctx = Ctx {
@@ -704,22 +750,28 @@ mod tests {
             range: "172.16.0.0/16".parse().unwrap(),
         };
         // First subnet takes 172.16.10.0/24.
-        let mut r1 = resource(
+        let mut r1 = subnet_resource(
+            &pool,
+            project,
+            "sub-12",
             spec_for(vpc_id, Some("172.16.10.0/24")),
-            Status::default(),
             at("2026-12-06T08:00:00Z"),
-        );
+        )
+        .await;
         for _ in 0..10 {
             if matches!(provider.reconcile(&ctx, &mut r1).await, Outcome::Done) {
                 break;
             }
         }
         // Second subnet asks for the same block: rejected.
-        let mut r2 = resource(
+        let mut r2 = subnet_resource(
+            &pool,
+            project,
+            "sub-13",
             spec_for(vpc_id, Some("172.16.10.0/24")),
-            Status::default(),
             at("2026-12-06T08:00:01Z"),
-        );
+        )
+        .await;
         let mut got_error = false;
         for _ in 0..10 {
             match provider.reconcile(&ctx, &mut r2).await {
