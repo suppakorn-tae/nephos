@@ -58,7 +58,7 @@ mod wakeup;
 mod tests;
 
 pub use error::{Error, Result};
-pub use job::{Enqueued, FailOutcome, Job, NewJob, WorkerId};
+pub use job::{Enqueued, FailOutcome, Job, NewJob, Settle, Settled, WorkerId};
 pub use retry::RetryPolicy;
 pub use wakeup::{Listener, Wake};
 
@@ -274,6 +274,110 @@ impl Queue {
         policy: &RetryPolicy,
     ) -> Result<FailOutcome> {
         let mut tx = self.pool.begin().await?;
+        let outcome = Self::fail_in(&mut tx, &self.channel, id, worker, error, policy).await?;
+        if matches!(outcome, FailOutcome::NotLeased) {
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Ends the attempt of a leased reconcile-style job, unless the work
+    /// changed while it ran.
+    ///
+    /// A request that lands on the job's row while a worker holds it (the API
+    /// swaps `operation_id` and resets `run_after`, or the resource's
+    /// generation moved past `applied_generation`) must not be lost, and must
+    /// not wait out a backoff. So under the job's row lock this compares the
+    /// job with what the worker `claimed`:
+    ///
+    /// - changed: the lease is released, the job is due now with a fresh retry
+    ///   budget, and the next claim runs it again ([`Settled::Rerun`]);
+    /// - unchanged and `result` is [`Settle::Succeeded`]: the job is removed;
+    /// - unchanged and `result` is [`Settle::Failed`]: as [`Queue::fail`].
+    ///
+    /// The API's write locks the same row, so it either lands before this
+    /// check (and is seen) or after the delete (and queues a new job): no write
+    /// is lost. Calling this twice changes nothing the second time
+    /// ([`Settled::NotLeased`]).
+    pub async fn settle(
+        &self,
+        claimed: &Job,
+        worker: &WorkerId,
+        result: Settle<'_>,
+        policy: &RetryPolicy,
+    ) -> Result<Settled> {
+        let mut tx = self.pool.begin().await?;
+        let current: Option<(Option<Uuid>,)> = sqlx::query_as(
+            "select operation_id from jobs where id = $1 and lease_owner = $2 for update",
+        )
+        .bind(claimed.id)
+        .bind(worker.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((operation_id,)) = current else {
+            tx.rollback().await?;
+            return Ok(Settled::NotLeased);
+        };
+
+        let mut changed = operation_id != claimed.operation_id;
+        if !changed
+            && let (Settle::Succeeded { applied_generation }, Some(resource_id)) =
+                (&result, claimed.resource_id)
+            && let Some(applied) = applied_generation
+        {
+            changed = sqlx::query_scalar(
+                "select exists (select 1 from resources where id = $1 and generation > $2)",
+            )
+            .bind(resource_id)
+            .bind(*applied as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
+
+        if changed {
+            sqlx::query(
+                "update jobs set lease_owner = null, lease_expires_at = null,
+                     run_after = clock_timestamp(), attempts = 0, last_error = null
+                 where id = $1",
+            )
+            .bind(claimed.id)
+            .execute(&mut *tx)
+            .await?;
+            Self::notify(&mut tx, &self.channel).await?;
+            tx.commit().await?;
+            return Ok(Settled::Rerun);
+        }
+
+        match result {
+            Settle::Succeeded { .. } => {
+                sqlx::query("delete from jobs where id = $1")
+                    .bind(claimed.id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(Settled::Completed)
+            }
+            Settle::Failed(error) => {
+                let outcome =
+                    Self::fail_in(&mut tx, &self.channel, claimed.id, worker, error, policy)
+                        .await?;
+                tx.commit().await?;
+                Ok(Settled::Failed(outcome))
+            }
+        }
+    }
+
+    /// The body of [`Queue::fail`], in the caller's transaction.
+    async fn fail_in(
+        tx: &mut Tx<'_>,
+        channel: &str,
+        id: Uuid,
+        worker: &WorkerId,
+        error: &str,
+        policy: &RetryPolicy,
+    ) -> Result<FailOutcome> {
         let attempts: Option<(i32,)> = sqlx::query_as(
             "update jobs
              set attempts = attempts + 1, last_error = $3,
@@ -284,19 +388,17 @@ impl Queue {
         .bind(id)
         .bind(worker.as_str())
         .bind(Self::error_text(error))
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
 
         let Some((attempts,)) = attempts else {
-            tx.rollback().await?;
             return Ok(FailOutcome::NotLeased);
         };
         if attempts >= policy.max_attempts() {
             sqlx::query("delete from jobs where id = $1")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
-            tx.commit().await?;
             return Ok(FailOutcome::Exhausted { attempts });
         }
 
@@ -304,10 +406,9 @@ impl Queue {
         sqlx::query("update jobs set run_after = clock_timestamp() + $2 where id = $1")
             .bind(id)
             .bind(retry_in)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        Self::notify(&mut tx, &self.channel).await?;
-        tx.commit().await?;
+        Self::notify(tx, channel).await?;
         Ok(FailOutcome::Requeued { attempts, retry_in })
     }
 

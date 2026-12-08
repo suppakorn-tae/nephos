@@ -7,9 +7,9 @@
 //! always means a job exists and concurrent writes cannot interleave.
 //!
 //! Known limits: the job's dedupe key is `reconcile:{resource}`, so while one
-//! is queued a newer operation replaces its `operation_id` (the reconciler
-//! adopting `jobs.operation_id` is issue #164; until then the API operation
-//! stays `queued`). `KindSpecStore::validate` runs before the transaction, so
+//! is queued a newer operation replaces its `operation_id`; the reconciler
+//! adopts the newest one and finishes the ones it replaced with it.
+//! `KindSpecStore::validate` runs before the transaction, so
 //! two concurrent creates can both pass a quota check; stores re-check in
 //! `insert` where it matters.
 
@@ -364,26 +364,14 @@ async fn insert_operation(
 
 /// Queues the reconcile job in the caller's transaction, so it commits with
 /// the operation. A job already queued for the resource keeps its place but
-/// takes the newest operation id; the engine is woken on commit.
+/// takes the newest operation id and is due now; the engine owns the rules
+/// ([`nephos_engine::reconcile::request_reconcile`]) and is woken on commit.
 async fn enqueue_reconcile(
     conn: &mut sqlx::PgConnection,
     resource_id: Uuid,
     operation_id: Uuid,
 ) -> ApiResult<()> {
-    sqlx::query(
-        "insert into jobs (job_type, dedupe_key, resource_id, operation_id) \
-         values ('reconcile', $1, $2, $3) \
-         on conflict (dedupe_key) do update set operation_id = excluded.operation_id",
-    )
-    .bind(format!("reconcile:{resource_id}"))
-    .bind(resource_id)
-    .bind(operation_id)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query("select pg_notify($1, '')")
-        .bind(nephos_engine::queue::DEFAULT_CHANNEL)
-        .execute(conn)
-        .await?;
+    nephos_engine::reconcile::request_reconcile(conn, resource_id, operation_id).await?;
     Ok(())
 }
 

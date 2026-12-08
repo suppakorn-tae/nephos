@@ -2,10 +2,16 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-08 — reconciler adopts the API operation (issue #164)
+
+- **Adopt, don't create**: a reconcile job's `operation_id` is the operation the reconciler runs, records steps on and finishes. Without one it reuses the resource's open `reconcile` operation or creates one. A job carries only the newest operation, so older open operations of the resource whose generation the run applied finish with the same status; a delete cancels the rest.
+- **Retry safety**: each step commits in one transaction with the resource's conditions, so a re-run resumes at `max(seq)+1` and never repeats a step. `Wait` queues a job (`reconcile:wait:{resource}:{operation}:{seq}`) that carries the operation.
+- **No lost write**: the worker ends a job with `Queue::settle`, which keeps it (due now, fresh retry budget) when its `operation_id` changed or the resource's generation moved past the applied one while it ran. A write on a queued job also resets `run_after` and `attempts`. The SQL lives in `nephos_engine::reconcile::request_reconcile`, which the API calls.
+
 ## 2026-12-08 — where a kind's spec is written (issue #21, decided by Tae)
 
 - **Option 1**: the API crate defines the object-safe `KindSpecStore` trait (validate, insert, update, read of the kind's subtype row) and registers one per kind on `AppState`. The generic routes own the `resources` row, generation bump, operation and reconcile job. Each provider crate adds one implementation; a kind without one answers 501 on create and spec change.
-- **Follow-ups**: the reconciler adopting `jobs.operation_id` (#164). Quota checks in `validate` run before the transaction, so providers re-check hard limits in `insert`.
+- **Follow-ups**: Quota checks in `validate` run before the transaction, so providers re-check hard limits in `insert`.
 
 ## 2026-12-07 — default shape invariants (issue #43, PR #151)
 

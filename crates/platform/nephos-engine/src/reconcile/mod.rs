@@ -2,17 +2,39 @@
 //! observed_generation`, run its kind's provider until the spec is applied,
 //! record each step with UTC start/end timings, update conditions, and handle
 //! `Wait`, errors and child-first deletion.
+//!
+//! # Operations and retries (ARC-03)
+//!
+//! A reconcile job names the operation the API created for the write
+//! (`jobs.operation_id`). The reconciler *adopts* it: moves it to `running`,
+//! records the steps on it and finishes it. Without one (or when it is
+//! already finished) it creates its own.
+//!
+//! - **A re-run reuses the operation.** Each step is committed in one
+//!   transaction with the resource's conditions, so after a crash the provider
+//!   resumes from the last durable step and the next `seq` is `max(seq) + 1`:
+//!   no step is recorded twice.
+//! - **A later write is always reconciled.** The worker ends a job with
+//!   [`Queue::settle`]: if the job's operation changed, or the resource's
+//!   generation moved past the one applied, while it ran, the job stays queued
+//!   and is due immediately instead of being deleted.
+//! - **Superseded operations finish with the winner.** An operation whose
+//!   generation was applied by a later one (the job carries only the newest)
+//!   gets the same final status, so none stays `queued`.
+//!
+//! [`request_reconcile`] is the one way to ask for a reconcile: the API calls
+//! it in its write transaction.
 
 use std::any::Any;
 use std::time::Duration as StdDuration;
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use time::Duration as TimeDuration;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::operations::{EngineResource, Operation, OperationStatus, Registry, Step, StepOutcome};
-use super::queue::{NewJob, Queue, RetryPolicy, WorkerId};
+use super::queue::{DEFAULT_CHANNEL, FailOutcome, Queue, RetryPolicy, Settle, Settled, WorkerId};
 use nephos_core::condition::{ConditionStatus, ConditionType};
 use nephos_core::resource::Phase;
 
@@ -80,24 +102,55 @@ impl Reconciler {
         &self.registry
     }
 
-    /// Reconciles one resource.
+    /// Reconciles one resource, creating its own operation.
     ///
     /// Loads the resource, runs its kind's provider until `Done`, `Wait` or
     /// `Error`, records each step with UTC start/end timings, persists
     /// conditions and lifecycle fields, and re-queues a job on `Wait`.
     pub async fn reconcile_resource(&self, resource_id: Uuid) -> Result<ReconcileOutcome> {
+        self.reconcile_operation(resource_id, None).await
+    }
+
+    /// Reconciles one resource on behalf of `operation_id`, the operation the
+    /// API created for the write (`jobs.operation_id`).
+    ///
+    /// The operation is adopted when it exists, belongs to the resource and is
+    /// not finished; otherwise (or with `None`) an unfinished reconcile
+    /// operation of the resource is reused, or a new one created. Running this
+    /// again for the same operation continues it: no step is recorded twice.
+    pub async fn reconcile_operation(
+        &self,
+        resource_id: Uuid,
+        operation_id: Option<Uuid>,
+    ) -> Result<ReconcileOutcome> {
+        Ok(self.reconcile(resource_id, operation_id).await?.outcome)
+    }
+
+    async fn reconcile(&self, resource_id: Uuid, adopt: Option<Uuid>) -> Result<Run> {
         let mut resource = match self.load_resource(resource_id).await? {
             Some(r) => r,
-            None => return Ok(ReconcileOutcome::Current),
+            None => return Ok(Run::new(ReconcileOutcome::Current, None)),
         };
+        let applied = Some(resource.generation);
 
         // Deletion: owned children first, then the resource itself (ARC-08).
         if resource.deleting_at.is_some() {
-            return self.delete_resource(&mut resource).await;
+            let outcome = self.delete_resource(&mut resource, adopt).await?;
+            return Ok(Run::new(outcome, None));
         }
 
         if resource.is_current() {
-            return Ok(ReconcileOutcome::Current);
+            // Nothing to apply; an operation still open for it is satisfied.
+            let mut conn = self.pool.acquire().await?;
+            finish_operations(
+                &mut conn,
+                &resource,
+                adopt,
+                OperationStatus::Succeeded,
+                OffsetDateTime::now_utc(),
+            )
+            .await?;
+            return Ok(Run::new(ReconcileOutcome::Current, applied));
         }
 
         let provider = match self.registry.get(&resource.kind) {
@@ -105,15 +158,9 @@ impl Reconciler {
             None => return Err(Error::ProviderNotRegistered(resource.kind.clone())),
         };
 
-        let now = OffsetDateTime::now_utc();
-        let operation_id = Uuid::now_v7();
-        let mut operation = Operation::for_resource(operation_id, &resource, now);
-        operation.status = OperationStatus::Running;
-        self.insert_operation(&operation).await?;
+        let (operation_id, mut seq) = self.acquire_operation(&resource, adopt).await?;
 
-        let mut seq: u32 = 0;
         let mut terminal: Option<(OperationStatus, Option<OffsetDateTime>)> = None;
-
         for _ in 0..MAX_STEPS {
             let step = provider.reconcile(self.ctx.as_ref(), &mut resource).await;
             let started = OffsetDateTime::now_utc();
@@ -122,28 +169,28 @@ impl Reconciler {
                     resource.mark_observed();
                     resource.phase = Phase::Ready;
                     resource.clear_error();
-                    let finished = OffsetDateTime::now_utc();
-                    self.insert_step(
+                    self.commit_step(
+                        &resource,
                         operation_id,
                         seq,
                         "ready",
                         started,
-                        Some(finished),
-                        Some(StepOutcome::Ok),
+                        StepOutcome::Ok,
+                        Tail::Finish(OperationStatus::Succeeded),
                     )
                     .await?;
                     terminal = Some((OperationStatus::Succeeded, None));
                     break;
                 }
                 Step::Progress { name, outcome } => {
-                    let finished = OffsetDateTime::now_utc();
-                    self.insert_step(
+                    self.commit_step(
+                        &resource,
                         operation_id,
                         seq,
                         name,
                         started,
-                        Some(finished),
-                        Some(outcome),
+                        outcome,
+                        Tail::Continue,
                     )
                     .await?;
                     seq += 1;
@@ -151,44 +198,29 @@ impl Reconciler {
                 Step::Wait(duration) => {
                     let run_after = OffsetDateTime::now_utc()
                         + TimeDuration::try_from(duration).unwrap_or(TimeDuration::ZERO);
-                    let finished = OffsetDateTime::now_utc();
-                    self.insert_step(
+                    self.commit_step(
+                        &resource,
                         operation_id,
                         seq,
                         "wait",
                         started,
-                        Some(finished),
-                        Some(StepOutcome::Ok),
+                        StepOutcome::Ok,
+                        Tail::Wait(run_after),
                     )
                     .await?;
-                    // The wait job's dedupe key must not collide with the
-                    // in-flight reconcile job's `reconcile:{resource_id}` key,
-                    // or `on conflict (dedupe_key) do nothing` drops it.
-                    // `operation_id` is fresh per `reconcile_resource` call, so
-                    // consecutive waits stay distinct.
-                    self.queue
-                        .enqueue(
-                            &NewJob::new(
-                                "reconcile",
-                                format!("reconcile:wait:{}:{}", resource_id, operation_id),
-                            )
-                            .for_resource(resource_id)
-                            .run_after(run_after),
-                        )
-                        .await?;
                     terminal = Some((OperationStatus::Waiting, Some(run_after)));
                     break;
                 }
                 Step::Error(reason) => {
                     resource.set_error(reason.clone(), None);
-                    let finished = OffsetDateTime::now_utc();
-                    self.insert_step(
+                    self.commit_step(
+                        &resource,
                         operation_id,
                         seq,
                         "reconcile",
                         started,
-                        Some(finished),
-                        Some(StepOutcome::Failed),
+                        StepOutcome::Failed,
+                        Tail::Finish(OperationStatus::Failed),
                     )
                     .await?;
                     terminal = Some((OperationStatus::Failed, None));
@@ -196,52 +228,89 @@ impl Reconciler {
                 }
             }
         }
-        let (status, run_after) = terminal.unwrap_or((OperationStatus::Failed, None));
-
-        self.update_resource(&resource).await?;
-        for condition in &resource.conditions {
-            self.upsert_condition(resource.id, condition).await?;
-        }
-        self.finish_operation(operation_id, status, OffsetDateTime::now_utc())
+        let Some((status, run_after)) = terminal else {
+            // The provider never settled: fail the operation instead of
+            // leaving it running.
+            resource.set_error(Error::TooManySteps(MAX_STEPS as usize).to_string(), None);
+            let mut tx = self.pool.begin().await?;
+            update_resource(&mut tx, &resource).await?;
+            finish_operations(
+                &mut tx,
+                &resource,
+                Some(operation_id),
+                OperationStatus::Failed,
+                OffsetDateTime::now_utc(),
+            )
             .await?;
+            tx.commit().await?;
+            return Ok(Run::new(
+                ReconcileOutcome::Errored {
+                    reason: resource.error_reason.unwrap_or_default(),
+                },
+                applied,
+            ));
+        };
 
-        Ok(match status {
+        let outcome = match status {
             OperationStatus::Succeeded => ReconcileOutcome::Current,
             OperationStatus::Waiting => ReconcileOutcome::Waiting {
-                run_after: run_after.expect("waiting sets run_after"),
-            },
-            OperationStatus::Failed => ReconcileOutcome::Errored {
-                reason: resource.error_reason.unwrap_or_default(),
+                run_after: run_after.unwrap_or_else(OffsetDateTime::now_utc),
             },
             _ => ReconcileOutcome::Errored {
                 reason: resource.error_reason.unwrap_or_default(),
             },
-        })
+        };
+        Ok(Run::new(outcome, applied))
     }
 
     /// Claims the next due reconcile job and reconciles it, completing or
     /// failing the job depending on the outcome.
+    ///
+    /// The job's `operation_id` is adopted (see [`Reconciler::reconcile_operation`]).
+    /// A write that lands while the job runs is not lost: the job stays queued
+    /// and is due at once (see [`Queue::settle`]).
     pub async fn run_once(&self) -> Result<Option<ReconcileOutcome>> {
         let worker = WorkerId::generate();
         let Some(job) = self.queue.claim(&worker, LEASE).await? else {
             return Ok(None);
         };
-        let resource_id = job
-            .resource_id
-            .ok_or_else(|| Error::ResourceNotFound(job.id.to_string()))?;
-        let outcome = self.reconcile_resource(resource_id).await;
-        match &outcome {
-            Ok(_) => {
-                self.queue.complete(job.id, &worker).await?;
+        let Some(resource_id) = job.resource_id else {
+            let err = Error::ResourceNotFound(job.id.to_string());
+            self.queue
+                .fail(job.id, &worker, &err.to_string(), &RetryPolicy::default())
+                .await?;
+            return Err(err);
+        };
+        let policy = RetryPolicy::default();
+        match self.reconcile(resource_id, job.operation_id).await {
+            Ok(run) => {
+                self.queue
+                    .settle(
+                        &job,
+                        &worker,
+                        Settle::Succeeded {
+                            applied_generation: run.applied_generation,
+                        },
+                        &policy,
+                    )
+                    .await?;
+                Ok(Some(run.outcome))
             }
             Err(err) => {
-                let _ = self
+                let settled = self
                     .queue
-                    .fail(job.id, &worker, &err.to_string(), &RetryPolicy::default())
+                    .settle(&job, &worker, Settle::Failed(&err.to_string()), &policy)
                     .await?;
+                if let (Settled::Failed(FailOutcome::Exhausted { .. }), Some(operation_id)) =
+                    (settled, job.operation_id)
+                {
+                    // The retry budget is spent: do not leave the API's
+                    // operation queued forever.
+                    self.fail_operation(operation_id, &err.to_string()).await?;
+                }
+                Err(err)
             }
         }
-        Ok(Some(outcome?))
     }
 
     // --- database access -------------------------------------------------
@@ -306,7 +375,51 @@ impl Reconciler {
         Ok(rows.into_iter().map(|row| row.get("id")).collect())
     }
 
-    async fn insert_operation(&self, op: &Operation) -> Result<()> {
+    /// The operation this run records on, and the `seq` of its next step.
+    ///
+    /// Adopts `adopt` (the API's operation) or, failing that, reuses the
+    /// resource's unfinished reconcile operation (a retry of a run that made its
+    /// own), or creates one. Either way the operation moves to `running`.
+    async fn acquire_operation(
+        &self,
+        resource: &EngineResource,
+        adopt: Option<Uuid>,
+    ) -> Result<(Uuid, u32)> {
+        let adopted: Option<(Uuid,)> = sqlx::query_as(
+            "update operations set status = 'running'
+             where status in ('queued', 'running', 'waiting')
+               and resource_id = $1
+               and (id = $2 or (action = 'reconcile' and $2::uuid is null
+                                and id = (select id from operations
+                                          where resource_id = $1 and action = 'reconcile'
+                                            and status in ('queued', 'running', 'waiting')
+                                          order by created_at desc, id desc limit 1)))
+             returning id",
+        )
+        .bind(resource.id)
+        .bind(adopt)
+        .fetch_optional(&self.pool)
+        .await?;
+        let id = match adopted {
+            Some((id,)) => id,
+            None => {
+                let now = OffsetDateTime::now_utc();
+                let mut operation = Operation::for_resource(Uuid::now_v7(), resource, now);
+                operation.status = OperationStatus::Running;
+                self.insert_operation(&operation, "reconcile").await?;
+                operation.id
+            }
+        };
+        let (next,): (i32,) = sqlx::query_as(
+            "select coalesce(max(seq) + 1, 0)::int from operation_steps where operation_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((id, next as u32))
+    }
+
+    async fn insert_operation(&self, op: &Operation, action: &str) -> Result<()> {
         sqlx::query(
             "insert into operations (id, project_id, resource_id, resource_kind, resource_name, action, actor_id, status, target_generation, created_at)
              values ($1, $2, $3, $4, $5, $6, $7, $8::op_status, $9, $10)",
@@ -316,7 +429,7 @@ impl Reconciler {
         .bind(op.resource_id)
         .bind(&op.kind)
         .bind(&op.name)
-        .bind("reconcile")
+        .bind(action)
         .bind(Option::<Uuid>::None)
         .bind(op.status.to_string())
         .bind(op.target_generation as i64)
@@ -326,91 +439,99 @@ impl Reconciler {
         Ok(())
     }
 
-    async fn insert_step(
+    /// Makes one step durable: the step row, the resource's lifecycle fields
+    /// and conditions, and whatever ends the run (`tail`), in one transaction.
+    ///
+    /// All or nothing, so a crash leaves either the step and the state it
+    /// produced, or neither: the re-run does the (idempotent) step again and
+    /// records it once, at the same `seq`.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_step(
         &self,
+        resource: &EngineResource,
         operation_id: Uuid,
         seq: u32,
         name: &'static str,
         started_at: OffsetDateTime,
-        finished_at: Option<OffsetDateTime>,
-        outcome: Option<StepOutcome>,
+        outcome: StepOutcome,
+        tail: Tail,
     ) -> Result<()> {
+        let finished = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        insert_step(
+            &mut tx,
+            operation_id,
+            seq,
+            name,
+            started_at,
+            finished,
+            outcome,
+        )
+        .await?;
+        update_resource(&mut tx, resource).await?;
+        for condition in &resource.conditions {
+            upsert_condition(&mut tx, resource.id, condition).await?;
+        }
+        match tail {
+            Tail::Continue => {}
+            Tail::Finish(status) => {
+                finish_operations(&mut tx, resource, Some(operation_id), status, finished).await?;
+            }
+            Tail::Wait(run_after) => {
+                sqlx::query("update operations set status = 'waiting' where id = $1")
+                    .bind(operation_id)
+                    .execute(&mut *tx)
+                    .await?;
+                // The wait job has its own dedupe key: the in-flight
+                // `reconcile:{resource}` job is still leased while this runs,
+                // and `on conflict do nothing` would drop the wait. The key is
+                // per wait step, so a re-run of this step queues it once.
+                // It carries the operation, so the resumed run continues it.
+                sqlx::query(
+                    "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
+                     values ('reconcile', $1, $2, $3, $4)
+                     on conflict (dedupe_key) do nothing",
+                )
+                .bind(format!(
+                    "reconcile:wait:{}:{}:{}",
+                    resource.id, operation_id, seq
+                ))
+                .bind(resource.id)
+                .bind(operation_id)
+                .bind(run_after)
+                .execute(&mut *tx)
+                .await?;
+                notify(&mut tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Fails an operation whose job ran out of retries.
+    async fn fail_operation(&self, operation_id: Uuid, reason: &str) -> Result<()> {
         sqlx::query(
-            "insert into operation_steps (operation_id, seq, name, started_at, finished_at, outcome)
-             values ($1, $2, $3, $4, $5, $6::step_outcome)",
+            "update operations set status = 'failed', finished_at = now(), error_message = $2
+             where id = $1 and status in ('queued', 'running', 'waiting')",
         )
         .bind(operation_id)
-        .bind(seq as i16)
-        .bind(name)
-        .bind(started_at)
-        .bind(finished_at)
-        .bind(outcome.map(|o| o.to_string()))
+        .bind(reason)
         .execute(&self.pool)
         .await?;
-        Ok(())
-    }
-
-    async fn update_resource(&self, resource: &EngineResource) -> Result<()> {
-        sqlx::query(
-            "update resources set phase = $1::resource_phase, observed_generation = $2,
-                    error_reason = $3, error_hint = $4, updated_at = now()
-             where id = $5",
-        )
-        .bind(resource.phase.to_string())
-        .bind(resource.observed_generation as i64)
-        .bind(&resource.error_reason)
-        .bind(&resource.error_hint)
-        .bind(resource.id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn upsert_condition(
-        &self,
-        resource_id: Uuid,
-        condition: &nephos_core::condition::Condition,
-    ) -> Result<()> {
-        sqlx::query(
-            "insert into resource_conditions (resource_id, type, status, reason, message, observed_generation, last_transition_at)
-             values ($1, $2, $3::condition_status, $4, $5, $6, $7)
-             on conflict (resource_id, type) do update set
-                 status = excluded.status,
-                 reason = excluded.reason,
-                 message = excluded.message,
-                 observed_generation = excluded.observed_generation,
-                 last_transition_at = excluded.last_transition_at",
-        )
-        .bind(resource_id)
-        .bind(condition.kind.as_str())
-        .bind(condition.status.to_string())
-        .bind(&condition.reason)
-        .bind(&condition.message)
-        .bind(condition.observed_generation as i64)
-        .bind(condition.last_transition_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn finish_operation(
-        &self,
-        id: Uuid,
-        status: OperationStatus,
-        finished_at: OffsetDateTime,
-    ) -> Result<()> {
-        sqlx::query("update operations set status = $1::op_status, finished_at = $2 where id = $3")
-            .bind(status.to_string())
-            .bind(finished_at)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
         Ok(())
     }
 
     /// Deletes `resource`'s owned children first (post-order), then the
     /// resource row itself.
-    async fn delete_resource(&self, resource: &mut EngineResource) -> Result<ReconcileOutcome> {
+    ///
+    /// `adopt` is the API's delete operation. The delete step, the operation's
+    /// end and the row removal commit together, so a re-run never finds a
+    /// finished operation with the resource still there.
+    async fn delete_resource(
+        &self,
+        resource: &mut EngineResource,
+        adopt: Option<Uuid>,
+    ) -> Result<ReconcileOutcome> {
         let now = OffsetDateTime::now_utc();
         let children = self.load_children(resource.id).await?;
         for child_id in children {
@@ -421,31 +542,217 @@ impl Reconciler {
             if child.deleting_at.is_none() {
                 child.request_deletion(now);
             }
-            Box::pin(self.delete_resource(&mut child)).await?;
+            Box::pin(self.delete_resource(&mut child, None)).await?;
         }
 
-        let operation_id = Uuid::now_v7();
-        let mut operation = Operation::for_resource(operation_id, resource, now);
-        operation.status = OperationStatus::Running;
-        self.insert_operation(&operation).await?;
-        self.insert_step(
+        let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
+        let mut tx = self.pool.begin().await?;
+        insert_step(
+            &mut tx,
             operation_id,
-            0,
+            seq,
             "delete",
             now,
-            Some(now),
-            Some(StepOutcome::Ok),
+            now,
+            StepOutcome::Ok,
         )
         .await?;
-        self.finish_operation(operation_id, OperationStatus::Succeeded, now)
+        // This operation succeeds; every other open one for the resource is
+        // moot once it is gone.
+        sqlx::query(
+            "update operations set status = 'cancelled', finished_at = $3
+             where resource_id = $1 and id <> $2 and status in ('queued', 'running', 'waiting')",
+        )
+        .bind(resource.id)
+        .bind(operation_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("update operations set status = 'succeeded', finished_at = $2 where id = $1")
+            .bind(operation_id)
+            .bind(now)
+            .execute(&mut *tx)
             .await?;
-
         sqlx::query("delete from resources where id = $1")
             .bind(resource.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(ReconcileOutcome::Deleting)
     }
+}
+
+/// What a committed step does besides recording itself.
+#[derive(Clone, Copy)]
+enum Tail {
+    /// More steps follow.
+    Continue,
+    /// The operation ends with this status.
+    Finish(OperationStatus),
+    /// The operation waits; a job runs again at this time.
+    Wait(OffsetDateTime),
+}
+
+/// One run: what happened, and the generation it applied (when it applies one).
+struct Run {
+    outcome: ReconcileOutcome,
+    applied_generation: Option<u64>,
+}
+
+impl Run {
+    fn new(outcome: ReconcileOutcome, applied_generation: Option<u64>) -> Self {
+        Self {
+            outcome,
+            applied_generation,
+        }
+    }
+}
+
+/// Queues a reconcile of `resource_id` for `operation_id`, in the caller's
+/// transaction (the API's write), and wakes the engine on commit.
+///
+/// One job per resource (`reconcile:{id}`). When one is already queued it keeps
+/// its place but takes the newest operation, becomes due now (a write does not
+/// wait out a retry backoff) and gets a fresh retry budget. When a worker holds
+/// it, the swap of `operation_id` tells that worker, at the end of its attempt,
+/// that it must run again ([`Queue::settle`]): the write is not lost.
+pub async fn request_reconcile(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    operation_id: Uuid,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, operation_id)
+         values ('reconcile', $1, $2, $3)
+         on conflict (dedupe_key) do update
+         set operation_id = excluded.operation_id,
+             run_after = least(jobs.run_after, clock_timestamp()),
+             attempts = 0, last_error = null",
+    )
+    .bind(format!("reconcile:{resource_id}"))
+    .bind(resource_id)
+    .bind(operation_id)
+    .execute(&mut *conn)
+    .await?;
+    notify(conn).await
+}
+
+async fn notify(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("select pg_notify($1, '')")
+        .bind(DEFAULT_CHANNEL)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn insert_step(
+    conn: &mut PgConnection,
+    operation_id: Uuid,
+    seq: u32,
+    name: &str,
+    started_at: OffsetDateTime,
+    finished_at: OffsetDateTime,
+    outcome: StepOutcome,
+) -> Result<()> {
+    sqlx::query(
+        "insert into operation_steps (operation_id, seq, name, started_at, finished_at, outcome)
+         values ($1, $2, $3, $4, $5, $6::step_outcome)
+         on conflict (operation_id, seq) do nothing",
+    )
+    .bind(operation_id)
+    .bind(seq as i16)
+    .bind(name)
+    .bind(started_at)
+    .bind(finished_at.max(started_at))
+    .bind(outcome.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Writes the lifecycle fields a run owns. A write that landed since the
+/// resource was loaded (a newer generation, or a deletion) keeps its phase,
+/// and `observed_generation` never moves backwards.
+async fn update_resource(conn: &mut PgConnection, resource: &EngineResource) -> Result<()> {
+    sqlx::query(
+        "update resources set
+                phase = case when deleting_at is not null or generation > $6
+                             then phase else $1::resource_phase end,
+                observed_generation = greatest(observed_generation, $2),
+                error_reason = $3, error_hint = $4, updated_at = now()
+         where id = $5",
+    )
+    .bind(resource.phase.to_string())
+    .bind(resource.observed_generation as i64)
+    .bind(&resource.error_reason)
+    .bind(&resource.error_hint)
+    .bind(resource.id)
+    .bind(resource.generation as i64)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_condition(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    condition: &nephos_core::condition::Condition,
+) -> Result<()> {
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, message, observed_generation, last_transition_at)
+         values ($1, $2, $3::condition_status, $4, $5, $6, $7)
+         on conflict (resource_id, type) do update set
+             status = excluded.status,
+             reason = excluded.reason,
+             message = excluded.message,
+             observed_generation = excluded.observed_generation,
+             last_transition_at = excluded.last_transition_at",
+    )
+    .bind(resource_id)
+    .bind(condition.kind.as_str())
+    .bind(condition.status.to_string())
+    .bind(&condition.reason)
+    .bind(&condition.message)
+    .bind(condition.observed_generation as i64)
+    .bind(condition.last_transition_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Ends `operation_id` with `status`, and every other open operation of the
+/// resource whose generation this run applied (the job carries only the newest
+/// operation, so the ones it replaced would stay `queued` otherwise).
+/// Deletions are never swept up by a reconcile. Finishing twice changes nothing.
+async fn finish_operations(
+    conn: &mut PgConnection,
+    resource: &EngineResource,
+    operation_id: Option<Uuid>,
+    status: OperationStatus,
+    finished_at: OffsetDateTime,
+) -> Result<()> {
+    sqlx::query(
+        "update operations set status = $3::op_status, finished_at = $4,
+                error_message = $5, error_hint = $6
+         where status in ('queued', 'running', 'waiting')
+           and (id = $2 or (resource_id = $1 and action <> 'delete' and target_generation <= $7))",
+    )
+    .bind(resource.id)
+    .bind(operation_id)
+    .bind(status.to_string())
+    .bind(finished_at)
+    .bind(match status {
+        OperationStatus::Failed => resource.error_reason.as_deref(),
+        _ => None,
+    })
+    .bind(match status {
+        OperationStatus::Failed => resource.error_hint.as_deref(),
+        _ => None,
+    })
+    .bind(resource.generation as i64)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Parses a `resource_phase` text value.
@@ -487,6 +794,7 @@ fn condition_type_from_text(s: &str) -> ConditionType {
 mod tests {
     use super::*;
     use crate::operations::Provider;
+    use crate::queue::NewJob;
     use nephos_core::condition::{Condition, ConditionStatus, ConditionType};
     use nephos_core::operation::StepOutcome;
     use nephos_core::resource::Phase;
@@ -943,5 +1251,506 @@ mod tests {
             .await
             .expect_err("no provider");
         assert!(matches!(err, Error::ProviderNotRegistered(_)));
+    }
+
+    // --- adopting the API's operation (#164) ------------------------------
+
+    fn registry_of(provider: impl Provider + 'static) -> Registry {
+        let mut registry = Registry::new();
+        registry.register(Box::new(provider));
+        registry
+    }
+
+    /// Inserts a queued API-style operation for `resource` at `generation`.
+    async fn api_operation(
+        pool: &sqlx::PgPool,
+        resource: Uuid,
+        action: &str,
+        generation: i64,
+    ) -> Uuid {
+        let (id,): (Uuid,) = sqlx::query_as(
+            "insert into operations (project_id, resource_id, resource_kind, resource_name, action, target_generation)
+             select project_id, id, kind, name, $2, $3 from resources where id = $1 returning id",
+        )
+        .bind(resource)
+        .bind(action)
+        .bind(generation)
+        .fetch_one(pool)
+        .await
+        .expect("insert operation");
+        id
+    }
+
+    /// The API's write: operation plus job in one transaction.
+    async fn api_request(pool: &sqlx::PgPool, resource: Uuid, operation: Uuid) {
+        let mut tx = pool.begin().await.expect("begin");
+        request_reconcile(&mut tx, resource, operation)
+            .await
+            .expect("request");
+        tx.commit().await.expect("commit");
+    }
+
+    async fn op_status(pool: &sqlx::PgPool, id: Uuid) -> (String, Option<String>) {
+        sqlx::query_as("select status::text, error_message from operations where id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read operation")
+    }
+
+    async fn step_names(pool: &sqlx::PgPool, operation: Uuid) -> Vec<String> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("select name from operation_steps where operation_id = $1 order by seq")
+                .bind(operation)
+                .fetch_all(pool)
+                .await
+                .expect("read steps");
+        rows.into_iter().map(|r| r.0).collect()
+    }
+
+    async fn operation_count(pool: &sqlx::PgPool) -> i64 {
+        let (n,): (i64,) = sqlx::query_as("select count(*) from operations")
+            .fetch_one(pool)
+            .await
+            .expect("count operations");
+        n
+    }
+
+    #[tokio::test]
+    async fn api_operation_is_adopted_and_succeeds() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let op = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, op).await;
+
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(IdempotentProvider),
+            Ctx,
+        );
+        let outcome = reconciler.run_once().await.expect("run").expect("a job");
+        assert_eq!(outcome, ReconcileOutcome::Current);
+
+        assert_eq!(op_status(pool, op).await.0, "succeeded");
+        let (finished,): (Option<OffsetDateTime>,) =
+            sqlx::query_as("select finished_at from operations where id = $1")
+                .bind(op)
+                .fetch_one(pool)
+                .await
+                .expect("finished_at");
+        assert!(finished.is_some());
+        assert_eq!(step_names(pool, op).await, ["place", "clone", "ready"]);
+        assert_eq!(operation_count(pool).await, 1, "no second operation");
+        assert!(read_resource(pool, id).await.is_current());
+        let jobs: (i64,) = sqlx::query_as("select count(*) from jobs")
+            .fetch_one(pool)
+            .await
+            .expect("jobs");
+        assert_eq!(jobs.0, 0, "the job is done");
+    }
+
+    #[tokio::test]
+    async fn api_operation_fails_with_the_reason() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let op = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, op).await;
+
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(ErrorProvider),
+            Ctx,
+        );
+        let outcome = reconciler.run_once().await.expect("run").expect("a job");
+        assert!(matches!(outcome, ReconcileOutcome::Errored { .. }));
+        assert_eq!(
+            op_status(pool, op).await,
+            ("failed".to_owned(), Some("boom".to_owned()))
+        );
+        assert_eq!(step_names(pool, op).await, ["reconcile"]);
+        assert_eq!(operation_count(pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_without_an_operation_still_gets_one() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(IdempotentProvider),
+            Ctx,
+        );
+        reconciler
+            .queue()
+            .enqueue(&NewJob::new("reconcile", format!("reconcile:{id}")).for_resource(id))
+            .await
+            .expect("enqueue");
+        reconciler.run_once().await.expect("run").expect("a job");
+        assert_eq!(operation_count(pool).await, 1);
+        let (status, action): (String, String) =
+            sqlx::query_as("select status::text, action from operations")
+                .fetch_one(pool)
+                .await
+                .expect("operation");
+        assert_eq!(
+            (status.as_str(), action.as_str()),
+            ("succeeded", "reconcile")
+        );
+    }
+
+    /// A re-run of a job whose first run stopped midway (crash after step 0)
+    /// continues the same operation: no second operation, no repeated step.
+    #[tokio::test]
+    async fn a_rerun_continues_the_same_operation_without_duplicate_steps() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let op = api_operation(pool, id, "create", 1).await;
+
+        // What the first run left durable: `place` recorded, Placed observed.
+        sqlx::query("update operations set status = 'running' where id = $1")
+            .bind(op)
+            .execute(pool)
+            .await
+            .expect("running");
+        sqlx::query(
+            "insert into operation_steps (operation_id, seq, name, started_at, finished_at, outcome)
+             values ($1, 0, 'place', now(), now(), 'ok')",
+        )
+        .bind(op)
+        .execute(pool)
+        .await
+        .expect("step");
+        sqlx::query(
+            "insert into resource_conditions (resource_id, type, status, observed_generation, last_transition_at)
+             values ($1, 'Placed', 'true', 1, now())",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("condition");
+
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(IdempotentProvider),
+            Ctx,
+        );
+        // The retry runs once, then again (a second delivery of the same job).
+        for _ in 0..2 {
+            api_request(pool, id, op).await;
+            reconciler.run_once().await.expect("run").expect("a job");
+        }
+
+        assert_eq!(operation_count(pool).await, 1);
+        assert_eq!(op_status(pool, op).await.0, "succeeded");
+        assert_eq!(step_names(pool, op).await, ["place", "clone", "ready"]);
+    }
+
+    /// `Wait` resumes on the same operation, and each wait queues one job.
+    #[tokio::test]
+    async fn a_wait_resumes_the_same_operation() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let op = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, op).await;
+
+        /// Waits once (without observing), then is done.
+        struct WaitThenDone;
+        #[async_trait::async_trait]
+        impl Provider for WaitThenDone {
+            fn kind(&self) -> &str {
+                "fake"
+            }
+            async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+                if resource.condition(&ConditionType::Placed).is_none() {
+                    resource.set_condition(Condition::new(
+                        ConditionType::Placed,
+                        ConditionStatus::True,
+                        resource.generation,
+                        now(),
+                    ));
+                    return Step::Wait(StdDuration::from_secs(30));
+                }
+                Step::Done
+            }
+        }
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(WaitThenDone),
+            Ctx,
+        );
+        let outcome = reconciler.run_once().await.expect("run").expect("a job");
+        assert!(matches!(outcome, ReconcileOutcome::Waiting { .. }));
+        assert_eq!(op_status(pool, op).await.0, "waiting");
+        assert!(
+            reconciler.run_once().await.expect("run").is_none(),
+            "the wait job is not due yet"
+        );
+
+        sqlx::query("update jobs set run_after = now()")
+            .execute(pool)
+            .await
+            .expect("make due");
+        let outcome = reconciler.run_once().await.expect("run").expect("a job");
+        assert_eq!(outcome, ReconcileOutcome::Current);
+        assert_eq!(op_status(pool, op).await.0, "succeeded");
+        assert_eq!(step_names(pool, op).await, ["wait", "ready"]);
+        assert_eq!(operation_count(pool).await, 1);
+    }
+
+    /// The provider writes to the resource through the API's path while the
+    /// job is leased, as a user write landing during a run.
+    struct WritesDuringRun(sqlx::PgPool);
+
+    #[async_trait::async_trait]
+    impl Provider for WritesDuringRun {
+        fn kind(&self) -> &str {
+            "fake"
+        }
+
+        async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+            if resource.generation == 1 {
+                let pool = self.0.clone();
+                let op = api_operation(&pool, resource.id, "update", 2).await;
+                sqlx::query(
+                    "update resources set generation = 2, phase = 'updating' where id = $1",
+                )
+                .bind(resource.id)
+                .execute(&pool)
+                .await
+                .expect("bump generation");
+                api_request(&pool, resource.id, op).await;
+            }
+            resource.mark_observed();
+            resource.phase = Phase::Ready;
+            Step::Done
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_during_a_run_is_reconciled_afterwards() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let first = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, first).await;
+
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(WritesDuringRun(pool.clone())),
+            Ctx,
+        );
+        reconciler.run_once().await.expect("run").expect("a job");
+
+        // Generation 1 is applied; generation 2 is not, and its job survived.
+        let r = read_resource(pool, id).await;
+        assert_eq!((r.generation, r.observed_generation), (2, 1));
+        assert_eq!(r.phase, Phase::Updating, "the write's phase is kept");
+        assert_eq!(op_status(pool, first).await.0, "succeeded");
+        let (jobs, second): (i64, Option<Uuid>) = sqlx::query_as(
+            "select count(*), max(operation_id::text)::uuid from jobs where resource_id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("job");
+        assert_eq!(jobs, 1, "the job was not deleted");
+        let second = second.expect("the job carries the new operation");
+        assert_eq!(op_status(pool, second).await.0, "queued");
+
+        // It is due at once and the next run applies generation 2.
+        reconciler.run_once().await.expect("run").expect("a job");
+        let r = read_resource(pool, id).await;
+        assert!(r.is_current());
+        assert_eq!(r.phase, Phase::Ready);
+        assert_eq!(op_status(pool, second).await.0, "succeeded");
+        assert!(reconciler.run_once().await.expect("run").is_none());
+    }
+
+    /// Generation moved without the job noticing (a writer that does not use
+    /// `request_reconcile`): the generation compare still re-runs the job.
+    #[tokio::test]
+    async fn a_newer_generation_alone_keeps_the_job() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+
+        struct BumpsSilently(sqlx::PgPool);
+        #[async_trait::async_trait]
+        impl Provider for BumpsSilently {
+            fn kind(&self) -> &str {
+                "fake"
+            }
+            async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+                if resource.generation == 1 {
+                    let pool = self.0.clone();
+                    sqlx::query("update resources set generation = 2 where id = $1")
+                        .bind(resource.id)
+                        .execute(&pool)
+                        .await
+                        .expect("bump");
+                }
+                resource.mark_observed();
+                Step::Done
+            }
+        }
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(BumpsSilently(pool.clone())),
+            Ctx,
+        );
+        reconciler
+            .queue()
+            .enqueue(&NewJob::new("reconcile", format!("reconcile:{id}")).for_resource(id))
+            .await
+            .expect("enqueue");
+        reconciler.run_once().await.expect("run").expect("a job");
+        reconciler.run_once().await.expect("run").expect("rerun");
+        assert!(read_resource(pool, id).await.is_current());
+        assert!(reconciler.run_once().await.expect("run").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_write_resets_the_backoff_of_a_queued_job() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let first = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, first).await;
+
+        // The job failed once and waits out a backoff.
+        let queue = Queue::new(pool);
+        let worker = WorkerId::generate();
+        let job = queue
+            .claim(&worker, LEASE)
+            .await
+            .expect("claim")
+            .expect("job");
+        let failed = queue
+            .fail(job.id, &worker, "boom", &RetryPolicy::default())
+            .await
+            .expect("fail");
+        assert!(matches!(failed, FailOutcome::Requeued { .. }));
+        assert!(
+            queue.claim(&worker, LEASE).await.expect("claim").is_none(),
+            "in backoff"
+        );
+
+        // A user write does not wait: due now, fresh budget, newest operation.
+        let second = api_operation(pool, id, "update", 2).await;
+        api_request(pool, id, second).await;
+        let (attempts, due, op, error): (i32, bool, Option<Uuid>, Option<String>) = sqlx::query_as(
+            "select attempts, run_after <= clock_timestamp(), operation_id, last_error
+                 from jobs where resource_id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("job");
+        assert_eq!((attempts, due, op, error), (0, true, Some(second), None));
+        assert!(queue.claim(&worker, LEASE).await.expect("claim").is_some());
+    }
+
+    /// The API's job carries only the newest operation; the one it replaced is
+    /// finished with it instead of staying `queued`.
+    #[tokio::test]
+    async fn a_replaced_operation_finishes_with_the_one_that_replaced_it() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 2, 0, None).await;
+        let a = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, a).await;
+        let b = api_operation(pool, id, "update", 2).await;
+        api_request(pool, id, b).await;
+
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(IdempotentProvider),
+            Ctx,
+        );
+        reconciler.run_once().await.expect("run").expect("a job");
+        assert_eq!(op_status(pool, b).await.0, "succeeded");
+        assert_eq!(op_status(pool, a).await.0, "succeeded");
+        assert_eq!(operation_count(pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_delete_adopts_the_api_delete_operation() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 1, Some(now())).await;
+        let stale = api_operation(pool, id, "update", 1).await;
+        let op = api_operation(pool, id, "delete", 1).await;
+        api_request(pool, id, op).await;
+
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(IdempotentProvider),
+            Ctx,
+        );
+        let outcome = reconciler.run_once().await.expect("run").expect("a job");
+        assert_eq!(outcome, ReconcileOutcome::Deleting);
+        assert_eq!(op_status(pool, op).await.0, "succeeded");
+        assert_eq!(step_names(pool, op).await, ["delete"]);
+        assert_eq!(op_status(pool, stale).await.0, "cancelled");
+        assert_eq!(operation_count(pool).await, 2, "no extra operation");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_job_fails_its_operation() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "vpc", 1, 0, None).await;
+        let op = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, op).await;
+
+        // No provider registered: every attempt errors.
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), Registry::new(), Ctx);
+        let max = RetryPolicy::default().max_attempts();
+        for _ in 0..max {
+            sqlx::query("update jobs set run_after = now()")
+                .execute(pool)
+                .await
+                .expect("due");
+            reconciler.run_once().await.expect_err("no provider");
+        }
+        let (status, message) = op_status(pool, op).await;
+        assert_eq!(status, "failed");
+        assert!(message.is_some_and(|m| m.contains("no provider")));
     }
 }

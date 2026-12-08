@@ -180,3 +180,31 @@ pub enum FailOutcome {
     /// was already completed, failed by another attempt, or reaped.
     NotLeased,
 }
+
+/// How a worker's attempt ended, for [`Queue::settle`](super::Queue::settle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle<'a> {
+    /// The attempt finished its work. `applied_generation` is the resource
+    /// generation it applied, when it applies one: a newer generation in the
+    /// database means the job must run again.
+    Succeeded {
+        /// The resource generation this attempt applied.
+        applied_generation: Option<u64>,
+    },
+    /// The attempt failed with this reason; retry with backoff.
+    Failed(&'a str),
+}
+
+/// What [`Queue::settle`](super::Queue::settle) did with the job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The work was done and the job removed.
+    Completed,
+    /// A newer request arrived while the job ran: the lease is released and the
+    /// job is due now, with a fresh retry budget.
+    Rerun,
+    /// The attempt failed; see the [`FailOutcome`].
+    Failed(FailOutcome),
+    /// The worker no longer held the lease, so nothing was changed.
+    NotLeased,
+}
