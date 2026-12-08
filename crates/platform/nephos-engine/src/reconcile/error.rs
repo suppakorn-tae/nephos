@@ -21,6 +21,11 @@ pub enum Error {
     /// The provider did not reach the spec within the step budget.
     #[error("reconcile did not terminate within {0} steps")]
     TooManySteps(usize),
+    /// The job's lease was lost while it ran (reaped and maybe handed to
+    /// another worker, or renewals kept failing). The run was stopped and the
+    /// job is not settled by this worker.
+    #[error("lease on job {0} lost while it ran")]
+    LeaseLost(uuid::Uuid),
 }
 
 /// `Result` with the reconcile error attached.

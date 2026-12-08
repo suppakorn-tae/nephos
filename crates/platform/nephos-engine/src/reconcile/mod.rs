@@ -336,7 +336,10 @@ impl Reconciler {
     pub async fn run_once(&self) -> Result<Option<ReconcileOutcome>> {
         // Jobs of crashed workers come back here: every worker reaps, and the
         // statement claims each expired row once.
-        self.queue.reap_expired().await?;
+        if let Err(error) = self.queue.reap_expired().await {
+            // Not worth losing the claim over: the next call reaps again.
+            tracing::warn!(%error, "reaping expired leases failed");
+        }
         let worker = WorkerId::generate();
         let Some(job) = self.queue.claim(&worker, self.lease).await? else {
             return Ok(None);
@@ -364,6 +367,9 @@ impl Reconciler {
                     .await?;
                 Ok(Some(run.outcome))
             }
+            // The lease is gone: another worker may own the job now, so this
+            // one neither settles nor fails it.
+            Err(err @ Error::LeaseLost(_)) => Err(err),
             Err(err) => {
                 // `settle` also fails the operation and moves the resource to
                 // `error` when this attempt spends the retry budget, in one
@@ -376,23 +382,31 @@ impl Reconciler {
         }
     }
 
-    /// Runs the reconcile of `job`, renewing its lease at a third of the lease
-    /// time so a long run is not reaped while it works.
+    /// Runs the reconcile of `job` while a heartbeat task keeps its lease.
+    ///
+    /// The heartbeat renews at a third of the lease time, in its own task, so
+    /// neither a provider that blocks nor the renewal query delays the other.
+    /// It gives up when the lease is gone (`renew` says `false`) or when a whole
+    /// lease has passed since the last renewal that worked; the run future is
+    /// then dropped and [`Error::LeaseLost`] returned. Dropping is safe: each
+    /// step is one transaction, and the job's next owner resumes from what is
+    /// durable (ARC-03 rule 4: one worker per resource).
     async fn run_renewing(&self, job: &Job, worker: &WorkerId, resource_id: Uuid) -> Result<Run> {
-        let run = self.reconcile(resource_id, job.operation_id);
-        tokio::pin!(run);
-        let period = (self.lease / 3).max(StdDuration::from_millis(10));
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                result = &mut run => return result,
-                _ = ticker.tick() => match self.queue.renew(job.id, worker, self.lease).await {
-                    Ok(true) => {}
-                    Ok(false) => tracing::warn!(job_id = %job.id, "job lease lost while it runs"),
-                    // A missed renewal is retried at the next tick.
-                    Err(error) => tracing::warn!(job_id = %job.id, %error, "lease renewal failed"),
-                },
+        let (lost_tx, lost_rx) = tokio::sync::oneshot::channel::<()>();
+        let heartbeat = tokio::spawn(heartbeat(
+            self.queue.clone(),
+            job.id,
+            worker.clone(),
+            self.lease,
+            lost_tx,
+        ));
+        // Aborts the heartbeat however this function ends.
+        let _stop = AbortOnDrop(heartbeat);
+        tokio::select! {
+            result = self.reconcile(resource_id, job.operation_id) => result,
+            _ = lost_rx => {
+                tracing::warn!(job_id = %job.id, "job lease lost while it ran; run stopped");
+                Err(Error::LeaseLost(job.id))
             }
         }
     }
@@ -743,6 +757,45 @@ impl Reconciler {
         tx.commit().await?;
         Ok(ReconcileOutcome::Deleting)
     }
+}
+
+/// Stops a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Renews the lease of `job_id` every `lease / 3`; sends on `lost` and ends
+/// when the lease is gone or has gone unrenewed for a whole `lease`.
+async fn heartbeat(
+    queue: Queue,
+    job_id: Uuid,
+    worker: WorkerId,
+    lease: StdDuration,
+    lost: tokio::sync::oneshot::Sender<()>,
+) {
+    let period = (lease / 3).max(StdDuration::from_millis(10));
+    let mut last_renewed = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(period).await;
+        let remaining = lease.saturating_sub(last_renewed.elapsed());
+        // A renewal that hangs must not outlive the lease it protects.
+        match tokio::time::timeout(remaining, queue.renew(job_id, &worker, lease)).await {
+            Ok(Ok(true)) => last_renewed = tokio::time::Instant::now(),
+            Ok(Ok(false)) => break,
+            Ok(Err(error)) => {
+                tracing::warn!(%job_id, %error, "lease renewal failed");
+                if last_renewed.elapsed() >= lease {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = lost.send(());
 }
 
 /// What a committed step does besides recording itself.
@@ -2494,5 +2547,146 @@ mod tests {
                 .await
                 .expect("exists");
         assert!(!exists, "deleted after quorum returned");
+    }
+
+    /// The lease is taken over while the provider works: the run stops at once,
+    /// writes nothing more, and the job is left to its new owner.
+    #[tokio::test]
+    async fn a_run_stops_when_its_lease_is_lost() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        /// First call: one quick step. Second call: works for 3 s.
+        struct SlowSecondStep(Arc<AtomicU32>);
+        #[async_trait::async_trait]
+        impl Provider for SlowSecondStep {
+            fn kind(&self) -> &str {
+                "fake"
+            }
+            async fn reconcile(&self, _ctx: &dyn Any, resource: &mut EngineResource) -> Step {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Step::Progress {
+                        name: "first",
+                        outcome: StepOutcome::Ok,
+                    };
+                }
+                tokio::time::sleep(StdDuration::from_secs(3)).await;
+                resource.mark_observed();
+                Step::Done
+            }
+        }
+
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let op = api_operation(pool, id, "create", 1).await;
+        api_request(pool, id, op).await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let reconciler = Reconciler::new(
+            pool.clone(),
+            Queue::new(pool),
+            registry_of(SlowSecondStep(calls.clone())),
+            Ctx,
+        )
+        .with_lease(StdDuration::from_millis(300));
+
+        let thief = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(StdDuration::from_millis(150)).await;
+                sqlx::query("update jobs set lease_owner = 'other'")
+                    .execute(&pool)
+                    .await
+                    .expect("steal");
+            })
+        };
+        let started = std::time::Instant::now();
+        let err = reconciler.run_once().await.expect_err("lease lost");
+        thief.await.expect("thief");
+        assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(2),
+            "stopped early"
+        );
+
+        // Later, nothing more is written by the stopped run.
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+        assert_eq!(step_names(pool, op).await, ["first"]);
+        assert_eq!(op_status(pool, op).await.0, "running");
+        assert!(!read_resource(pool, id).await.is_current());
+        let (owner,): (Option<String>,) = sqlx::query_as("select lease_owner from jobs")
+            .fetch_one(pool)
+            .await
+            .expect("job");
+        assert_eq!(owner.as_deref(), Some("other"), "not settled by the loser");
+    }
+
+    #[tokio::test]
+    async fn a_step_number_beyond_smallint_is_refused() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let mut conn = db.pool().acquire().await.expect("conn");
+        let t = now();
+        let err = insert_step(
+            &mut conn,
+            Uuid::now_v7(),
+            u32::from(u16::MAX),
+            "x",
+            t,
+            t,
+            StepOutcome::Ok,
+        )
+        .await
+        .expect_err("seq too large");
+        assert!(matches!(err, Error::TooManySteps(_)));
+        let err = insert_step(&mut conn, Uuid::now_v7(), 32768, "x", t, t, StepOutcome::Ok)
+            .await
+            .expect_err("seq too large");
+        assert!(matches!(err, Error::TooManySteps(_)));
+    }
+
+    /// Another job type on a resource, without an operation id, must not fail
+    /// the resource's reconcile operation when its retries run out.
+    #[tokio::test]
+    async fn a_non_reconcile_job_does_not_sweep_the_resources_operations() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let id = insert_resource(pool, "fake", 1, 0, None).await;
+        let op = api_operation(pool, id, "reconcile", 1).await;
+        sqlx::query("update operations set status = 'running' where id = $1")
+            .bind(op)
+            .execute(pool)
+            .await
+            .expect("running");
+        let queue = Queue::new(pool);
+        queue
+            .enqueue(&NewJob::new("other", format!("other:{id}")).for_resource(id))
+            .await
+            .expect("enqueue");
+        let policy = RetryPolicy::default();
+        sqlx::query("update jobs set attempts = $1")
+            .bind(policy.max_attempts() - 1)
+            .execute(pool)
+            .await
+            .expect("attempts");
+        let worker = WorkerId::generate();
+        let job = queue
+            .claim(&worker, LEASE)
+            .await
+            .expect("claim")
+            .expect("job");
+        let outcome = queue
+            .fail(job.id, &worker, "broke", &policy)
+            .await
+            .expect("fail");
+        assert!(matches!(outcome, FailOutcome::Exhausted { .. }));
+        assert_eq!(job_count(pool).await, 0);
+        assert_eq!(op_status(pool, op).await.0, "running");
+        assert_ne!(read_resource(pool, id).await.phase, Phase::Error);
     }
 }

@@ -485,7 +485,7 @@ impl Queue {
     ///
     /// The job's operation fails with `reason`; a job without an operation id
     /// fails the resource's open `reconcile` operations instead (the reconciler
-    /// made its own). A `reconcile` job also moves a resource that is not at
+    /// made its own); other job types never sweep by resource. A `reconcile` job also moves a resource that is not at
     /// spec to `error`, so the dashboard shows why nothing happens. Running
     /// this again changes nothing: only open operations and resources not yet
     /// in `error` are touched.
@@ -501,12 +501,13 @@ impl Queue {
                     error_message = $3
              where status in ('queued', 'running', 'waiting')
                and (id = $1
-                    or ($1::uuid is null and $2::uuid is not null
+                    or ($1::uuid is null and $2::uuid is not null and $4 = 'reconcile'
                         and resource_id = $2 and action = 'reconcile'))",
         )
         .bind(operation_id)
         .bind(resource_id)
         .bind(reason)
+        .bind(job_type)
         .execute(&mut **tx)
         .await?;
         if job_type == "reconcile"
