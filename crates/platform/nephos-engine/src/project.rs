@@ -409,13 +409,47 @@ mod tests {
                 .expect("create default resources");
 
         // Add a VM holding a VMID to test VMID release.
-        // image_build_id and boot_storage_class_id are NOT NULL FKs, so
-        // provision minimal image_release/image_build and storage_class rows
-        // first.
-        let release_id: Uuid = sqlx::query_scalar(
-            "insert into image_releases (distro, release, display_name)
-             values ('debian', '12', 'Debian 12') returning id",
+        // Every NOT NULL FK column must be provisioned first:
+        // vpcs/subnets (for subnet_id), image_builds (for image_build_id),
+        // storage_classes (for boot_storage_class_id), vmids (for vmid).
+        let vrf_vni: i32 = 1000;
+        let sdn_zone = "nxa1b2c3";
+        let cidr = "10.10.40.0/24";
+        let vni: i32 = 1000;
+        let vnet_id = "nxa1b2c3";
+
+        // VPC subtype row (FK: vpcs (id, kind) -> resources (id, kind)).
+        sqlx::query(
+            "insert into vpcs (id, kind, vrf_vni, sdn_zone)
+             values ($1, 'vpc', $2, $3)",
         )
+        .bind(vpc_id)
+        .bind(vrf_vni)
+        .bind(sdn_zone)
+        .execute(pool)
+        .await
+        .expect("insert vpcs row");
+
+        // Subnet subtype row (FK: subnets (id, kind) -> resources (id, kind),
+        // subnets.vpc_id -> vpcs(id)).
+        sqlx::query(
+            "insert into subnets (id, kind, vpc_id, cidr, vni, vnet_id)
+             values ($1, 'subnet', $2, $3::cidr, $4, $5)",
+        )
+        .bind(subnet_id)
+        .bind(vpc_id)
+        .bind(cidr)
+        .bind(vni)
+        .bind(vnet_id)
+        .execute(pool)
+        .await
+        .expect("insert subnets row");
+
+        let release_id: Uuid = sqlx::query_scalar(
+            "insert into image_releases (project_id, distro, release, display_name)
+             values ($1, 'debian', '12', 'Debian 12') returning id",
+        )
+        .bind(project_id)
         .fetch_one(pool)
         .await
         .expect("insert image release");
@@ -434,6 +468,12 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("insert storage class");
+        // VMID must exist before the VM row (FK: virtual_machines.vmid -> vmids(vmid)).
+        sqlx::query("insert into vmids (vmid, purpose) values (10000, 'vm')")
+            .execute(pool)
+            .await
+            .expect("insert vmid");
+
         let vm_id = ResourceId::new().as_uuid();
         sqlx::query(
             "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
@@ -457,10 +497,6 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert virtual machine");
-        sqlx::query("insert into vmids (vmid, purpose) values (10000, 'vm')")
-            .execute(pool)
-            .await
-            .expect("insert vmid");
 
         // Mark the project as deleting.
         sqlx::query("update projects set deleting_at = now() where id = $1")
