@@ -169,6 +169,7 @@ async fn enrolment_redeems_the_token_once_and_stores_the_fingerprint() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["client_certificate_pem"], "CERT-FOR-node-1");
     assert_eq!(body["panel_url"], "https://cloud.example.com");
+    assert_eq!(body["host_id"], host.to_string());
 
     let fingerprint: Option<String> =
         sqlx::query_scalar("select agent_cert_fingerprint from hosts where id = $1")

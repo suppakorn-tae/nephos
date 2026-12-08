@@ -193,6 +193,7 @@ async fn enrol(State(state): State<AppState>, body: Bytes) -> Result<Response, A
     let response = EnrolmentResponse {
         protocol_version: PROTOCOL_VERSION,
         panel_url,
+        host_id: Some(ResourceId::from_uuid(host_id)),
         client_certificate_pem: issued.certificate_pem,
         ca_certificate_pem: issued.ca_certificate_pem,
     };

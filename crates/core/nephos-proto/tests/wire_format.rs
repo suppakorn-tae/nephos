@@ -146,6 +146,7 @@ fn enrolment_response() -> EnrolmentResponse {
     EnrolmentResponse {
         protocol_version: PROTOCOL_VERSION,
         panel_url: "https://cloud.example.com".to_owned(),
+        host_id: Some(id(3)),
         client_certificate_pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
             .to_owned(),
         ca_certificate_pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
@@ -206,6 +207,7 @@ const ENROLMENT_RESPONSE_JSON: &str = r#"{
     "minor": 0
   },
   "panel_url": "https://cloud.example.com",
+  "host_id": "01936f8a-0000-7000-8000-000000000003",
   "client_certificate_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
   "ca_certificate_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
 }"#;

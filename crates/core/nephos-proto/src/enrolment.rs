@@ -11,6 +11,7 @@
 
 use std::fmt;
 
+use nephos_core::ResourceId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
@@ -87,6 +88,11 @@ pub struct EnrolmentResponse {
     /// (ARC-05: the panel hostname is configuration). Every later request goes here:
     /// an absolute `https` URL with a host, no whitespace and no control characters.
     pub panel_url: String,
+    /// The host this identity belongs to (`hosts.id`). The agent stores it and
+    /// refuses a `DesiredHostConfig` whose `host_id` differs. Optional so an
+    /// agent of this minor still decodes a response from an older panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<ResourceId>,
     /// The PEM client certificate the panel CA issued for the CSR: this is the
     /// host's identity from now on, recorded as `hosts.agent_cert_fingerprint`.
     pub client_certificate_pem: String,
@@ -144,6 +150,7 @@ mod tests {
         EnrolmentResponse {
             protocol_version: ProtocolVersion::default(),
             panel_url: panel_url.to_owned(),
+            host_id: None,
             client_certificate_pem: "-----BEGIN CERTIFICATE-----\n...\n".to_owned(),
             ca_certificate_pem: "-----BEGIN CERTIFICATE-----\n...\n".to_owned(),
         }
@@ -224,5 +231,34 @@ mod tests {
         assert!(!debug.contains("super-secret-join-token"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
         assert!(debug.contains("node-1"), "{debug}");
+    }
+
+    #[test]
+    fn response_with_host_id_round_trips() {
+        let id: ResourceId = "01936f8a-0000-7000-8000-000000000003"
+            .parse()
+            .expect("fixture UUID");
+        let mut response = response("https://cloud.example.com");
+        response.host_id = Some(id);
+        let bytes = serde_json::to_vec(&response).expect("serialize");
+        let decoded: EnrolmentResponse =
+            crate::decode(&bytes, ProtocolVersion::default()).expect("decode");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn response_without_host_id_still_decodes() {
+        let json = r#"{
+  "protocol_version": { "major": 1, "minor": 0 },
+  "panel_url": "https://cloud.example.com",
+  "client_certificate_pem": "CERT",
+  "ca_certificate_pem": "CA"
+}"#;
+        let decoded: EnrolmentResponse =
+            crate::decode(json.as_bytes(), ProtocolVersion::default()).expect("decode");
+        assert_eq!(decoded.host_id, None);
+        // Older agents omit it: serializing again must not reintroduce the key.
+        let again = serde_json::to_value(&decoded).expect("serialize");
+        assert!(!again.as_object().expect("object").contains_key("host_id"));
     }
 }
