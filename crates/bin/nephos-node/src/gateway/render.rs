@@ -20,12 +20,33 @@ fn valid_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn valid_mac(mac: &str) -> bool {
+    let groups: Vec<&str> = mac.split(':').collect();
+    groups.len() == 6
+        && groups
+            .iter()
+            .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// dnsmasq reads a bare word in `dhcp-host` as a keyword (`ignore`, `infinite`) or a
+/// lease time (`7d`, `24h`, `2w`, `3600`), not as a name.
+fn dnsmasq_keyword(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "ignore" || lower == "infinite" {
+        return true;
+    }
+    let digits = lower.trim_end_matches(['s', 'm', 'h', 'd', 'w']);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && lower.len() - digits.len() <= 1
+}
+
 /// The dnsmasq drop-in for `gateway`. The same input always gives the same text:
 /// reservations are sorted by address, so config order does not matter.
 ///
 /// There is no dynamic range (AD-06). dnsmasq still wants a `dhcp-range` to turn
-/// DHCP on for the interface's subnet, so the `static` range is anchored on a
-/// reserved address (all of them are inside the VPC subnet).
+/// DHCP on for a subnet, so there is one `static` range per distinct /24 among the
+/// reservations (subnets are whole /24s). No reservations means DNS only.
 pub fn render_dnsmasq(gateway: &GatewayConfig) -> Result<String, GatewayError> {
     let domain = &gateway.dns_domain;
     if !domain.split('.').all(valid_label) {
@@ -34,8 +55,11 @@ pub fn render_dnsmasq(gateway: &GatewayConfig) -> Result<String, GatewayError> {
     let mut reservations: Vec<_> = gateway.reservations.iter().collect();
     reservations.sort_by_key(|r| r.address);
     for r in &reservations {
-        if !valid_label(&r.hostname) {
+        if !valid_label(&r.hostname) || dnsmasq_keyword(&r.hostname) {
             return Err(GatewayError::Invalid(format!("hostname {:?}", r.hostname)));
+        }
+        if !valid_mac(&r.mac_address) {
+            return Err(GatewayError::Invalid(format!("mac {:?}", r.mac_address)));
         }
     }
 
@@ -44,9 +68,21 @@ pub fn render_dnsmasq(gateway: &GatewayConfig) -> Result<String, GatewayError> {
     out.push_str("bind-interfaces\nno-hosts\nexpand-hosts\n");
     out.push_str(&format!("domain={domain}\nlocal=/{domain}/\n"));
     out.push_str(&format!("dhcp-option=26,{}\n", gateway.dhcp_mtu));
-    if let Some(first) = reservations.first() {
+    let mut subnets: Vec<[u8; 3]> = reservations
+        .iter()
+        .map(|r| {
+            let [a, b, c, _] = r.address.octets();
+            [a, b, c]
+        })
+        .collect();
+    subnets.dedup(); // sorted by address, so equal subnets are adjacent
+    if !subnets.is_empty() {
         out.push_str("dhcp-ignore=tag:!known\n");
-        out.push_str(&format!("dhcp-range={},static,{LEASE}\n", first.address));
+    }
+    for [a, b, c] in subnets {
+        out.push_str(&format!(
+            "dhcp-range={a}.{b}.{c}.0,static,255.255.255.0,{LEASE}\n"
+        ));
     }
     for r in &reservations {
         out.push_str(&format!(
@@ -92,13 +128,54 @@ domain=app.internal
 local=/app.internal/
 dhcp-option=26,1450
 dhcp-ignore=tag:!known
-dhcp-range=10.10.40.11,static,7d
+dhcp-range=10.10.40.0,static,255.255.255.0,7d
 dhcp-host=aa:bb:cc:dd:ee:01,10.10.40.11,web,7d
 dhcp-host=aa:bb:cc:dd:ee:02,10.10.40.12,db,7d
 host-record=web.app.internal,10.10.40.11
 host-record=db.app.internal,10.10.40.12
 ";
         assert_eq!(render_dnsmasq(&sample()).unwrap(), expected);
+    }
+
+    #[test]
+    fn one_range_per_24() {
+        let mut g = sample();
+        g.reservations[0].address = "10.10.41.5".parse().unwrap();
+        let text = render_dnsmasq(&g).unwrap();
+        let expected = "\
+dhcp-range=10.10.40.0,static,255.255.255.0,7d
+dhcp-range=10.10.41.0,static,255.255.255.0,7d
+";
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(text.matches("dhcp-range").count(), 2);
+    }
+
+    #[test]
+    fn hostile_mac_is_refused() {
+        for mac in [
+            "aa:bb:cc:dd:ee",
+            "aa:bb:cc:dd:ee:0g",
+            "aa:bb:cc:dd:ee:01,ignore",
+            "*",
+        ] {
+            let mut g = sample();
+            g.reservations[0].mac_address = mac.to_owned();
+            assert!(render_dnsmasq(&g).is_err(), "{mac}");
+        }
+    }
+
+    #[test]
+    fn keyword_and_lease_time_hostnames_are_refused() {
+        for name in ["ignore", "Infinite", "7d", "24h", "2w", "3600", "90m", "5s"] {
+            let mut g = sample();
+            g.reservations[0].hostname = name.to_owned();
+            assert!(render_dnsmasq(&g).is_err(), "{name}");
+        }
+        for name in ["web1", "d7", "dw", "my-host"] {
+            let mut g = sample();
+            g.reservations[0].hostname = name.to_owned();
+            assert!(render_dnsmasq(&g).is_ok(), "{name}");
+        }
     }
 
     #[test]

@@ -5,12 +5,19 @@ mod render;
 
 use nephos_proto::{ConfigSection, GatewayConfig};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::dataplane::{DataPlane, DataPlaneError};
 
-pub use pct::{Pct, RealPct};
+pub use pct::{Output, Pct, RealPct};
 pub use render::{CONFIG_PATH, render_dnsmasq};
+
+/// Lowest VMID Nephos may touch (same floor as `pve_client::guard::MIN_VMID_FLOOR`;
+/// duplicated because this crate does not depend on `pve-client`).
+pub const MIN_VMID_FLOOR: u32 = 10_000;
+
+/// The Proxmox tag that marks a container as Nephos-owned.
+pub const MANAGED_TAG: &str = "nephos-managed";
 
 /// A gateway step failed.
 #[derive(Debug, Error)]
@@ -18,58 +25,188 @@ pub enum GatewayError {
     /// The config holds a value that must not reach a dnsmasq file.
     #[error("invalid gateway config: {0}")]
     Invalid(String),
-    /// `pct` could not be run.
-    #[error("pct exec in container {vmid}: {source}")]
-    Spawn {
+    /// The isolation guard refused the container (ISO-01/02).
+    #[error("container {vmid} refused: {reason}")]
+    Refused {
         /// The container.
         vmid: u32,
+        /// Why.
+        reason: &'static str,
+    },
+    /// `pct` could not be run.
+    #[error("pct {what}: {source}")]
+    Spawn {
+        /// The command.
+        what: String,
         /// The OS error.
         source: std::io::Error,
     },
+    /// `pct` did not finish in time and was killed.
+    #[error("pct {what}: timed out")]
+    Timeout {
+        /// The command.
+        what: String,
+    },
     /// A command inside the container exited non-zero.
-    #[error("container {vmid}: `{step}` failed")]
+    #[error("container {vmid}: `{step}` failed: {stderr}")]
     Failed {
         /// The container.
         vmid: u32,
         /// What was being done.
         step: &'static str,
+        /// What the command wrote to stderr.
+        stderr: String,
     },
     /// The stored gateway section is not readable.
     #[error("stored gateway section: {0}")]
     Stored(#[from] serde_json::Error),
+    /// Several gateways failed; the rest were still configured.
+    #[error("{0}")]
+    Several(String),
 }
 
-/// The dnsmasq file currently in the container, if any.
-fn read_config(pct: &dyn Pct, vmid: u32) -> Result<Option<String>, GatewayError> {
-    pct.exec(vmid, &["cat", CONFIG_PATH], None)
+fn exec(
+    pct: &dyn Pct,
+    vmid: u32,
+    argv: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<Output, GatewayError> {
+    let vmid_text = vmid.to_string();
+    let mut args = vec!["exec", vmid_text.as_str(), "--"];
+    args.extend_from_slice(argv);
+    pct.run(&args, stdin)
 }
 
-/// Whether the container already has exactly the config `gateway` asks for.
+fn exec_ok(
+    pct: &dyn Pct,
+    vmid: u32,
+    step: &'static str,
+    argv: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<String, GatewayError> {
+    let out = exec(pct, vmid, argv, stdin)?;
+    if out.success {
+        Ok(out.stdout)
+    } else {
+        Err(GatewayError::Failed {
+            vmid,
+            step,
+            stderr: out.stderr.trim().to_owned(),
+        })
+    }
+}
+
+/// The isolation guard: the VMID is above the floor and the container carries the
+/// exact `nephos-managed` tag. Runs before anything is executed in the container.
+fn guard(pct: &dyn Pct, vmid: u32) -> Result<(), GatewayError> {
+    if vmid < MIN_VMID_FLOOR {
+        return Err(GatewayError::Refused {
+            vmid,
+            reason: "below the Nephos VMID floor",
+        });
+    }
+    let out = pct.run(&["config", &vmid.to_string()], None)?;
+    if !out.success {
+        return Err(GatewayError::Refused {
+            vmid,
+            reason: "container not found",
+        });
+    }
+    let tagged = out
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("tags:"))
+        .flat_map(|tags| tags.split([';', ',', ' ']))
+        .any(|tag| tag == MANAGED_TAG);
+    if tagged {
+        Ok(())
+    } else {
+        Err(GatewayError::Refused {
+            vmid,
+            reason: "not tagged nephos-managed",
+        })
+    }
+}
+
+fn dnsmasq_active(pct: &dyn Pct, vmid: u32) -> Result<bool, GatewayError> {
+    Ok(exec(
+        pct,
+        vmid,
+        &["systemctl", "is-active", "--quiet", "dnsmasq"],
+        None,
+    )?
+    .success)
+}
+
+fn file_matches(pct: &dyn Pct, vmid: u32, wanted: &str) -> Result<bool, GatewayError> {
+    let out = exec(pct, vmid, &["cat", CONFIG_PATH], None)?;
+    Ok(out.success && out.stdout == wanted)
+}
+
+/// Whether the container has exactly the config `gateway` asks for and dnsmasq runs.
 pub fn in_place(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayError> {
+    let vmid = gateway.ct_vmid;
+    guard(pct, vmid)?;
     let wanted = render_dnsmasq(gateway)?;
-    Ok(read_config(pct, gateway.ct_vmid)?.as_deref() == Some(wanted.as_str()))
+    Ok(file_matches(pct, vmid, &wanted)? && dnsmasq_active(pct, vmid)?)
 }
 
-/// Writes the config and reloads dnsmasq, only when the container differs. Returns
-/// whether anything changed, so a second call is a no-op (ARC-03).
+/// Brings the container to the config, only as far as it differs: writes (checked
+/// with `dnsmasq --test` before the move) and restarts dnsmasq. A matching file with
+/// a stopped dnsmasq (a restart that failed last time) is restarted. Returns whether
+/// anything changed, so a second call is a no-op (ARC-03).
 pub fn apply_gateway(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayError> {
     let vmid = gateway.ct_vmid;
+    guard(pct, vmid)?;
     let wanted = render_dnsmasq(gateway)?;
-    if read_config(pct, vmid)?.as_deref() == Some(wanted.as_str()) {
+    let matches = file_matches(pct, vmid, &wanted)?;
+    if matches && dnsmasq_active(pct, vmid)? {
         return Ok(false);
     }
-    // Fixed script: the rendered text travels on stdin, never in the command line.
-    let script = format!("cat > {CONFIG_PATH}.tmp && mv {CONFIG_PATH}.tmp {CONFIG_PATH}");
-    pct.exec(vmid, &["sh", "-c", &script], Some(wanted.as_bytes()))?
-        .ok_or(GatewayError::Failed {
+    if !matches {
+        exec_ok(
+            pct,
             vmid,
-            step: "write dnsmasq config",
-        })?;
-    pct.exec(vmid, &["systemctl", "restart", "dnsmasq"], None)?
-        .ok_or(GatewayError::Failed {
+            "create config dir",
+            &["mkdir", "-p", "/etc/dnsmasq.d"],
+            None,
+        )?;
+        // Fixed script: the rendered text travels on stdin, never in the command line.
+        let script = format!("cat > {CONFIG_PATH}.tmp");
+        exec_ok(
+            pct,
             vmid,
-            step: "restart dnsmasq",
-        })?;
+            "write dnsmasq config",
+            &["sh", "-c", &script],
+            Some(wanted.as_bytes()),
+        )?;
+        let tmp = format!("{CONFIG_PATH}.tmp");
+        let conf = format!("--conf-file={tmp}");
+        if let Err(error) = exec_ok(
+            pct,
+            vmid,
+            "dnsmasq --test",
+            &["dnsmasq", "--test", &conf],
+            None,
+        ) {
+            let _ = exec(pct, vmid, &["rm", "-f", &tmp], None);
+            return Err(error);
+        }
+        exec_ok(
+            pct,
+            vmid,
+            "install dnsmasq config",
+            &["mv", &tmp, CONFIG_PATH],
+            None,
+        )?;
+    }
+    exec_ok(
+        pct,
+        vmid,
+        "restart dnsmasq",
+        &["systemctl", "restart", "dnsmasq"],
+        None,
+    )?;
     info!(vmid, "gateway dnsmasq config updated");
     Ok(true)
 }
@@ -79,7 +216,9 @@ pub fn apply_gateway(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, Gat
 ///
 /// `current` asks the containers, not the stored file, so a gateway that was
 /// rebuilt empty on this host shows up as a change and is configured again
-/// from the stored config (NET-11).
+/// from the stored config (NET-11). A gateway that cannot even be checked counts
+/// as "not in place" so the apply step runs and reports its error, instead of
+/// the error stopping the whole cycle.
 pub struct GatewayPlane<D, P> {
     inner: D,
     pct: P,
@@ -104,8 +243,13 @@ impl<D: DataPlane, P: Pct> DataPlane for GatewayPlane<D, P> {
         }
         let Some(text) = stored else { return Ok(None) };
         for gateway in parse(&text)? {
-            if !in_place(&self.pct, &gateway)? {
-                return Ok(None);
+            match in_place(&self.pct, &gateway) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    warn!(vmid = gateway.ct_vmid, %error, "gateway cannot be checked");
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(text))
@@ -114,14 +258,14 @@ impl<D: DataPlane, P: Pct> DataPlane for GatewayPlane<D, P> {
     fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
         if section == ConfigSection::Gateways {
             // Try every gateway; one broken container must not hide the others.
-            let mut first_error = None;
+            let mut errors = Vec::new();
             for gateway in parse(rendered)? {
                 if let Err(error) = apply_gateway(&self.pct, &gateway) {
-                    first_error.get_or_insert(error);
+                    errors.push(error.to_string());
                 }
             }
-            if let Some(error) = first_error {
-                return Err(error.into());
+            if !errors.is_empty() {
+                return Err(GatewayError::Several(errors.join("; ")).into());
             }
         }
         self.inner.apply(section, rendered)

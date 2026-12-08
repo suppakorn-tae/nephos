@@ -11,7 +11,7 @@ use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane};
 use crate::panel::{Panel, PanelError};
 use crate::state::StateDir;
 
-const HOST: &str = "01936f8a-0000-7000-8000-000000000007";
+pub(crate) const HOST: &str = "01936f8a-0000-7000-8000-000000000007";
 
 fn config_json(version: u64, probes: bool) -> Vec<u8> {
     let arp = if probes {
@@ -26,13 +26,13 @@ fn config_json(version: u64, probes: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-struct FakePanel {
-    config: Mutex<Option<Vec<u8>>>,
-    reports: Mutex<Vec<AgentReport>>,
+pub(crate) struct FakePanel {
+    pub(crate) config: Mutex<Option<Vec<u8>>>,
+    pub(crate) reports: Mutex<Vec<AgentReport>>,
 }
 
 impl FakePanel {
-    fn serving(config: Option<Vec<u8>>) -> Self {
+    pub(crate) fn serving(config: Option<Vec<u8>>) -> Self {
         Self {
             config: Mutex::new(config),
             reports: Mutex::new(Vec::new()),
