@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Fake, SECRET, UPID};
-use pve_client::{CloneRequest, Error, PowerState, Upid, VmConfigUpdate};
+use pve_client::{CloneRequest, Error, GuardViolation, PowerState, Upid, VmConfigUpdate, VmCreate};
 use serde_json::json;
 
 const TAG: Option<&str> = Some("nephos-managed");
@@ -352,4 +352,88 @@ async fn rrddata_is_fetched_through_the_guard() {
             .await,
         Err(Error::Guard(_))
     ));
+}
+
+fn vm_create() -> VmCreate {
+    VmCreate::new(
+        "node-1",
+        10_050,
+        "nephos-debian-20260101",
+        "backup-nfs",
+        "backup-nfs:import/debian-13.qcow2",
+    )
+    .resources(2, 2048)
+    .net("vmbr0")
+    .tag("template")
+}
+
+#[tokio::test]
+async fn create_vm_sets_pool_tag_agent_import_and_cloudinit_and_is_retry_safe() {
+    let f = Fake::start().await;
+    f.pool(&[]);
+    f.on("POST", "/nodes/node-1/qemu", json!(UPID));
+    let c = f.client();
+
+    let upid = c.create_vm(&vm_create()).await.unwrap().expect("a task");
+    assert_eq!(upid.as_str(), UPID);
+    let body = &f.mutations()[0].body;
+    for want in [
+        "vmid=10050",
+        "name=nephos-debian-20260101",
+        "pool=nephos",
+        "tags=nephos-managed%3Btemplate",
+        "agent=1",
+        "scsi0=backup-nfs%3A0%2Cimport-from%3Dbackup-nfs%3Aimport%2Fdebian-13.qcow2",
+        "ide2=backup-nfs%3Acloudinit",
+        "boot=order%3Dscsi0",
+        "cores=2",
+        "memory=2048",
+        "net0=virtio%2Cbridge%3Dvmbr0",
+    ] {
+        assert!(body.contains(want), "{want} not in {body}");
+    }
+    assert!(!body.contains("start="), "{body}");
+
+    // the first attempt created it; the retry finds it and does nothing
+    f.vm(10_050, TAG, false).pool(&[10_050]);
+    assert_eq!(c.create_vm(&vm_create()).await.unwrap(), None);
+    assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn create_vm_is_refused_below_the_vmid_floor_without_any_request() {
+    let f = Fake::start().await;
+    let mut req = vm_create();
+    req.vmid = 9_999;
+    let err = f.client().create_vm(&req).await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Guard(GuardViolation::VmidOutOfRange { .. })
+    ));
+    assert!(f.requests().is_empty());
+}
+
+#[tokio::test]
+async fn create_vm_refuses_an_invalid_request_without_any_request() {
+    let f = Fake::start().await;
+    let mut req = vm_create();
+    req.import_volid = "backup-nfs:vm-100-disk-0".into();
+    assert!(matches!(
+        f.client().create_vm(&req).await,
+        Err(Error::Config(_))
+    ));
+    assert!(f.requests().is_empty());
+}
+
+#[tokio::test]
+async fn create_vm_never_touches_a_pool_member_without_the_tag() {
+    let f = Fake::start().await;
+    f.vm(10_050, None, false).pool(&[10_050]);
+    f.on("POST", "/nodes/node-1/qemu", json!(UPID));
+    let err = f.client().create_vm(&vm_create()).await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Guard(GuardViolation::MissingTag { .. })
+    ));
+    assert!(f.mutations().is_empty());
 }
