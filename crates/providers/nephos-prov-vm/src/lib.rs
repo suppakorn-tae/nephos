@@ -1,6 +1,10 @@
-//! Provider for kind `vm` (VM-01..06): create a virtual machine from an
+//! Provider for kind `vm` (VM-01..07): create a virtual machine from an
 //! image build — place it on a host, clone the template, configure it,
-//! inject cloud-init, start it, wait until it is ready.
+//! inject cloud-init, start it, wait until it is ready — and manage its
+//! lifecycle: start, stop and restart as idempotent reconcile operations,
+//! delete (releasing the VMID and the reserved address, keeping data volumes
+//! unless `delete_with_vm` is set), and power-state/uptime sync from
+//! Proxmox (VM-07, MON-02).
 //!
 //! The steps, in order:
 //!
@@ -12,6 +16,8 @@
 //! | `cloud-init`| `ciuser`, `sshkeys`, DHCP, nameserver, hostname, `ciupgrade` (VM-01) |
 //! | `start`    | power on, power state to `booting`                                  |
 //! | `ready`    | power `running` and the guest agent reports the reserved address    |
+//! | `start`/`stop`/`restart` | reconcile operations driven by `desired_power` (VM-07) |
+//! | `delete`   | remove the Proxmox VM, release VMID + address, keep data volumes      |
 //!
 //! Every step is idempotent (ARC-03): the `virtual_machines` row is the
 //! source of truth between calls, the outside object is marked with the
@@ -29,6 +35,7 @@
 pub mod cloudinit;
 pub mod configure;
 pub mod error;
+pub mod lifecycle;
 pub mod mac;
 mod provider;
 pub mod row;
@@ -37,9 +44,10 @@ pub mod spec;
 pub use cloudinit::{CloudInitInput, cloud_init, cloud_init_applied, cloud_init_update};
 pub use configure::{ConfigureInput, configure_diff};
 pub use error::{Error, Result};
+pub(crate) use lifecycle::sync_power_state;
 pub use mac::MacAddress;
 pub use row::VmRow;
-pub use spec::{CpuType, VmPowerState, VmSpec, VmStatus};
+pub use spec::{CpuType, DesiredPower, VmPowerState, VmSpec, VmStatus};
 
 use std::time::Duration;
 
@@ -175,13 +183,8 @@ impl Provider for VmProvider {
     }
 
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
-        match self.delete_inner(ctx, r.id.as_uuid(), r.status.vmid).await {
-            Ok(()) => {
-                // Freeing the address is a no-op when the engine frees the
-                // allocations afterwards (the trait contract).
-                let _ = nephos_ipam::release_vm_address(&ctx.pool, r.id.as_uuid()).await;
-                Outcome::Done
-            }
+        match self.delete_inner(ctx, r.id.as_uuid()).await {
+            Ok(()) => Outcome::Done,
             Err(e) => {
                 if provider::transient(&e) {
                     return Outcome::Wait(

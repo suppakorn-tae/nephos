@@ -129,7 +129,7 @@ pub fn configured(input: &ConfigureInput) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{CpuType, VmPowerState};
+    use crate::spec::{CpuType, DesiredPower, VmPowerState};
     use pve_client::StorageVolume;
 
     fn spec() -> VmSpec {
@@ -150,6 +150,7 @@ mod tests {
             package_upgrade: true,
             serial_console: true,
             pinned_host_id: None,
+            desired_power: DesiredPower::Running,
         }
     }
 
@@ -163,6 +164,7 @@ mod tests {
             power_state: VmPowerState::default(),
             needs_restart: false,
             pve_task_upid: None,
+            uptime: None,
         }
     }
 

@@ -99,7 +99,7 @@ fn agent_deadline_passed(
 }
 
 /// Syncs the power state read from Proxmox into the row and the envelope.
-fn sync_power(r: &mut Resource<VmSpec, VmStatus>, row: &mut VmRow, power: PowerState) {
+pub(crate) fn sync_power(r: &mut Resource<VmSpec, VmStatus>, row: &mut VmRow, power: PowerState) {
     let next = match power {
         PowerState::Running => VmPowerState::Running,
         PowerState::Stopped => {
@@ -197,8 +197,13 @@ impl VmProvider {
                 vmid: row.status.vmid,
             });
         };
-        let status = ctx.pve.vm_status(row.status.vmid).await?;
-        sync_power(r, &mut row, status.power());
+        // Sync the observed power state and uptime from Proxmox (VM-07,
+        // MON-02) so they stay current on every reconcile.
+        let status = crate::sync_power_state(ctx, r, &mut row)
+            .await?
+            .ok_or(Error::VmGone {
+                vmid: row.status.vmid,
+            })?;
         if let Some(lock) = &status.lock {
             return Ok(wait(
                 format!("the VM is locked by Proxmox ({lock})"),
@@ -216,13 +221,34 @@ impl VmProvider {
             return self.step_cloud_init(ctx, r, &mut row, &vm, now).await;
         }
 
+        self.step_after_configured(ctx, r, &mut row, now, &status)
+            .await
+    }
+
+    /// What follows a configured VM. Until the `Ready` condition is true this
+    /// is the create flow: step 5 start, step 6 ready (the guest agent
+    /// reports the reserved address, VM-06). Afterwards the power steps
+    /// reconcile `desired_power` (VM-07). Power steps must never short-circuit
+    /// the create flow, or a new VM would be Ready before it has an address.
+    pub(crate) async fn step_after_configured(
+        &self,
+        ctx: &VmCtx,
+        r: &mut Resource<VmSpec, VmStatus>,
+        row: &mut VmRow,
+        now: OffsetDateTime,
+        status: &pve_client::VmStatus,
+    ) -> Result<Outcome> {
+        if condition_true(r, &ConditionType::Ready) {
+            return self.step_power(ctx, r, row, now).await;
+        }
+
         // Step 5: start.
         if status.power() != PowerState::Running {
-            return self.step_start(ctx, r, &mut row, now).await;
+            return self.step_start(ctx, r, row, now).await;
         }
 
         // Step 6: ready (guest agent reports the reserved address).
-        self.step_ready(ctx, r, &mut row, now).await
+        self.step_ready(ctx, r, row, now).await
     }
 
     // ---- step 1: place -----------------------------------------------------
@@ -717,9 +743,17 @@ impl VmProvider {
                 return Ok(wait(format!("the VM is {}", status.status), GUEST_POLL));
             }
         }
-        let ip = row.status.private_ip.clone().ok_or(Error::IpMissing {
-            vmid: row.status.vmid,
-        })?;
+        // The column is `inet`, read as text (`172.16.5.2/32`); the guest
+        // agent reports the bare address.
+        let ip = row
+            .status
+            .private_ip
+            .as_deref()
+            .and_then(|ip| ip.split('/').next())
+            .map(str::to_owned)
+            .ok_or(Error::IpMissing {
+                vmid: row.status.vmid,
+            })?;
 
         // Full images carry a guest agent (IMG-09): ready means the agent
         // answers and reports the reserved address. Basic images have none;
@@ -775,36 +809,6 @@ impl VmProvider {
         Ok(kind == "basic")
     }
 
-    // ---- delete ------------------------------------------------------------
-
-    /// Removes what the resource created in Proxmox. Allocations (address,
-    /// VMID) are freed by the engine after this returns; freeing the address
-    /// here as well is a no-op when the engine does it later.
-    pub(crate) async fn delete_inner(&self, ctx: &VmCtx, id: Uuid, vmid: u32) -> Result<()> {
-        let Some(row) = row::load(&ctx.pool, id).await? else {
-            return Ok(()); // the row is gone: nothing left to clean
-        };
-        let _ = row;
-        if ctx.pve.find_vm(vmid).await?.is_none() {
-            // Nothing in Proxmox (already gone, or never cloned).
-            return Ok(());
-        }
-        let status = ctx.pve.vm_status(vmid).await?;
-        if status.power() == PowerState::Running
-            && let Some(upid) = ctx.pve.stop_vm(vmid).await?
-        {
-            ctx.pve.wait_task(&upid, TASK_WAIT).await?;
-        }
-        match ctx.pve.delete_vm(vmid).await? {
-            None => Ok(()),
-            Some(upid) => ctx
-                .pve
-                .wait_task(&upid, TASK_WAIT)
-                .await
-                .map_err(Error::Pve),
-        }
-    }
-
     // ---- failure cleanup (VM-06) --------------------------------------------
 
     /// After a failed step: clear the task checkpoint, release the address,
@@ -812,6 +816,12 @@ impl VmProvider {
     /// never useful). A completed clone is kept so the user can open the
     /// console and see what failed.
     pub(crate) async fn rollback(&self, ctx: &VmCtx, r: &Resource<VmSpec, VmStatus>) -> Result<()> {
+        // Create-time cleanup only: once the VM is Ready it is live and its
+        // address is in use. A failed power operation then only drops the
+        // task checkpoint so a dead task is not waited on forever.
+        if condition_true(r, &ConditionType::Ready) {
+            return row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await;
+        }
         let vmid = r.status.vmid;
         let cloned = condition_true(r, &ConditionType::Cloned);
         if !cloned && let Ok(Some(upid)) = ctx.pve.delete_vm(vmid).await {
@@ -903,6 +913,10 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
         Error::NoProxmoxConnection | Error::Secret(_) => (
             "the panel cannot talk to Proxmox".to_owned(),
             Some("check the Proxmox connection settings".to_owned()),
+        ),
+        Error::KeptVolumeAttached { .. } => (
+            "a data volume is still attached to this virtual machine in Proxmox".to_owned(),
+            Some("detach the volume first, deleting now would destroy its disk".to_owned()),
         ),
         Error::AgentNotReady(_) => ("the guest agent is not answering yet".to_owned(), None),
     }

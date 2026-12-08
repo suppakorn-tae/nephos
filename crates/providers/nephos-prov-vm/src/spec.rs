@@ -96,6 +96,59 @@ impl VmPowerState {
     }
 }
 
+/// The power state the user wants the VM to be in. The API writes it and the
+/// provider's reconcile brings the observed `power_state` in line with it,
+/// so start/stop/restart run as idempotent reconcile operations (VM-07,
+/// ARC-03).
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    ToSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DesiredPower {
+    /// The VM should be running (start it if it is not).
+    #[default]
+    Running,
+    /// The VM should be stopped (stop it if it is running).
+    Stopped,
+    /// The VM should be restarted (stop it, then start it again).
+    Restarting,
+}
+
+impl DesiredPower {
+    /// The value stored in the `virtual_machines.desired_power` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Restarting => "restarting",
+        }
+    }
+
+    /// Parses the stored text; unknown values are rejected.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "running" => Ok(Self::Running),
+            "stopped" => Ok(Self::Stopped),
+            "restarting" => Ok(Self::Restarting),
+            other => Err(Error::BadRowValue {
+                column: "desired_power",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
 /// What the user asked for (the spec columns of `virtual_machines`).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, ToSchema)]
 pub struct VmSpec {
@@ -134,10 +187,13 @@ pub struct VmSpec {
     pub serial_console: bool,
     /// "Advanced": the user chose the host (VM-10).
     pub pinned_host_id: Option<Uuid>,
+    /// The power state the user wants; the provider brings the observed
+    /// `power_state` in line with it as an idempotent reconcile operation.
+    pub desired_power: DesiredPower,
 }
 
 /// What is true (the status columns of `virtual_machines`).
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, ToSchema)]
 pub struct VmStatus {
     /// The VMID, allocated by the API before the row is written (ISO-01).
     pub vmid: u32,
@@ -155,4 +211,6 @@ pub struct VmStatus {
     pub needs_restart: bool,
     /// The UPID of the Proxmox task a step is waiting on (ARC-03 checkpoint).
     pub pve_task_upid: Option<String>,
+    /// Guest uptime in seconds, synced from Proxmox RRD data (MON-02).
+    pub uptime: Option<f64>,
 }

@@ -865,6 +865,7 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `package_upgrade` | `boolean` |  |  | `true` | IMG-13 |
 | `serial_console` | `boolean` |  |  | `true` | VM-09 |
 | `power_state` | `vm_power_state` |  |  | `'provisioning'` |  |
+| `desired_power` | `text` |  |  | `'running'` | `running`, `stopped`, `restarting`; reconcile target for start/stop/restart (VM-07) |
 | `needs_restart` | `boolean` |  |  | `false` | shrink, serial port |
 | `pve_task_upid` | `text` | yes |  |  | checkpoint of a running task |
 
@@ -887,6 +888,7 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 - **Check** `boot_disk_gib > 0`
 - **Check** `cpu_limit > 0`
 - **Check** `cpu_units between 1 and 10000`
+- **Check** `desired_power in ('running', 'stopped', 'restarting')`
 - **Check** `masklen(private_ip) = 32`
 - **Check** `login_user ~ '^[a-z_][a-z0-9_-]{0,31}$'`
 - **Index** `(host_id) include (vcpu, memory_mib, power_state)` — — placement and resize: vCPU and memory per host from the index alone (CAP-01..04)
