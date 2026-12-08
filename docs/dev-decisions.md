@@ -2,6 +2,11 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-08 — console URLs follow the service (issue #178, decided by Tae)
+
+- **Rule**: a service page lives at `/<service>/<page>` (`/networking/vpc`, `/storage/block-volumes`, `/compute/virtual-machines`), matching the sidebar groups. Project-level pages (`/members`, `/settings`, `/admin`) stay flat.
+- **Old URLs**: the flat paths (`/vpc-networks`, `/images`, ...) redirect permanently to the new ones in `web/next.config.ts`.
+
 ## 2026-12-08 — reconciler adopts the API operation (issue #164)
 
 - **Adopt, don't create**: a reconcile job's `operation_id` is the operation the reconciler runs, records steps on and finishes. Without one it reuses the resource's open `reconcile` operation or creates one. A job carries only the newest operation, so older open operations of the resource whose generation the run applied finish with the same status; a delete cancels the rest.

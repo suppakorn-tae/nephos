@@ -6,7 +6,7 @@ import { allNavItems, buildNav } from '@/components/shell/nav';
 
 /**
  * Every link in the sidebar resolves to a page. Real pages, such as
- * `(console)/virtual-machines/page.tsx`, take precedence over this one; until
+ * `(console)/compute/virtual-machines/page.tsx`, take precedence over this one; until
  * they exist the visitor sees an honest "not built yet" instead of a 404.
  */
 export default async function PlaceholderPage({

@@ -35,24 +35,24 @@ const KIND_ORDER = ['vm', 'volume', 'vpc', 'subnet', 'secgroup', 'ip', 'route', 
 /** Page of each known kind. A kind added later falls back to `/<kind>`. */
 const KIND_ROUTES: Record<string, string> = {
   vm: '/compute/virtual-machines',
-  volume: '/block-volumes',
-  vpc: '/vpc-networks',
-  subnet: '/subnets',
-  secgroup: '/security-groups',
-  ip: '/pseudo-public-ips',
-  route: '/public-endpoints',
-  tsnode: '/tailscale',
+  volume: '/storage/block-volumes',
+  vpc: '/networking/vpc',
+  subnet: '/networking/subnets',
+  secgroup: '/networking/security-groups',
+  ip: '/networking/pseudo-public-ips',
+  route: '/networking/public-endpoints',
+  tsnode: '/networking/tailscale',
 };
 
 /** Pages of a service that are not a resource kind (images, snapshots, backups, ...). */
 const SERVICE_EXTRAS: Record<string, NavItem[]> = {
   compute: [
-    { id: 'images', label: 'Images', href: '/images' },
-    { id: 'devices', label: 'Devices', href: '/devices' },
+    { id: 'images', label: 'Images', href: '/compute/images' },
+    { id: 'devices', label: 'Devices', href: '/compute/devices' },
   ],
   storage: [
-    { id: 'snapshots', label: 'Snapshots', href: '/snapshots' },
-    { id: 'backups', label: 'Backups', href: '/backups' },
+    { id: 'snapshots', label: 'Snapshots', href: '/storage/snapshots' },
+    { id: 'backups', label: 'Backups', href: '/storage/backups' },
   ],
 };
 
