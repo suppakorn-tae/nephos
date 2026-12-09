@@ -79,12 +79,12 @@ pub async fn update_project(
     Ok(project)
 }
 
-/// Marks the project as deleting (`deleting_at = now()`). The cascade that
-/// removes its resources lands with issue #36. Idempotent: deleting an already
-/// deleting project succeeds.
+/// Marks the project as deleting and records when deletion first started.
+/// Repeated deletes succeed and keep the original `deleting_at` timestamp.
+/// The cascade that removes its resources lands with issue #36.
 pub async fn delete_project(pool: &PgPool, id: Uuid) -> Result<()> {
     get_project(pool, id).await?; // nothing to delete is a clear error
-    sqlx::query("update projects set deleting_at = now() where id = $1")
+    sqlx::query("update projects set deleting_at = coalesce(deleting_at, now()) where id = $1")
         .bind(id)
         .execute(pool)
         .await?;

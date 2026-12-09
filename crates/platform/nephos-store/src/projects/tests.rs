@@ -210,6 +210,32 @@ async fn delete_project_marks_deleting_at() {
 }
 
 #[tokio::test]
+async fn delete_project_twice_keeps_the_first_deleting_at() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "owner", false).await;
+    let project = make_project(&db, &user, "demo").await;
+
+    delete_project(db.pool(), project.id).await.expect("delete");
+    let first = get_project(db.pool(), project.id)
+        .await
+        .expect("get project after first delete")
+        .deleting_at
+        .expect("first delete sets the timestamp");
+
+    // Let PostgreSQL's clock advance past the first timestamp before retrying.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    delete_project(db.pool(), project.id)
+        .await
+        .expect("delete again");
+    let retried = get_project(db.pool(), project.id)
+        .await
+        .expect("get project after retry");
+    assert_eq!(retried.deleting_at, Some(first));
+}
+
+#[tokio::test]
 async fn members_add_change_remove() {
     let Some((_test, db)) = fresh().await else {
         return;
