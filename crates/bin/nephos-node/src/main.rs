@@ -14,6 +14,11 @@ mod gateway;
     reason = "Egress call sites will use the runner in follow-up issues"
 )]
 mod host;
+#[allow(
+    dead_code,
+    reason = "The keepalived plane is wired into the apply cycle in a follow-up issue"
+)]
+mod keepalived;
 mod panel;
 mod state;
 
