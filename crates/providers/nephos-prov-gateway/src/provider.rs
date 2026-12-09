@@ -37,17 +37,23 @@ impl Provider for GatewayProvider {
         ctx: &GatewayCtx,
         r: &mut Resource<GatewaySpec, GatewayStatus>,
     ) -> Outcome {
-        r.phase = Phase::Provisioning;
-        r.clear_error();
-        let node = match allocate_and_place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
-            Ok(Some(node)) => node,
-            Ok(None) => {
+        let placement = match allocate_and_place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
+            Ok(Placement::Deleting) => {
                 return Outcome::Wait(
-                    "no healthy host for the gateway".into(),
-                    Duration::from_secs(30),
+                    "gateway deletion is in progress".into(),
+                    Duration::from_secs(5),
                 );
             }
+            Ok(placement) => placement,
             Err(error) => return Outcome::Failed(error),
+        };
+        r.phase = Phase::Provisioning;
+        r.clear_error();
+        let Placement::Placed(node) = placement else {
+            return Outcome::Wait(
+                "no healthy host for the gateway".into(),
+                Duration::from_secs(30),
+            );
         };
 
         if let Some(task) = &r.status.task {
@@ -141,7 +147,7 @@ impl Provider for GatewayProvider {
         ctx: &GatewayCtx,
         r: &mut Resource<GatewaySpec, GatewayStatus>,
     ) -> Outcome {
-        match release_vmid(&ctx.pool, r.id.as_uuid()).await {
+        match mark_deleting_and_release_vmid(&ctx.pool, r.id.as_uuid()).await {
             Ok(()) => {
                 r.status.ct_vmid = None;
                 Outcome::Done
@@ -151,11 +157,17 @@ impl Provider for GatewayProvider {
     }
 }
 
+enum Placement {
+    Deleting,
+    NoHealthyHost,
+    Placed(String),
+}
+
 async fn allocate_and_place(
     pool: &PgPool,
     id: Uuid,
     status: &mut GatewayStatus,
-) -> Result<Option<String>, UserError> {
+) -> Result<Placement, UserError> {
     let mut tx = pool.begin().await.map_err(database_error)?;
     // Serialize allocation and placement for this gateway. Do not hold this
     // lock while calling Proxmox.
@@ -165,6 +177,19 @@ async fn allocate_and_place(
             .fetch_one(&mut *tx)
             .await
             .map_err(database_error)?;
+
+    // Read the resource in a fresh snapshot after taking the subtype lock.
+    // A concurrent recursive delete can commit its marker while we wait for it.
+    let deleting: bool =
+        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database_error)?;
+    if deleting {
+        tx.commit().await.map_err(database_error)?;
+        return Ok(Placement::Deleting);
+    }
 
     let vmid = if let Some(vmid) = ct_vmid {
         vmid
@@ -229,11 +254,22 @@ async fn allocate_and_place(
         status.template = None;
         status.task = None;
     }
-    Ok(node)
+    Ok(node.map_or(Placement::NoHealthyHost, Placement::Placed))
 }
 
-async fn release_vmid(pool: &PgPool, id: Uuid) -> Result<(), UserError> {
+async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<(), UserError> {
     let mut tx = pool.begin().await.map_err(database_error)?;
+    // Recursive deletion may only mark the engine's in-memory resource.
+    // Persist the marker with the release, locking the resource before its
+    // subtype to follow the order used when the rows are deleted.
+    sqlx::query(
+        "update resources set phase = 'deleting', deleting_at = now(), updated_at = now()
+         where id = $1 and deleting_at is null",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
     let vmid: Option<Option<i32>> =
         sqlx::query_scalar("select ct_vmid from vpc_gateways where id = $1 for update")
             .bind(id)

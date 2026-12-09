@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 
 use super::*;
 
+mod deletion;
 mod template;
 
 const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
