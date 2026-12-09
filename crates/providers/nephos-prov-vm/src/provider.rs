@@ -175,6 +175,9 @@ impl VmProvider {
             // A failed step released the address (VM-06); a retry re-reserves
             // it. allocate_vm_address returns the held address when one is.
             let ip = nephos_ipam::allocate_vm_address(&ctx.pool, r.id.as_uuid()).await?;
+            // The row held no address (the guard above): this changed it, so
+            // the gateway host's config version bumps (AD-06).
+            crate::gateway_bump::bump_gateway(&ctx.pool, row.spec.subnet_id).await;
             row.status.private_ip = Some(ip.to_string());
             r.status = row.status.clone();
         }

@@ -36,6 +36,7 @@ pub mod cloudinit;
 pub mod configure;
 mod connect;
 pub mod error;
+mod gateway_bump;
 pub mod lifecycle;
 pub mod mac;
 mod provider;

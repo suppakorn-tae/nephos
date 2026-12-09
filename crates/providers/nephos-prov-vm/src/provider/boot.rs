@@ -285,7 +285,14 @@ impl VmProvider {
             let _ = ctx.pve.wait_task(&upid, TASK_WAIT).await;
         }
         row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await?;
-        let _ = nephos_ipam::release_vm_address(&ctx.pool, r.id.as_uuid()).await;
+        // Freeing the address changes the gateway host's dnsmasq
+        // reservation, so bump its config version (AD-06).
+        let released = nephos_ipam::release_vm_address(&ctx.pool, r.id.as_uuid())
+            .await
+            .unwrap_or(false);
+        if released {
+            crate::gateway_bump::bump_gateway(&ctx.pool, r.spec.subnet_id).await;
+        }
         Ok(())
     }
 }

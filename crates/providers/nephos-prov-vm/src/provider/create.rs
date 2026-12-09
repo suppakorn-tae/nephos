@@ -49,7 +49,14 @@ impl VmProvider {
             *row = fresh;
             r.status = row.status.clone();
         }
+        // The address is the gateway host's dnsmasq reservation: bump its
+        // config version when this call allocated a new one (AD-06). A retry
+        // keeps the held address (the row's), which changes nothing.
+        let had_address = row.status.private_ip.is_some();
         let ip = nephos_ipam::allocate_vm_address(&ctx.pool, r.id.as_uuid()).await?;
+        if !had_address {
+            crate::gateway_bump::bump_gateway(&ctx.pool, row.spec.subnet_id).await;
+        }
         row.status.host_id = Some(placement.host_id);
         row.status.boot_storage_id = Some(placement.storage_id);
         row.status.mac_address = mac.to_string();
