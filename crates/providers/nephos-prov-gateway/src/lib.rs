@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
+mod follow;
 mod provider;
 mod pve;
 mod steps;
@@ -39,6 +40,10 @@ pub struct GatewayStatus {
     /// The generation whose container the host agent was told to configure.
     #[serde(default)]
     pub config_bumped_generation: Option<u64>,
+    /// Set once the container was created, so a container that later goes
+    /// missing is rebuilt (NET-11).
+    #[serde(default)]
+    pub created: bool,
 }
 
 pub struct GatewayCtx {

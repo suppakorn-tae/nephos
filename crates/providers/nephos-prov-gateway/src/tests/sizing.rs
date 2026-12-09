@@ -19,7 +19,7 @@ impl Fixture {
         let mut r = self.resource().await;
         assert_eq!(
             GatewayProvider.reconcile(&self.ctx(), &mut r).await,
-            Outcome::Done
+            watching()
         );
         self.pve.assert_finished();
         self.pve.created().remove(0)
@@ -74,7 +74,7 @@ async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     f.pve.push(create_and_start("node-1").into_iter().skip(1));
     assert_eq!(
         GatewayProvider.reconcile(&f.ctx(), &mut r).await,
-        Outcome::Done
+        watching()
     );
     let created = f.pve.created();
     assert_eq!(created.len(), 2);
