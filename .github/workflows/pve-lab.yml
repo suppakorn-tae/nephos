@@ -79,14 +79,15 @@ jobs:
       - name: Create the second container and prove the five MTU assertions
         run: ci/lab/mtu.sh && ci/lab/check-mtu.sh
 
-      # Triage for the H2 product signal (issue #461): round 3 — verify the
-      # fix candidate `ip rule add pref 850 to 172.16.4.1 lookup local` from
-      # the full MASTER state (rounds 1-2 pinned the suppression to ip rule
-      # pref 900 -> table 98). Runs even when the MTU step failed — that
-      # failure is the known state.
+      # Triage for the H2 product signal (issue #461): round 4 — verify the
+      # refined fix candidate `ip rule add pref 850 to 172.16.4.1 lookup
+      # <vrf-table>` from the full MASTER state (round 3 showed the global
+      # local table lacks the gateway's local route — it lives in the VRF
+      # table because labv is enslaved). Runs even when the MTU step failed —
+      # that failure is the known state.
       - name: Bisect the H2 ARP-suppression signal (triage)
         if: always()
-        run: ci/lab/arp-bisect3.sh
+        run: ci/lab/arp-bisect4.sh
 
       - name: Show the cluster status
         run: |
