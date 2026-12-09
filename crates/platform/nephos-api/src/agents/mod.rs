@@ -147,6 +147,7 @@ impl FromRequestParts<AppState> for AgentHost {
 mod admin;
 mod ca;
 mod ca_store;
+pub mod mtls;
 
 pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
 pub use ca::RcgenCa;
@@ -182,10 +183,11 @@ async fn enrol(State(state): State<AppState>, body: Bytes) -> Result<Response, A
     let ca = state
         .agent_ca()
         .ok_or(AgentError::Unavailable("the panel CA is not configured"))?;
-    let panel_url = state
-        .public_url()
-        .ok_or(AgentError::Unavailable("the panel URL is not configured"))?
-        .to_owned();
+    let agent_url = state.agent_url();
+    if agent_url.is_empty() {
+        return Err(AgentError::Unavailable("the agent URL is not configured"));
+    }
+    let agent_url = agent_url.to_owned();
 
     let mut tx = state.db().pool().begin().await?;
     // The token row is locked, so two agents racing for one token cannot both win.
@@ -211,7 +213,7 @@ async fn enrol(State(state): State<AppState>, body: Bytes) -> Result<Response, A
         .map_err(|e| AgentError::Internal(e.to_string()))?;
     let response = EnrolmentResponse {
         protocol_version: PROTOCOL_VERSION,
-        panel_url,
+        panel_url: agent_url,
         host_id: Some(ResourceId::from_uuid(host_id)),
         client_certificate_pem: issued.certificate_pem,
         ca_certificate_pem: issued.ca_certificate_pem,
@@ -345,3 +347,6 @@ mod tests;
 
 #[cfg(test)]
 mod ca_tests;
+
+#[cfg(test)]
+mod mtls_tests;

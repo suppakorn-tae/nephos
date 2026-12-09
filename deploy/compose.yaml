@@ -14,6 +14,7 @@ services:
       NEPHOS_MASTER_KEY_FILE: /run/secrets/master_key
       NEPHOS_BOOTSTRAP_ADMIN: ${NEPHOS_BOOTSTRAP_ADMIN:-}
       NEPHOS_DEFAULT_TZ: ${NEPHOS_DEFAULT_TZ:-Asia/Bangkok}
+    ports: ["8443:8443"]
     secrets: [master_key]
     depends_on: { postgres: { condition: service_healthy } }
     restart: unless-stopped

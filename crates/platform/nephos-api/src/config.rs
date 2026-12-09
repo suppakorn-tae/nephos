@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use crate::agent_config::AgentConfig;
 use thiserror::Error;
 
 /// The default `NEPHOS_LISTEN` when the variable is unset.
@@ -102,6 +103,9 @@ pub struct Config {
     /// `https://cloud.example.com`; used for cookies and OIDC redirects.
     /// Unset on a fresh install.
     pub public_url: Option<String>,
+    /// `NEPHOS_AGENT_LISTEN` and `NEPHOS_AGENT_URL`: mutual-TLS agent listener
+    /// bind address and the URL agents use after enrolment.
+    pub agent: AgentConfig,
     /// `NEPHOS_LISTEN`: the address the HTTP API binds behind Caddy.
     pub listen: SocketAddr,
     /// `NEPHOS_MASTER_KEY_FILE`: the secret-encryption key (NFR-02).
@@ -170,6 +174,11 @@ impl Config {
 
         let public_url = get("NEPHOS_PUBLIC_URL").map(str::to_owned);
 
+        let agent = AgentConfig::from_vars(
+            vars.iter().map(|(k, v)| (k.clone(), v.clone())),
+            public_url.as_deref(),
+        )?;
+
         let listen = match get("NEPHOS_LISTEN") {
             Some(value) => value
                 .parse::<SocketAddr>()
@@ -211,6 +220,7 @@ impl Config {
         Ok(Self {
             database_url,
             public_url,
+            agent,
             listen,
             master_key_file,
             default_tz,

@@ -386,6 +386,8 @@ The environment holds only what Nephos needs to start. Everything an admin chang
 | NEPHOS_DATABASE_URL    | —                        | PostgreSQL connection                                      |
 | NEPHOS_PUBLIC_URL      | —                        | e.g. `https://cloud.example.com`; cookies, OIDC redirects   |
 | NEPHOS_LISTEN          | `0.0.0.0:8080`           | behind Caddy                                               |
+| NEPHOS_AGENT_LISTEN    | `0.0.0.0:8443`           | mutual-TLS agent listener                                  |
+| NEPHOS_AGENT_URL       | `https://<host of NEPHOS_PUBLIC_URL>:8443` | URL agents use after enrolment (mutual TLS) |
 | NEPHOS_MASTER_KEY_FILE | `/etc/nephos/master.key` | secret encryption key (NFR-02)                             |
 | NEPHOS_DEFAULT_TZ      | `Asia/Bangkok`           | display zone for users without their own (UX-09)           |
 | NEPHOS_WORKERS         | `8`                      | parallel jobs                                              |

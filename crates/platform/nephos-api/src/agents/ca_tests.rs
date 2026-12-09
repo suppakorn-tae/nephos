@@ -136,6 +136,68 @@ fn validity_is_one_year() {
 }
 
 #[test]
+fn issue_server_cert_has_hostname_and_server_auth() {
+    let ca = RcgenCa::generate().unwrap();
+    let (cert_pem, key_pem) = ca.issue_server_cert("node-1").unwrap();
+    assert!(!cert_pem.is_empty());
+    assert!(!key_pem.is_empty());
+
+    let der = pem_to_der(&cert_pem);
+    let cert = parse_cert(&der);
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|a| a.as_str().ok())
+        .unwrap();
+    assert_eq!(cn, "node-1");
+
+    let san = cert.subject_alternative_name().unwrap().unwrap();
+    let dns_sans: Vec<&str> = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|g| match g {
+            GeneralName::DNSName(s) => Some(*s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dns_sans, vec!["node-1"]);
+
+    let eku = cert.extended_key_usage().unwrap().unwrap();
+    assert!(eku.value.server_auth);
+    assert!(!eku.value.client_auth);
+}
+
+#[test]
+fn issue_server_cert_uses_ip_san_for_ip_host() {
+    let ca = RcgenCa::generate().unwrap();
+    let (cert_pem, _) = ca.issue_server_cert("10.0.0.1").unwrap();
+    let der = pem_to_der(&cert_pem);
+    let cert = parse_cert(&der);
+    let san = cert.subject_alternative_name().unwrap().unwrap();
+    let ip_sans: Vec<String> = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|g| match g {
+            GeneralName::IPAddress(bytes) => {
+                if bytes.len() == 4 {
+                    Some(format!(
+                        "{}.{}.{}.{}",
+                        bytes[0], bytes[1], bytes[2], bytes[3]
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ip_sans, vec!["10.0.0.1"]);
+}
+
+#[test]
 fn garbage_csr_is_an_error() {
     let ca = RcgenCa::generate().unwrap();
     let err = futures::executor::block_on(ca.sign("not a csr at all", "node-1")).unwrap_err();

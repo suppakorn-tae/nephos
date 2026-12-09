@@ -28,6 +28,16 @@ openidconnect = { workspace = true, features = ["reqwest"] }
 rand = { workspace = true }
 rcgen = { version = "0.14", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23.48", features = ["ring"] }
+rustls-pki-types = "1.16.0"
+tokio-rustls = "0.26.6"
+hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
+http = "1"
+http-body = "1"
+bytes = "1"
+futures-util = "0.3"
+hyper = { workspace = true }
+tower = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"

@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
@@ -78,6 +78,64 @@ impl RcgenCa {
     pub fn key_pem(&self) -> String {
         self.key_pem.clone()
     }
+
+    /// Returns the CA issuer. Test-only: used to build certificates with
+    /// custom validity (e.g. expired client certs) without weakening
+    /// production signing.
+    #[cfg(test)]
+    pub(super) fn issuer(&self) -> &rcgen::Issuer<'static, rcgen::KeyPair> {
+        &self.issuer
+    }
+}
+
+impl RcgenCa {
+    /// Issues a fresh server certificate for `host` (CN + SAN + ServerAuth EKU,
+    /// valid 1 year), signed by this CA. Returned as (cert PEM, key PEM).
+    /// No storage: a new key pair is generated on every call.
+    pub fn issue_server_cert(&self, host: &str) -> Result<(String, String), CaError> {
+        let now = OffsetDateTime::now_utc();
+        let not_before = now
+            .checked_sub(Duration::minutes(5))
+            .ok_or_else(|| CaError("failed to compute validity".into()))?;
+        let not_after = now
+            .checked_add(Duration::days(365))
+            .ok_or_else(|| CaError("failed to compute validity".into()))?;
+
+        let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+
+        let mut params =
+            CertificateParams::new(Vec::new()).map_err(|_| CaError("invalid hostname".into()))?;
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, host);
+        params.is_ca = IsCa::NoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = not_before;
+        params.not_after = not_after;
+
+        let san: rcgen::SanType = if is_ip {
+            SanType::IpAddress(
+                host.parse()
+                    .map_err(|_| CaError("host is not a valid IP address".into()))?,
+            )
+        } else {
+            SanType::DnsName(
+                host.try_into()
+                    .map_err(|_| CaError("host is not a valid DNS name".into()))?,
+            )
+        };
+        params.subject_alt_names = vec![san];
+
+        let key_pair = KeyPair::generate()
+            .map_err(|_| CaError("failed to generate server key pair".into()))?;
+        let key_pem = key_pair.serialize_pem();
+        let cert = params
+            .signed_by(&key_pair, &self.issuer)
+            .map_err(|_| CaError("failed to sign server certificate".into()))?;
+        let cert_pem = cert.pem();
+
+        Ok((cert_pem, key_pem))
+    }
 }
 
 #[async_trait]
@@ -111,13 +169,7 @@ impl AgentCa for RcgenCa {
             .map_err(|_| CaError("failed to sign certificate".into()))?;
 
         let der = cert.der().to_vec();
-        let digest = Sha256::digest(&der);
-        let fingerprint: String = digest
-            .as_slice()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        assert!(!fingerprint.is_empty());
+        let fingerprint = cert_fingerprint(&der);
 
         Ok(IssuedCertificate {
             certificate_pem: cert.pem(),
@@ -125,4 +177,16 @@ impl AgentCa for RcgenCa {
             fingerprint,
         })
     }
+}
+
+/// Computes the lowercase-hex SHA-256 fingerprint of a DER-encoded certificate.
+/// Used by both `sign` (agent client certs) and `issue_server_cert` (server certs)
+/// so mtls.rs and enrol agree on the fingerprint by construction.
+pub(crate) fn cert_fingerprint(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    digest
+        .as_slice()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
