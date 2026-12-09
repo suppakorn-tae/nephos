@@ -54,9 +54,14 @@ function Row({ label, value }: { label: string; value: string }) {
 export function SummaryPanel({
   data,
   form,
+  submitting,
+  onSubmit,
 }: {
   data: CreateVmData;
   form: CreateVmFormState;
+  /** True while the create request runs: the button shows a spinner and is disabled. */
+  submitting: boolean;
+  onSubmit: () => void;
 }) {
   return (
     <aside
@@ -72,8 +77,14 @@ export function SummaryPanel({
         <Row label="Image" value={imageLabel(data, form)} />
         <Row label="Subnet" value={subnetLabel(data, form)} />
       </dl>
-      {/* The submit wiring, validation and navigation land with #211. */}
-      <Button variant="primary" isDisabled className="w-full">
+      {/* The submit, validation and navigation live in use-create-vm (#211). */}
+      <Button
+        variant="primary"
+        className="w-full"
+        isDisabled={submitting}
+        isPending={submitting}
+        onPress={onSubmit}
+      >
         Create Virtual Machine
       </Button>
     </aside>
