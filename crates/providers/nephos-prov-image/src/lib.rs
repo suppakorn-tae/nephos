@@ -18,6 +18,7 @@
 
 pub mod builds;
 pub mod download;
+pub mod security;
 pub mod sources;
 pub mod templates;
 pub mod testboot;
