@@ -2,6 +2,11 @@
 
 mod cycle;
 mod dataplane;
+#[allow(
+    dead_code,
+    reason = "The egress planes are wired into the apply cycle in follow-up issues"
+)]
+mod egress;
 mod enrol;
 mod gateway;
 #[allow(
