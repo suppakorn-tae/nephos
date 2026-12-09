@@ -25,6 +25,7 @@ mod settings;
 pub mod shapes;
 mod testdb;
 pub mod users;
+pub mod vpc_firewall;
 
 pub use error::{Error, Result};
 pub use settings::{
