@@ -96,9 +96,10 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
     })
 }
 
-/// Loads the row; `Ok(None)` when the resource has no subtype row.
-pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<VmRow>> {
-    let row = sqlx::query(SELECT).bind(id).fetch_optional(pool).await?;
+/// Loads the row; `Ok(None)` when the resource has no subtype row. Runs on
+/// any executor: a pool, or a transaction's connection (issue #202).
+pub async fn load<'e>(db: impl sqlx::PgExecutor<'e>, id: Uuid) -> Result<Option<VmRow>> {
+    let row = sqlx::query(SELECT).bind(id).fetch_optional(db).await?;
     row.map(row_from).transpose()
 }
 
