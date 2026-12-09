@@ -20,6 +20,7 @@ mod alloc;
 mod sdn;
 
 pub use sdn::SdnClient;
+use sdn::take_sdn_ticket;
 
 use alloc::{allocate_vrf_vni, generate_sdn_zone_id, stored_vpcs_row, zones_taken};
 use async_trait::async_trait;
@@ -31,6 +32,7 @@ use nephos_core::resource::{Resource, is_valid_name};
 use pve_client::ZoneSpec;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tracing::warn;
 use utoipa::ToSchema;
 
 /// The EVPN controller that every zone references. It is cluster-wide and
@@ -70,6 +72,14 @@ pub struct VpcStatus {
     /// VRF VNI, unique per VPC, once allocated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrf_vni: Option<i32>,
+    /// SDN apply ticket taken after staging the zone; the VPC is ready once
+    /// `applied_seq >= apply_ticket` in the batched applier (AD-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_ticket: Option<i64>,
+    /// SDN delete ticket taken after removing the zone; delete finishes once
+    /// `applied_seq >= delete_ticket`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_ticket: Option<i64>,
     /// Whether the SDN zone is applied and the VPC is ready.
     #[serde(default)]
     pub ready: bool,
@@ -262,24 +272,43 @@ impl Provider for VpcProvider {
             }
         }
 
-        // Step 4: apply the staged SDN changes (AD-05). `apply_sdn` is
-        // idempotent: applying with nothing staged is harmless.
-        // `ready` is the persisted terminal state: once the apply has been
-        // issued we mark it, and a resume returns `Done` instead of waiting
-        // again (ARC-03). Only wait while the apply has not been issued yet.
+        // Step 4: wait for the batched SDN applier to apply the staged
+        // changes (AD-05). After staging the zone we take an SDN apply
+        // ticket; the VPC is ready once `applied_seq >= apply_ticket`. A
+        // resume re-checks progress instead of re-issuing the apply (ARC-03).
         if r.status.ready {
             return Outcome::Done;
         }
-        match ctx.sdn.apply_sdn().await {
-            Ok(_upid) => {
-                r.status.ready = true;
-                return Outcome::Wait(WaitReason::new("sdn apply"), Duration::from_secs(3));
+        let Some(pool) = &ctx.pool else {
+            return Outcome::Failed(UserError::new("no database for the SDN apply", None));
+        };
+        let ticket = match r.status.apply_ticket {
+            Some(t) => t,
+            None => match nephos_store::sdn_apply::request(pool).await {
+                Ok(t) => {
+                    r.status.apply_ticket = Some(t);
+                    return Outcome::Wait(WaitReason::new("sdn apply"), Duration::from_secs(3));
+                }
+                Err(e) => {
+                    warn!("failed to request an SDN apply ticket: {e}");
+                    return Outcome::Wait(WaitReason::new("sdn apply"), Duration::from_secs(3));
+                }
+            },
+        };
+        match nephos_store::sdn_apply::progress(pool).await {
+            Ok((applied, err)) => {
+                if applied >= ticket {
+                    r.status.ready = true;
+                    return Outcome::Done;
+                }
+                let reason = err
+                    .map(|e| format!("sdn apply failed, retrying: {e}"))
+                    .unwrap_or_else(|| "sdn apply".to_owned());
+                Outcome::Wait(WaitReason::new(reason), Duration::from_secs(3))
             }
             Err(e) => {
-                return Outcome::Failed(UserError::new(
-                    format!("failed to apply SDN: {e}"),
-                    Some("check Proxmox connectivity".to_owned()),
-                ));
+                warn!("failed to read SDN apply progress: {e}");
+                Outcome::Wait(WaitReason::new("sdn apply"), Duration::from_secs(3))
             }
         }
     }
@@ -290,13 +319,11 @@ impl Provider for VpcProvider {
         if let Some(zone) = &r.status.sdn_zone {
             match ctx.sdn.delete_zone(zone).await {
                 Ok(true) => {
-                    return Outcome::Progress(Step {
-                        seq: 0,
-                        name: "delete-zone",
-                        outcome: StepOutcome::Ok,
-                    });
+                    // Stage the removal: take a delete ticket and wait for the
+                    // batched applier to apply it.
+                    return take_sdn_ticket(ctx, &mut r.status.delete_ticket, "sdn apply").await;
                 }
-                Ok(false) => {} // already gone
+                Ok(false) => {} // already gone: fall through to wait for the apply
                 Err(e) => {
                     return Outcome::Failed(UserError::new(
                         format!("failed to delete SDN zone `{zone}`: {e}"),
@@ -306,8 +333,32 @@ impl Provider for VpcProvider {
             }
         }
 
-        r.status = VpcStatus::default();
-        Outcome::Done
+        // The zone is gone (or was never staged): wait for the removal apply
+        // to finish, then reset the status.
+        if let Some(ticket) = r.status.delete_ticket {
+            let Some(pool) = &ctx.pool else {
+                return Outcome::Failed(UserError::new("no database for the SDN apply", None));
+            };
+            match nephos_store::sdn_apply::progress(pool).await {
+                Ok((applied, err)) => {
+                    if applied >= ticket {
+                        r.status = VpcStatus::default();
+                        return Outcome::Done;
+                    }
+                    let reason = err
+                        .map(|e| format!("sdn apply failed, retrying: {e}"))
+                        .unwrap_or_else(|| "sdn apply".to_owned());
+                    return Outcome::Wait(WaitReason::new(reason), Duration::from_secs(3));
+                }
+                Err(e) => {
+                    warn!("failed to read SDN apply progress: {e}");
+                    return Outcome::Wait(WaitReason::new("sdn apply"), Duration::from_secs(3));
+                }
+            }
+        }
+
+        // Nothing staged and no ticket yet: take one now.
+        take_sdn_ticket(ctx, &mut r.status.delete_ticket, "sdn apply").await
     }
 }
 

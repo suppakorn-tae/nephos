@@ -16,6 +16,7 @@ pve-client = { workspace = true }
 # runtime
 tokio = { workspace = true }
 async-trait = { workspace = true }
+tracing = { workspace = true }
 
 # data
 sqlx = { workspace = true, features = ["postgres"] }
@@ -27,7 +28,8 @@ ipnet = { workspace = true }
 # API docs
 utoipa = { workspace = true }
 
-[dev-dependencies]
+# SDN apply ticket store (AD-05): the provider takes a ticket and waits for
+# the batched applier instead of calling PUT /cluster/sdn itself.
 nephos-store = { workspace = true }
 
 [lints]

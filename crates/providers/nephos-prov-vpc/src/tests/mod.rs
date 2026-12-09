@@ -4,8 +4,8 @@ use super::*;
 use async_trait::async_trait;
 use nephos_core::ids::{ProjectId, ResourceId, UserId};
 use nephos_core::kinds::Kind;
-use nephos_core::resource::Phase;
-use pve_client::{Upid, Zone};
+use nephos_core::resource::Resource;
+use pve_client::Zone;
 use std::result::Result as StdResult;
 use time::OffsetDateTime;
 
@@ -69,7 +69,6 @@ pub(super) struct FakeSdn {
     zones: std::sync::Arc<std::sync::Mutex<Vec<Zone>>>,
     created: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     deleted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    apply_count: std::sync::Arc<std::sync::Mutex<u32>>,
 }
 
 impl Clone for FakeSdn {
@@ -78,7 +77,6 @@ impl Clone for FakeSdn {
             zones: std::sync::Arc::clone(&self.zones),
             created: std::sync::Arc::clone(&self.created),
             deleted: std::sync::Arc::clone(&self.deleted),
-            apply_count: std::sync::Arc::clone(&self.apply_count),
         }
     }
 }
@@ -89,7 +87,6 @@ impl FakeSdn {
             zones: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             created: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             deleted: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            apply_count: std::sync::Arc::new(std::sync::Mutex::new(0)),
         }
     }
 
@@ -139,15 +136,6 @@ impl SdnClient for FakeSdn {
             }
             None => Ok(false),
         }
-    }
-
-    async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error> {
-        *self.apply_count.lock().unwrap() += 1;
-        Ok(Upid::parse("UPID:node-1:0001:0002:0003:sdn:1:root@pam:").unwrap())
-    }
-
-    async fn apply_count(&self) -> u32 {
-        *self.apply_count.lock().unwrap()
     }
 }
 
