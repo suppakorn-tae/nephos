@@ -86,13 +86,7 @@ impl Provider for GatewayProvider {
                     // Ensuring the template below checks storage before starting a download.
                     r.status.task = None;
                 }
-                Err(
-                    error @ (PveError::Transport(_)
-                    | PveError::Api {
-                        status: 408 | 429 | 500..=599,
-                        ..
-                    }),
-                ) => {
+                Err(error) if transient_pve_error(&error) => {
                     tracing::warn!(%error, %upid, "could not check gateway template download");
                     return template_wait();
                 }
@@ -126,6 +120,13 @@ impl Provider for GatewayProvider {
                     return template_wait();
                 }
                 Ok((volid, None)) => r.status.template = Some(volid),
+                Err(error) if transient_pve_error(&error) => {
+                    tracing::warn!(%error, %node, "temporarily unable to ensure gateway template");
+                    return Outcome::Wait(
+                        "waiting for Proxmox appliance storage".into(),
+                        Duration::from_secs(30),
+                    );
+                }
                 Err(error) => {
                     return Outcome::Failed(pve_error(
                         "could not ensure the gateway template",
@@ -169,6 +170,22 @@ async fn allocate_and_place(
     status: &mut GatewayStatus,
 ) -> Result<Placement, UserError> {
     let mut tx = pool.begin().await.map_err(database_error)?;
+    // Project deletion marks the project before collecting its VMIDs. Take a
+    // shared project lock so that collection cannot miss our reservation.
+    let project_deleting: bool = sqlx::query_scalar(
+        "select p.deleting_at is not null
+         from projects p join resources r on r.project_id = p.id
+         where r.id = $1 for share of p",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    if project_deleting {
+        tx.commit().await.map_err(database_error)?;
+        return Ok(Placement::Deleting);
+    }
+
     // Serialize allocation and placement for this gateway. Do not hold this
     // lock while calling Proxmox.
     let (ct_vmid, host_id): (Option<i32>, Option<Uuid>) =
@@ -292,6 +309,17 @@ async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<(), U
 
 fn template_wait() -> Outcome {
     Outcome::Wait("template download".into(), Duration::from_secs(5))
+}
+
+fn transient_pve_error(error: &PveError) -> bool {
+    matches!(
+        error,
+        PveError::Transport(_)
+            | PveError::Api {
+                status: 408 | 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 fn database_error(error: impl Display) -> UserError {

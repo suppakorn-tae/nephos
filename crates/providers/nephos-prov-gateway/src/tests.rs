@@ -28,6 +28,7 @@ const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
 #[derive(Debug)]
 enum Call {
     Ensure(&'static str, bool),
+    EnsureError(&'static str, u16, &'static str),
     Poll(&'static str, Option<&'static str>),
     PollError(&'static str, u16, &'static str),
 }
@@ -56,14 +57,21 @@ impl GatewayPve for FakePve {
         storage: &str,
         prefix: &str,
     ) -> pve_client::Result<(String, Option<Upid>)> {
-        let Call::Ensure(expected_node, download) = self.next_call() else {
-            panic!("unexpected ensure");
-        };
-        assert_eq!(
-            (node, storage, prefix),
-            (expected_node, "local", "debian-13-standard")
-        );
-        Ok((VOLID.into(), download.then(|| upid(node))))
+        assert_eq!((storage, prefix), ("local", "debian-13-standard"));
+        match self.next_call() {
+            Call::Ensure(expected_node, download) => {
+                assert_eq!(node, expected_node);
+                Ok((VOLID.into(), download.then(|| upid(node))))
+            }
+            Call::EnsureError(expected_node, status, message) => {
+                assert_eq!(node, expected_node);
+                Err(pve_client::Error::Api {
+                    status,
+                    message: message.into(),
+                })
+            }
+            _ => panic!("unexpected ensure"),
+        }
     }
 
     async fn task_state(&self, task: &Upid) -> pve_client::Result<TaskStatus> {
@@ -82,7 +90,7 @@ impl GatewayPve for FakePve {
                     message: message.into(),
                 })
             }
-            Call::Ensure(..) => panic!("unexpected task poll"),
+            Call::Ensure(..) | Call::EnsureError(..) => panic!("unexpected task poll"),
         }
     }
 }

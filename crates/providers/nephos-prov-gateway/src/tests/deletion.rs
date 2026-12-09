@@ -3,6 +3,46 @@
 use super::*;
 
 #[tokio::test]
+async fn stale_reconcile_cannot_allocate_once_project_delete_starts() {
+    let Some(f) = Fixture::new([]).await else {
+        return;
+    };
+    let mut stale = f.resource().await;
+    let mut deletion = f.pool.begin().await.unwrap();
+    sqlx::query("update projects set deleting_at = now() where id = $1")
+        .bind(stale.project_id.as_uuid())
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+
+    // The worker's snapshot predates the marker. A database lock must
+    // serialize its allocation against the in-flight project update.
+    let ctx = f.ctx();
+    let mut reconcile = Box::pin(GatewayProvider.reconcile(&ctx, &mut stale));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut reconcile)
+            .await
+            .is_err()
+    );
+    deletion.commit().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reconcile)
+            .await
+            .unwrap(),
+        Outcome::Wait(
+            "gateway deletion is in progress".into(),
+            Duration::from_secs(5)
+        )
+    );
+    assert_eq!(f.placement().await, Some((None, None)));
+    let vmids: i64 = sqlx::query_scalar("select count(*) from vmids")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(vmids, 0);
+}
+
+#[tokio::test]
 async fn stale_reconcile_cannot_reallocate_after_recursive_delete() {
     let Some(f) = Fixture::new([]).await else {
         return;

@@ -3,6 +3,31 @@
 use super::*;
 
 #[tokio::test]
+async fn retries_temporary_appliance_errors() {
+    let Some(f) = Fixture::new([
+        Call::EnsureError("node-1", 503, "appliance catalog unavailable"),
+        Call::Ensure("node-1", false),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.host("node-1").await;
+    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+    let first = f.status().await;
+    assert!(first.ct_vmid.is_some());
+    assert_eq!(first.task, None);
+    assert_eq!(first.template, None);
+
+    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+    let second = f.status().await;
+    assert_eq!(second.ct_vmid, first.ct_vmid);
+    assert_eq!(second.task, None);
+    assert_eq!(second.template.as_deref(), Some(VOLID));
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
 async fn downloads_the_template_once_and_waits_for_the_task() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", true),
