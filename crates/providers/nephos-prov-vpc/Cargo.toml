@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 # workspace crates
 nephos-core = { workspace = true }
+nephos-engine = { workspace = true }
 nephos-ipam = { workspace = true }
 pve-client = { workspace = true }
 
