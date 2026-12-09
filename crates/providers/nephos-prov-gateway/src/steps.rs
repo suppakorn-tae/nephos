@@ -8,7 +8,7 @@ use nephos_core::resource::Resource;
 use nephos_ipam::gateway_leg_address;
 use nephos_proto::VPC_MTU;
 use nephos_store::gateways;
-use pve_client::{LxcCreate, LxcNet, PowerState};
+use pve_client::{Error as PveError, GuardViolation, LxcCreate, LxcNet, PowerState, VmStatus};
 use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
@@ -84,9 +84,9 @@ pub(crate) async fn provision(
         }
     }
 
-    let state = match ctx.pve.lxc_status(vmid).await {
+    let state = match container_state(ctx, vmid).await {
         Ok(state) => state,
-        Err(error) => return pve_call_failed("read the gateway container status", error),
+        Err(outcome) => return outcome,
     };
     if let Some(lock) = state.lock {
         return locked(&lock);
@@ -135,11 +135,7 @@ async fn remove_found(
     vmid: u32,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let state = ctx
-        .pve
-        .lxc_status(vmid)
-        .await
-        .map_err(|error| pve_call_failed("read the gateway container status", error))?;
+    let state = container_state(ctx, vmid).await?;
     if let Some(lock) = state.lock {
         // A create, start or delete is still running, e.g. after a lost
         // checkpoint. Proxmox refuses other changes until it ends.
@@ -159,6 +155,49 @@ async fn remove_found(
         .await
         .map_err(|error| pve_call_failed("delete the gateway container", error))?;
     run_task(ctx.pve.as_ref(), status, upid, deadline).await
+}
+
+/// Whether a reconcile of gateway `id` may still be running in another job.
+///
+/// The race: a reconcile passes [`ensure_wanted`], then a delete commits the
+/// marker, finds no container (the create request has not landed yet) and
+/// releases the VMID; the create then lands on a free VMID and nothing owns
+/// the container. Call this only after the deletion marker is committed:
+///
+/// - A gateway reconcile runs only under a job leased for the gateway
+///   (`jobs.resource_id`), and the engine leases at most one job per
+///   resource. A run that holds such a lease now may be past its marker
+///   check, so delete waits for it to end before it looks for the container.
+/// - A run claimed after this check loads the resource with the committed
+///   marker, so the engine runs delete for it, never reconcile.
+///
+/// When delete itself runs under the gateway's own job, that lease is ours
+/// and no other gateway job can be leased. Only a recursive delete, which runs
+/// under the parent VPC's lease, can overlap a gateway reconcile. So a leased
+/// gateway job counts only while the parent also holds a lease. If a VPC
+/// reconcile happens to run beside the gateway's own delete, the delete just
+/// waits for it.
+pub(crate) async fn reconcile_running(
+    pool: &PgPool,
+    id: Uuid,
+    parent: Option<Uuid>,
+) -> Result<bool, UserError> {
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "select exists (
+                    select 1 from jobs where resource_id = $1
+                    and lease_owner is not null and lease_expires_at > clock_timestamp())
+                and exists (
+                    select 1 from jobs where resource_id = $2
+                    and lease_owner is not null and lease_expires_at > clock_timestamp())",
+    )
+    .bind(id)
+    .bind(parent)
+    .fetch_one(pool)
+    .await
+    .map_err(database_error)
 }
 
 /// Whether a failed task belongs to container removal, which delete reports.
@@ -248,6 +287,19 @@ async fn no_default_storage(pool: &PgPool, host_id: Uuid) -> Outcome {
         format!("no default storage class on host {name}"),
         Some("set a default storage class".into()),
     ))
+}
+
+/// The container's status. It was just found, so a guard refusal means it
+/// went away in between (a concurrent delete): re-check on the next run.
+async fn container_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
+    match ctx.pve.lxc_status(vmid).await {
+        Ok(state) => Ok(state),
+        Err(PveError::Guard(GuardViolation::NotInPool { .. })) => Err(Outcome::Wait(
+            "gateway container disappeared".into(),
+            Duration::from_secs(5),
+        )),
+        Err(error) => Err(pve_call_failed("read the gateway container status", error)),
+    }
 }
 
 fn locked(lock: &str) -> Outcome {

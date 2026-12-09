@@ -108,6 +108,20 @@ impl Provider for GatewayProvider {
             Ok(placed) => placed,
             Err(error) => return Outcome::Failed(error),
         };
+        match steps::reconcile_running(&ctx.pool, id, r.parent_id.map(|p| p.as_uuid())).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Outcome::Wait(
+                    "gateway reconcile still running".into(),
+                    Duration::from_secs(5),
+                );
+            }
+            Err(error) => return Outcome::Failed(error),
+        }
+        // A template download needs no waiting once the gateway goes.
+        if r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download) {
+            r.status.task = None;
+        }
         // Only a placed gateway can have a container. Use the stored VMID,
         // never the status copy: a released number may belong to another.
         if let Some((Some(vmid), Some(_))) = placed {

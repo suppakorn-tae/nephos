@@ -34,6 +34,10 @@ enum Call {
     PollError(&'static str, u16, &'static str),
     /// `find_lxc`: the node the container is on.
     Find(Option<&'static str>),
+    /// `find_lxc` while a delete commits the gateway's marker.
+    FindDuringDelete(PgPool, uuid::Uuid, Option<&'static str>),
+    /// `lxc_status` after the container went away: the guard refuses it.
+    Gone,
     /// `lxc_status`: power status and lock.
     State(&'static str, Option<&'static str>),
     /// `create_lxc` on this node; starts a `vzcreate` task.
@@ -44,6 +48,8 @@ enum Call {
     Destroy(bool),
     /// A container task wait: task type and exit status (`None`: running).
     Task(&'static str, Option<&'static str>),
+    /// A container task wait that fails with an API error.
+    TaskError(&'static str, u16, &'static str),
 }
 
 struct FakePve {
@@ -58,6 +64,10 @@ impl FakePve {
             .unwrap()
             .pop_front()
             .expect("unexpected Proxmox call")
+    }
+
+    fn push(&self, calls: impl IntoIterator<Item = Call>) {
+        self.calls.lock().unwrap().extend(calls);
     }
 
     fn assert_finished(&self) {
@@ -128,23 +138,45 @@ impl GatewayPve for FakePve {
                 assert_eq!(*task, ct_upid(kind));
                 task_end(task, exit)
             }
+            Call::TaskError(kind, status, message) => {
+                assert_eq!(*task, ct_upid(kind));
+                Err(pve_client::Error::Api {
+                    status,
+                    message: message.into(),
+                })
+            }
             call => panic!("unexpected task wait, expected {call:?}"),
         }
     }
 
     async fn find_lxc(&self, vmid: u32) -> pve_client::Result<Option<Lxc>> {
-        match self.next_call() {
-            Call::Find(node) => Ok(node.map(|node| Lxc {
-                vmid,
-                node: node.into(),
-                tags: "nephos;gateway".into(),
-            })),
+        let node = match self.next_call() {
+            Call::Find(node) => node,
+            Call::FindDuringDelete(pool, id, node) => {
+                sqlx::query("update resources set deleting_at = now() where id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                node
+            }
             call => panic!("unexpected find_lxc, expected {call:?}"),
-        }
+        };
+        Ok(node.map(|node| Lxc {
+            vmid,
+            node: node.into(),
+            tags: "nephos;gateway".into(),
+        }))
     }
 
-    async fn lxc_status(&self, _vmid: u32) -> pve_client::Result<VmStatus> {
+    async fn lxc_status(&self, vmid: u32) -> pve_client::Result<VmStatus> {
         match self.next_call() {
+            // The container went away after `find_lxc` saw it.
+            Call::Gone => Err(pve_client::GuardViolation::NotInPool {
+                vmid,
+                pool: "nephos".into(),
+            }
+            .into()),
             Call::State(status, lock) => Ok(VmStatus {
                 status: status.into(),
                 qmpstatus: None,

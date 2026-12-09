@@ -304,6 +304,8 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
     assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
     assert_eq!(f.config_version(host).await, 1);
 
+    // Delete runs under the gateway's own job: its lease does not block it.
+    lease(&f, true, false).await;
     assert!(matches!(
         GatewayProvider.delete(&f.ctx(), &mut r).await,
         Outcome::Wait(..)
@@ -326,5 +328,166 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
     assert_eq!(r.status.ct_vmid, None);
     assert_eq!(f.placement().await, Some((None, Some(host))));
     assert_eq!(f.config_version(host).await, 2);
+    f.pve.assert_finished();
+}
+
+/// Marks the gateway's own reconcile job, and optionally its VPC's job, as
+/// leased by a running worker.
+async fn lease(f: &Fixture, gateway: bool, vpc: bool) {
+    sqlx::query(
+        "update jobs set lease_owner = case when $2 then 'worker-gw' end,
+                lease_expires_at = case when $2 then now() + interval '1 minute' end
+         where resource_id = $1",
+    )
+    .bind(f.id)
+    .bind(gateway)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, lease_owner, lease_expires_at)
+         select 'reconcile', 'reconcile:' || parent_id, parent_id, 'worker-vpc',
+                now() + interval '1 minute'
+         from resources where id = $1 and $2
+         on conflict (dedupe_key) do nothing",
+    )
+    .bind(f.id)
+    .bind(vpc)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recursive_delete_waits_for_a_running_gateway_reconcile() {
+    let mut calls = create_and_start("node-1");
+    calls.extend([
+        Call::Find(Some("node-1")),
+        Call::State("running", None),
+        Call::Stop(true),
+        Call::Task("vzstop", Some("OK")),
+        Call::Destroy(true),
+        Call::Task("vzdestroy", Some("OK")),
+    ]);
+    let Some(f) = Fixture::new(calls).await else {
+        return;
+    };
+    let host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+
+    // The VPC's delete recurses into the gateway while another worker still
+    // runs the gateway's reconcile: no Proxmox call, nothing released.
+    lease(&f, true, true).await;
+    for _ in 0..2 {
+        assert_eq!(
+            GatewayProvider.delete(&f.ctx(), &mut r).await,
+            Outcome::Wait(
+                "gateway reconcile still running".into(),
+                Duration::from_secs(5)
+            )
+        );
+        assert_eq!(
+            f.placement().await,
+            Some((Some(DEFAULT_VMID_MIN), Some(host)))
+        );
+    }
+
+    lease(&f, false, true).await;
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
+    assert_eq!(f.placement().await, Some((None, Some(host))));
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_delete_during_create_or_start_stops_the_reconcile() {
+    // Create: the marker lands after placement, before create.
+    let Some(f) = Fixture::new([Call::Ensure("node-1", false)]).await else {
+        return;
+    };
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.pve
+        .push([Call::FindDuringDelete(f.pool.clone(), f.id, None)]);
+    let deleting = Outcome::Wait(
+        "gateway deletion is in progress".into(),
+        Duration::from_secs(5),
+    );
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, deleting);
+    assert!(f.pve.created().is_empty());
+    f.pve.assert_finished();
+
+    // Start: the marker lands before a stopped container is started.
+    let f = Fixture::new([Call::Ensure("node-1", false)]).await.unwrap();
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.pve.push([
+        Call::FindDuringDelete(f.pool.clone(), f.id, Some("node-1")),
+        Call::State("stopped", None),
+    ]);
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, deleting);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_container_gone_after_find_waits() {
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::Find(Some("node-1")),
+        Call::Gone,
+        Call::Find(None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert_eq!(
+        f.reconcile(&mut r).await,
+        Outcome::Wait(
+            "gateway container disappeared".into(),
+            Duration::from_secs(5)
+        )
+    );
+    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_lost_container_task_rechecks_proxmox() {
+    let missing_task = r#"Parameter verification failed. {"upid":"no such task"}"#;
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::Find(None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", None),
+        // Proxmox lost the task log; the container is there and stopped.
+        Call::TaskError("vzcreate", 400, missing_task),
+        Call::Find(Some("node-1")),
+        Call::State("stopped", None),
+        Call::Start(true),
+        Call::Task("vzstart", Some("OK")),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
+    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.pve.created().len(), 1);
     f.pve.assert_finished();
 }
