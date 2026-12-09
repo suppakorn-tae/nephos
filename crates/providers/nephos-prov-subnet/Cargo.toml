@@ -15,6 +15,7 @@ test-util = []
 async-trait = { workspace = true }
 ipnet = { workspace = true }
 nephos-core = { workspace = true }
+nephos-engine = { workspace = true }
 nephos-ipam = { workspace = true }
 nephos-store = { workspace = true }
 pve-client = { workspace = true }
