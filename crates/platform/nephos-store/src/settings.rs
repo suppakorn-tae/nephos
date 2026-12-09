@@ -1,4 +1,4 @@
-//! Admin settings: `key` -> JSON scalar stored in the `settings` table.
+//! Admin settings: `key` -> JSON value stored in the `settings` table.
 //! An admin changes these in the dashboard; the server reads them at runtime.
 //! An absent setting falls back to its documented default (see
 //! `docs/database/schema.md` and `docs/architecture.md`).
@@ -14,6 +14,38 @@ pub const DEFAULT_CPU_TYPE: &str = "x86-64-v3";
 
 /// Setting key for the default VM CPU type.
 pub const DEFAULT_CPU_TYPE_KEY: &str = "compute.default_cpu_type";
+
+/// Setting key for the quota every new project gets (ACC-04).
+pub const DEFAULT_PROJECT_QUOTA_KEY: &str = "quota.default";
+
+/// The default quota for new projects. A field set to `None` is unlimited.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct DefaultQuota {
+    pub max_vcpu: Option<i32>,
+    pub max_memory_mib: Option<i64>,
+    pub max_disk_gib: Option<i32>,
+    pub max_pseudo_public_ips: Option<i32>,
+    pub max_vpcs: Option<i32>,
+    pub max_subnets_per_vpc: Option<i32>,
+}
+
+impl DefaultQuota {
+    /// Whether every resource in the quota is unlimited.
+    pub fn is_unlimited(&self) -> bool {
+        self.limits().into_iter().flatten().next().is_none()
+    }
+
+    fn limits(&self) -> [Option<i64>; 6] {
+        [
+            self.max_vcpu.map(i64::from),
+            self.max_memory_mib,
+            self.max_disk_gib.map(i64::from),
+            self.max_pseudo_public_ips.map(i64::from),
+            self.max_vpcs.map(i64::from),
+            self.max_subnets_per_vpc.map(i64::from),
+        ]
+    }
+}
 
 /// Default memory of a new VPC gateway when no admin setting exists, MiB.
 pub const DEFAULT_GATEWAY_MEMORY_MIB: u32 = 128;
@@ -37,11 +69,14 @@ pub const GATEWAY_SWAP_MIB_KEY: &str = "network.gateway_swap_mib";
 ///
 /// Returns `None` when the key is absent.
 pub async fn get_setting(pool: &PgPool, key: &str) -> Result<Option<String>> {
-    let row: Option<(String,)> = sqlx::query_as("SELECT value::text FROM settings WHERE key = $1")
+    Ok(setting_value(pool, key).await?)
+}
+
+async fn setting_value(pool: &PgPool, key: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT value::text FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
-        .await?;
-    Ok(row.map(|(value,)| value))
+        .await
 }
 
 /// Writes (inserts or replaces) a setting's JSON value as text.
@@ -63,6 +98,28 @@ pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
     Ok(get_setting(pool, DEFAULT_CPU_TYPE_KEY)
         .await?
         .unwrap_or_else(|| DEFAULT_CPU_TYPE.to_owned()))
+}
+
+/// Reads the default quota. Missing or invalid settings fall back to unlimited.
+pub async fn default_project_quota(pool: &PgPool) -> Result<DefaultQuota> {
+    Ok(read_default_project_quota(pool).await?)
+}
+
+pub(super) async fn read_default_project_quota(pool: &PgPool) -> sqlx::Result<DefaultQuota> {
+    let Some(value) = setting_value(pool, DEFAULT_PROJECT_QUOTA_KEY).await? else {
+        return Ok(DefaultQuota::default());
+    };
+    if value.trim_start().starts_with('{')
+        && let Ok(quota) = serde_json::from_str::<DefaultQuota>(&value)
+        && quota.limits().into_iter().flatten().all(|limit| limit >= 0)
+    {
+        return Ok(quota);
+    }
+    tracing::warn!(
+        key = DEFAULT_PROJECT_QUOTA_KEY,
+        "invalid admin setting, using unlimited project quota"
+    );
+    Ok(DefaultQuota::default())
 }
 
 /// Memory for a new VPC gateway: the admin's setting when present and a
@@ -124,7 +181,7 @@ mod tests {
     use super::*;
     use crate::{Database, TestDatabase};
 
-    async fn fresh() -> Option<(TestDatabase, Database)> {
+    pub(super) async fn fresh() -> Option<(TestDatabase, Database)> {
         let test = TestDatabase::new().await.ok()?;
         let db = Database::connect(test.url())
             .await
@@ -250,6 +307,63 @@ mod tests {
                 .await
                 .expect("write");
             assert_eq!(gateway_swap_mib(db.pool()).await.expect("read"), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::tests::fresh;
+    use super::*;
+
+    #[tokio::test]
+    async fn default_quota_absent_is_unlimited() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let quota = default_project_quota(db.pool())
+            .await
+            .expect("read default");
+        assert_eq!(quota, DefaultQuota::default());
+        assert!(quota.is_unlimited());
+    }
+
+    #[tokio::test]
+    async fn default_quota_reads_partial_fields() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        set_setting(db.pool(), DEFAULT_PROJECT_QUOTA_KEY, r#"{"max_vpcs": 2}"#)
+            .await
+            .expect("set quota");
+        let quota = default_project_quota(db.pool()).await.expect("read quota");
+        assert_eq!(
+            quota,
+            DefaultQuota {
+                max_vpcs: Some(2),
+                ..DefaultQuota::default()
+            }
+        );
+        assert!(!quota.is_unlimited());
+    }
+
+    #[tokio::test]
+    async fn default_quota_ignores_invalid_values() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        for value in [
+            r#"{"max_vcpu": -1, "max_vpcs": 2}"#,
+            r#"{"max_memory_mib": "128"}"#,
+            "[0, null, null, null, null, null]",
+        ] {
+            set_setting(db.pool(), DEFAULT_PROJECT_QUOTA_KEY, value)
+                .await
+                .expect("set malformed quota");
+            assert_eq!(
+                default_project_quota(db.pool()).await.expect("read quota"),
+                DefaultQuota::default()
+            );
         }
     }
 }

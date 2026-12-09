@@ -186,8 +186,8 @@ fn generate_name() -> String {
 /// Creates a project and makes `created_by` its Owner (PRJ-06).
 ///
 /// When `name` is empty, an Oracle-style name is generated and retried until
-/// it is unique. The insert and the membership row run in one transaction, so
-/// a failure leaves neither behind.
+/// it is unique. The project, owner membership and any default quota are
+/// written in one transaction.
 pub async fn create_project(
     pool: &PgPool,
     name: &str,
@@ -201,6 +201,7 @@ pub async fn create_project(
         name.to_owned()
     };
     valid_name(&name).then_some(()).ok_or(Error::InvalidName)?;
+    let quota = crate::settings::read_default_project_quota(pool).await?;
 
     let mut attempt = 0usize;
     loop {
@@ -245,6 +246,24 @@ pub async fn create_project(
         .execute(&mut *tx)
         .await?;
 
+        if !quota.is_unlimited() {
+            sqlx::query(
+                "insert into project_quotas (project_id, max_vcpu, max_memory_mib, max_disk_gib,
+                    max_pseudo_public_ips, max_vpcs, max_subnets_per_vpc, updated_by)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(project.id)
+            .bind(quota.max_vcpu)
+            .bind(quota.max_memory_mib)
+            .bind(quota.max_disk_gib)
+            .bind(quota.max_pseudo_public_ips)
+            .bind(quota.max_vpcs)
+            .bind(quota.max_subnets_per_vpc)
+            .bind(created_by)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         tx.commit().await?;
         return Ok(project);
     }
@@ -266,3 +285,89 @@ pub async fn list_members(pool: &PgPool, project_id: Uuid) -> Result<Vec<MemberV
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use crate::{DEFAULT_PROJECT_QUOTA_KEY, Database, TestDatabase, set_setting};
+    use serde_json::{Value, json};
+
+    async fn fixture() -> Option<(TestDatabase, Database, Uuid)> {
+        let test = TestDatabase::new().await.ok()?;
+        let db = Database::connect(test.url())
+            .await
+            .expect("connect and migrate");
+        let owner = sqlx::query_scalar(
+            "insert into users (username, first_name, last_name)
+             values ('owner', 'Test', 'Owner') returning id",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("create owner");
+        Some((test, db, owner))
+    }
+
+    async fn stored_quota(pool: &PgPool, id: Uuid) -> Option<Value> {
+        sqlx::query_scalar(
+            "select to_jsonb(project_quotas) - 'project_id' - 'updated_at'
+             from project_quotas where project_id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .expect("read stored quota")
+    }
+
+    #[tokio::test]
+    async fn new_project_gets_the_default_quota_row() {
+        let Some((_test, db, owner)) = fixture().await else {
+            return;
+        };
+        let pool = db.pool();
+        set_setting(
+            pool,
+            DEFAULT_PROJECT_QUOTA_KEY,
+            r#"{"max_vcpu":0,"max_memory_mib":4294967296,"max_disk_gib":20,
+                "max_pseudo_public_ips":3,"max_vpcs":2,"max_subnets_per_vpc":4}"#,
+        )
+        .await
+        .expect("set initial default");
+        let first = create_project(pool, "first", None, owner)
+            .await
+            .expect("create first");
+
+        set_setting(pool, DEFAULT_PROJECT_QUOTA_KEY, r#"{"max_vpcs": 5}"#)
+            .await
+            .expect("replace default");
+        let second = create_project(pool, "second", None, owner)
+            .await
+            .expect("create second");
+        assert_eq!(
+            stored_quota(pool, first.id).await,
+            Some(
+                json!({"max_vcpu":0,"max_memory_mib":4294967296_i64,"max_disk_gib":20,
+                        "max_pseudo_public_ips":3,"max_vpcs":2,"max_subnets_per_vpc":4,
+                        "updated_by":owner})
+            )
+        );
+        assert_eq!(
+            stored_quota(pool, second.id).await,
+            Some(
+                json!({"max_vcpu":null,"max_memory_mib":null,"max_disk_gib":null,
+                        "max_pseudo_public_ips":null,"max_vpcs":5,"max_subnets_per_vpc":null,
+                        "updated_by":owner})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn new_project_without_default_has_no_quota_row() {
+        let Some((_test, db, owner)) = fixture().await else {
+            return;
+        };
+        let project = create_project(db.pool(), "unlimited", None, owner)
+            .await
+            .expect("create project");
+        assert_eq!(stored_quota(db.pool(), project.id).await, None);
+    }
+}

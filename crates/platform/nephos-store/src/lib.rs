@@ -28,8 +28,9 @@ pub mod users;
 pub use error::{Error, Result};
 pub use settings::{
     DEFAULT_GATEWAY_CPUUNITS, DEFAULT_GATEWAY_MEMORY_MIB, DEFAULT_GATEWAY_SWAP_MIB,
-    GATEWAY_CPUUNITS_KEY, GATEWAY_MEMORY_MIB_KEY, GATEWAY_SWAP_MIB_KEY, default_cpu_type,
-    gateway_cpuunits, gateway_memory_mib, gateway_swap_mib, get_setting, set_setting,
+    DEFAULT_PROJECT_QUOTA_KEY, DefaultQuota, GATEWAY_CPUUNITS_KEY, GATEWAY_MEMORY_MIB_KEY,
+    GATEWAY_SWAP_MIB_KEY, default_cpu_type, default_project_quota, gateway_cpuunits,
+    gateway_memory_mib, gateway_swap_mib, get_setting, set_setting,
 };
 pub use shapes::{
     Error as ShapeError, NewShape, NewShapeSeries, Shape, ShapeResult, ShapeSeries,
