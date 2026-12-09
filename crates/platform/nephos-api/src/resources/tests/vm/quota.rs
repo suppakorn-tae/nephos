@@ -74,6 +74,14 @@ async fn concurrent_creates_cannot_exceed_the_vcpu_quota() {
     );
     let refused = if a.status.is_success() { &b } else { &a };
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // The refusal must be the quota check, not a database error.
+    assert!(
+        refused
+            .text
+            .contains("the project's vCPU quota would be exceeded"),
+        "{}",
+        refused.text
+    );
     let (n,): (i64,) = sqlx::query_as("select count(*) from virtual_machines")
         .fetch_one(server.pool())
         .await
@@ -123,6 +131,14 @@ async fn concurrent_resizes_cannot_exceed_the_memory_quota() {
     );
     let refused = if a.status.is_success() { &b } else { &a };
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // The refusal must be the quota check, not a database error.
+    assert!(
+        refused
+            .text
+            .contains("the project's memory quota would be exceeded"),
+        "{}",
+        refused.text
+    );
     let grown: (i64,) =
         sqlx::query_as("select count(*) from virtual_machines where memory_mib = 4096")
             .fetch_one(server.pool())
@@ -160,9 +176,12 @@ async fn a_refused_create_leaves_no_vmid() {
         .insert(&mut tx, id, &vm_body(&world)["spec"])
         .await
         .expect_err("the quota refuses");
-    assert!(
-        matches!(err, SpecError::Invalid { .. }),
-        "expected a quota refusal, got {err:?}"
+    // The refusal must be the quota check with its exact reason, not a
+    // database error that would pass this test for the wrong reason.
+    assert_eq!(
+        err.to_string(),
+        "the project's vCPU quota would be exceeded",
+        "expected the quota refusal, got {err:?}"
     );
     drop(tx); // rolls back: the allocated VMID goes with it
     let (after,): (i64,) = sqlx::query_as("select count(*) from vmids")
