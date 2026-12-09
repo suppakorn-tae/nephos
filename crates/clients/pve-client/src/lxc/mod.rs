@@ -41,6 +41,8 @@ pub struct LxcCreate {
     pub hostname: Option<String>,
     /// CPU cores.
     pub cores: Option<u32>,
+    /// CPU weight (Proxmox `cpuunits`), 1..=10000; Proxmox's default is 100.
+    pub cpuunits: Option<u32>,
     /// Memory, MiB.
     pub memory_mib: Option<u32>,
     /// Swap, MiB.
@@ -64,6 +66,7 @@ impl LxcCreate {
             ostemplate: ostemplate.into(),
             hostname: None,
             cores: None,
+            cpuunits: None,
             memory_mib: None,
             swap_mib: None,
             storage: None,
@@ -83,6 +86,18 @@ impl LxcCreate {
     pub fn resources(mut self, cores: u32, memory_mib: u32) -> Self {
         self.cores = Some(cores);
         self.memory_mib = Some(memory_mib);
+        self
+    }
+
+    /// Set the CPU weight (`cpuunits`): a share under contention, not a cap.
+    pub fn cpuunits(mut self, units: u32) -> Self {
+        self.cpuunits = Some(units);
+        self
+    }
+
+    /// Set swap, MiB; 0 means none. Proxmox uses 512 when unset.
+    pub fn swap(mut self, swap_mib: u32) -> Self {
+        self.swap_mib = Some(swap_mib);
         self
     }
 
@@ -128,7 +143,6 @@ impl LxcCreate {
         for (what, value) in [
             ("cores", self.cores),
             ("memory", self.memory_mib),
-            ("swap", self.swap_mib),
             ("rootfs", self.rootfs_gib),
         ] {
             if let Some(v) = value
@@ -136,6 +150,12 @@ impl LxcCreate {
             {
                 return Err(Error::Config(format!("{what} must not be 0")));
             }
+        }
+        if self
+            .cpuunits
+            .is_some_and(|units| !(1..=10_000).contains(&units))
+        {
+            return Err(Error::Config("cpuunits must be between 1 and 10000".into()));
         }
         if self.storage.is_some() != self.rootfs_gib.is_some() {
             return Err(Error::Config(
@@ -212,6 +232,7 @@ impl PveClient {
         for (key, value) in [
             ("hostname", req.hostname.clone()),
             ("cores", req.cores.map(|v| v.to_string())),
+            ("cpuunits", req.cpuunits.map(|v| v.to_string())),
             ("memory", req.memory_mib.map(|v| v.to_string())),
             ("swap", req.swap_mib.map(|v| v.to_string())),
             ("storage", req.storage.clone()),
@@ -327,6 +348,15 @@ mod tests {
                 .tag("vpc-abc")
         };
         assert!(base().validate().is_ok());
+        for invalid in [0, 10_001] {
+            assert!(matches!(
+                base().cpuunits(invalid).validate(),
+                Err(Error::Config(message)) if message == "cpuunits must be between 1 and 10000"
+            ));
+        }
+        assert!(base().cpuunits(1).validate().is_ok());
+        assert!(base().cpuunits(10_000).validate().is_ok());
+        assert!(base().swap(0).validate().is_ok());
         assert!(
             LxcCreate::new("node-1", 10_100, "local:iso/x.iso")
                 .validate()
