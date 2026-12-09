@@ -177,9 +177,11 @@ async fn serve() -> anyhow::Result<()> {
             };
 
             // Shared shutdown signal for the HTTP API and the agent mTLS listener.
-            // Use a broadcast channel so receivers subscribe before the signal
-            // watcher can fire, avoiding the lost-wakeup window (#329 class).
+            // Both receivers subscribe before the watcher spawns (#329 class:
+            // a broadcast only reaches receivers already subscribed at send).
             let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(16);
+            let mut agent_rx = shutdown_tx.subscribe();
+            let mut main_rx = shutdown_tx.subscribe();
             let signal_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let interrupt = async {
@@ -210,7 +212,6 @@ async fn serve() -> anyhow::Result<()> {
                 let agent_listen = config.agent.listen;
                 let agent_app = nephos_api::agents::router(state.clone()).with_state(state.clone());
                 let agent_host = config.agent.host().unwrap_or("localhost").to_owned();
-                let mut agent_rx = shutdown_tx.subscribe();
                 let ca = ca.clone();
                 tokio::spawn(async move {
                     match TcpListener::bind(agent_listen).await {
@@ -232,7 +233,6 @@ async fn serve() -> anyhow::Result<()> {
                 info!("agent listener is off (no panel CA installed)");
             }
 
-            let mut main_rx = shutdown_tx.subscribe();
             axum::serve(listener, nephos_api::router(state))
                 .with_graceful_shutdown(async move {
                     let _ = main_rx.recv().await;
@@ -367,8 +367,8 @@ fn init_tracing() -> anyhow::Result<()> {
 }
 
 /// Resolves when the process is asked to stop: SIGINT (Ctrl+C) or, on Unix,
-/// SIGTERM (the signal `systemctl stop` sends). Used by both the API server
-/// (via the Notify in serve()) and the worker role.
+/// SIGTERM (the signal `systemctl stop` sends). Used by the worker role; the
+/// API server's serve() runs its own watcher feeding a broadcast channel.
 async fn shutdown_signal() {
     let interrupt = async {
         if tokio::signal::ctrl_c().await.is_err() {

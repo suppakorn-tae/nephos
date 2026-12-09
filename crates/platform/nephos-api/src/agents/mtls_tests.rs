@@ -104,7 +104,6 @@ impl Harness {
         let mut state = AppState::new(database);
         state.public_url = Some("https://cloud.example.com".into());
         let state = state.with_agent_ca(ca.clone());
-        let _app = super::router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
         let addr = listener.local_addr().ok()?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

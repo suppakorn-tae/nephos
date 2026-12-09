@@ -68,9 +68,14 @@ impl AppState {
     /// AD-04) in state the router can share.
     pub fn new(db: Database) -> Self {
         let events = EventBus::new(db.pool().clone());
-        let public_url = std::env::var("NEPHOS_PUBLIC_URL").ok();
+        // An empty value counts as unset (the repo-wide convention), so both
+        // reads filter empty strings before the default derivation.
+        let public_url = std::env::var("NEPHOS_PUBLIC_URL")
+            .ok()
+            .filter(|value| !value.is_empty());
         let agent_url = std::env::var("NEPHOS_AGENT_URL")
             .ok()
+            .filter(|value| !value.is_empty())
             .or_else(|| {
                 public_url.as_deref().and_then(|url| {
                     agent_config::host_from_url(url).map(|host| format!("https://{host}:8443"))
