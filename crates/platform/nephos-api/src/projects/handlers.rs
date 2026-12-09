@@ -338,7 +338,7 @@ pub async fn delete_project(
 ) -> Result<StatusCode, Error> {
     let pool = state.db().pool();
     let member = project_member(pool, &caller, id).await?;
-    member.require_owner()?;
+    member.require_owner_even_if_deleting()?;
     store_projects::delete_project(pool, id).await?;
     project::request_delete(pool, id, caller.id()).await?;
     Ok(StatusCode::ACCEPTED)

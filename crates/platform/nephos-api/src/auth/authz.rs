@@ -25,6 +25,7 @@
 //! - `404` — not a member of the project (existence hidden, ACC-01).
 //! - `403` — member but read-only (Viewer), not an owner where one is
 //!   required, or not an administrator where one is required.
+//! - `409` — the project is being deleted and the request would change it.
 
 use axum::extract::{Request, State};
 use axum::http::Method;
@@ -103,29 +104,44 @@ pub struct ProjectMember {
     pub role: ProjectRole,
     /// The project in question.
     pub project_id: Uuid,
+    /// Whether deletion of the project has been requested.
+    pub deleting: bool,
 }
 
 impl ProjectMember {
-    /// Whether this member may change the project (Owner or Member).
+    /// Whether this member's role grants write permission (Owner or Member).
     pub fn may_write(self) -> bool {
         self.role.may_write()
     }
 
-    /// Refuses the request unless the member may write (`403` for Viewer).
+    /// Requires write permission and refuses projects marked for deletion.
     pub fn require_write(&self) -> Result<(), Error> {
-        if self.role.may_write() {
+        if !self.role.may_write() {
+            return Err(Error::Forbidden);
+        }
+        self.require_not_deleting()
+    }
+
+    /// Requires an Owner and refuses projects marked for deletion.
+    pub fn require_owner(&self) -> Result<(), Error> {
+        self.require_owner_even_if_deleting()?;
+        self.require_not_deleting()
+    }
+
+    /// Allows the project's Owner to request deletion again.
+    pub(crate) fn require_owner_even_if_deleting(&self) -> Result<(), Error> {
+        if self.role == ProjectRole::Owner {
             Ok(())
         } else {
             Err(Error::Forbidden)
         }
     }
 
-    /// Refuses the request unless the member is an Owner (`403` otherwise).
-    pub fn require_owner(&self) -> Result<(), Error> {
-        if self.role == ProjectRole::Owner {
-            Ok(())
+    fn require_not_deleting(&self) -> Result<(), Error> {
+        if self.deleting {
+            Err(Error::Conflict("the project is being deleted"))
         } else {
-            Err(Error::Forbidden)
+            Ok(())
         }
     }
 }
@@ -140,29 +156,32 @@ pub async fn project_member(
     caller: &Caller,
     project_id: Uuid,
 ) -> Result<ProjectMember, Error> {
-    if caller.is_admin() {
-        return Ok(ProjectMember {
-            caller: caller.clone(),
-            role: ProjectRole::Owner,
-            project_id,
-        });
-    }
-    let role: Option<(String,)> = sqlx::query_as(
-        "select m.role::text from project_members m \
-         where m.project_id = $1 and m.user_id = $2",
-    )
-    .bind(project_id)
-    .bind(caller.id())
-    .fetch_optional(pool)
-    .await?;
-    let role = role
-        .map(|(r,)| r.as_str().parse::<ProjectRole>())
-        .transpose()?
+    let (role, deleting) = if caller.is_admin() {
+        let deleting: Option<bool> =
+            sqlx::query_scalar("select deleting_at is not null from projects where id = $1")
+                .bind(project_id)
+                .fetch_optional(pool)
+                .await?;
+        // For admins, the route still decides how to handle a missing project.
+        (ProjectRole::Owner, deleting.unwrap_or(false))
+    } else {
+        let (role, deleting): (String, bool) = sqlx::query_as(
+            "select m.role::text, p.deleting_at is not null from project_members m \
+             join projects p on p.id = m.project_id \
+             where m.project_id = $1 and m.user_id = $2",
+        )
+        .bind(project_id)
+        .bind(caller.id())
+        .fetch_optional(pool)
+        .await?
         .ok_or(Error::NotFound)?;
+        (role.parse()?, deleting)
+    };
     Ok(ProjectMember {
         caller: caller.clone(),
         role,
         project_id,
+        deleting,
     })
 }
 

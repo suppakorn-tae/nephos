@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
+use crate::resources::{KindSpecs, VpcSpecStore};
 
 /// A running API router with its own fresh, migrated database.
 struct TestServer {
@@ -28,7 +29,9 @@ impl TestServer {
     async fn start() -> Option<Self> {
         let database = TestDatabase::new().await.ok()?;
         let db = Database::connect(database.url()).await.ok()?;
-        let state = AppState::new(db);
+        let vpc_store = VpcSpecStore::new(db.pool().clone());
+        let state = AppState::new(db)
+            .with_kind_specs(KindSpecs::new().with(std::sync::Arc::new(vpc_store)));
         let app = crate::router(state.clone());
         Some(Self {
             app,
@@ -164,6 +167,30 @@ async fn signed_in(server: &TestServer, username: &str, is_admin: bool) -> (user
     let user = create_user(&server.state, username, is_admin).await;
     let token = sign_in(server, username, "correct horse battery").await;
     (user, token)
+}
+
+async fn create_project(server: &TestServer, token: &str) -> Uuid {
+    let created = post_json(
+        server,
+        "/api/projects",
+        json!({ "name": "doomed" }),
+        Some(token),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    created.json()["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid")
+}
+
+async fn deleting_project(server: &TestServer, token: &str) -> String {
+    let id = create_project(server, token).await;
+    let path = format!("/api/projects/{id}");
+    let deleted = delete_json(server, &path, Some(token)).await;
+    assert_eq!(deleted.status, StatusCode::ACCEPTED, "{}", deleted.text);
+    path
 }
 
 #[tokio::test]
@@ -365,24 +392,65 @@ async fn unauthenticated_is_401() {
 }
 
 #[tokio::test]
-async fn delete_project_returns_202_and_enqueues() {
+async fn write_in_deleting_project_is_409() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let path = deleting_project(&server, &token).await;
+    let target = create_user(&server.state, "target", false).await;
+    let resource = post_json(
+        &server,
+        &format!("{path}/vpc"),
+        json!({ "name": "extra-vpc", "spec": {} }),
+        Some(&token),
+    )
+    .await;
+    let membership = post_json(
+        &server,
+        &format!("{path}/members/{}", target.id),
+        json!({ "role": "member" }),
+        Some(&token),
+    )
+    .await;
+    for response in [resource, membership] {
+        assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text);
+        assert_eq!(response.json()["error"], "the project is being deleted");
+    }
+}
+
+#[tokio::test]
+async fn read_in_deleting_project_is_ok() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let path = deleting_project(&server, &token).await;
+    let resources = get_json(&server, &format!("{path}/vpc"), Some(&token)).await;
+    assert_eq!(resources.status, StatusCode::OK, "{}", resources.text);
+    assert_eq!(resources.json()[0]["name"], "default-vpc");
+}
+
+#[tokio::test]
+async fn admin_write_in_deleting_project_is_409() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, owner) = signed_in(&server, "owner", false).await;
+    let (_, admin) = signed_in(&server, "admin", true).await;
+    let path = deleting_project(&server, &owner).await;
+    let renamed = patch_json(&server, &path, json!({ "name": "renamed" }), Some(&admin)).await;
+    assert_eq!(renamed.status, StatusCode::CONFLICT, "{}", renamed.text);
+    assert_eq!(renamed.json()["error"], "the project is being deleted");
+}
+
+#[tokio::test]
+async fn delete_project_again_is_allowed() {
     let Some(server) = TestServer::start().await else {
         return;
     };
     let (user, token) = signed_in(&server, "tae", false).await;
-    let created = post_json(
-        &server,
-        "/api/projects",
-        json!({ "name": "doomed" }),
-        Some(&token),
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
-    let id: Uuid = created.json()["id"]
-        .as_str()
-        .expect("an id")
-        .parse()
-        .expect("a uuid");
+    let id = create_project(&server, &token).await;
     let pool = server.pool();
     let vpc: Uuid =
         sqlx::query_scalar("select id from resources where project_id = $1 and kind = 'vpc'")

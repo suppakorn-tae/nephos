@@ -119,6 +119,7 @@ fn every_role_action_table() {
             caller: dummy_caller(),
             role,
             project_id: Uuid::now_v7(),
+            deleting: false,
         };
         let result = match action {
             Action::Read => Ok(()), // reading is never refused by role alone
@@ -176,6 +177,11 @@ async fn admin_reaches_every_project_as_owner() {
     assert_eq!(member.role, ProjectRole::Owner);
     assert!(member.require_write().is_ok());
     assert!(member.require_owner().is_ok());
+
+    let missing = project_member(db.pool(), &caller, Uuid::now_v7())
+        .await
+        .expect("the handler resolves missing projects for admins");
+    assert!(missing.require_owner().is_ok());
 }
 
 #[tokio::test]
