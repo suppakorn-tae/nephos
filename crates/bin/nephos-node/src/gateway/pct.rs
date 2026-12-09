@@ -1,6 +1,7 @@
 //! The only place that runs `pct`. Everything else talks to the [`Pct`] trait.
 
 use std::io::{Read, Write as _};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +26,23 @@ pub struct Output {
 pub trait Pct: Send + Sync {
     /// Runs `pct <args>` with `stdin`. A non-zero exit is `Ok` with `success: false`.
     fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GatewayError>;
+
+    /// Copies a host file into the container: `pct push <vmid> <source> <dest>`.
+    fn push(&self, vmid: u32, source: &Path, dest: &str) -> Result<(), GatewayError> {
+        let vmid_text = vmid.to_string();
+        let source_text = source.to_string_lossy().into_owned();
+        let dest_text = dest.to_owned();
+        let out = self.run(&["push", &vmid_text, &source_text, &dest_text], None)?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(GatewayError::Failed {
+                vmid,
+                step: "pct push",
+                stderr: out.stderr.trim().to_owned(),
+            })
+        }
+    }
 }
 
 /// `pct <args>`; arguments are passed as an argv, never through a shell.
