@@ -37,11 +37,9 @@ pub(crate) async fn provision(
         Ok(found) => found,
         Err(error) => return Outcome::Failed(error),
     };
-    if subnets.is_empty() {
-        return Outcome::Wait(
-            "gateway waits for its first subnet".into(),
-            Duration::from_secs(10),
-        );
+    let has_subnets = !subnets.is_empty();
+    if !has_subnets && !r.status.created {
+        return waiting_for_subnet();
     }
 
     let existing = match ctx.pve.find_lxc(vmid).await {
@@ -49,7 +47,9 @@ pub(crate) async fn provision(
         Err(error) => return pve_call_failed("find the gateway container", error),
     };
     let create = match existing {
-        Some(lxc) if lxc.node != node => {
+        Some(lxc) if lxc.node == node => false,
+        _ if !has_subnets => return waiting_for_subnet(),
+        Some(lxc) => {
             // A leftover from an earlier host. Remove it before creating here.
             if let Err(outcome) =
                 follow::clear_leftover(ctx, &mut r.status, vmid, &lxc.node, deadline).await
@@ -58,7 +58,6 @@ pub(crate) async fn provision(
             }
             true
         }
-        Some(_) => false,
         None => {
             follow::note_missing(&mut r.status);
             true
@@ -102,9 +101,13 @@ pub(crate) async fn provision(
         Err(outcome) => return outcome,
     };
     if let Some(lock) = state.lock {
-        return locked(&lock);
+        return if has_subnets {
+            locked(&lock)
+        } else {
+            waiting_for_subnet()
+        };
     }
-    if state.power() != PowerState::Running {
+    if has_subnets && state.power() != PowerState::Running {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
         }
@@ -118,8 +121,18 @@ pub(crate) async fn provision(
     }
 
     // A container created in this run already has these legs.
-    if !create && let Err(outcome) = follow::sync_legs(ctx, vmid, host_id, &legs(&subnets)).await {
-        return outcome;
+    if !create {
+        if let Err(outcome) = follow::sync_legs(ctx, id, vmid, host_id, &legs(&subnets)).await {
+            return outcome;
+        }
+        // With no legs left, stop it so Proxmox applies the pending removals.
+        if !has_subnets
+            && state.power() != PowerState::Stopped
+            && let Err(outcome) =
+                follow::stop_without_subnets(ctx, &mut r.status, vmid, deadline).await
+        {
+            return outcome;
+        }
     }
 
     if r.status.config_bumped_generation != Some(r.generation) {
@@ -128,7 +141,18 @@ pub(crate) async fn provision(
         }
         r.status.config_bumped_generation = Some(r.generation);
     }
-    follow::watching(r)
+    if has_subnets {
+        follow::watching(r)
+    } else {
+        waiting_for_subnet()
+    }
+}
+
+fn waiting_for_subnet() -> Outcome {
+    Outcome::Wait(
+        "gateway waits for its first subnet".into(),
+        Duration::from_secs(10),
+    )
 }
 
 /// The container's memory, CPU weight and swap.

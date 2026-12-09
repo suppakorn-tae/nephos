@@ -54,6 +54,7 @@ enum Call {
     Start(bool),
     Stop(bool),
     Destroy(bool),
+    DestroyError(u16, &'static str),
     /// A container task wait: task type and exit status (`None`: running).
     Task(&'static str, Option<&'static str>),
     /// A container task wait that fails with an API error.
@@ -232,6 +233,10 @@ impl GatewayPve for FakePve {
     async fn delete_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
         match self.next_call() {
             Call::Destroy(task) => Ok(task.then(|| ct_upid("vzdestroy"))),
+            Call::DestroyError(status, message) => Err(pve_client::Error::Api {
+                status,
+                message: message.into(),
+            }),
             call => panic!("unexpected delete_lxc, expected {call:?}"),
         }
     }

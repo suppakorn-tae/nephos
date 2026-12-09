@@ -422,6 +422,7 @@ Subtype gateway: the VPC's LXC (dnsmasq, cloudflared, tailscaled). Owned by its 
 | `memory_mib` | `integer` | yes |  |  | Memory allocated to the gateway container in MiB (NET-11, CAP-02) |
 | `stale_ct_vmid` | `integer` | yes | FK |  | VMID of a container left behind on another host after a move; NULL once removed and released (NET-11) |
 | `stale_node` | `text` | yes |  |  | Node that still holds the stale container; set together with `stale_ct_vmid` |
+| `config_bump_pending` | `boolean` |  |  | `false` | set before the container's legs are changed, cleared with the host config bump, so a crash in between does not lose the bump (NET-11) |
 
 - **PK** `(id)`
 - **Unique** `(vpc_id)`
