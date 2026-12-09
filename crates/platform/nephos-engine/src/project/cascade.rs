@@ -46,8 +46,8 @@ pub(super) async fn lock_project(
 pub(super) async fn cascade_in(conn: &mut PgConnection, project_id: Uuid) -> Result<()> {
     // Capture VMIDs before resources are deleted. The `vmids` table is
     // separate from `resources` and has `on delete restrict` FKs from
-    // `virtual_machines` and `vpc_gateways`, so VMIDs must be released after
-    // the rows that reference them are gone.
+    // `virtual_machines` and `vpc_gateways` (current and stale VMIDs).
+    // Release the VMIDs after the rows that reference them are gone.
     let vmids: Vec<i32> = sqlx::query_scalar(
         "select v.vmid from virtual_machines v
          join resources r on r.id = v.id
@@ -55,7 +55,11 @@ pub(super) async fn cascade_in(conn: &mut PgConnection, project_id: Uuid) -> Res
          union
          select g.ct_vmid from vpc_gateways g
          join resources r on r.id = g.id
-         where r.project_id = $1 and r.kind = 'gateway' and g.ct_vmid is not null",
+         where r.project_id = $1 and r.kind = 'gateway' and g.ct_vmid is not null
+         union
+         select g.stale_ct_vmid from vpc_gateways g
+         join resources r on r.id = g.id
+         where r.project_id = $1 and r.kind = 'gateway' and g.stale_ct_vmid is not null",
     )
     .bind(project_id)
     .fetch_all(&mut *conn)
@@ -96,6 +100,9 @@ pub(super) async fn cascade_in(conn: &mut PgConnection, project_id: Uuid) -> Res
 }
 
 #[cfg(test)]
+mod stale_vmid_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -105,14 +112,7 @@ mod tests {
     use super::*;
     use crate::project::tests::{insert_project, test_db};
 
-    #[tokio::test]
-    async fn concurrent_cascade_preserves_reused_vmid() {
-        let Some((_test, db)) = test_db().await else {
-            return;
-        };
-        let pool = db.pool();
-        let project_id = insert_project(pool, "test-project-concurrent-delete").await;
-
+    pub(super) async fn insert_gateway(pool: &PgPool, project_id: Uuid) -> (Uuid, i32) {
         let mut tx = pool.begin().await.expect("begin gateway fixture");
         let vpc_id: Uuid = sqlx::query_scalar(
             "insert into resources (project_id, kind, name)
@@ -147,6 +147,17 @@ mod tests {
             .await
             .expect("insert gateway subtype");
         tx.commit().await.expect("commit gateway fixture");
+        (gateway_id, vmid)
+    }
+
+    #[tokio::test]
+    async fn concurrent_cascade_preserves_reused_vmid() {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let project_id = insert_project(pool, "test-project-concurrent-delete").await;
+        let (gateway_id, vmid) = insert_gateway(pool, project_id).await;
 
         let mut tx = pool.begin().await.expect("begin first cascade transaction");
         let blocker_pid: i32 =
