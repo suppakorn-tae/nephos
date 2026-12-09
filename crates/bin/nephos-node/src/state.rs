@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use nephos_core::ResourceId;
 use nephos_proto::{DesiredHostConfig, EnrolmentResponse};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -41,6 +42,9 @@ pub enum StateError {
 pub struct Enrolled {
     /// Base URL of the panel's agent API.
     pub panel_url: String,
+    /// The host id from enrolment; `None` for agents enrolled before the panel sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<ResourceId>,
 }
 
 impl StateDir {
@@ -88,6 +92,7 @@ impl StateDir {
         )?;
         let enrolled = Enrolled {
             panel_url: response.panel_url.clone(),
+            host_id: response.host_id,
         };
         write_json(&self.path("enrolled.json"), &enrolled)
     }
@@ -169,25 +174,26 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 mod tests {
     use super::*;
     use nephos_proto::PROTOCOL_VERSION;
+    use std::str::FromStr;
 
     #[test]
     fn enrolment_is_stored_and_the_key_is_private() {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::new(dir.path());
         assert!(!state.is_enrolled());
+        let host_id = ResourceId::from_str("01936f8a-0000-7000-8000-000000000001").unwrap();
         let response = EnrolmentResponse {
             protocol_version: PROTOCOL_VERSION,
             panel_url: "https://cloud.example.com".into(),
-            host_id: None,
+            host_id: Some(host_id),
             client_certificate_pem: "CERT".into(),
             ca_certificate_pem: "CA".into(),
         };
         state.save_enrolment(&response, "KEY").unwrap();
         assert!(state.is_enrolled());
-        assert_eq!(
-            state.load_enrolled().unwrap().unwrap().panel_url,
-            "https://cloud.example.com"
-        );
+        let enrolled = state.load_enrolled().unwrap().unwrap();
+        assert_eq!(enrolled.panel_url, "https://cloud.example.com");
+        assert_eq!(enrolled.host_id, Some(host_id));
         let mode = fs::metadata(state.identity_pem_path())
             .unwrap()
             .permissions();

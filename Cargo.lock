@@ -2089,6 +2089,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "nephos-core",
  "nephos-proto",
  "rcgen",
  "reqwest 0.13.5",
