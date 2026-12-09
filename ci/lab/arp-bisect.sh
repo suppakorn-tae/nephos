@@ -19,6 +19,11 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
+fail() {
+  log "ERROR: $*"
+  exit 1
+}
+
 GATEWAY=172.16.4.1
 CT_ID=10101
 CT_ID_B=10100 # vpc.sh's container on node-2 — observation only, after strip 3
@@ -28,7 +33,9 @@ ct_running() { lab_ssh 1 pct status "$CT_ID" 2>/dev/null | grep -q running; }
 if ! ct_running; then
   fail "container $CT_ID is not running — the MTU step must run (and create it) first"
 fi
-if ! lab_ssh 1 ip rule show | grep -q "pref 900"; then
+# ip rule show prints the priority as "900:" at line start — it never prints
+# the literal "pref 900" (that is add/del syntax only).
+if ! lab_ssh 1 ip rule show | grep -qE "^900:"; then
   fail "node-1 has no ip rule pref 900 — the egress MASTER state is not in place"
 fi
 
