@@ -46,8 +46,10 @@ struct Cli {
 enum Command {
     /// Start the server (the default command).
     ///
-    /// `NEPHOS_ROLE` selects what runs: `all` (the API now, the engine later),
-    /// `api`, or `worker`. Every role needs `NEPHOS_DATABASE_URL`.
+    /// `NEPHOS_ROLE` selects what runs: `all` (API and worker), `api`, or
+    /// `worker`. #176 wired the typed providers (VPC, subnet, VM) into the
+    /// engine, so the worker role reconciles jobs now too. Every role needs
+    /// `NEPHOS_DATABASE_URL`.
     Serve,
     /// Print the OpenAPI 3.1 document as JSON and exit.
     ///
@@ -176,7 +178,7 @@ async fn serve() -> anyhow::Result<()> {
                 providers = engine.registry().len(),
                 "engine running"
             );
-            worker::run_worker(engine).await?;
+            worker::run_worker(engine, config.workers).await?;
         }
     }
 
