@@ -127,7 +127,7 @@ ct=$1
 cd /root
 apt-get update -q >/dev/null 2>&1 || true
 apt-get download netcat-openbsd >/dev/null
-deb="$(ls -1 netcat-openbsd_*_amd64.deb 2>/dev/null | sort -V | tail -n 1)"
+deb="$(ls -1 netcat-openbsd_*_amd64.deb 2>/dev/null | sort -V | tail -n 1 || true)"
 [ -n "$deb" ] || { echo "no netcat-openbsd .deb downloaded into /root" >&2; exit 1; }
 pct push "$ct" "$deb" /tmp/netcat-openbsd.deb
 pct exec "$ct" -- dpkg -i /tmp/netcat-openbsd.deb
