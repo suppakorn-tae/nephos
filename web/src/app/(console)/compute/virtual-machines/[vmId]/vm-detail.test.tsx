@@ -12,7 +12,6 @@ import { VmDetail } from './vm-detail';
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
   useParams: () => ({ vmId: 'vm-1' }),
-  useSearchParams: () => new URLSearchParams('operation=op-1'),
 }));
 
 const operation = (over: Partial<OperationView> = {}): OperationView => ({
@@ -59,7 +58,11 @@ describe('VmDetail', () => {
         }),
         error: null,
       });
-    render(<VmDetail api={fakeApi({ operation: op })} />, { wrapper: Providers });
+    const api = fakeApi({
+      get: vi.fn(async () => ({ data: detail({ current_operation_id: 'op-1' }), error: null })),
+      operation: op,
+    });
+    render(<VmDetail api={api} />, { wrapper: Providers });
     expect(await screen.findByText('Clone')).toBeTruthy();
     expect(screen.getByText(/Elapsed/)).toBeTruthy();
     expect(screen.getByText('1 of 2')).toBeTruthy();
@@ -116,6 +119,47 @@ describe('VmDetail', () => {
     render(<VmDetail api={api} />, { wrapper: Providers });
     expect(await screen.findByText(/Live steps are not available in this view yet/)).toBeTruthy();
     expect(screen.queryByText(/177/)).toBeNull();
+  });
+
+  it('shows steps from current_operation_id without a URL param', async () => {
+    const api = fakeApi({
+      get: vi.fn(async () => ({ data: detail({ current_operation_id: 'op-1' }), error: null })),
+      operation: vi.fn(async () => ({ data: operation(), error: null })),
+    });
+    render(<VmDetail api={api} />, { wrapper: Providers });
+    expect(await screen.findByText('Clone')).toBeTruthy();
+    expect(screen.getByText(/Elapsed/)).toBeTruthy();
+    expect(api.operation).toHaveBeenCalledWith('op-1');
+  });
+
+  it('an action started on the page wins over current_operation_id', async () => {
+    const api = fakeApi({
+      get: vi.fn(async () => ({ data: detail({ current_operation_id: 'op-old' }), error: null })),
+      setPower: vi.fn(async () => ({ data: { operationId: 'op-new' }, error: null })),
+      operation: vi.fn(async (id: string) => ({
+        data: operation({
+          id,
+          action: id === 'op-new' ? 'update' : 'create',
+          steps: [
+            {
+              seq: 0,
+              name: id === 'op-new' ? 'resize_disk' : 'clone_disk',
+              started_at: new Date().toISOString(),
+              outcome: null,
+            },
+          ],
+        }),
+        error: null,
+      })),
+    });
+    render(<VmDetail api={api} />, { wrapper: Providers });
+    // The detail's current operation shows first.
+    expect(await screen.findByText('Clone disk')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    // The action started on the page replaces it.
+    await waitFor(() => expect(screen.getByText('Resize disk')).toBeTruthy());
+    expect(screen.queryByText('Clone disk')).toBeNull();
+    expect(api.operation).toHaveBeenLastCalledWith('op-new');
   });
 
   it('shows a not-found state for a machine outside the project', async () => {

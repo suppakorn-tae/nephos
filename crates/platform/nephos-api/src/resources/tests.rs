@@ -25,14 +25,14 @@ mod vm;
 mod vpc;
 
 /// A running API router with its own fresh, migrated database.
-struct TestServer {
+pub(super) struct TestServer {
     app: Router,
     state: AppState,
     _database: TestDatabase,
 }
 
 impl TestServer {
-    async fn start() -> Option<Self> {
+    pub(super) async fn start() -> Option<Self> {
         Self::start_with(|_| Arc::new(FakeVm)).await
     }
 
@@ -54,7 +54,7 @@ impl TestServer {
         })
     }
 
-    fn pool(&self) -> &sqlx::PgPool {
+    pub(super) fn pool(&self) -> &sqlx::PgPool {
         self.state.db().pool()
     }
 
@@ -73,14 +73,14 @@ impl TestServer {
     }
 }
 
-struct TestResponse {
-    status: StatusCode,
-    headers: HeaderMap,
-    text: String,
+pub(super) struct TestResponse {
+    pub(super) status: StatusCode,
+    pub(super) headers: HeaderMap,
+    pub(super) text: String,
 }
 
 impl TestResponse {
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         serde_json::from_str(&self.text).expect("a JSON body")
     }
 
@@ -110,7 +110,7 @@ fn request(method: Method, path: &str, body: Option<&Value>, token: Option<&str>
     builder.body(body).expect("a request")
 }
 
-async fn post_json(
+pub(super) async fn post_json(
     server: &TestServer,
     path: &str,
     body: Value,
@@ -121,11 +121,11 @@ async fn post_json(
         .await
 }
 
-async fn get_json(server: &TestServer, path: &str, token: Option<&str>) -> TestResponse {
+pub(super) async fn get_json(server: &TestServer, path: &str, token: Option<&str>) -> TestResponse {
     server.send(request(Method::GET, path, None, token)).await
 }
 
-async fn patch_json(
+pub(super) async fn patch_json(
     server: &TestServer,
     path: &str,
     body: Value,
@@ -177,7 +177,11 @@ async fn sign_in(server: &TestServer, username: &str, password: &str) -> String 
 }
 
 /// A fresh signed-in user and their session token.
-async fn signed_in(server: &TestServer, username: &str, is_admin: bool) -> (users::User, String) {
+pub(super) async fn signed_in(
+    server: &TestServer,
+    username: &str,
+    is_admin: bool,
+) -> (users::User, String) {
     let user = create_user(&server.state, username, is_admin).await;
     let token = sign_in(server, username, "correct horse battery").await;
     (user, token)
@@ -250,7 +254,7 @@ impl KindSpecStore for FakeVm {
     }
 }
 
-async fn project(server: &TestServer, token: &str) -> Uuid {
+pub(super) async fn project(server: &TestServer, token: &str) -> Uuid {
     let r = post_json(
         server,
         "/api/projects",
@@ -261,7 +265,7 @@ async fn project(server: &TestServer, token: &str) -> Uuid {
     r.json()["id"].as_str().expect("id").parse().expect("uuid")
 }
 
-fn uuid_of(v: &Value, key: &str) -> Uuid {
+pub(super) fn uuid_of(v: &Value, key: &str) -> Uuid {
     v[key].as_str().expect("an id").parse().expect("a uuid")
 }
 

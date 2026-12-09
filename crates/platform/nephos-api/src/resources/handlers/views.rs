@@ -83,6 +83,8 @@ pub struct ResourceDetail {
     pub spec: Option<Value>,
     /// What the reconciler observed.
     pub conditions: Vec<ConditionView>,
+    /// The newest operation of this resource (running or finished), if any.
+    pub current_operation_id: Option<Uuid>,
 }
 
 /// Body of `POST` and `PATCH` on a resource.

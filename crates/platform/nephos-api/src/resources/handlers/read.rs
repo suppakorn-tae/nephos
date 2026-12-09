@@ -100,9 +100,17 @@ pub async fn get_resource(
     .bind(id)
     .fetch_all(pool)
     .await?;
+    // The newest operation drives the detail page's steps after a refresh (#182).
+    let current_operation_id: Option<Uuid> = sqlx::query_scalar(
+        "select id from operations where resource_id = $1 order by created_at desc limit 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     Ok(Json(ResourceDetail {
         resource,
         spec,
         conditions,
+        current_operation_id,
     }))
 }

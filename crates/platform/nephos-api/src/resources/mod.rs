@@ -24,6 +24,8 @@ mod vm;
 mod vpc;
 
 #[cfg(test)]
+mod detail_tests;
+#[cfg(test)]
 mod tests;
 
 pub use handlers::{
