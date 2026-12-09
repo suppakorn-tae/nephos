@@ -12,13 +12,17 @@ impl Reconciler {
 
         // Deletion: owned children first, then the resource itself (ARC-08).
         if resource.deleting_at.is_some() {
-            // A crashed worker can leave a continuation for a committed failure.
-            // Settling it must leave the provider and any explicit retry alone.
-            if let Some(operation_id) = adopt
-                && let Some(reason) =
-                    failed_delete_reason(&self.pool, resource_id, operation_id).await?
+            if let Some((delete, failure)) =
+                delete_operation_for_dispatch(&self.pool, resource_id, adopt).await?
             {
-                return Ok(Run::new(ReconcileOutcome::Errored { reason }, None));
+                if let Some(reason) = failure {
+                    return Ok(Run::new(ReconcileOutcome::Errored { reason }, None));
+                }
+                // The explicit delete has its own job. An older wait must
+                // settle without recording provider work under its operation.
+                if adopt != Some(delete) {
+                    return Ok(Run::new(ReconcileOutcome::Current, None));
+                }
             }
             if self.read_only() {
                 let outcome = self.wait_read_only(&resource, adopt).await?;

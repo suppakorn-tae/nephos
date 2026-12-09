@@ -352,6 +352,136 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
 }
 
 #[tokio::test]
+async fn an_old_create_wait_does_not_take_over_an_explicit_delete() {
+    #[derive(Default)]
+    struct IpDelete(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Provider for IpDelete {
+        fn kind(&self) -> &str {
+            "ip"
+        }
+
+        async fn reconcile(&self, _: &mut EngineResource) -> Step {
+            Step::Wait(Duration::from_secs(3_600))
+        }
+
+        async fn delete(&self, _: &mut EngineResource) -> Step {
+            if self.0.swap(true, Ordering::SeqCst) {
+                Step::Done
+            } else {
+                Step::Error("IP deletion failed".to_owned())
+            }
+        }
+    }
+
+    for retry_requested in [true, false] {
+        let Some((_test, db)) = test_db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let project = insert_project(pool, "teardown-create-wait").await;
+        let actor = insert_user(pool).await;
+        let ip: Uuid = sqlx::query_scalar(
+            "insert into resources (project_id, kind, name) values ($1, 'ip', 'ip-1') returning id",
+        )
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .expect("insert IP");
+        let mut tx = pool.begin().await.expect("create transaction");
+        let create: Uuid = sqlx::query_scalar(
+            "insert into operations (project_id, resource_id, resource_kind, resource_name, action)
+             values ($1, $2, 'ip', 'ip-1', 'create') returning id",
+        )
+        .bind(project)
+        .bind(ip)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("insert create operation");
+        crate::reconcile::request_reconcile(&mut tx, ip, create)
+            .await
+            .expect("enqueue create");
+        tx.commit().await.expect("commit create");
+
+        let mut registry = Registry::new();
+        registry.register(Box::<IpDelete>::default());
+        let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+        assert!(matches!(
+            reconciler.run_once().await.expect("run create"),
+            Some(ReconcileOutcome::Waiting { .. })
+        ));
+        let delete_request = || async {
+            let mut tx = pool.begin().await.expect("delete transaction");
+            let id = crate::reconcile::request_delete(&mut tx, ip, Some(actor))
+                .await
+                .expect("request delete")
+                .expect("delete operation");
+            tx.commit().await.expect("commit delete");
+            id
+        };
+        let first = delete_request().await;
+        let failure = ReconcileOutcome::Errored {
+            reason: "IP deletion failed".to_owned(),
+        };
+        assert_eq!(
+            reconciler.run_once().await.expect("first delete"),
+            Some(failure.clone())
+        );
+        let wait_key: String = sqlx::query_scalar(
+            "update jobs set run_after = now() - interval '1 second'
+             where operation_id = $1 returning dedupe_key",
+        )
+        .bind(create)
+        .fetch_one(pool)
+        .await
+        .expect("make the create wait due before any retry");
+        assert!(wait_key.starts_with("reconcile:wait:"));
+
+        let operation = |id| async move {
+            sqlx::query_as::<_, (String, String, Option<Uuid>, Vec<String>)>(
+                "select action, status::text, actor_id,
+                        array(select name from operation_steps where operation_id = $1 order by seq)
+                 from operations where id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read operation ownership and steps")
+        };
+        if retry_requested {
+            let retry = delete_request().await;
+            assert_ne!(first, retry);
+            let stale = reconciler.run_once().await.expect("settle stale wait");
+            let deletion = reconciler.run_once().await.expect("run explicit retry");
+            assert_eq!(
+                operation(retry).await,
+                (
+                    "delete".into(),
+                    "succeeded".into(),
+                    Some(actor),
+                    vec!["delete".into()]
+                )
+            );
+            assert_eq!(stale, Some(ReconcileOutcome::Current));
+            assert_eq!(deletion, Some(ReconcileOutcome::Deleting));
+            let create = operation(create).await;
+            assert_eq!(create.1, "cancelled");
+            assert_eq!(create.3, ["wait"]);
+        } else {
+            assert_eq!(
+                reconciler.run_once().await.expect("settle stale wait"),
+                Some(failure)
+            );
+            let create = operation(create).await;
+            assert_eq!(create.1, "waiting");
+            assert_eq!(create.3, ["wait"]);
+        }
+        assert_eq!(operation(first).await.1, "failed");
+    }
+}
+
+#[tokio::test]
 async fn finalize_waits_while_resources_remain() {
     let Some((_test, db)) = test_db().await else {
         return;

@@ -90,15 +90,20 @@ pub async fn request_delete(
     Ok(Some(operation_id))
 }
 
-/// The recorded failure for the exact delete operation carried by a job.
-pub(super) async fn failed_delete_reason(
+/// Selects the explicit delete controlling dispatch and its failure, if any.
+/// A job carrying a failed delete still reports that failure after a retry
+/// was requested. Other jobs see the latest explicit delete.
+pub(super) async fn delete_operation_for_dispatch(
     pool: &PgPool,
     resource_id: Uuid,
-    operation_id: Uuid,
-) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "select coalesce(error_message, '') from operations
-         where resource_id = $1 and id = $2 and action = 'delete' and status = 'failed'",
+    operation_id: Option<Uuid>,
+) -> Result<Option<(Uuid, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "select id, case when status = 'failed' then coalesce(error_message, '') end
+         from operations where resource_id = $1 and action = 'delete'
+         order by (id is not distinct from $2 and status = 'failed') desc,
+                  created_at desc, id desc
+         limit 1",
     )
     .bind(resource_id)
     .bind(operation_id)
