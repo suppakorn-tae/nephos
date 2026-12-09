@@ -191,6 +191,14 @@ impl Reconciler {
         .bind(child_id)
         .execute(&self.pool)
         .await?;
+        // A child's long wait must not hold its parent's delete.
+        sqlx::query(
+            "update jobs set run_after = clock_timestamp()
+             where resource_id = $1 and lease_owner is null and run_after > clock_timestamp()",
+        )
+        .bind(child_id)
+        .execute(&self.pool)
+        .await?;
         let own_job: Option<OffsetDateTime> =
             sqlx::query_scalar("select min(run_after) from jobs where resource_id = $1")
                 .bind(child_id)
