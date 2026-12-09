@@ -757,6 +757,8 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 | `vrrp_state` | `text` | yes |  |  |  |
 | `agent_seen_at` | `timestamptz` | yes |  |  |  |
 | `created_at` | `timestamptz` |  |  | `now()` |  |
+| `cpu_thread_limit` | `integer` | yes |  |  | Nephos CPU thread limit; NULL = all threads (CAP-08) |
+| `memory_limit_mib` | `integer` | yes |  |  | Nephos memory limit in MiB; NULL = host memory minus 4 GiB (CAP-02) |
 
 - **PK** `(id)`
 - **Unique** `(name)`
@@ -769,6 +771,8 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 - **Check** `vrrp_state in ('MASTER', 'BACKUP', 'FAULT')`
 - **Check** `applied_version <= config_version` — (hosts_applied_le_desired)
 - **Check** `memory_reserve_mib < memory_mib` — (hosts_memory_reserve)
+- **Check** `cpu_thread_limit is null or cpu_thread_limit between 1 and cpu_threads`
+- **Check** `memory_limit_mib is null or memory_limit_mib between 0 and memory_mib`
 
 ### `storage_classes`
 
@@ -799,6 +803,7 @@ A Proxmox storage on a host with its class and observed use (CAP-07).
 | `total_bytes` | `bigint` | yes |  |  |  |
 | `used_bytes` | `bigint` | yes |  |  |  |
 | `observed_at` | `timestamptz` | yes |  |  |  |
+| `disk_limit_gib` | `integer` | yes |  |  | Optional Nephos disk limit in GiB; NULL = no limit (CAP-09) |
 
 - **PK** `(id)`
 - **Unique** `(host_id, pve_storage)`
@@ -806,6 +811,7 @@ A Proxmox storage on a host with its class and observed use (CAP-07).
 - **FK** `(storage_class_id) -> storage_classes(id)` — on delete restrict
 - **Check** `total_bytes >= 0`
 - **Check** `used_bytes >= 0`
+- **Check** `disk_limit_gib is null or disk_limit_gib >= 0`
 - **Index** `(storage_class_id)` — — FK: joins, and delete checks on storage_classes
 
 ### `shape_series`
