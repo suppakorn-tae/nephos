@@ -19,15 +19,17 @@ fn storage(n: u128, class: u128, total_gib: i64, used_gib: i64) -> StorageCandid
     }
 }
 
-/// 16 threads, ratio 1.5 (24 vCPUs), 32 GiB with a 4 GiB reserve, one 1000 GiB
-/// storage at 10 % use, nothing placed.
+/// 16 threads (limit 16 = all), ratio 1.5 (24 vCPUs), 32 GiB with a 28 GiB
+/// memory limit (the 4 GiB default headroom), one 1000 GiB storage at 10 %
+/// use, nothing placed.
 fn host(n: u128) -> Candidate {
     Candidate {
         id: id(n),
         cpu_threads: 16,
+        cpu_thread_limit: 16,
         cpu_overcommit_ratio: 1.5,
         memory_mib: 32768,
-        memory_reserve_mib: 4096,
+        memory_limit_mib: 28672,
         maintenance: false,
         used_vcpu: 0,
         used_memory_mib: 0,
@@ -77,14 +79,63 @@ fn memory_tie_goes_to_the_lower_id_in_any_order() {
 }
 
 #[test]
-fn reserve_counts_against_free_memory() {
-    let mut big_reserve = host(1);
-    big_reserve.memory_reserve_mib = 8192; // 24 GiB free
-    let small_reserve = host(2); // 28 GiB free
+fn memory_limit_caps_free_memory() {
+    let mut small_limit = host(1);
+    small_limit.memory_limit_mib = 24576; // 24 GiB, less than host 2
+    let big_limit = host(2); // 28 GiB free
     assert_eq!(
-        run(&[big_reserve, small_reserve], &req()).unwrap().host_id,
+        run(&[small_limit, big_limit], &req()).unwrap().host_id,
         id(2)
     );
+}
+
+#[test]
+fn thread_limit_caps_vcpu_capacity() {
+    // Capacity follows the thread limit (8 * 1.5 = 12), not the 16 hardware
+    // threads (which would allow 24).
+    let mut h = host(1);
+    h.cpu_thread_limit = 8;
+    h.used_vcpu = 11;
+    let mut r = req();
+    r.vcpu = 2;
+    assert_eq!(
+        reason_of(run(&[h.clone()], &r)),
+        Reason::VcpuCapacity {
+            requested: 2,
+            free: 1
+        }
+    );
+    h.used_vcpu = 12; // capacity used up
+    assert_eq!(
+        reason_of(run(&[h], &r)),
+        Reason::VcpuCapacity {
+            requested: 2,
+            free: 0
+        }
+    );
+}
+
+#[test]
+fn a_vm_above_the_thread_limit_is_refused() {
+    // 9 vCPUs is above the limit of 8 even though overcommit would allow it.
+    let mut h = host(1);
+    h.cpu_thread_limit = 8;
+    let mut r = req();
+    r.vcpu = 9;
+    assert_eq!(
+        reason_of(run(&[h.clone()], &r)),
+        Reason::VcpuAboveThreads {
+            requested: 9,
+            threads: 8
+        }
+    );
+    // The whole overcommitted capacity (12) is still refused above the limit.
+    let mut r = req();
+    r.vcpu = 12;
+    assert!(matches!(
+        reason_of(run(&[h], &r)),
+        Reason::VcpuAboveThreads { .. }
+    ));
 }
 
 #[test]
