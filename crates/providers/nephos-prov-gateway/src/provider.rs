@@ -1,17 +1,19 @@
-//! Gateway reconciliation: allocate, place and prepare the node-local template.
+//! Gateway reconciliation: allocate, place, prepare the node-local template,
+//! then run the container steps; delete removes the container first.
 
 use std::fmt::Display;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nephos_core::provider::{Outcome, Provider, UserError, ValidationFailure};
 use nephos_core::resource::{Phase, Resource};
 use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in, release_vmid_in};
 use nephos_store::gateways;
-use pve_client::{Error as PveError, Upid};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::steps;
+use crate::task::{TASK_BUDGET, TaskKind, await_task, pve_error, task_wait, transient_pve_error};
 use crate::{
     GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE,
 };
@@ -37,6 +39,7 @@ impl Provider for GatewayProvider {
         ctx: &GatewayCtx,
         r: &mut Resource<GatewaySpec, GatewayStatus>,
     ) -> Outcome {
+        let deadline = Instant::now() + TASK_BUDGET;
         let placement = match allocate_and_place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
             Ok(Placement::Deleting) => {
                 return Outcome::Wait(
@@ -49,64 +52,17 @@ impl Provider for GatewayProvider {
         };
         r.phase = Phase::Provisioning;
         r.clear_error();
-        let Placement::Placed(node) = placement else {
+        let Placement::Placed(node, host_id) = placement else {
             return Outcome::Wait(
                 "no healthy host for the gateway".into(),
                 Duration::from_secs(30),
             );
         };
 
-        if let Some(task) = &r.status.task {
-            let upid = match Upid::parse(task) {
-                Ok(upid) => upid,
-                Err(error) => {
-                    return Outcome::Failed(pve_error("invalid gateway template task", error));
-                }
-            };
-            match ctx.pve.task_state(&upid).await {
-                Ok(state) if state.status != "stopped" => return template_wait(),
-                Ok(state) => {
-                    r.status.task = None;
-                    let exit = state
-                        .exitstatus
-                        .as_deref()
-                        .unwrap_or("no exit status reported");
-                    if exit != "OK" && !exit.starts_with("WARNINGS") {
-                        return Outcome::Failed(UserError::new(
-                            format!("gateway template download failed: {exit}"),
-                            Some("check the appliance download in Proxmox and retry".into()),
-                        ));
-                    }
-                }
-                Err(PveError::Api {
-                    status: 400,
-                    message,
-                }) if message.contains(r#""upid":"no such task""#) => {
-                    // Proxmox reports a missing task log as an UPID parameter error.
-                    // Ensuring the template below checks storage before starting a download.
-                    r.status.task = None;
-                }
-                Err(error) if transient_pve_error(&error) => {
-                    tracing::warn!(%error, %upid, "could not check gateway template download");
-                    return template_wait();
-                }
-                Err(
-                    error @ PveError::Api {
-                        status: 401 | 403, ..
-                    },
-                ) => {
-                    return Outcome::Failed(pve_error(
-                        "Proxmox denied access to the gateway template task",
-                        error,
-                    ));
-                }
-                Err(error) => {
-                    return Outcome::Failed(pve_error(
-                        "could not read the Proxmox gateway template task",
-                        error,
-                    ));
-                }
-            }
+        match await_task(ctx.pve.as_ref(), &mut r.status, deadline).await {
+            Ok(None) => {}
+            Ok(Some(error)) => return Outcome::Failed(error),
+            Err(outcome) => return outcome,
         }
 
         if r.status.template.is_none() {
@@ -117,7 +73,7 @@ impl Provider for GatewayProvider {
             {
                 Ok((_, Some(upid))) => {
                     r.status.task = Some(upid.to_string());
-                    return template_wait();
+                    return task_wait(TaskKind::Download);
                 }
                 Ok((volid, None)) => r.status.template = Some(volid),
                 Err(error) if transient_pve_error(&error) => {
@@ -136,11 +92,7 @@ impl Provider for GatewayProvider {
             }
         }
 
-        // TODO(#251): Create and start the gateway container.
-        Outcome::Wait(
-            "gateway container: next issue".into(),
-            Duration::from_secs(60),
-        )
+        steps::provision(ctx, r, &node, host_id, deadline).await
     }
 
     async fn delete(
@@ -148,9 +100,53 @@ impl Provider for GatewayProvider {
         ctx: &GatewayCtx,
         r: &mut Resource<GatewaySpec, GatewayStatus>,
     ) -> Outcome {
-        match mark_deleting_and_release_vmid(&ctx.pool, r.id.as_uuid()).await {
+        let deadline = Instant::now() + TASK_BUDGET;
+        let id = r.id.as_uuid();
+        // Persist the marker before touching Proxmox: a concurrent reconcile
+        // then stops before it creates or starts the container again.
+        let placed = match mark_deleting(&ctx.pool, id).await {
+            Ok(placed) => placed,
+            Err(error) => return Outcome::Failed(error),
+        };
+        match steps::reconcile_running(&ctx.pool, id, r.parent_id.map(|p| p.as_uuid())).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Outcome::Wait(
+                    "gateway reconcile still running".into(),
+                    Duration::from_secs(5),
+                );
+            }
+            Err(error) => return Outcome::Failed(error),
+        }
+        // A template download needs no waiting once the gateway goes.
+        if r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download) {
+            r.status.task = None;
+        }
+        // Only a placed gateway can have a container. Use the stored VMID,
+        // never the status copy: a released number may belong to another.
+        if let Some((Some(vmid), Some(_))) = placed {
+            let removal = r.status.task.as_deref().is_some_and(steps::is_removal);
+            match await_task(ctx.pve.as_ref(), &mut r.status, deadline).await {
+                Ok(Some(error)) if removal => return Outcome::Failed(error),
+                // A failed create or start leaves nothing to wait for.
+                Ok(_) => {}
+                Err(outcome) => return outcome,
+            }
+            if let Err(outcome) =
+                steps::remove_container(ctx, &mut r.status, vmid as u32, deadline).await
+            {
+                return outcome;
+            }
+        }
+        r.status.task = None;
+        match mark_deleting_and_release_vmid(&ctx.pool, id).await {
             Ok(Deletion::Released) => {
                 r.status.ct_vmid = None;
+                if let Some((_, Some(host_id))) = placed
+                    && let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await
+                {
+                    return Outcome::Failed(database_error(error));
+                }
                 Outcome::Done
             }
             Ok(Deletion::ProjectDeleting) => Outcome::Wait(
@@ -165,7 +161,7 @@ impl Provider for GatewayProvider {
 enum Placement {
     Deleting,
     NoHealthyHost,
-    Placed(String),
+    Placed(String, Uuid),
 }
 
 async fn allocate_and_place(
@@ -225,17 +221,17 @@ async fn allocate_and_place(
         vmid
     };
 
-    let (node, reassigned) = if let Some(host_id) = host_id
+    let (placed, reassigned) = if let Some(host_id) = host_id
         && gateways::host_is_healthy(&mut *tx, host_id)
             .await
             .map_err(database_error)?
     {
-        let node = sqlx::query_scalar("select pve_node from hosts where id = $1")
+        let node: String = sqlx::query_scalar("select pve_node from hosts where id = $1")
             .bind(host_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(database_error)?;
-        (Some(node), false)
+        (Some((node, host_id)), false)
     } else if let Some((picked_host, node)) = gateways::pick_host(&mut *tx)
         .await
         .map_err(database_error)?
@@ -248,28 +244,53 @@ async fn allocate_and_place(
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
-        (Some(node), change.rows_affected() > 0)
+        (Some((node, picked_host)), change.rows_affected() > 0)
     } else {
         (None, false)
     };
 
     tx.commit().await.map_err(database_error)?;
     status.ct_vmid = Some(vmid as u32);
-    if let Some(node) = &node
+    if let Some((node, _)) = &placed
         && (reassigned || status.node.as_ref() != Some(node))
     {
         // The database may already record a move whose status has not yet
-        // been checkpointed. The old node's template and task are unusable.
+        // been checkpointed. The old node's template and task are unusable,
+        // and the new host's agent has yet to hear about the gateway.
         status.node = Some(node.clone());
         status.template = None;
         status.task = None;
+        status.config_bumped_generation = None;
     }
-    Ok(node.map_or(Placement::NoHealthyHost, Placement::Placed))
+    Ok(placed.map_or(Placement::NoHealthyHost, |(node, host_id)| {
+        Placement::Placed(node, host_id)
+    }))
 }
 
 enum Deletion {
     Released,
     ProjectDeleting,
+}
+
+/// Persists the deletion marker and returns the stored VMID and host, or
+/// `None` once the gateway row is gone.
+async fn mark_deleting(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Option<(Option<i32>, Option<Uuid>)>, UserError> {
+    sqlx::query(
+        "update resources set phase = 'deleting', deleting_at = now(), updated_at = now()
+         where id = $1 and deleting_at is null",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(database_error)?;
+    sqlx::query_as("select ct_vmid, host_id from vpc_gateways where id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(database_error)
 }
 
 async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<Deletion, UserError> {
@@ -330,33 +351,10 @@ async fn lock_project_for_vmid(conn: &mut PgConnection, id: Uuid) -> Result<bool
     Ok(deleting.unwrap_or(false))
 }
 
-fn template_wait() -> Outcome {
-    Outcome::Wait("template download".into(), Duration::from_secs(5))
-}
-
-fn transient_pve_error(error: &PveError) -> bool {
-    matches!(
-        error,
-        PveError::Transport(_)
-            | PveError::Api {
-                status: 408 | 429 | 500..=599,
-                ..
-            }
-    )
-}
-
-fn database_error(error: impl Display) -> UserError {
+pub(crate) fn database_error(error: impl Display) -> UserError {
     tracing::warn!(%error, "gateway database operation failed");
     UserError::new(
         "could not update the gateway allocation",
         Some("check database connectivity and retry".into()),
-    )
-}
-
-fn pve_error(reason: &str, error: PveError) -> UserError {
-    tracing::warn!(%error, %reason, "gateway Proxmox operation failed");
-    UserError::new(
-        reason,
-        Some("check the Proxmox connection and appliance storage".into()),
     )
 }
