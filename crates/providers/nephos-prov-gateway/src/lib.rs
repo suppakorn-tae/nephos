@@ -9,6 +9,8 @@ use utoipa::ToSchema;
 
 mod provider;
 mod pve;
+mod steps;
+mod task;
 
 pub use pve::GatewayPve;
 
@@ -22,7 +24,7 @@ pub const ROOTFS_GIB: u32 = 2;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GatewaySpec {}
 
-/// Gateway allocations and appliance download checkpoint.
+/// Gateway allocations, Proxmox task checkpoint and config progress.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GatewayStatus {
     #[serde(default)]
@@ -35,6 +37,9 @@ pub struct GatewayStatus {
     /// The UPID of the task being waited on.
     #[serde(default)]
     pub task: Option<String>,
+    /// The generation whose container the host agent was told to configure.
+    #[serde(default)]
+    pub config_bumped_generation: Option<u64>,
 }
 
 pub struct GatewayCtx {

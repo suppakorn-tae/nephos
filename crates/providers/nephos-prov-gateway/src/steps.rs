@@ -1,0 +1,258 @@
+//! Container steps: legs, create, start and host config (NET-11), and removal.
+
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+use nephos_core::provider::{Outcome, UserError};
+use nephos_core::resource::Resource;
+use nephos_ipam::gateway_leg_address;
+use nephos_proto::VPC_MTU;
+use nephos_store::gateways;
+use pve_client::{LxcCreate, LxcNet, PowerState};
+use sqlx::PgPool;
+use sqlx::types::ipnet::{IpNet, Ipv4Net};
+use uuid::Uuid;
+
+use crate::provider::database_error;
+use crate::task::{TaskKind, pve_call_failed, run_task};
+use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, MEMORY_MIB, ROOTFS_GIB};
+
+/// Steps 4-7: legs, create, start and host config.
+pub(crate) async fn provision(
+    ctx: &GatewayCtx,
+    r: &mut Resource<GatewaySpec, GatewayStatus>,
+    node: &str,
+    host_id: Uuid,
+    deadline: Instant,
+) -> Outcome {
+    let id = r.id.as_uuid();
+    let (Some(vmid), Some(template)) = (r.status.ct_vmid, r.status.template.clone()) else {
+        return Outcome::Failed(UserError::new(
+            "gateway allocation is incomplete",
+            Some("retry the gateway".into()),
+        ));
+    };
+    let (zone, subnets) = match load_subnets(&ctx.pool, id).await {
+        Ok(found) => found,
+        Err(error) => return Outcome::Failed(error),
+    };
+    if subnets.is_empty() {
+        return Outcome::Wait(
+            "gateway waits for its first subnet".into(),
+            Duration::from_secs(10),
+        );
+    }
+
+    let existing = match ctx.pve.find_lxc(vmid).await {
+        Ok(existing) => existing,
+        Err(error) => return pve_call_failed("find the gateway container", error),
+    };
+    let create = match existing {
+        Some(lxc) if lxc.node != node => {
+            // A leftover from an earlier host. Remove it before creating here.
+            if let Err(outcome) = remove_found(ctx, &mut r.status, vmid, deadline).await {
+                return outcome;
+            }
+            true
+        }
+        Some(_) => false,
+        None => true,
+    };
+    if create {
+        if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
+            return outcome;
+        }
+        let storage = match gateways::default_storage(&ctx.pool, host_id).await {
+            Ok(Some(storage)) => storage,
+            Ok(None) => return no_default_storage(&ctx.pool, host_id).await,
+            Err(error) => return Outcome::Failed(database_error(error)),
+        };
+        let mut req = LxcCreate::new(node, vmid, template)
+            .hostname(format!("gw-{zone}"))
+            .resources(CORES, MEMORY_MIB)
+            .rootfs(storage, ROOTFS_GIB)
+            .tag("gateway");
+        for net in legs(&subnets) {
+            req = req.net(net);
+        }
+        let upid = match ctx.pve.create_lxc(&req).await {
+            Ok(upid) => upid,
+            Err(error) => return pve_call_failed("create the gateway container", error),
+        };
+        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status, upid, deadline).await {
+            return outcome;
+        }
+    }
+
+    let state = match ctx.pve.lxc_status(vmid).await {
+        Ok(state) => state,
+        Err(error) => return pve_call_failed("read the gateway container status", error),
+    };
+    if let Some(lock) = state.lock {
+        return locked(&lock);
+    }
+    if state.power() != PowerState::Running {
+        if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
+            return outcome;
+        }
+        let upid = match ctx.pve.start_lxc(vmid).await {
+            Ok(upid) => upid,
+            Err(error) => return pve_call_failed("start the gateway container", error),
+        };
+        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status, upid, deadline).await {
+            return outcome;
+        }
+    }
+
+    if r.status.config_bumped_generation != Some(r.generation) {
+        if let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await {
+            return Outcome::Failed(database_error(error));
+        }
+        r.status.config_bumped_generation = Some(r.generation);
+    }
+    Outcome::Done
+}
+
+/// Stops and deletes container `vmid`, waiting on each task. A no-op when it
+/// is already gone.
+pub(crate) async fn remove_container(
+    ctx: &GatewayCtx,
+    status: &mut GatewayStatus,
+    vmid: u32,
+    deadline: Instant,
+) -> Result<(), Outcome> {
+    match ctx.pve.find_lxc(vmid).await {
+        Ok(Some(_)) => remove_found(ctx, status, vmid, deadline).await,
+        Ok(None) => Ok(()),
+        Err(error) => Err(pve_call_failed("find the gateway container", error)),
+    }
+}
+
+/// Stops and deletes container `vmid`, which was just found.
+async fn remove_found(
+    ctx: &GatewayCtx,
+    status: &mut GatewayStatus,
+    vmid: u32,
+    deadline: Instant,
+) -> Result<(), Outcome> {
+    let state = ctx
+        .pve
+        .lxc_status(vmid)
+        .await
+        .map_err(|error| pve_call_failed("read the gateway container status", error))?;
+    if let Some(lock) = state.lock {
+        // A create, start or delete is still running, e.g. after a lost
+        // checkpoint. Proxmox refuses other changes until it ends.
+        return Err(locked(&lock));
+    }
+    if state.power() != PowerState::Stopped {
+        let upid = ctx
+            .pve
+            .stop_lxc(vmid)
+            .await
+            .map_err(|error| pve_call_failed("stop the gateway container", error))?;
+        run_task(ctx.pve.as_ref(), status, upid, deadline).await?;
+    }
+    let upid = ctx
+        .pve
+        .delete_lxc(vmid)
+        .await
+        .map_err(|error| pve_call_failed("delete the gateway container", error))?;
+    run_task(ctx.pve.as_ref(), status, upid, deadline).await
+}
+
+/// Whether a failed task belongs to container removal, which delete reports.
+pub(crate) fn is_removal(task: &str) -> bool {
+    matches!(TaskKind::of(task), TaskKind::Stop | TaskKind::Destroy)
+}
+
+/// One leg per subnet at `.2`; only the first leg has a default gateway.
+fn legs(subnets: &[(String, Ipv4Net)]) -> Vec<LxcNet> {
+    subnets
+        .iter()
+        .enumerate()
+        .map(|(i, (vnet, cidr))| {
+            let address = format!("{}/24", gateway_leg_address(*cidr));
+            let mut net = LxcNet::new(vnet.as_str());
+            if i == 0 {
+                let router = Ipv4Addr::from(u32::from(cidr.network()) + 1);
+                net = net.address(address, router.to_string());
+            } else {
+                net.ip = Some(address);
+            }
+            net.mtu(VPC_MTU).firewall()
+        })
+        .collect()
+}
+
+/// The VPC's SDN zone and its live subnets in address order.
+async fn load_subnets(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<(String, Vec<(String, Ipv4Net)>), UserError> {
+    let (vpc_id, zone): (Uuid, String) = sqlx::query_as(
+        "select g.vpc_id, v.sdn_zone from vpc_gateways g join vpcs v on v.id = g.vpc_id
+         where g.id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(database_error)?;
+    let rows: Vec<(String, IpNet)> = sqlx::query_as(
+        "select s.vnet_id, s.cidr from subnets s join resources r on r.id = s.id
+         where s.vpc_id = $1 and r.deleting_at is null order by s.cidr",
+    )
+    .bind(vpc_id)
+    .fetch_all(pool)
+    .await
+    .map_err(database_error)?;
+    let mut subnets = Vec::with_capacity(rows.len());
+    for (vnet, cidr) in rows {
+        let IpNet::V4(cidr) = cidr else {
+            return Err(database_error(format!("subnet {vnet} is not IPv4")));
+        };
+        subnets.push((vnet, cidr));
+    }
+    Ok((zone, subnets))
+}
+
+/// Re-reads the deletion marker just before a create or start, so a
+/// reconcile that raced a delete does not bring the container back.
+async fn ensure_wanted(pool: &PgPool, id: Uuid) -> Result<(), Outcome> {
+    let live: Option<bool> =
+        sqlx::query_scalar("select deleting_at is null from resources where id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| Outcome::Failed(database_error(error)))?;
+    if live == Some(true) {
+        Ok(())
+    } else {
+        Err(Outcome::Wait(
+            "gateway deletion is in progress".into(),
+            Duration::from_secs(5),
+        ))
+    }
+}
+
+async fn no_default_storage(pool: &PgPool, host_id: Uuid) -> Outcome {
+    let name: String = match sqlx::query_scalar("select name from hosts where id = $1")
+        .bind(host_id)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(name) => name,
+        Err(error) => return Outcome::Failed(database_error(error)),
+    };
+    Outcome::Failed(UserError::new(
+        format!("no default storage class on host {name}"),
+        Some("set a default storage class".into()),
+    ))
+}
+
+fn locked(lock: &str) -> Outcome {
+    Outcome::Wait(
+        format!("gateway container is locked ({lock})").into(),
+        Duration::from_secs(5),
+    )
+}

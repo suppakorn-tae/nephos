@@ -14,12 +14,13 @@ use nephos_engine::queue::{NewJob, Queue};
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_ipam::DEFAULT_VMID_MIN;
 use nephos_store::{Database, TestDatabase};
-use pve_client::{TaskStatus, Upid};
+use pve_client::{Lxc, LxcCreate, Upid, VmStatus};
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::*;
 
+mod create;
 mod deletion;
 mod template;
 
@@ -31,13 +32,28 @@ enum Call {
     EnsureError(&'static str, u16, &'static str),
     Poll(&'static str, Option<&'static str>),
     PollError(&'static str, u16, &'static str),
+    /// `find_lxc`: the node the container is on.
+    Find(Option<&'static str>),
+    /// `lxc_status`: power status and lock.
+    State(&'static str, Option<&'static str>),
+    /// `create_lxc` on this node; starts a `vzcreate` task.
+    Create(&'static str),
+    /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
+    Start(bool),
+    Stop(bool),
+    Destroy(bool),
+    /// A container task wait: task type and exit status (`None`: running).
+    Task(&'static str, Option<&'static str>),
 }
 
-struct FakePve(Mutex<VecDeque<Call>>);
+struct FakePve {
+    calls: Mutex<VecDeque<Call>>,
+    created: Mutex<Vec<LxcCreate>>,
+}
 
 impl FakePve {
     fn next_call(&self) -> Call {
-        self.0
+        self.calls
             .lock()
             .unwrap()
             .pop_front()
@@ -45,7 +61,28 @@ impl FakePve {
     }
 
     fn assert_finished(&self) {
-        assert!(self.0.lock().unwrap().is_empty(), "missing Proxmox calls");
+        assert!(
+            self.calls.lock().unwrap().is_empty(),
+            "missing Proxmox calls"
+        );
+    }
+
+    fn created(&self) -> Vec<LxcCreate> {
+        self.created.lock().unwrap().clone()
+    }
+}
+
+fn task_end(task: &Upid, exit: Option<&str>) -> pve_client::Result<()> {
+    match exit {
+        None => Err(pve_client::Error::TaskTimeout {
+            upid: task.to_string(),
+            secs: 0,
+        }),
+        Some(exit) if exit == "OK" || exit.starts_with("WARNINGS") => Ok(()),
+        Some(exit) => Err(pve_client::Error::TaskFailed {
+            upid: task.to_string(),
+            exit_status: exit.into(),
+        }),
     }
 }
 
@@ -70,18 +107,15 @@ impl GatewayPve for FakePve {
                     message: message.into(),
                 })
             }
-            _ => panic!("unexpected ensure"),
+            call => panic!("unexpected ensure, expected {call:?}"),
         }
     }
 
-    async fn task_state(&self, task: &Upid) -> pve_client::Result<TaskStatus> {
+    async fn wait_task(&self, task: &Upid, _timeout: Duration) -> pve_client::Result<()> {
         match self.next_call() {
             Call::Poll(node, exit) => {
                 assert_eq!(*task, upid(node));
-                Ok(TaskStatus {
-                    status: if exit.is_some() { "stopped" } else { "running" }.into(),
-                    exitstatus: exit.map(str::to_owned),
-                })
+                task_end(task, exit)
             }
             Call::PollError(node, status, message) => {
                 assert_eq!(*task, upid(node));
@@ -90,13 +124,78 @@ impl GatewayPve for FakePve {
                     message: message.into(),
                 })
             }
-            Call::Ensure(..) | Call::EnsureError(..) => panic!("unexpected task poll"),
+            Call::Task(kind, exit) => {
+                assert_eq!(*task, ct_upid(kind));
+                task_end(task, exit)
+            }
+            call => panic!("unexpected task wait, expected {call:?}"),
+        }
+    }
+
+    async fn find_lxc(&self, vmid: u32) -> pve_client::Result<Option<Lxc>> {
+        match self.next_call() {
+            Call::Find(node) => Ok(node.map(|node| Lxc {
+                vmid,
+                node: node.into(),
+                tags: "nephos;gateway".into(),
+            })),
+            call => panic!("unexpected find_lxc, expected {call:?}"),
+        }
+    }
+
+    async fn lxc_status(&self, _vmid: u32) -> pve_client::Result<VmStatus> {
+        match self.next_call() {
+            Call::State(status, lock) => Ok(VmStatus {
+                status: status.into(),
+                qmpstatus: None,
+                lock: lock.map(str::to_owned),
+                name: None,
+                uptime: None,
+            }),
+            call => panic!("unexpected lxc_status, expected {call:?}"),
+        }
+    }
+
+    async fn create_lxc(&self, req: &LxcCreate) -> pve_client::Result<Option<Upid>> {
+        match self.next_call() {
+            Call::Create(node) => {
+                assert_eq!(req.node, node);
+                self.created.lock().unwrap().push(req.clone());
+                Ok(Some(ct_upid("vzcreate")))
+            }
+            call => panic!("unexpected create_lxc, expected {call:?}"),
+        }
+    }
+
+    async fn start_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
+        match self.next_call() {
+            Call::Start(task) => Ok(task.then(|| ct_upid("vzstart"))),
+            call => panic!("unexpected start_lxc, expected {call:?}"),
+        }
+    }
+
+    async fn stop_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
+        match self.next_call() {
+            Call::Stop(task) => Ok(task.then(|| ct_upid("vzstop"))),
+            call => panic!("unexpected stop_lxc, expected {call:?}"),
+        }
+    }
+
+    async fn delete_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
+        match self.next_call() {
+            Call::Destroy(task) => Ok(task.then(|| ct_upid("vzdestroy"))),
+            call => panic!("unexpected delete_lxc, expected {call:?}"),
         }
     }
 }
 
 fn upid(node: &str) -> Upid {
     Upid::parse(&format!("UPID:{node}:1:2:3:download:debian:nephos@pve:")).unwrap()
+}
+
+/// A container task; the fake does not track which node runs it.
+fn ct_upid(kind: &str) -> Upid {
+    Upid::parse(&format!("UPID:node-1:1:2:3:{kind}:100:nephos@pve:")).unwrap()
 }
 
 struct Fixture {
@@ -145,7 +244,10 @@ impl Fixture {
             .unwrap();
         Some(Self {
             pool,
-            pve: Arc::new(FakePve(Mutex::new(calls.into_iter().collect()))),
+            pve: Arc::new(FakePve {
+                calls: Mutex::new(calls.into_iter().collect()),
+                created: Mutex::new(Vec::new()),
+            }),
             id,
             _test: test,
         })

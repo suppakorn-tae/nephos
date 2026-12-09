@@ -2127,6 +2127,7 @@ dependencies = [
  "nephos-core",
  "nephos-engine",
  "nephos-ipam",
+ "nephos-proto",
  "nephos-store",
  "pve-client",
  "serde",

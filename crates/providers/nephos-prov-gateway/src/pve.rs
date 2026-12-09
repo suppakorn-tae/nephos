@@ -1,7 +1,9 @@
 //! Proxmox operations used by the gateway provider, with a seam for tests.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use pve_client::{PveClient, Result, TaskStatus, Upid};
+use pve_client::{Lxc, LxcCreate, PveClient, Result, Upid, VmStatus};
 
 #[async_trait]
 pub trait GatewayPve: Send + Sync {
@@ -12,7 +14,20 @@ pub trait GatewayPve: Send + Sync {
         prefix: &str,
     ) -> Result<(String, Option<Upid>)>;
 
-    async fn task_state(&self, upid: &Upid) -> Result<TaskStatus>;
+    /// Polls a task until it stops or `timeout` passes (at least one poll).
+    async fn wait_task(&self, upid: &Upid, timeout: Duration) -> Result<()>;
+
+    async fn find_lxc(&self, vmid: u32) -> Result<Option<Lxc>>;
+
+    async fn lxc_status(&self, vmid: u32) -> Result<VmStatus>;
+
+    async fn create_lxc(&self, req: &LxcCreate) -> Result<Option<Upid>>;
+
+    async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
+
+    async fn stop_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
+
+    async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
 }
 
 #[async_trait]
@@ -26,7 +41,31 @@ impl GatewayPve for PveClient {
         PveClient::ensure_appliance(self, node, storage, prefix).await
     }
 
-    async fn task_state(&self, upid: &Upid) -> Result<TaskStatus> {
-        self.task_status(upid).await
+    async fn wait_task(&self, upid: &Upid, timeout: Duration) -> Result<()> {
+        PveClient::wait_task(self, upid, timeout).await
+    }
+
+    async fn find_lxc(&self, vmid: u32) -> Result<Option<Lxc>> {
+        PveClient::find_lxc(self, vmid).await
+    }
+
+    async fn lxc_status(&self, vmid: u32) -> Result<VmStatus> {
+        PveClient::lxc_status(self, vmid).await
+    }
+
+    async fn create_lxc(&self, req: &LxcCreate) -> Result<Option<Upid>> {
+        PveClient::create_lxc(self, req).await
+    }
+
+    async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
+        PveClient::start_lxc(self, vmid).await
+    }
+
+    async fn stop_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
+        PveClient::stop_lxc(self, vmid).await
+    }
+
+    async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
+        PveClient::delete_lxc(self, vmid).await
     }
 }
