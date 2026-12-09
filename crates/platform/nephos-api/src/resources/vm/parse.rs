@@ -17,6 +17,44 @@ pub(super) fn swap_cpu(map: &mut Map<String, Value>, from: &str, to: &str) {
     }
 }
 
+/// The first `IMMUTABLE` key the patch changes, compared against the stored
+/// spec. Id fields compare as UUID values, so the same id in another spelling
+/// (upper case) is not a change; a string that does not parse counts as a
+/// change. Login fields are set at create only: any presence is a change.
+pub(super) fn immutable_change(
+    patch: &Map<String, Value>,
+    current: &VmSpec,
+) -> Option<&'static str> {
+    for key in IMMUTABLE {
+        let Some(value) = patch.get(*key) else {
+            continue;
+        };
+        let changed = match *key {
+            "image_build_id" | "subnet_id" | "boot_storage_class_id" | "pinned_host_id" => {
+                let now = match *key {
+                    "image_build_id" => Some(current.image_build_id),
+                    "subnet_id" => Some(current.subnet_id),
+                    "boot_storage_class_id" => Some(current.boot_storage_class_id),
+                    _ => current.pinned_host_id,
+                };
+                match value {
+                    Value::Null => now.is_some(),
+                    Value::String(s) => match s.parse::<Uuid>() {
+                        Ok(id) => Some(id) != now,
+                        Err(_) => true,
+                    },
+                    _ => true,
+                }
+            }
+            _ => true,
+        };
+        if changed {
+            return Some(key);
+        }
+    }
+    None
+}
+
 pub(super) fn too_large(what: &str) -> SpecError {
     invalid(format!("{what} is too large"), "pick a smaller size")
 }
@@ -52,6 +90,14 @@ pub(super) fn parse(mut map: Map<String, Value>, project_id: Uuid) -> Result<VmS
         map.remove(*key);
     }
     map.insert("project_id".to_owned(), Value::from(project_id.to_string()));
+    // The serde spelling is an internal detail: refuse it instead of
+    // silently accepting a name no user chose.
+    if map.get("cpu_type").and_then(Value::as_str) == Some(CPU_V3_SERDE) {
+        return Err(invalid(
+            "`cpu_type` must be `x86-64-v3` or `host`",
+            "use `x86-64-v3`",
+        ));
+    }
     swap_cpu(&mut map, CPU_V3, CPU_V3_SERDE);
     serde_json::from_value(Value::Object(map)).map_err(|e| {
         invalid(
