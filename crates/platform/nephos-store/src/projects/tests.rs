@@ -1,0 +1,321 @@
+//! Database tests for project and membership persistence.
+
+use super::*;
+use crate::{Database, TestDatabase};
+
+const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$9pXZ0m9K2q3r3H0hH1n2cQ3v0kZ1n3o5Q7s9u1w3y5A8";
+
+async fn fresh() -> Option<(TestDatabase, Database)> {
+    let test = TestDatabase::new().await.ok()?;
+    let db = Database::connect(test.url()).await.ok()?;
+    Some((test, db))
+}
+
+async fn new_user(db: &Database, username: &str, is_admin: bool) -> crate::users::User {
+    crate::users::create(
+        db.pool(),
+        None,
+        &crate::users::NewUser {
+            username: username.to_owned(),
+            first_name: "First".to_owned(),
+            last_name: "Last".to_owned(),
+            email: None,
+            is_admin,
+            password_hash: Some(HASH.to_owned()),
+            must_change: false,
+        },
+    )
+    .await
+    .expect("create user")
+}
+
+async fn make_project(db: &Database, owner: &crate::users::User, name: &str) -> Project {
+    create_project(db.pool(), name, Some("a description"), owner.id)
+        .await
+        .expect("create project")
+}
+
+#[test]
+fn names_follow_the_schema_rule() {
+    for valid in [
+        "a",
+        "ab",
+        "project-1",
+        "a-b-c",
+        "012345678901234567890123456789",
+    ] {
+        assert!(valid_name(valid), "{valid:?} should be valid");
+    }
+    for invalid in [
+        "",
+        "-a",
+        "a-",
+        "A",
+        "project_1",
+        "a b",
+        "1234567890123456789012345678901",
+    ] {
+        assert!(!valid_name(invalid), "{invalid:?} should be invalid");
+    }
+}
+
+#[test]
+fn generated_names_follow_the_schema_rule() {
+    for _ in 0..10 {
+        let name = generate_name();
+        assert!(valid_name(&name), "{name} should be valid");
+        assert!(name.starts_with("project-"));
+    }
+}
+
+#[tokio::test]
+async fn create_project_makes_creator_the_owner() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let project = create_project(db.pool(), "demo", None, user.id)
+        .await
+        .expect("create project");
+    assert_eq!(project.name, "demo");
+    assert_eq!(project.created_by, user.id);
+    assert!(project.deleting_at.is_none());
+
+    let members = list_members(db.pool(), project.id)
+        .await
+        .expect("list members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user_id, user.id);
+    assert_eq!(members[0].role, "owner");
+}
+
+#[tokio::test]
+async fn empty_name_is_generated() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let project = create_project(db.pool(), "", None, user.id)
+        .await
+        .expect("create project");
+    assert!(valid_name(&project.name));
+    assert!(!project.name.is_empty());
+
+    // Two generated names do not collide.
+    let other = create_project(db.pool(), "", None, user.id)
+        .await
+        .expect("create project");
+    assert_ne!(project.name, other.name);
+}
+
+#[tokio::test]
+async fn invalid_and_taken_names_are_refused() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    create_project(db.pool(), "demo", None, user.id)
+        .await
+        .expect("create project");
+
+    assert!(matches!(
+        create_project(db.pool(), "Demo", None, user.id).await,
+        Err(Error::InvalidName)
+    ));
+    assert!(matches!(
+        create_project(db.pool(), "demo", None, user.id).await,
+        Err(Error::NameTaken(_))
+    ));
+}
+
+#[tokio::test]
+async fn list_and_get_projects() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let first = make_project(&db, &user, "alpha").await;
+    let _second = make_project(&db, &user, "beta").await;
+
+    let list = list_projects(db.pool()).await.expect("list");
+    let names: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+    let found = get_project(db.pool(), first.id).await.expect("get");
+    assert_eq!(found.id, first.id);
+    assert_eq!(found.description.as_deref(), Some("a description"));
+    assert!(
+        get(db.pool(), Uuid::now_v7())
+            .await
+            .expect("get missing")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn update_project_renames() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let project = make_project(&db, &user, "alpha").await;
+
+    let renamed = update_project(db.pool(), project.id, Some("beta"), None)
+        .await
+        .expect("rename");
+    assert_eq!(renamed.name, "beta");
+
+    // An empty name, an illegal name and a taken name are all refused.
+    assert!(matches!(
+        update_project(db.pool(), project.id, Some(""), None).await,
+        Err(Error::InvalidName)
+    ));
+    assert!(matches!(
+        update_project(db.pool(), project.id, Some("Demo"), None).await,
+        Err(Error::InvalidName)
+    ));
+    make_project(&db, &user, "gamma").await;
+    assert!(matches!(
+        update_project(db.pool(), project.id, Some("gamma"), None).await,
+        Err(Error::NameTaken(_))
+    ));
+
+    // A missing project is not found.
+    assert!(matches!(
+        update_project(db.pool(), Uuid::now_v7(), Some("nope"), None).await,
+        Err(Error::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn delete_project_marks_deleting_at() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let project = make_project(&db, &user, "demo").await;
+
+    delete_project(db.pool(), project.id).await.expect("delete");
+    let soft = get(db.pool(), project.id).await.expect("get").expect("row");
+    assert!(soft.deleting_at.is_some());
+
+    // Idempotent: deleting again succeeds.
+    delete_project(db.pool(), project.id)
+        .await
+        .expect("delete again");
+    assert!(matches!(
+        delete_project(db.pool(), Uuid::now_v7()).await,
+        Err(Error::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn members_add_change_remove() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let owner = new_user(&db, "owner", false).await;
+    let member = new_user(&db, "member", false).await;
+    let _viewer = new_user(&db, "viewer", false).await;
+    let project = make_project(&db, &owner, "demo").await;
+
+    add_member(db.pool(), project.id, member.id, "member", owner.id)
+        .await
+        .expect("add member");
+    let members = list_members(db.pool(), project.id)
+        .await
+        .expect("list members");
+    assert_eq!(members.len(), 2);
+    let roles: Vec<String> = members.iter().map(|m| m.role.clone()).collect();
+    assert!(roles.contains(&"owner".to_owned()));
+    assert!(roles.contains(&"member".to_owned()));
+
+    // Changing role works.
+    change_member_role(db.pool(), project.id, member.id, "viewer")
+        .await
+        .expect("change role");
+    let mut roles: Vec<String> = list_members(db.pool(), project.id)
+        .await
+        .expect("list members")
+        .into_iter()
+        .map(|m| m.role)
+        .collect();
+    roles.sort();
+    assert_eq!(roles, vec!["owner".to_owned(), "viewer".to_owned()]);
+
+    // Unknown users and unknown memberships are not found.
+    assert!(matches!(
+        add_member(db.pool(), project.id, Uuid::now_v7(), "member", owner.id).await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        remove_member(db.pool(), project.id, Uuid::now_v7()).await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        change_member_role(db.pool(), project.id, Uuid::now_v7(), "owner").await,
+        Err(Error::NotFound)
+    ));
+
+    // Adding an existing member is refused.
+    assert!(matches!(
+        add_member(db.pool(), project.id, member.id, "viewer", owner.id).await,
+        Err(Error::MemberExists(_))
+    ));
+
+    remove_member(db.pool(), project.id, member.id)
+        .await
+        .expect("remove member");
+    assert_eq!(
+        list_members(db.pool(), project.id)
+            .await
+            .expect("list members")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_last_owner_cannot_leave_or_be_demoted() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let owner = new_user(&db, "owner", false).await;
+    let member = new_user(&db, "member", false).await;
+    let project = make_project(&db, &owner, "demo").await;
+    add_member(db.pool(), project.id, member.id, "member", owner.id)
+        .await
+        .expect("add member");
+
+    // Demoting the last Owner is refused.
+    assert!(matches!(
+        change_member_role(db.pool(), project.id, owner.id, "member").await,
+        Err(Error::LastOwner)
+    ));
+    // Removing the last Owner is refused.
+    assert!(matches!(
+        remove_member(db.pool(), project.id, owner.id).await,
+        Err(Error::LastOwner)
+    ));
+
+    // With a second Owner, both changes go through.
+    add_member(db.pool(), project.id, member.id, "owner", owner.id)
+        .await
+        .expect_err("member exists");
+    let owner2 = new_user(&db, "owner2", false).await;
+    add_member(db.pool(), project.id, owner2.id, "owner", owner.id)
+        .await
+        .expect("add second owner");
+    change_member_role(db.pool(), project.id, owner.id, "member")
+        .await
+        .expect("demote first owner");
+    // Removing a non-owner member is fine.
+    remove_member(db.pool(), project.id, member.id)
+        .await
+        .expect("remove member");
+    // But removing the last Owner is refused.
+    assert!(matches!(
+        remove_member(db.pool(), project.id, owner2.id).await,
+        Err(Error::LastOwner)
+    ));
+}
