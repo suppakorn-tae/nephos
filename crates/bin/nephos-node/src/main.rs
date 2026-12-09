@@ -1,23 +1,12 @@
 //! `nephos-node`: the host agent. Enrols with the panel, pulls desired config and applies it.
 
+mod apply_file;
 mod cycle;
 mod dataplane;
-#[allow(
-    dead_code,
-    reason = "The egress planes are wired into the apply cycle in follow-up issues"
-)]
 mod egress;
 mod enrol;
 mod gateway;
-#[allow(
-    dead_code,
-    reason = "Egress call sites will use the runner in follow-up issues"
-)]
 mod host;
-#[allow(
-    dead_code,
-    reason = "The keepalived plane is wired into the apply cycle in a follow-up issue"
-)]
 mod keepalived;
 mod panel;
 mod state;
@@ -32,9 +21,12 @@ use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
 
 use crate::cycle::{Agent, CycleOutcome, print_plan};
-use crate::dataplane::FileDataPlane;
+use crate::dataplane::{DataPlane, FileDataPlane};
+use crate::egress::plane::EgressPlane;
+use crate::egress::routes::RoutePlane;
 use crate::enrol::EnrolParams;
 use crate::gateway::{GatewayPlane, RealPct};
+use crate::keepalived::KeepalivedPlane;
 use crate::panel::HttpPanel;
 use crate::state::StateDir;
 
@@ -88,6 +80,26 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         interval: u64,
     },
+    /// Apply one config file once and exit; no panel, no enrolment (lab/debug).
+    ApplyFile {
+        /// The `DesiredHostConfig` JSON to apply.
+        config: PathBuf,
+    },
+}
+
+/// The agent's data plane, composed as the egress issues specify: the gateway
+/// plane outermost (it holds the PCT host), with egress, routes and keepalived
+/// wrapping the rendered files — each of those three runs its host commands on
+/// the real machine by construction. A plane acts on its own section before the
+/// file underneath is written; the cycle applies the sections in
+/// [`SECTIONS`](crate::dataplane::SECTIONS) order.
+fn data_plane(rendered: PathBuf) -> impl DataPlane {
+    GatewayPlane::new(
+        EgressPlane::new(RoutePlane::new(KeepalivedPlane::new(FileDataPlane::new(
+            rendered,
+        )))),
+        RealPct,
+    )
 }
 
 #[tokio::main]
@@ -139,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
             let ca = std::fs::read(state.ca_pem_path()).context("read CA bundle")?;
             let agent = Agent {
                 panel: HttpPanel::new(&enrolled.panel_url, &identity, &ca)?,
-                dataplane: GatewayPlane::new(FileDataPlane::new(state.rendered_dir()), RealPct),
+                dataplane: data_plane(state.rendered_dir()),
                 state,
             };
             if dry_run {
@@ -154,6 +166,9 @@ async fn main() -> anyhow::Result<()> {
                 agent.run_forever(Duration::from_secs(interval)).await;
             }
             Ok(())
+        }
+        Command::ApplyFile { config } => {
+            apply_file::command(&config, &data_plane(state.rendered_dir()))
         }
     }
 }
