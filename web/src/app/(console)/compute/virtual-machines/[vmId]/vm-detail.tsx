@@ -19,6 +19,7 @@ import {
   type ResourceDetail,
   type VmApi,
 } from '../vm-api';
+import { cn, focusRing } from '@/components/ui/cn';
 import {
   desiredPowerOf,
   isBusy,
@@ -27,12 +28,17 @@ import {
   rememberOperation,
   specNumber,
   specText,
+  statusOf,
   stepsOf,
 } from '../vm-model';
 import { LoadError, ReasonPanel, VmStatusBadge } from '../vm-status';
 import { useLiveRefresh } from '../use-live-refresh';
 
 const defaultApi = createVmApi();
+
+/** Styled like a small secondary button; the console is a link, not an action. */
+const CONSOLE_LINK_CLASS =
+  'inline-flex h-8 shrink-0 items-center justify-center rounded-sm border border-border-strong bg-layer px-3 text-sm font-medium whitespace-nowrap text-fg hover:bg-hover';
 
 const POWER_COPY: Record<DesiredPower, { done: string; verb: string }> = {
   running: { verb: 'Start', done: 'Starting' },
@@ -140,6 +146,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
   const phase = vm?.phase ?? '';
   const desired = desiredPowerOf(vm?.spec);
   const actionable = vm !== null && phase === 'ready' && !gone;
+  const consoleReady = vm !== null && statusOf({ phase: vm.phase }, vm.spec).status === 'running';
   const failedOperation = operation?.status === 'failed' ? operation : null;
   const reason = vm?.error_reason ?? failedOperation?.error_message;
   const hint = vm?.error_hint ?? failedOperation?.error_hint;
@@ -162,6 +169,24 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
           </div>
           {vm && !gone ? (
             <div className="flex flex-wrap gap-2" role="group" aria-label="Actions">
+              {consoleReady ? (
+                <Link
+                  href={`/compute/virtual-machines/${vmId}/console`}
+                  className={cn(CONSOLE_LINK_CLASS, focusRing)}
+                >
+                  Console
+                </Link>
+              ) : (
+                <span
+                  aria-disabled="true"
+                  className={cn(
+                    CONSOLE_LINK_CLASS,
+                    'cursor-not-allowed border-transparent bg-layer-3 text-fg-muted',
+                  )}
+                >
+                  Console
+                </span>
+              )}
               <Button
                 variant="secondary"
                 size="sm"
