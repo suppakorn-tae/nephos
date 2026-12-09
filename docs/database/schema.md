@@ -748,7 +748,6 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 | `cpu_threads` | `smallint` |  |  |  |  |
 | `memory_mib` | `bigint` |  |  |  |  |
 | `cpu_overcommit_ratio` | `numeric(4,2)` |  |  | `1.50` |  |
-| `memory_reserve_mib` | `integer` |  |  | `4096` |  |
 | `maintenance` | `boolean` |  |  | `false` |  |
 | `exit_priority` | `smallint` | yes |  |  | VRRP priority; NULL = not an exit node |
 | `agent_cert_fingerprint` | `text` | yes | U |  |  |
@@ -767,10 +766,8 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 - **Check** `cpu_threads > 0`
 - **Check** `memory_mib > 0`
 - **Check** `cpu_overcommit_ratio >= 1`
-- **Check** `memory_reserve_mib >= 0`
 - **Check** `vrrp_state in ('MASTER', 'BACKUP', 'FAULT')`
 - **Check** `applied_version <= config_version` — (hosts_applied_le_desired)
-- **Check** `memory_reserve_mib < memory_mib` — (hosts_memory_reserve)
 - **Check** `cpu_thread_limit is null or cpu_thread_limit between 1 and cpu_threads`
 - **Check** `memory_limit_mib is null or memory_limit_mib between 0 and memory_mib`
 

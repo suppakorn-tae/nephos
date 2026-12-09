@@ -460,14 +460,14 @@ Placement takes `SELECT … FOR UPDATE` on the chosen `hosts` row for the check-
 select h.name,
        floor(h.cpu_threads * h.cpu_overcommit_ratio)   as vcpu_capacity,
        coalesce(sum(v.vcpu), 0)                        as vcpu_used,
-       h.memory_mib - h.memory_reserve_mib             as memory_capacity_mib,
+       coalesce(h.memory_limit_mib, greatest(h.memory_mib - 4096, 0)) as memory_capacity_mib,
        coalesce(sum(v.memory_mib), 0)                  as memory_used_mib
   from hosts h
   left join virtual_machines v
          on v.host_id = h.id and v.power_state <> 'stopped'
  where not h.maintenance
  group by h.id
- order by h.memory_mib - h.memory_reserve_mib - coalesce(sum(v.memory_mib), 0) desc;
+ order by coalesce(h.memory_limit_mib, greatest(h.memory_mib - 4096, 0)) - coalesce(sum(v.memory_mib), 0) desc;
 ```
 
 ### Provisioning times (MON-08..10)
