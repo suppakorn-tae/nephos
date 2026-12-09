@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-09 — deleting a kind with no provider removes the row (issue #240)
+
+- **Delete without a provider removes the row**: an unregistered kind has no external state the engine knows about, so a delete commits the row removal and finishes the operation as `succeeded` with the step message `no provider for kind <kind>: nothing to clean up`, in the same transaction as the normal delete `Done` path. Reconcile (not delete) of an unregistered kind keeps failing with `ProviderNotRegistered`.
+
 ## 2026-12-09 — no empty-config guard on the agent (issue #199)
 
 - **No empty-config guard**: an empty config is valid (the last VPC removed is an empty config); the panel is the source of truth, and the agent keeps its last config on any fetch error. It never treats an empty config as "delete everything".

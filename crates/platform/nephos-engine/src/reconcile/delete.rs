@@ -31,57 +31,32 @@ impl Reconciler {
             Box::pin(self.delete_resource(&mut child, None)).await?;
         }
 
-        let provider = match self.registry.get(&resource.kind) {
-            Some(p) => p,
-            None => return Err(Error::ProviderNotRegistered(resource.kind.clone())),
-        };
-
         let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
         let started = OffsetDateTime::now_utc();
-        let step = provider.delete(resource).await;
+
+        let step = match self.registry.get(&resource.kind) {
+            Some(provider) => provider.delete(resource).await,
+            None => {
+                // A kind with no provider has no external state the engine
+                // knows about, so delete = remove the row (issue #240).
+                // Reuse the normal delete `Done` commit: one transaction for
+                // the step, the operation's end and the row removal.
+                let finished = OffsetDateTime::now_utc();
+                let message = format!(
+                    "no provider for kind {}: nothing to clean up",
+                    resource.kind
+                );
+                return self
+                    .commit_delete_done(resource, operation_id, seq, &message, started, finished)
+                    .await;
+            }
+        };
+
         match step {
             Step::Done => {
                 let finished = OffsetDateTime::now_utc();
-                let mut tx = self.pool.begin().await?;
-                insert_step(
-                    &mut tx,
-                    operation_id,
-                    seq,
-                    "delete",
-                    started,
-                    finished,
-                    StepOutcome::Ok,
-                )
-                .await?;
-                update_resource(&mut tx, resource).await?;
-                for condition in &resource.conditions {
-                    upsert_condition(&mut tx, resource.id, condition).await?;
-                }
-                // This operation succeeds; every other open one for the
-                // resource is moot once it is gone.
-                sqlx::query(
-                    "update operations set status = 'cancelled', finished_at = $3
-                     where resource_id = $1 and id <> $2
-                       and status in ('queued', 'running', 'waiting')",
-                )
-                .bind(resource.id)
-                .bind(operation_id)
-                .bind(finished)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(
-                    "update operations set status = 'succeeded', finished_at = $2 where id = $1",
-                )
-                .bind(operation_id)
-                .bind(finished)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query("delete from resources where id = $1")
-                    .bind(resource.id)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                Ok(ReconcileOutcome::Deleting)
+                self.commit_delete_done(resource, operation_id, seq, "delete", started, finished)
+                    .await
             }
             Step::Progress { name, outcome } => {
                 self.commit_step(
@@ -145,6 +120,59 @@ impl Reconciler {
                 })
             }
         }
+    }
+
+    /// Commits the delete's final step, ends the operation as `succeeded` and
+    /// removes the resource row, all in one transaction. Used both by a
+    /// provider's delete `Done` and by a delete whose kind has no provider:
+    /// there is nothing external to clean up, so the row just goes.
+    async fn commit_delete_done(
+        &self,
+        resource: &EngineResource,
+        operation_id: Uuid,
+        seq: u32,
+        name: &str,
+        started: OffsetDateTime,
+        finished: OffsetDateTime,
+    ) -> Result<ReconcileOutcome> {
+        let mut tx = self.pool.begin().await?;
+        insert_step(
+            &mut tx,
+            operation_id,
+            seq,
+            name,
+            started,
+            finished,
+            StepOutcome::Ok,
+        )
+        .await?;
+        update_resource(&mut tx, resource).await?;
+        for condition in &resource.conditions {
+            upsert_condition(&mut tx, resource.id, condition).await?;
+        }
+        // This operation succeeds; every other open one for the
+        // resource is moot once it is gone.
+        sqlx::query(
+            "update operations set status = 'cancelled', finished_at = $3
+             where resource_id = $1 and id <> $2
+               and status in ('queued', 'running', 'waiting')",
+        )
+        .bind(resource.id)
+        .bind(operation_id)
+        .bind(finished)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("update operations set status = 'succeeded', finished_at = $2 where id = $1")
+            .bind(operation_id)
+            .bind(finished)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from resources where id = $1")
+            .bind(resource.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(ReconcileOutcome::Deleting)
     }
 
     /// Queues a job to continue an in-progress delete, due at once. One job

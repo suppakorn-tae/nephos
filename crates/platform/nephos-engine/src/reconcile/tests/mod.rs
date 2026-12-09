@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod basic;
+mod delete_unregistered;
 mod generations;
 mod operations;
 mod settle;
