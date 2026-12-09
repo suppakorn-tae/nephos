@@ -7,9 +7,10 @@
 //!
 //! Rules (VM-10, CAP-01..04, CAP-07, STO-09, AD-13):
 //! - a host in maintenance takes no new VMs, pinned or not;
-//! - one VM never gets more vCPUs than the host has threads (CAP-03);
-//! - vCPUs in use plus the new ones stay within `threads * ratio` (CAP-01);
-//! - memory in use plus the new memory stays within `memory - reserve`, no
+//! - one VM never gets more vCPUs than the host's thread limit (CAP-03);
+//! - vCPUs in use plus the new ones stay within `thread limit * ratio`
+//!   (CAP-01);
+//! - memory in use plus the new memory stays within the memory limit, no
 //!   overcommit (CAP-02);
 //! - a storage of the requested class must stay at or below the refuse
 //!   threshold (default 80 %) once the new disk is on it (CAP-07);
@@ -74,12 +75,14 @@ pub struct Candidate {
     pub id: Uuid,
     /// Hardware threads.
     pub cpu_threads: u32,
+    /// Threads Nephos may use on the host (CAP-08).
+    pub cpu_thread_limit: u32,
     /// vCPU overcommit ratio (CAP-01).
     pub cpu_overcommit_ratio: f64,
     /// Physical memory, MiB.
     pub memory_mib: i64,
-    /// Memory kept for Proxmox itself, MiB (CAP-02).
-    pub memory_reserve_mib: i64,
+    /// Memory Nephos may use on the host, MiB (CAP-02).
+    pub memory_limit_mib: i64,
     /// Not accepting new VMs.
     pub maintenance: bool,
     /// Sum of vCPUs of VMs already on the host.
@@ -91,14 +94,14 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// vCPU capacity: `threads * ratio`, rounded down (CAP-01).
+    /// vCPU capacity: `thread limit * ratio`, rounded down (CAP-01, CAP-08).
     pub fn vcpu_capacity(&self) -> i64 {
-        (f64::from(self.cpu_threads) * self.cpu_overcommit_ratio + 1e-9).floor() as i64
+        (f64::from(self.cpu_thread_limit) * self.cpu_overcommit_ratio + 1e-9).floor() as i64
     }
 
     /// Memory still free for new VMs, MiB (may be negative when over).
     pub fn free_memory_mib(&self) -> i64 {
-        self.memory_mib - self.memory_reserve_mib - self.used_memory_mib
+        self.memory_limit_mib - self.used_memory_mib
     }
 }
 
@@ -132,12 +135,12 @@ pub enum Reason {
     /// The admin marked the host as not accepting new VMs.
     #[error("host is in maintenance")]
     Maintenance,
-    /// More vCPUs than the host has threads (CAP-03).
+    /// More vCPUs than the host's thread limit (CAP-03, CAP-08).
     #[error("{requested} vCPUs is more than the host's {threads} threads")]
     VcpuAboveThreads {
         /// vCPUs wanted.
         requested: u32,
-        /// Threads of the host.
+        /// The host's thread limit; the field keeps the historical name.
         threads: u32,
     },
     /// Not enough vCPU capacity left (CAP-01).
@@ -240,10 +243,10 @@ fn check(host: &Candidate, req: &Request, t: Thresholds) -> Result<(i64, Uuid), 
     if host.maintenance {
         return Err(Reason::Maintenance);
     }
-    if req.vcpu > host.cpu_threads {
+    if req.vcpu > host.cpu_thread_limit {
         return Err(Reason::VcpuAboveThreads {
             requested: req.vcpu,
-            threads: host.cpu_threads,
+            threads: host.cpu_thread_limit,
         });
     }
     let free_vcpu = host.vcpu_capacity() - host.used_vcpu;

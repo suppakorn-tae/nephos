@@ -6,6 +6,7 @@ use sqlx::PgExecutor;
 use uuid::Uuid;
 
 use crate::Result;
+use crate::hosts::DEFAULT_MEMORY_HEADROOM_MIB;
 
 /// Maximum age of the last heartbeat for a gateway host.
 pub const HEALTHY_WITHIN: Duration = Duration::from_secs(300);
@@ -21,7 +22,7 @@ pub async fn pick_host(
         "SELECT h.id, h.pve_node FROM hosts h
          WHERE NOT h.maintenance AND h.agent_cert_fingerprint IS NOT NULL
            AND h.agent_seen_at > now() - make_interval(secs => $1)
-           AND h.memory_mib - h.memory_reserve_mib
+           AND coalesce(h.memory_limit_mib, greatest(h.memory_mib - $3, 0))
                - COALESCE((SELECT sum(memory_mib) FROM virtual_machines WHERE host_id = h.id), 0)
                - COALESCE((SELECT sum(memory_mib) FROM vpc_gateways WHERE host_id = h.id), 0) >= $2
          ORDER BY (SELECT count(*) FROM vpc_gateways g WHERE g.host_id = h.id), h.name
@@ -29,6 +30,7 @@ pub async fn pick_host(
     )
     .bind(HEALTHY_WITHIN.as_secs_f64())
     .bind(i64::from(need_memory_mib))
+    .bind(DEFAULT_MEMORY_HEADROOM_MIB)
     .fetch_optional(db)
     .await?)
 }
@@ -241,7 +243,7 @@ mod tests {
 mod capacity_tests {
     use super::tests::{db, healthy_host, subnet_with_gateway};
     use super::*;
-    use crate::hosts::candidates;
+    use crate::hosts::{candidates, set_memory_limit_mib};
     use sqlx::PgPool;
 
     async fn another_gateway(pool: &PgPool, host: Option<Uuid>, memory_mib: Option<i32>) {
@@ -355,7 +357,7 @@ mod capacity_tests {
             .expect("size first gateway");
         another_gateway(pool, Some(second), Some(128)).await;
         sqlx::query(
-            "UPDATE hosts SET memory_mib = memory_reserve_mib + CASE
+            "UPDATE hosts SET memory_limit_mib = CASE
                 WHEN id = $1 THEN 1024 + 128 + 64 ELSE 128 + 128 END",
         )
         .bind(first)
@@ -366,5 +368,22 @@ mod capacity_tests {
         assert_eq!(pick_host(pool, 64).await.unwrap().unwrap().0, first);
         assert_eq!(pick_host(pool, 128).await.unwrap().unwrap().0, second);
         assert_eq!(pick_host(pool, 129).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn pick_host_respects_the_memory_limit() {
+        let Some((_test, db)) = db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let host = healthy_host(pool, "a", "node-1").await; // 32 GiB, default limit 28 GiB
+        assert!(pick_host(pool, 28672).await.unwrap().is_some());
+        assert_eq!(pick_host(pool, 28673).await.unwrap(), None);
+        // The set limit replaces the default; NULL goes back to it.
+        assert!(set_memory_limit_mib(pool, host, Some(1024)).await.unwrap());
+        assert!(pick_host(pool, 1024).await.unwrap().is_some());
+        assert_eq!(pick_host(pool, 1025).await.unwrap(), None);
+        assert!(set_memory_limit_mib(pool, host, None).await.unwrap());
+        assert!(pick_host(pool, 28672).await.unwrap().is_some());
     }
 }
