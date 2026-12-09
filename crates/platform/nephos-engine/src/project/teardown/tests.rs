@@ -1,6 +1,6 @@
 //! Tests of the project teardown: delete requests and the finalize job.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use time::OffsetDateTime;
 
@@ -8,7 +8,7 @@ use super::*;
 use crate::operations::{EngineResource, Provider, Registry, Step};
 use crate::project::create_default_resources;
 use crate::project::tests::{insert_project, test_db};
-use crate::queue::Queue;
+use crate::queue::{Queue, WorkerId};
 use crate::reconcile::{ReconcileOutcome, Reconciler};
 
 /// Inserts a user to act as the deleting owner.
@@ -245,6 +245,110 @@ async fn request_delete_retries_after_a_failed_delete() {
         .await
         .expect("count remaining VPC and subnet rows");
     assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn a_stale_failed_delete_cannot_cancel_its_retry() {
+    #[derive(Default)]
+    struct IpDelete(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Provider for IpDelete {
+        fn kind(&self) -> &str {
+            "ip"
+        }
+
+        async fn reconcile(&self, _: &mut EngineResource) -> Step {
+            panic!("a deleting IP is never reconciled");
+        }
+
+        async fn delete(&self, _: &mut EngineResource) -> Step {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Step::Wait(Duration::from_secs(5)),
+                1 => Step::Error("IP deletion failed".to_owned()),
+                _ => Step::Done,
+            }
+        }
+    }
+
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let actor = insert_user(pool).await;
+    let (project, _, _, ip) = project_with_resources(pool, "teardown-stale-retry").await;
+    request_delete(pool, project, actor)
+        .await
+        .expect("first delete");
+    sqlx::query("update jobs set run_after = now() + interval '1 hour' where resource_id is distinct from $1")
+        .bind(ip)
+        .execute(pool)
+        .await
+        .expect("hold unrelated jobs");
+    let mut registry = Registry::new();
+    registry.register(Box::<IpDelete>::default());
+    let queue = Queue::new(pool);
+    let reconciler = Reconciler::new(pool.clone(), queue.clone(), registry);
+    assert!(matches!(
+        reconciler.run_once().await.expect("first run"),
+        Some(ReconcileOutcome::Waiting { .. })
+    ));
+    sqlx::query("update jobs set run_after = now() - interval '1 second' where resource_id = $1")
+        .bind(ip)
+        .execute(pool)
+        .await
+        .expect("make continuation due");
+    let job = queue
+        .claim(&WorkerId::generate(), Duration::from_secs(15))
+        .await
+        .expect("claim continuation")
+        .expect("continuation job");
+    assert!(job.dedupe_key.starts_with("reconcile:wait:"));
+    let first = job.operation_id.expect("first delete operation");
+    let failure = ReconcileOutcome::Errored {
+        reason: "IP deletion failed".to_owned(),
+    };
+    assert_eq!(
+        reconciler
+            .reconcile_operation(ip, Some(first))
+            .await
+            .expect("persist failure before the worker crashes"),
+        failure
+    );
+    sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
+        .bind(job.id)
+        .execute(pool)
+        .await
+        .expect("expire the crashed worker's lease");
+    assert_eq!(queue.reap_expired().await.expect("reap lease"), 1);
+
+    request_delete(pool, project, actor)
+        .await
+        .expect("retry delete");
+    let retry = delete_operations(pool, project)
+        .await
+        .into_iter()
+        .find(|(id, op, _)| *id == ip && *op != first)
+        .expect("new delete operation")
+        .1;
+    assert_eq!(
+        reconciler.run_once().await.expect("settle old job"),
+        Some(failure)
+    );
+    let operation_status = |operation| async move {
+        sqlx::query_scalar::<_, String>("select status::text from operations where id = $1")
+            .bind(operation)
+            .fetch_one(pool)
+            .await
+            .expect("read delete operation status")
+    };
+    assert_eq!(operation_status(retry).await, "queued");
+    assert_eq!(
+        reconciler.run_once().await.expect("run explicit retry"),
+        Some(ReconcileOutcome::Deleting)
+    );
+    assert_eq!(operation_status(first).await, "failed");
+    assert_eq!(operation_status(retry).await, "succeeded");
 }
 
 #[tokio::test]

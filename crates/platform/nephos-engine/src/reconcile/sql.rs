@@ -90,6 +90,22 @@ pub async fn request_delete(
     Ok(Some(operation_id))
 }
 
+/// The recorded failure for the exact delete operation carried by a job.
+pub(super) async fn failed_delete_reason(
+    pool: &PgPool,
+    resource_id: Uuid,
+    operation_id: Uuid,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(error_message, '') from operations
+         where resource_id = $1 and id = $2 and action = 'delete' and status = 'failed'",
+    )
+    .bind(resource_id)
+    .bind(operation_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
 pub(super) async fn notify(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
     sqlx::query("select pg_notify($1, '')")
         .bind(DEFAULT_CHANNEL)
