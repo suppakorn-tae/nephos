@@ -758,6 +758,7 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 | `created_at` | `timestamptz` |  |  | `now()` |  |
 | `cpu_thread_limit` | `integer` | yes |  |  | Nephos CPU thread limit; NULL = all threads (CAP-08) |
 | `memory_limit_mib` | `integer` | yes |  |  | Nephos memory limit in MiB; NULL = host memory minus 4 GiB (CAP-02) |
+| `agent_version` | `text` | yes |  |  | Last reported agent version; NULL until the agent reports (UPD-01) |
 
 - **PK** `(id)`
 - **Unique** `(name)`
@@ -770,6 +771,7 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 - **Check** `applied_version <= config_version` — (hosts_applied_le_desired)
 - **Check** `cpu_thread_limit is null or cpu_thread_limit between 1 and cpu_threads`
 - **Check** `memory_limit_mib is null or memory_limit_mib between 0 and memory_mib`
+- **Check** `agent_version is null or length(agent_version) between 1 and 64`
 
 ### `storage_classes`
 
