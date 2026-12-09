@@ -18,6 +18,9 @@ use thiserror::Error;
 /// The default `NEPHOS_LISTEN` when the variable is unset.
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080);
 
+/// The default `NEPHOS_AGENT_LISTEN` when the variable is unset.
+const DEFAULT_AGENT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8443);
+
 /// The default `NEPHOS_WORKERS` when the variable is unset.
 const DEFAULT_WORKERS: usize = 8;
 
@@ -102,8 +105,13 @@ pub struct Config {
     /// `https://cloud.example.com`; used for cookies and OIDC redirects.
     /// Unset on a fresh install.
     pub public_url: Option<String>,
+    /// `NEPHOS_AGENT_URL`: the URL agents use after enrolment (mutual TLS on
+    /// port 8443). Defaults to `https://<host of NEPHOS_PUBLIC_URL>:8443`.
+    pub agent_url: Option<String>,
     /// `NEPHOS_LISTEN`: the address the HTTP API binds behind Caddy.
     pub listen: SocketAddr,
+    /// `NEPHOS_AGENT_LISTEN`: the address the mutual-TLS agent listener binds.
+    pub agent_listen: SocketAddr,
     /// `NEPHOS_MASTER_KEY_FILE`: the secret-encryption key (NFR-02).
     pub master_key_file: PathBuf,
     /// `NEPHOS_DEFAULT_TZ`: the display zone for users without their own
@@ -123,6 +131,12 @@ pub struct Config {
 }
 
 impl Config {
+    /// The host part of `NEPHOS_AGENT_URL`, e.g. `cloud.example.com` from
+    /// `https://cloud.example.com:8443`. Used for the agent mTLS server cert.
+    pub fn agent_host(&self) -> Option<&str> {
+        self.agent_url.as_deref().and_then(host_from_url)
+    }
+
     /// Reads the configuration from the process environment.
     ///
     /// ```no_run
@@ -170,6 +184,13 @@ impl Config {
 
         let public_url = get("NEPHOS_PUBLIC_URL").map(str::to_owned);
 
+        let agent_url = match get("NEPHOS_AGENT_URL") {
+            Some(value) => Some(value.to_owned()),
+            None => public_url
+                .as_deref()
+                .and_then(|url| host_from_url(url).map(|host| format!("https://{host}:8443"))),
+        };
+
         let listen = match get("NEPHOS_LISTEN") {
             Some(value) => value
                 .parse::<SocketAddr>()
@@ -179,6 +200,17 @@ impl Config {
                     hint: "use an ip:port pair, for example 0.0.0.0:8080",
                 })?,
             None => DEFAULT_LISTEN,
+        };
+
+        let agent_listen = match get("NEPHOS_AGENT_LISTEN") {
+            Some(value) => value
+                .parse::<SocketAddr>()
+                .map_err(|_| ConfigError::Invalid {
+                    variable: "NEPHOS_AGENT_LISTEN",
+                    value: value.to_owned(),
+                    hint: "use an ip:port pair, for example 0.0.0.0:8443",
+                })?,
+            None => DEFAULT_AGENT_LISTEN,
         };
 
         let master_key_file =
@@ -211,7 +243,9 @@ impl Config {
         Ok(Self {
             database_url,
             public_url,
+            agent_url,
             listen,
+            agent_listen,
             master_key_file,
             default_tz,
             workers,
@@ -220,6 +254,16 @@ impl Config {
             bootstrap_admin,
         })
     }
+}
+
+/// Extracts the host from a URL like `https://cloud.example.com` or
+/// `https://cloud.example.com:443`, returning `cloud.example.com`.
+pub(crate) fn host_from_url(url: &str) -> Option<&str> {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or(url.strip_prefix("http://"))?;
+    let host_port = without_scheme.split('/').next()?;
+    host_port.split(':').next()
 }
 
 #[cfg(test)]
@@ -246,6 +290,8 @@ mod tests {
         assert_eq!(config.role, Role::All);
         assert_eq!(config.api_url, "http://nephos:8080");
         assert_eq!(config.public_url, None);
+        assert_eq!(config.agent_url, None);
+        assert_eq!(config.agent_listen, DEFAULT_AGENT_LISTEN);
         assert_eq!(config.bootstrap_admin, None);
     }
 
@@ -255,6 +301,8 @@ mod tests {
             ("NEPHOS_DATABASE_URL", DATABASE_URL),
             ("NEPHOS_PUBLIC_URL", "https://cloud.example.com"),
             ("NEPHOS_LISTEN", "127.0.0.1:18080"),
+            ("NEPHOS_AGENT_LISTEN", "127.0.0.1:8443"),
+            ("NEPHOS_AGENT_URL", "https://agent.example.com:8443"),
             ("NEPHOS_MASTER_KEY_FILE", "/run/secrets/master.key"),
             ("NEPHOS_DEFAULT_TZ", "UTC"),
             ("NEPHOS_WORKERS", "3"),
@@ -268,7 +316,12 @@ mod tests {
             config.public_url.as_deref(),
             Some("https://cloud.example.com")
         );
+        assert_eq!(
+            config.agent_url.as_deref(),
+            Some("https://agent.example.com:8443")
+        );
         assert_eq!(config.listen, "127.0.0.1:18080".parse().expect("addr"));
+        assert_eq!(config.agent_listen, "127.0.0.1:8443".parse().expect("addr"));
         assert_eq!(
             config.master_key_file,
             PathBuf::from("/run/secrets/master.key")
@@ -278,6 +331,26 @@ mod tests {
         assert_eq!(config.role, Role::Worker);
         assert_eq!(config.api_url, "http://api.example.com:8080");
         assert_eq!(config.bootstrap_admin.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn agent_url_defaults_to_public_url_host_port_8443() {
+        let config = parse(&[
+            ("NEPHOS_DATABASE_URL", DATABASE_URL),
+            ("NEPHOS_PUBLIC_URL", "https://cloud.example.com"),
+        ])
+        .expect("valid config");
+        assert_eq!(
+            config.agent_url.as_deref(),
+            Some("https://cloud.example.com:8443")
+        );
+        assert_eq!(config.agent_listen, DEFAULT_AGENT_LISTEN);
+    }
+
+    #[test]
+    fn agent_url_is_none_when_public_url_is_none() {
+        let config = parse(&[("NEPHOS_DATABASE_URL", DATABASE_URL)]).expect("valid config");
+        assert_eq!(config.agent_url, None);
     }
 
     #[test]
