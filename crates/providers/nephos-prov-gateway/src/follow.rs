@@ -53,17 +53,75 @@ pub(crate) async fn clear_leftover(
     remove_found(ctx, status, vmid, deadline).await
 }
 
-/// Points the container's legs at the VPC's live subnets. Returns `true` when
-/// Proxmox was asked to change them.
+/// Points the container's legs at the VPC's live subnets and bumps the host
+/// config when they changed, so the agent rewrites dnsmasq.
+///
+/// The bump is recorded as pending in Postgres before Proxmox is asked, and
+/// cleared in the transaction that bumps. A worker that dies in between leaves
+/// the mark, and the next run bumps even though Proxmox already has the legs.
 pub(crate) async fn sync_legs(
     ctx: &GatewayCtx,
+    id: Uuid,
     vmid: u32,
+    host_id: Uuid,
     legs: &[LxcNet],
-) -> Result<bool, Outcome> {
-    ctx.pve
+) -> Result<(), Outcome> {
+    let pending: bool =
+        sqlx::query_scalar("select config_bump_pending from vpc_gateways where id = $1")
+            .bind(id)
+            .fetch_one(&ctx.pool)
+            .await
+            .map_err(db_failed)?;
+    if !pending {
+        mark_bump(&ctx.pool, id, true).await.map_err(db_failed)?;
+    }
+    let changed = ctx
+        .pve
         .set_lxc_nets(vmid, legs)
         .await
-        .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))
+        .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))?;
+    let mut tx = ctx.pool.begin().await.map_err(db_failed)?;
+    if pending || changed {
+        gateways::bump_host_config(&mut *tx, host_id)
+            .await
+            .map_err(db_failed)?;
+    }
+    mark_bump(&mut *tx, id, false).await.map_err(db_failed)?;
+    tx.commit().await.map_err(db_failed)
+}
+
+fn db_failed(error: impl std::fmt::Display) -> Outcome {
+    Outcome::Failed(database_error(error))
+}
+
+async fn mark_bump(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+    pending: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update vpc_gateways set config_bump_pending = $2 where id = $1")
+        .bind(id)
+        .bind(pending)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+/// Stops a running container whose last leg was just removed. Proxmox can
+/// leave the removal of a live interface pending until the container stops.
+/// It stays stopped until a subnet returns, and the start step brings it back.
+pub(crate) async fn stop_without_subnets(
+    ctx: &GatewayCtx,
+    status: &mut GatewayStatus,
+    vmid: u32,
+    deadline: Instant,
+) -> Result<(), Outcome> {
+    let upid = ctx
+        .pve
+        .stop_lxc(vmid)
+        .await
+        .map_err(|error| crate::task::pve_call_failed("stop the gateway container", error))?;
+    crate::task::run_task(ctx.pve.as_ref(), status, upid, deadline).await
 }
 
 /// Whether to attempt cleanup on `node`. A node without a host row is tried

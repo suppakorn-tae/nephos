@@ -41,11 +41,20 @@ async fn fail_config_bump(f: &Fixture, r: &mut Resource<GatewaySpec, GatewayStat
         f.reconcile(r).await,
         Outcome::Failed(error) if error.reason == "could not update the gateway allocation"
     ));
-    assert_eq!(r.status.config_bumped_generation, None);
+    assert!(bump_pending(f).await);
     sqlx::query("alter table hosts drop constraint test_config_bump")
         .execute(&f.pool)
         .await
         .unwrap();
+}
+
+/// Whether the gateway still owes its host a config bump.
+async fn bump_pending(f: &Fixture) -> bool {
+    sqlx::query_scalar("select config_bump_pending from vpc_gateways where id = $1")
+        .bind(f.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -77,7 +86,7 @@ async fn a_failed_bump_after_a_leg_change_bumps_on_the_next_run() {
     assert_eq!(f.config_version(host).await, 1);
 
     assert_eq!(f.reconcile(&mut r).await, watching());
-    assert_eq!(r.status.config_bumped_generation, Some(r.generation));
+    assert!(!bump_pending(&f).await);
     assert_eq!(f.config_version(host).await, 2);
     let sent = f.pve.set_nets();
     assert_eq!(sent.len(), 2);
@@ -111,7 +120,24 @@ async fn removing_a_subnet_removes_its_leg() {
 }
 
 #[tokio::test]
-async fn removing_the_last_subnet_removes_the_last_leg() {
+async fn a_bump_marked_before_a_lost_leg_change_is_made_on_the_next_run() {
+    // The worker died after Proxmox accepted the legs: the next SetNets is a no-op.
+    let Some((f, host, mut r)) = built(running(false)).await else {
+        return;
+    };
+    sqlx::query("update vpc_gateways set config_bump_pending = true where id = $1")
+        .bind(f.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(f.config_version(host).await, 2);
+    assert!(!bump_pending(&f).await);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
     let calls = [
         Call::Find(Some("node-2")),
         Call::Find(Some("node-1")),
@@ -120,7 +146,17 @@ async fn removing_the_last_subnet_removes_the_last_leg() {
     .into_iter()
     .chain(running(true))
     .chain(running(false))
-    .chain(running(false));
+    .chain([Call::Stop(true), Call::Task("vzstop", Some("OK"))])
+    .chain([
+        Call::Find(Some("node-1")),
+        Call::State("stopped", None),
+        Call::SetNets(false),
+        Call::Find(Some("node-1")),
+        Call::State("stopped", None),
+        Call::Start(true),
+        Call::Task("vzstart", Some("OK")),
+        Call::SetNets(true),
+    ]);
     let Some((f, host, mut r)) = built(calls).await else {
         return;
     };
@@ -137,14 +173,28 @@ async fn removing_the_last_subnet_removes_the_last_leg() {
     assert_eq!(f.reconcile(&mut r).await, wait);
     assert!(f.pve.set_nets().is_empty());
 
+    // A failed bump leaves the container running and the bump pending.
     fail_config_bump(&f, &mut r).await;
     assert_eq!(f.config_version(host).await, 1);
-    assert_eq!(f.reconcile(&mut r).await, wait);
-    assert_eq!(r.status.config_bumped_generation, Some(r.generation));
-    assert_eq!(f.config_version(host).await, 2);
+    // The retry bumps, then stops the container so the removals apply.
     assert_eq!(f.reconcile(&mut r).await, wait);
     assert_eq!(f.config_version(host).await, 2);
-    assert_eq!(f.pve.set_nets(), [vec![], vec![], vec![]]);
+    assert!(!bump_pending(&f).await);
+    // A stopped container stays stopped, with no more bumps.
+    assert_eq!(f.reconcile(&mut r).await, wait);
+    assert_eq!(f.config_version(host).await, 2);
+
+    // A subnet returns: the container starts and gets its leg.
+    sqlx::query("update resources set deleting_at = null where name = 'vneta'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(f.config_version(host).await, 3);
+    let sent = f.pve.set_nets();
+    assert_eq!(sent.len(), 4);
+    assert!(sent[..3].iter().all(Vec::is_empty));
+    assert_eq!(bridges(&sent[3]), ["vneta"]);
     f.pve.assert_finished();
 }
 

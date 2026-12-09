@@ -122,10 +122,16 @@ pub(crate) async fn provision(
 
     // A container created in this run already has these legs.
     if !create {
-        match follow::sync_legs(ctx, vmid, &legs(&subnets)).await {
-            Ok(true) => r.status.config_bumped_generation = None,
-            Ok(false) => {}
-            Err(outcome) => return outcome,
+        if let Err(outcome) = follow::sync_legs(ctx, id, vmid, host_id, &legs(&subnets)).await {
+            return outcome;
+        }
+        // With no legs left, stop it so Proxmox applies the pending removals.
+        if !has_subnets
+            && state.power() != PowerState::Stopped
+            && let Err(outcome) =
+                follow::stop_without_subnets(ctx, &mut r.status, vmid, deadline).await
+        {
+            return outcome;
         }
     }
 
