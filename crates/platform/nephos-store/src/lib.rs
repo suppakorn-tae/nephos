@@ -17,6 +17,7 @@ pub mod events;
 pub mod hosts;
 pub mod identity_providers;
 pub mod projects;
+pub mod sdn_apply;
 pub mod secrets;
 mod settings;
 pub mod shapes;
@@ -110,7 +111,9 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .expect("count tables");
-        assert_eq!(tables.0, 68, "the v0.1 migration creates 68 tables");
+        // v0.1 (68 tables from migrations/0001_init.sql) plus the one-row
+        // sdn_apply table added by AD-05.
+        assert_eq!(tables.0, 69, "v0.1: 68 tables + sdn_apply");
 
         let enums: (i64,) = sqlx::query_as(
             "SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \

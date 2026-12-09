@@ -1539,6 +1539,29 @@ The cluster connection and the isolation guards (ISO-01/02). One row.
 - **Unique index** `((true))` — — one row
 - **Index** `(token_secret_id)` — — FK: joins, and delete checks on secrets
 
+### `sdn_apply`
+
+The batched SDN applier's state (AD-05): one row. Providers stage zone/VNet/
+subnet edits in Proxmox, then take a ticket with `request`; the applier runs
+`PUT /cluster/sdn` for everything requested so far and records how far it got.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `id` | `smallint` |  | PK | `1` | always 1 |
+| `requested_seq` | `bigint` |  |  | `0` | last ticket handed out |
+| `applied_seq` | `bigint` |  |  | `0` | every ticket <= this is live |
+| `first_pending_at` | `timestamptz` | yes |  |  | oldest request not yet applied |
+| `last_requested_at` | `timestamptz` | yes |  |  | newest request (debounce) |
+| `running_seq` | `bigint` | yes |  |  | requested_seq when the running apply started |
+| `running_upid` | `text` | yes |  |  | its Proxmox task |
+| `last_error` | `text` | yes |  |  | last failed apply, cleared on success |
+| `retry_after` | `timestamptz` | yes |  |  | no new apply before this after a failure |
+| `updated_at` | `timestamptz` |  |  | `now()` |  |
+
+- **PK** `(id)`
+- **Check** `id = 1` — one row only
+- **Check** `(running_seq is null) = (running_upid is null)` — running fields are a pair
+
 ### `agent_enrolment_tokens`
 
 Single-use 15-minute tokens for nephos-node join (AD-03).
