@@ -138,3 +138,65 @@ async fn parent_delete_fails_when_a_child_fails() {
     let stuck = read_resource(pool, parent).await;
     assert!(stuck.error_reason.is_some_and(|r| r.contains("boom")));
 }
+
+/// A job for the child, due `run_after_sql` from now, optionally leased.
+async fn child_job(pool: &sqlx::PgPool, child: Uuid, leased: bool) {
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, run_after, lease_owner, lease_expires_at)
+         values ('reconcile', $2, $1, now() + interval '1 hour',
+                 case when $3 then 'worker' end,
+                 case when $3 then now() + interval '10 minutes' end)",
+    )
+    .bind(child)
+    .bind(format!("reconcile:{child}"))
+    .bind(leased)
+    .execute(pool)
+    .await
+    .expect("insert child job");
+}
+
+async fn child_run_after_is_past(pool: &sqlx::PgPool, child: Uuid) -> bool {
+    sqlx::query_scalar("select run_after <= clock_timestamp() from jobs where resource_id = $1")
+        .bind(child)
+        .fetch_one(pool)
+        .await
+        .expect("read child job")
+}
+
+#[tokio::test]
+async fn a_child_waiting_far_ahead_is_pulled_forward_on_parent_delete() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (parent, child, reconciler, _, _) = setup(pool, Step::Done).await;
+    child_job(pool, child, false).await;
+
+    let outcome = reconciler.reconcile_resource(parent).await.expect("run");
+    let ReconcileOutcome::Waiting { run_after } = outcome else {
+        panic!("the parent waits for its child: {outcome:?}");
+    };
+    assert!(child_run_after_is_past(pool, child).await);
+    let ahead = run_after - OffsetDateTime::now_utc();
+    assert!(
+        ahead <= TimeDuration::seconds(6),
+        "polls again soon: {ahead}"
+    );
+
+    // Running it again changes nothing.
+    reconciler.reconcile_resource(parent).await.expect("again");
+    assert!(child_run_after_is_past(pool, child).await);
+}
+
+#[tokio::test]
+async fn a_leased_child_job_is_not_touched() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (parent, child, reconciler, _, _) = setup(pool, Step::Done).await;
+    child_job(pool, child, true).await;
+
+    reconciler.reconcile_resource(parent).await.expect("run");
+    assert!(!child_run_after_is_past(pool, child).await);
+}
