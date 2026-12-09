@@ -10,18 +10,25 @@ use crate::Result;
 /// Maximum age of the last heartbeat for a gateway host.
 pub const HEALTHY_WITHIN: Duration = Duration::from_secs(300);
 
-/// Selects an enrolled host with a recent heartbeat and maintenance disabled.
+/// Selects an enrolled host with a recent heartbeat, enough free memory, and maintenance disabled.
 /// Prefers the fewest gateways, then the first host by name. Returns its ID
 /// and Proxmox node name, or `None` when no host qualifies.
-pub async fn pick_host(db: impl PgExecutor<'_>) -> Result<Option<(Uuid, String)>> {
+pub async fn pick_host(
+    db: impl PgExecutor<'_>,
+    need_memory_mib: u32,
+) -> Result<Option<(Uuid, String)>> {
     Ok(sqlx::query_as(
         "SELECT h.id, h.pve_node FROM hosts h
          WHERE NOT h.maintenance AND h.agent_cert_fingerprint IS NOT NULL
            AND h.agent_seen_at > now() - make_interval(secs => $1)
+           AND h.memory_mib - h.memory_reserve_mib
+               - COALESCE((SELECT sum(memory_mib) FROM virtual_machines WHERE host_id = h.id), 0)
+               - COALESCE((SELECT sum(memory_mib) FROM vpc_gateways WHERE host_id = h.id), 0) >= $2
          ORDER BY (SELECT count(*) FROM vpc_gateways g WHERE g.host_id = h.id), h.name
          LIMIT 1",
     )
     .bind(HEALTHY_WITHIN.as_secs_f64())
+    .bind(i64::from(need_memory_mib))
     .fetch_optional(db)
     .await?)
 }
@@ -85,7 +92,7 @@ mod tests {
     use crate::{Database, TestDatabase};
     use sqlx::PgPool;
 
-    async fn db() -> Option<(TestDatabase, Database)> {
+    pub(super) async fn db() -> Option<(TestDatabase, Database)> {
         let test = TestDatabase::new()
             .await
             .inspect_err(|e| eprintln!("no test Postgres: {e}"))
@@ -94,7 +101,7 @@ mod tests {
         Some((test, db))
     }
 
-    async fn healthy_host(pool: &PgPool, name: &str, node: &str) -> Uuid {
+    pub(super) async fn healthy_host(pool: &PgPool, name: &str, node: &str) -> Uuid {
         sqlx::query_scalar(
             "INSERT INTO hosts (name, pve_node, cpu_threads, memory_mib, agent_cert_fingerprint, agent_seen_at)
              VALUES ($1, $2, 16, 32768, $2, now()) RETURNING id",
@@ -106,7 +113,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn subnet_with_gateway(pool: &PgPool, host_id: Uuid) -> Uuid {
+    pub(super) async fn subnet_with_gateway(pool: &PgPool, host_id: Uuid) -> Uuid {
         sqlx::query_scalar(
             "WITH project AS (INSERT INTO projects (name) VALUES ('test') RETURNING id),
              vpc_resource AS (
@@ -149,7 +156,7 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        assert_eq!(pick_host(pool).await.unwrap(), None);
+        assert_eq!(pick_host(pool, 128).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -160,10 +167,10 @@ mod tests {
         let pool = db.pool();
         let second = healthy_host(pool, "b", "node-1").await;
         let first = healthy_host(pool, "a", "node-2").await;
-        let picked = pick_host(pool).await.unwrap();
+        let picked = pick_host(pool, 128).await.unwrap();
         assert_eq!(picked, Some((first, String::from("node-2"))));
         subnet_with_gateway(pool, first).await;
-        assert_eq!(pick_host(pool).await.unwrap().unwrap().0, second);
+        assert_eq!(pick_host(pool, 128).await.unwrap().unwrap().0, second);
     }
 
     #[tokio::test]
@@ -227,5 +234,137 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(versions, [(host, 2), (other, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::tests::{db, healthy_host, subnet_with_gateway};
+    use super::*;
+    use crate::hosts::candidates;
+    use sqlx::PgPool;
+
+    async fn another_gateway(pool: &PgPool, host: Option<Uuid>, memory_mib: Option<i32>) {
+        sqlx::query(
+            "WITH project AS (
+                 INSERT INTO projects (name) VALUES ('another') RETURNING id
+             ), vpc_resource AS (
+                 INSERT INTO resources (project_id, kind, name)
+                 SELECT id, 'vpc', 'another' FROM project RETURNING id, project_id
+             ), vpc AS (
+                 INSERT INTO vpcs (id, vrf_vni, sdn_zone)
+                 SELECT id, 6002, 'another' FROM vpc_resource
+             ), gateway_resource AS (
+                 INSERT INTO resources (project_id, kind, name, parent_id)
+                 SELECT project_id, 'gateway', 'gateway', id FROM vpc_resource
+                 RETURNING id, parent_id
+             )
+             INSERT INTO vpc_gateways (id, vpc_id, host_id, memory_mib)
+             SELECT id, parent_id, $1, $2 FROM gateway_resource",
+        )
+        .bind(host)
+        .bind(memory_mib)
+        .execute(pool)
+        .await
+        .expect("insert another gateway");
+    }
+
+    async fn vm_on_host(pool: &PgPool, host: Uuid, subnet: Uuid) {
+        sqlx::query(
+            "WITH vm_resource AS (
+                 INSERT INTO resources (project_id, kind, name)
+                 SELECT project_id, 'vm', 'test-vm' FROM resources WHERE id = $2
+                 RETURNING id
+             ), release AS (
+                 INSERT INTO image_releases (distro, release, display_name)
+                 VALUES ('ubuntu', '24.04', 'Ubuntu') RETURNING id
+             ), build AS (
+                 INSERT INTO image_builds (release_id, serial, reason)
+                 SELECT id, '1', 'new_release' FROM release RETURNING id
+             ), class AS (
+                 INSERT INTO storage_classes (name) VALUES ('capacity-test') RETURNING id
+             ), vmid AS (
+                 INSERT INTO vmids (vmid, purpose) VALUES (10000, 'vm') RETURNING vmid
+             )
+             INSERT INTO virtual_machines (id, vmid, subnet_id, host_id, image_build_id,
+                 vcpu, memory_mib, boot_disk_gib, boot_storage_class_id, mac_address, login_user)
+             SELECT vm_resource.id, vmid.vmid, $2, $1, build.id,
+                    2, 1024, 10, class.id, 'aa:bb:cc:dd:ee:ff', 'ubuntu'
+             FROM vm_resource, vmid, build, class",
+        )
+        .bind(host)
+        .bind(subnet)
+        .execute(pool)
+        .await
+        .expect("insert VM");
+    }
+
+    #[tokio::test]
+    async fn candidates_count_gateway_memory_not_vcpu() {
+        let Some((_test, db)) = db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let host = healthy_host(pool, "a", "node-1").await;
+        let subnet = subnet_with_gateway(pool, host).await;
+        sqlx::query("UPDATE vpc_gateways SET memory_mib = 128")
+            .execute(pool)
+            .await
+            .expect("size gateway");
+        another_gateway(pool, Some(host), Some(128)).await;
+        vm_on_host(pool, host, subnet).await;
+
+        let candidate = candidates(pool)
+            .await
+            .expect("placement candidates")
+            .remove(0);
+        assert_eq!(candidate.used_vcpu, 2);
+        assert_eq!(candidate.used_memory_mib, 1280);
+    }
+
+    #[tokio::test]
+    async fn candidates_ignore_unplaced_or_unsized_gateways() {
+        let Some((_test, db)) = db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let host = healthy_host(pool, "a", "node-1").await;
+        subnet_with_gateway(pool, host).await;
+        another_gateway(pool, None, Some(128)).await;
+
+        let candidate = candidates(pool)
+            .await
+            .expect("placement candidates")
+            .remove(0);
+        assert_eq!(candidate.used_memory_mib, 0);
+    }
+
+    #[tokio::test]
+    async fn pick_host_skips_a_host_without_room_for_a_gateway() {
+        let Some((_test, db)) = db().await else {
+            return;
+        };
+        let pool = db.pool();
+        let first = healthy_host(pool, "a", "node-1").await;
+        let second = healthy_host(pool, "b", "node-2").await;
+        let subnet = subnet_with_gateway(pool, first).await;
+        vm_on_host(pool, first, subnet).await;
+        sqlx::query("UPDATE vpc_gateways SET memory_mib = 128")
+            .execute(pool)
+            .await
+            .expect("size first gateway");
+        another_gateway(pool, Some(second), Some(128)).await;
+        sqlx::query(
+            "UPDATE hosts SET memory_mib = memory_reserve_mib + CASE
+                WHEN id = $1 THEN 1024 + 128 + 64 ELSE 128 + 128 END",
+        )
+        .bind(first)
+        .execute(pool)
+        .await
+        .expect("set host capacity");
+
+        assert_eq!(pick_host(pool, 64).await.unwrap().unwrap().0, first);
+        assert_eq!(pick_host(pool, 128).await.unwrap().unwrap().0, second);
+        assert_eq!(pick_host(pool, 129).await.unwrap(), None);
     }
 }

@@ -163,6 +163,9 @@ async fn allocate_and_place(
     id: Uuid,
     status: &mut GatewayStatus,
 ) -> Result<Placement, UserError> {
+    let need_memory_mib = nephos_store::gateway_memory_mib(pool)
+        .await
+        .map_err(database_error)?;
     let mut tx = pool.begin().await.map_err(database_error)?;
     if lock_project_for_vmid(&mut tx, id).await? {
         tx.commit().await.map_err(database_error)?;
@@ -226,7 +229,7 @@ async fn allocate_and_place(
             .await
             .map_err(database_error)?;
         (Some((node, host_id)), false)
-    } else if let Some((picked_host, node)) = gateways::pick_host(&mut *tx)
+    } else if let Some((picked_host, node)) = gateways::pick_host(&mut *tx, need_memory_mib)
         .await
         .map_err(database_error)?
     {
