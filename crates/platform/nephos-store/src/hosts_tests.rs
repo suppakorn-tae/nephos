@@ -187,13 +187,9 @@ async fn candidates_use_the_set_limits() {
 async fn a_tiny_host_defaults_to_zero_memory() {
     let Some((_t, db)) = db().await else { return };
     let pool = db.pool();
-    // 0001's `hosts_check1` ties the old reserve column (default 4 GiB) to
-    // memory_mib, so no host at or below 4 GiB can exist while it stands;
-    // the column goes away in #452, so drop the check for this test.
-    sqlx::query("ALTER TABLE hosts DROP CONSTRAINT hosts_check1")
-        .execute(pool)
-        .await
-        .unwrap();
+    // 0001's `hosts_check1` tied the old reserve column (default 4 GiB) to
+    // memory_mib; #452 dropped the column and the check went with it, so a
+    // host at or below 4 GiB can exist now.
     // 2 GiB of memory: greatest(2048 - 4096, 0) = 0, so no VM fits by default.
     sqlx::query(
         "INSERT INTO hosts (name, pve_node, cpu_threads, memory_mib) \
