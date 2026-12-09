@@ -21,6 +21,7 @@ use nephos_engine::operations::adapter::TypedProvider;
 use nephos_engine::queue::Queue;
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
+use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::{VmCtx, VmProvider};
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
@@ -198,7 +199,7 @@ async fn serve() -> anyhow::Result<()> {
 }
 
 /// Builds the engine with the typed providers registered by kind (VPC,
-/// subnet, VM), and starts the cluster-gate poll task (NFR-06).
+/// subnet, gateway, VM), and starts the cluster-gate poll task (NFR-06).
 ///
 /// The guarded Proxmox client comes from the `proxmox_connections` row and
 /// the secrets store (DB-09); ARC-01 keeps Proxmox traffic inside
@@ -221,6 +222,13 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         r.register(Box::new(TypedProvider::new(
             SubnetProvider,
             SubnetCtx::new(pool.clone(), pve.clone(), default_vpc_range()),
+        )));
+        r.register(Box::new(TypedProvider::new(
+            GatewayProvider,
+            GatewayCtx {
+                pool: pool.clone(),
+                pve: Arc::new(pve.clone()),
+            },
         )));
         r.register(Box::new(TypedProvider::new(VmProvider, vm_ctx)));
         r

@@ -1988,6 +1988,7 @@ dependencies = [
  "ipnet",
  "nephos-api",
  "nephos-engine",
+ "nephos-prov-gateway",
  "nephos-prov-subnet",
  "nephos-prov-vm",
  "nephos-prov-vpc",
@@ -2117,6 +2118,25 @@ dependencies = [
 [[package]]
 name = "nephos-prov-addon"
 version = "0.0.0"
+
+[[package]]
+name = "nephos-prov-gateway"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "nephos-core",
+ "nephos-engine",
+ "nephos-ipam",
+ "nephos-store",
+ "pve-client",
+ "serde",
+ "sqlx",
+ "time",
+ "tokio",
+ "tracing",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-image"

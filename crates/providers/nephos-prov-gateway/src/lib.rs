@@ -1,0 +1,48 @@
+//! The VPC gateway provider (NET-11): one unprivileged Debian LXC per VPC with
+//! a leg in every subnet (`.2`), DHCP/DNS configured by the host agent.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use utoipa::ToSchema;
+
+mod provider;
+mod pve;
+
+pub use pve::GatewayPve;
+
+pub const TEMPLATE_STORAGE: &str = "local";
+pub const TEMPLATE_PREFIX: &str = "debian-13-standard";
+pub const CORES: u32 = 1;
+pub const MEMORY_MIB: u32 = 128;
+pub const ROOTFS_GIB: u32 = 2;
+
+/// The gateway takes its configuration from its owning VPC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GatewaySpec {}
+
+/// Gateway allocations and appliance download checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GatewayStatus {
+    #[serde(default)]
+    pub ct_vmid: Option<u32>,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// The appliance's volume ID on this node.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// The UPID of the task being waited on.
+    #[serde(default)]
+    pub task: Option<String>,
+}
+
+pub struct GatewayCtx {
+    pub pool: PgPool,
+    pub pve: Arc<dyn GatewayPve>,
+}
+
+pub struct GatewayProvider;
+
+#[cfg(test)]
+mod tests;
