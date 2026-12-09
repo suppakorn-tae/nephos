@@ -147,6 +147,7 @@ impl FromRequestParts<AppState> for AgentHost {
 mod admin;
 mod ca;
 mod ca_store;
+mod gateways;
 pub mod mtls;
 
 pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
@@ -267,16 +268,22 @@ async fn config(
         .await?;
     // The per-host sections are filled in by the network providers as they land; a host
     // with nothing assigned gets the complete, empty config (empty means "none of these").
-    Ok(Json(DesiredHostConfig {
+    let config = DesiredHostConfig {
         protocol_version: PROTOCOL_VERSION,
         host_id: ResourceId::from_uuid(host_id),
         version: u64::try_from(version).unwrap_or_default(),
         nat_rules: Vec::new(),
         vrf_routes: Vec::new(),
         keepalived_instances: Vec::new(),
-        gateways: Vec::new(),
+        gateways: gateways::gateways_for_host(state.db().pool(), host_id).await?,
         arp_probes: Vec::new(),
-    }))
+    };
+    // A config that does not validate must not reach an agent: it keeps its last
+    // good config (#199) and the panel answers `500` instead.
+    config
+        .validate()
+        .map_err(|e| AgentError::Internal(e.to_string()))?;
+    Ok(Json(config))
 }
 
 async fn report(
@@ -344,6 +351,9 @@ mod test_support;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod gateways_tests;
 
 #[cfg(test)]
 mod ca_tests;
