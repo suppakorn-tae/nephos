@@ -90,27 +90,27 @@ impl Provider for SubnetProvider {
         };
         let vnet_id = vnet_id.as_str();
 
-        // Step 1b: an apply is in flight. Nothing new is staged until it ends
-        // (so what it covers is exactly what `needs_apply` recorded).
-        if let Some(upid) = r.status.apply_task.clone() {
-            match ctx.sdn.apply_state(&upid).await {
-                Ok(ApplyState::Running) => {
-                    return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
+        // Step 1b: an apply is in flight (its ticket was taken in step 5).
+        // Nothing new is staged until the batched applier reaches the ticket.
+        if let Some(ticket) = r.status.apply_ticket {
+            match nephos_store::sdn_apply::progress(&ctx.pool).await {
+                Ok((applied, err)) => {
+                    if applied >= ticket {
+                        // The applier reached our ticket: everything staged is
+                        // live. Clear the ticket and keep going.
+                        r.status.apply_ticket = None;
+                        r.status.needs_apply = false;
+                    } else {
+                        // Not applied yet; a failed apply is retried by the
+                        // applier, so we just wait (never an operation failure).
+                        let reason = err
+                            .map(|e| format!("sdn apply failed, retrying: {e}"))
+                            .unwrap_or_else(|| "sdn apply".to_owned());
+                        return Outcome::Wait(WaitReason::new(reason), APPLY_POLL);
+                    }
                 }
-                Ok(ApplyState::Done) => {
-                    r.status.apply_task = None;
-                    r.status.needs_apply = false;
-                }
-                Ok(ApplyState::Failed(exit)) => {
-                    // Staged changes stay staged: the next run applies again.
-                    r.status.apply_task = None;
-                    return Outcome::Failed(UserError::new(
-                        format!("failed to apply SDN: {exit}"),
-                        Some("check the Proxmox task log".to_owned()),
-                    ));
-                }
-                // could not ask: the task may be fine, ask again soon
-                Err(_) => return Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER),
+                // could not read progress: the applier will catch up, ask again
+                Err(_) => return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL),
             }
         }
 
@@ -237,17 +237,18 @@ impl Provider for SubnetProvider {
             return Outcome::Wait(WaitReason::new("saving internet access"), RETRY_AFTER);
         }
 
-        // Step 5: apply what was staged (only when something was) and keep
-        // the task ID. Ready is marked once the task has finished (step 1b).
+        // Step 5: take an SDN apply ticket for what was staged, then wait for
+        // the batched applier to reach it (step 1b). Ready is marked once the
+        // ticket is applied.
         if r.status.needs_apply {
-            match ctx.sdn.apply().await {
-                Ok(upid) => {
-                    r.status.apply_task = Some(upid);
+            match nephos_store::sdn_apply::request(&ctx.pool).await {
+                Ok(ticket) => {
+                    r.status.apply_ticket = Some(ticket);
                     return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
                 }
                 // the cluster-wide apply can collide with another provider's
                 Err(e) => {
-                    tracing::warn!(error = %e, "sdn apply failed, will retry");
+                    tracing::warn!(error = %e, "failed to request an SDN apply ticket, will retry");
                     return Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER);
                 }
             }
@@ -286,31 +287,24 @@ impl Provider for SubnetProvider {
         let vnet_id = vnet_id.as_str();
         let cidr = cidr.as_str();
 
-        // An apply issued for the removal: wait for it. This comes first, so
-        // nothing is staged while it runs.
-        if let Some(upid) = r.status.apply_task.clone() {
-            match ctx.sdn.apply_state(&upid).await {
-                Ok(ApplyState::Running) | Err(_) => {
-                    return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
-                }
-                Ok(ApplyState::Done) => {
-                    // Only an apply issued after the removal covers it; one
-                    // left over from reconcile may predate the delete.
-                    if r.status.removal_task {
+        // An apply covering the removal is in flight: wait for it. A ticket
+        // taken after the removal is staged always covers it, so there is no
+        // separate "removal apply" flag.
+        if let Some(ticket) = r.status.apply_ticket {
+            match nephos_store::sdn_apply::progress(&ctx.pool).await {
+                Ok((applied, err)) => {
+                    if applied >= ticket {
+                        // The removal is live. Clear the ticket and finish.
+                        r.status.apply_ticket = None;
                         r.status.removal_applied = true;
+                    } else {
+                        let reason = err
+                            .map(|e| format!("sdn apply failed, retrying: {e}"))
+                            .unwrap_or_else(|| "sdn apply".to_owned());
+                        return Outcome::Wait(WaitReason::new(reason), APPLY_POLL);
                     }
-                    r.status.apply_task = None;
-                    r.status.removal_task = false;
-                    r.status.needs_apply = false;
                 }
-                Ok(ApplyState::Failed(exit)) => {
-                    r.status.apply_task = None;
-                    r.status.removal_task = false;
-                    return Outcome::Failed(UserError::new(
-                        format!("failed to apply SDN: {exit}"),
-                        Some("check the Proxmox task log".to_owned()),
-                    ));
-                }
+                Err(_) => return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL),
             }
         }
 
@@ -340,23 +334,20 @@ impl Provider for SubnetProvider {
             Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
         }
 
-        // Both objects are gone from Proxmox's configuration, but whether the
-        // removal went live is not read from there: a lost status write could
-        // hide a staged delete. So apply once for every delete run that has
-        // not recorded a finished apply (applying nothing is harmless).
+        // Both objects are gone from Proxmox's configuration. Apply once for
+        // every delete run that has not recorded a finished apply (applying
+        // nothing is harmless).
         if !r.status.removal_applied {
-            return match ctx.sdn.apply().await {
-                Ok(upid) => {
-                    r.status.apply_task = Some(upid);
-                    r.status.removal_task = true;
-                    Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL)
+            match nephos_store::sdn_apply::request(&ctx.pool).await {
+                Ok(ticket) => {
+                    r.status.apply_ticket = Some(ticket);
+                    return Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL);
                 }
-                // the cluster-wide apply can collide with another provider's
                 Err(e) => {
-                    tracing::warn!(error = %e, "sdn apply failed, will retry");
-                    Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER)
+                    tracing::warn!(error = %e, "failed to request an SDN apply ticket, will retry");
+                    return Outcome::Wait(WaitReason::new("sdn apply"), RETRY_AFTER);
                 }
-            };
+            }
         }
 
         r.phase = Phase::Deleting;

@@ -157,11 +157,33 @@ pub(super) fn ctx_for(pool: &sqlx::PgPool, sdn: &FakeSdn) -> Ctx {
 
 pub(super) async fn run(provider: &SubnetProvider, ctx: &Ctx, r: &mut Resource<Spec, Status>) {
     for _ in 0..12 {
-        if matches!(provider.reconcile(ctx, r).await, Outcome::Done) {
-            return;
+        match provider.reconcile(ctx, r).await {
+            Outcome::Done => return,
+            Outcome::Wait(..) => {
+                // Simulate the batched SDN applier reaching the ticket.
+                apply_ticket(&ctx.pool).await;
+            }
+            Outcome::Progress(_) => {}
+            other => panic!("unexpected outcome {other:?}"),
         }
     }
     panic!("did not settle");
+}
+
+/// Simulate the batched SDN applier reaching the newest ticket, so a provider
+/// waiting on `apply_ticket` can progress.
+pub(super) async fn apply_ticket(pool: &sqlx::PgPool) {
+    let _ = sqlx::query("UPDATE sdn_apply SET applied_seq = requested_seq WHERE id = 1")
+        .execute(pool)
+        .await;
+}
+
+/// The newest SDN apply ticket requested (`requested_seq`), or `0` if none.
+pub(super) async fn requested_seq(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("select coalesce(requested_seq, 0) from sdn_apply where id = 1")
+        .fetch_one(pool)
+        .await
+        .expect("requested_seq")
 }
 
 pub(super) async fn internet_access(pool: &sqlx::PgPool, id: ResourceId) -> bool {

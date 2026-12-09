@@ -32,7 +32,10 @@ async fn full_reconcile_is_idempotent_and_creates_vnet_and_subnet() {
             Outcome::Progress(_) => {
                 step_count += 1;
             }
-            Outcome::Wait(..) => {}
+            Outcome::Wait(..) => {
+                // Simulate the batched applier reaching the apply ticket.
+                apply_ticket(&pool).await;
+            }
             other => panic!("unexpected outcome {other:?}"),
         }
     }
@@ -45,7 +48,7 @@ async fn full_reconcile_is_idempotent_and_creates_vnet_and_subnet() {
     assert!(r.status.vnet_created);
     assert!(r.status.subnet_created);
     assert!(r.status.snat);
-    assert!(sdn.applied(), "SDN apply was staged");
+    assert!(requested_seq(&pool).await >= 1, "SDN apply was staged");
     assert!(
         sdn.vnets()
             .iter()
@@ -58,12 +61,12 @@ async fn full_reconcile_is_idempotent_and_creates_vnet_and_subnet() {
     );
 
     // Second run: already at spec, nothing happens again (ARC-03).
-    let applied = sdn.applied_count();
+    let applied = requested_seq(&pool).await;
     let before = r.clone();
     assert_eq!(provider.reconcile(&ctx, &mut r).await, Outcome::Done);
     assert_eq!(provider.reconcile(&ctx, &mut r).await, Outcome::Done);
     assert_eq!(r, before);
-    assert_eq!(sdn.applied_count(), applied, "no second apply");
+    assert_eq!(requested_seq(&pool).await, applied, "no second apply");
 
     // VNet and subnet were staged only once each.
     let vnets = sdn.vnets();

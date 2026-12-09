@@ -29,7 +29,7 @@ use nephos_core::resource::{Phase, Resource};
 use nephos_core::utoipa::ToSchema;
 use pve_client::PveClient;
 use pve_client::SubnetUpdate;
-use sdn::{ApplyState, Sdn};
+use sdn::Sdn;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -92,22 +92,18 @@ pub struct Status {
     /// Something is staged in Proxmox that has not been applied yet.
     #[serde(default)]
     pub needs_apply: bool,
-    /// The SDN apply task (UPID) issued for what is staged. Ready is marked
-    /// only after it finished.
+    /// SDN apply ticket taken after staging; the subnet is ready once
+    /// `applied_seq >= apply_ticket` in the batched applier (AD-05).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apply_task: Option<String>,
+    pub apply_ticket: Option<i64>,
     /// The SDN subnet vanished while its SNAT flag was being changed and is
     /// being created again (a failure then waits instead of failing, so a
     /// running guest keeps its gateway).
     #[serde(default)]
     pub recreating: bool,
-    /// The removal staged by `delete` was applied.
+    /// The removal staged by `delete` was applied (its apply ticket reached).
     #[serde(default)]
     pub removal_applied: bool,
-    /// `apply_task` was issued by `delete` for the removal (not a task left
-    /// over from `reconcile`, which does not cover it).
-    #[serde(default)]
-    pub removal_task: bool,
 }
 
 /// Services the provider needs while working. `pool` feeds [`nephos_ipam`]
