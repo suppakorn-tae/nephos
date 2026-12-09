@@ -37,8 +37,8 @@ pub async fn request_reconcile(
 /// when the resource does not exist.
 ///
 /// The resource row is locked first, so concurrent requests take turns. A
-/// resource already deleting keeps its latest delete operation and gets no
-/// second one (ARC-03).
+/// resource already deleting keeps its latest delete operation unless it
+/// failed. In that case a new operation queues a retry (ARC-03).
 pub async fn request_delete(
     conn: &mut PgConnection,
     resource_id: Uuid,
@@ -54,15 +54,15 @@ pub async fn request_delete(
         return Ok(None);
     };
     if deleting {
-        let earlier: Option<Uuid> = sqlx::query_scalar(
-            "select id from operations where resource_id = $1 and action = 'delete'
+        let earlier: Option<(Uuid, bool)> = sqlx::query_as(
+            "select id, status <> 'failed' from operations where resource_id = $1 and action = 'delete'
              order by created_at desc, id desc limit 1",
         )
         .bind(resource_id)
         .fetch_optional(&mut *conn)
         .await?;
-        if earlier.is_some() {
-            return Ok(earlier);
+        if let Some((id, true)) = earlier {
+            return Ok(Some(id));
         }
     }
     sqlx::query(
@@ -74,10 +74,12 @@ pub async fn request_delete(
     .execute(&mut *conn)
     .await?;
     // Kind and name are copied so the operation reads well after the row goes (DB-08).
+    // The insertion time follows the resource lock order when transactions overlap.
     let operation_id: Uuid = sqlx::query_scalar(
         "insert into operations (project_id, resource_id, resource_kind, resource_name, action,
-                                 actor_id, target_generation)
-         select project_id, id, kind, name, 'delete', $2, generation from resources where id = $1
+                                 actor_id, target_generation, created_at)
+         select project_id, id, kind, name, 'delete', $2, generation, clock_timestamp()
+         from resources where id = $1
          returning id",
     )
     .bind(resource_id)
