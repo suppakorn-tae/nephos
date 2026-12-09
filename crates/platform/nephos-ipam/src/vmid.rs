@@ -4,6 +4,15 @@ use sqlx::PgPool;
 
 use crate::{DEFAULT_VMID_MIN, Error, MAX_ATTEMPTS, Result, VmidPurpose, lost_fk, lost_race};
 
+/// The insert every allocation attempt runs; shared by [`allocate_vmid`] and
+/// [`allocate_vmid_in`].
+const ALLOCATE_VMID_SQL: &str = "insert into vmids (vmid, purpose) \
+             select c, $2::vmid_purpose \
+               from (select $1::int as c union all select vmid + 1 from vmids where vmid >= $1) as t \
+              where not exists (select 1 from vmids x where x.vmid = t.c) \
+              order by c limit 1 \
+             returning vmid";
+
 /// Allocates the lowest free VMID at or above `min` (ISO-01). `min` below
 /// [`DEFAULT_VMID_MIN`] is refused so Nephos never touches VMIDs under 10000. The table has
 /// no owner column, so the caller must store the result on its own row
@@ -14,22 +23,64 @@ pub async fn allocate_vmid(pool: &PgPool, purpose: VmidPurpose, min: i32) -> Res
         return Err(Error::InvalidVmidMin(min));
     }
     for _ in 0..MAX_ATTEMPTS {
-        let inserted = sqlx::query_scalar::<_, i32>(
-            "insert into vmids (vmid, purpose) \
-             select c, $2::vmid_purpose \
-               from (select $1::int as c union all select vmid + 1 from vmids where vmid >= $1) as t \
-              where not exists (select 1 from vmids x where x.vmid = t.c) \
-              order by c limit 1 \
-             returning vmid",
-        )
-        .bind(min)
-        .bind(purpose.as_str())
-        .fetch_one(pool)
-        .await;
+        let inserted = sqlx::query_scalar::<_, i32>(ALLOCATE_VMID_SQL)
+            .bind(min)
+            .bind(purpose.as_str())
+            .fetch_one(pool)
+            .await;
         match inserted {
             Ok(vmid) => return Ok(vmid),
             Err(e) if lost_race(&e, "vmids") => {}
             Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Contended("vmids"))
+}
+
+/// [`allocate_vmid`] on a caller-owned transaction (pass `&mut *tx`): the
+/// VMID row commits or rolls back with the caller's other writes. Each
+/// attempt runs in a savepoint, so losing the race for a number (unique
+/// violation) does not abort the caller's transaction.
+pub async fn allocate_vmid_in(
+    conn: &mut sqlx::PgConnection,
+    purpose: VmidPurpose,
+    min: i32,
+) -> Result<i32> {
+    if min < DEFAULT_VMID_MIN {
+        return Err(Error::InvalidVmidMin(min));
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        sqlx::query("savepoint nephos_vmid")
+            .execute(&mut *conn)
+            .await?;
+        let inserted = sqlx::query_scalar::<_, i32>(ALLOCATE_VMID_SQL)
+            .bind(min)
+            .bind(purpose.as_str())
+            .fetch_one(&mut *conn)
+            .await;
+        match inserted {
+            Ok(vmid) => {
+                sqlx::query("release savepoint nephos_vmid")
+                    .execute(&mut *conn)
+                    .await?;
+                return Ok(vmid);
+            }
+            // A concurrent transaction inserted the same number: roll the
+            // attempt back to the savepoint and pick again, leaving the
+            // caller's transaction usable.
+            Err(e) if lost_race(&e, "vmids") => {
+                sqlx::query("rollback to savepoint nephos_vmid")
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            // Any other error: the attempt is undone, the caller's
+            // transaction stays usable, and the error is reported.
+            Err(e) => {
+                sqlx::query("rollback to savepoint nephos_vmid")
+                    .execute(&mut *conn)
+                    .await?;
+                return Err(e.into());
+            }
         }
     }
     Err(Error::Contended("vmids"))

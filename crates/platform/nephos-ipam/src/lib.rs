@@ -467,3 +467,5 @@ pub async fn release_pool_address(pool: &PgPool, ip_id: Uuid) -> Result<bool> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_vmid_in;
