@@ -1,11 +1,15 @@
 //! Running host commands (nft, ip, keepalived, systemctl): one trait so tests can fake them.
 
-use std::io::{self, Write as _};
+use std::io::{self, Read, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output as ProcessOutput, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub use crate::gateway::Output;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub trait Host: Send + Sync {
     /// Runs `program args...` directly, feeding `stdin` if given.
@@ -42,37 +46,8 @@ impl Host for RealHost {
                 "host command is not allowlisted",
             )));
         }
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(spawn)?;
-
-        let (output, input_result) = if let Some((data, mut pipe)) = stdin.zip(child.stdin.take()) {
-            thread::scope(|scope| {
-                let writer = thread::Builder::new()
-                    .spawn_scoped(scope, move || pipe.write_all(data))
-                    .inspect_err(|_| {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    })?;
-                // The standard library drains both output pipes while stdin is fed.
-                let output = child.wait_with_output()?;
-                let input_result = writer
-                    .join()
-                    .map_err(|_| io::Error::other("host command stdin writer panicked"))?;
-                Ok((output, input_result))
-            })
-            .map_err(spawn)?
-        } else {
-            (child.wait_with_output().map_err(spawn)?, Ok(()))
-        };
+        let (output, input_result) =
+            run_command(Command::new(program).args(args), stdin, COMMAND_TIMEOUT).map_err(spawn)?;
 
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() {
@@ -87,19 +62,100 @@ impl Host for RealHost {
                 stderr,
             });
         }
-        // Some commands, such as `ip -V`, can exit successfully without reading stdin.
-        input_result
-            .or_else(|error| match error.kind() {
-                io::ErrorKind::BrokenPipe => Ok(()),
-                _ => Err(error),
-            })
-            .map_err(spawn)?;
+        input_result.map_err(spawn)?;
         Ok(Output {
             success: true,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr,
         })
     }
+}
+
+fn run_command(
+    command: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<(ProcessOutput, io::Result<()>)> {
+    let mut child = command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    collect_output(&mut child, stdin, Instant::now() + timeout).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })
+}
+
+fn collect_output(
+    child: &mut Child,
+    stdin: Option<&[u8]>,
+    deadline: Instant,
+) -> io::Result<(ProcessOutput, io::Result<()>)> {
+    let stdout = drain(child.stdout.take())?;
+    let stderr = drain(child.stderr.take())?;
+    let writer = if let Some(data) = stdin {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("host command stdin is missing"))?;
+        let data = data.to_vec();
+        Some(thread::Builder::new().spawn(move || pipe.write_all(&data))?)
+    } else {
+        None
+    };
+
+    // A command can block on any of the pipes. Use the same deadline for exit
+    // and I/O, including when a descendant inherits a pipe after the child exits.
+    let status = loop {
+        if let Some(status) = child.try_wait()?
+            && stdout.is_finished()
+            && stderr.is_finished()
+            && writer.as_ref().is_none_or(thread::JoinHandle::is_finished)
+        {
+            break status;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "host command timed out",
+            ));
+        }
+        thread::sleep(remaining.min(POLL_INTERVAL));
+    };
+    let input_result = match writer {
+        Some(writer) => join_io(writer),
+        None => Ok(()),
+    };
+    Ok((
+        ProcessOutput {
+            status,
+            stdout: join_io(stdout)?,
+            stderr: join_io(stderr)?,
+        },
+        input_result,
+    ))
+}
+
+fn drain(
+    pipe: Option<impl Read + Send + 'static>,
+) -> io::Result<thread::JoinHandle<io::Result<Vec<u8>>>> {
+    let mut pipe = pipe.ok_or_else(|| io::Error::other("host command output pipe is missing"))?;
+    thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn join_io<T>(task: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
+    task.join()
+        .map_err(|_| io::Error::other("host command I/O worker panicked"))?
 }
 
 /// Runs a command and rejects unsuccessful output. A bare unsuccessful [`Output`]
@@ -182,10 +238,31 @@ mod tests {
 
     #[test]
     fn runs_a_program_with_stdin() {
-        let input = vec![b'x'; 128 * 1024];
-        let output = run_ok(&RealHost, "ip", &["-V"], Some(&input)).unwrap();
+        let output = run_ok(&RealHost, "ip", &["-V"], Some(b"")).unwrap();
         assert!(output.success);
         assert!(output.stdout.contains("iproute2"));
+        let comments = b"# nephos test\n".repeat(8192);
+        assert!(run_ok(&RealHost, "ip", &["-batch", "-"], Some(&comments)).is_ok());
+    }
+
+    #[test]
+    fn rejects_incomplete_stdin_even_on_success() {
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let error = run_ok(&RealHost, "ip", &["-V"], Some(&input)).unwrap_err();
+        assert!(matches!(error, HostError::Spawn { source, .. }
+            if source.kind() == io::ErrorKind::BrokenPipe));
+    }
+
+    #[test]
+    fn times_out_a_child_that_never_reads_stdin() {
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let error = run_command(
+            Command::new("sleep").arg("60"),
+            Some(&input),
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
