@@ -423,54 +423,6 @@ impl Queue {
         Ok(FailOutcome::Requeued { attempts, retry_in })
     }
 
-    /// Ends the work of a job that is gone for good (retries spent, or
-    /// dead-lettered by the reaper), in the transaction that deleted it.
-    ///
-    /// The job's operation fails with `reason`; a job without an operation id
-    /// fails the resource's open `reconcile` operations instead (the reconciler
-    /// made its own); other job types never sweep by resource. A `reconcile` job also moves a resource that is not at
-    /// spec to `error`, so the dashboard shows why nothing happens. Running
-    /// this again changes nothing: only open operations and resources not yet
-    /// in `error` are touched.
-    async fn fail_dead_work(
-        tx: &mut Tx<'_>,
-        job_type: &str,
-        resource_id: Option<Uuid>,
-        operation_id: Option<Uuid>,
-        reason: &str,
-    ) -> Result<()> {
-        sqlx::query(
-            "update operations set status = 'failed', finished_at = clock_timestamp(),
-                    error_message = $3
-             where status in ('queued', 'running', 'waiting')
-               and (id = $1
-                    or ($1::uuid is null and $2::uuid is not null and $4 = 'reconcile'
-                        and resource_id = $2 and action = 'reconcile'))",
-        )
-        .bind(operation_id)
-        .bind(resource_id)
-        .bind(reason)
-        .bind(job_type)
-        .execute(&mut **tx)
-        .await?;
-        if job_type == "reconcile"
-            && let Some(resource_id) = resource_id
-        {
-            sqlx::query(
-                "update resources
-                 set phase = 'error', error_reason = $2, updated_at = now()
-                 where id = $1 and deleting_at is null
-                   and observed_generation < generation
-                   and (phase <> 'error' or error_reason is distinct from $2)",
-            )
-            .bind(resource_id)
-            .bind(reason)
-            .execute(&mut **tx)
-            .await?;
-        }
-        Ok(())
-    }
-
     /// Takes the per-resource claim lock and says whether no job holds the
     /// resource right now. Claims for the same resource serialize on a
     /// transaction-scoped advisory lock; the re-check runs under it in a fresh

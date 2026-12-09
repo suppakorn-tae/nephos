@@ -311,6 +311,80 @@ async fn fail_requeues_with_growing_backoff_and_exhausts() {
 }
 
 #[tokio::test]
+async fn exhausting_a_delete_predecessor_preserves_its_successor() {
+    let Some((_test, db)) = database().await else {
+        return;
+    };
+    let pool = db.pool();
+    let queue = Queue::new(pool);
+    let resource = make_resource(pool).await;
+    let operation: Uuid = sqlx::query_scalar(
+        "insert into operations (resource_id, resource_kind, resource_name, action, status)
+         values ($1, 'vpc', 'delete-progress', 'delete', 'running') returning id",
+    )
+    .bind(resource)
+    .fetch_one(pool)
+    .await
+    .expect("insert delete operation");
+    let worker = worker("delete-worker");
+    let status = || async {
+        sqlx::query_scalar::<_, String>("select status::text from operations where id = $1")
+            .bind(operation)
+            .fetch_one(pool)
+            .await
+            .expect("read delete status")
+    };
+    let expire_with_budget_spent = |id| async move {
+        sqlx::query(
+            "update jobs set attempts = $2, lease_expires_at = now() - interval '1 second'
+             where id = $1",
+        )
+        .bind(id)
+        .bind(REAP_DEAD_LETTER_LIMIT - 1)
+        .execute(pool)
+        .await
+        .expect("expire worker lease at the retry limit");
+    };
+
+    queue
+        .enqueue(
+            &NewJob::new("reconcile", "predecessor")
+                .for_resource(resource)
+                .for_operation(operation),
+        )
+        .await
+        .expect("enqueue predecessor");
+    let predecessor = queue
+        .claim(&worker, LEASE)
+        .await
+        .expect("claim")
+        .expect("predecessor");
+    let successor = queue
+        .enqueue(
+            &NewJob::new("reconcile", "successor")
+                .for_resource(resource)
+                .for_operation(operation),
+        )
+        .await
+        .expect("commit successor before settling predecessor");
+
+    expire_with_budget_spent(predecessor.id).await;
+    assert_eq!(queue.reap_expired().await.expect("reap predecessor"), 1);
+    assert_eq!(status().await, "running");
+    let next = queue
+        .claim(&worker, LEASE)
+        .await
+        .expect("claim")
+        .expect("successor");
+    assert_eq!(next.id, successor.id);
+
+    expire_with_budget_spent(next.id).await;
+    assert_eq!(queue.reap_expired().await.expect("reap last job"), 1);
+    assert_eq!(status().await, "failed");
+    assert_eq!(jobs_in_queue(pool).await, 0);
+}
+
+#[tokio::test]
 async fn a_dead_workers_lease_is_reaped_and_reclaimed() {
     let Some((_test, db)) = database().await else {
         return;

@@ -495,6 +495,7 @@ async fn an_old_create_wait_does_not_take_over_an_explicit_delete() {
             let retry = delete_request().await;
             assert_ne!(first, retry);
             let stale = reconciler.run_once().await.expect("settle stale wait");
+            assert_eq!(operation(create).await.1, "cancelled");
             let deletion = reconciler.run_once().await.expect("run explicit retry");
             assert_eq!(
                 operation(retry).await,
@@ -516,7 +517,7 @@ async fn an_old_create_wait_does_not_take_over_an_explicit_delete() {
                 Some(failure)
             );
             let create = operation(create).await;
-            assert_eq!(create.1, "waiting");
+            assert_eq!(create.1, "cancelled");
             assert_eq!(create.3, ["wait"]);
         }
         assert_eq!(operation(first).await.1, "failed");

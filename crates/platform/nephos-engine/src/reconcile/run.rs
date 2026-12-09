@@ -15,11 +15,24 @@ impl Reconciler {
             if let Some((delete, failure)) =
                 delete_operation_for_dispatch(&self.pool, resource_id, adopt).await?
             {
+                // The explicit delete owns the resource. A superseded wait
+                // will lose its job, so settle its operation too.
+                if let Some(operation) = adopt
+                    && operation != delete
+                {
+                    sqlx::query(
+                        "update operations set status = 'cancelled', finished_at = clock_timestamp()
+                         where id = $1 and resource_id = $2 and action <> 'delete'
+                           and status in ('queued', 'running', 'waiting')",
+                    )
+                    .bind(operation)
+                    .bind(resource_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
                 if let Some(reason) = failure {
                     return Ok(Run::new(ReconcileOutcome::Errored { reason }, None));
                 }
-                // The explicit delete has its own job. An older wait must
-                // settle without recording provider work under its operation.
                 if adopt != Some(delete) {
                     return Ok(Run::new(ReconcileOutcome::Current, None));
                 }

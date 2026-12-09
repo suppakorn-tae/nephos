@@ -2,7 +2,7 @@
 
 use uuid::Uuid;
 
-use super::{Queue, Result};
+use super::{Queue, Result, Tx};
 use crate::project::{FINALIZE_JOB, finalize_project_id};
 
 /// Ordinary jobs whose leases keep expiring use the default retry budget.
@@ -77,5 +77,54 @@ impl Queue {
         Self::notify(&mut tx, &self.channel).await?;
         tx.commit().await?;
         Ok(reaped.len() as u64)
+    }
+
+    /// Records a terminal job failure in the transaction that deleted the job.
+    ///
+    /// A delete checkpoint can have a successor on the same operation before
+    /// its predecessor settles. The operation fails when its last job is
+    /// exhausted. Other operations use the normal per-job failure rule.
+    pub(super) async fn fail_dead_work(
+        tx: &mut Tx<'_>,
+        job_type: &str,
+        resource_id: Option<Uuid>,
+        operation_id: Option<Uuid>,
+        reason: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "update operations set status = 'failed', finished_at = clock_timestamp(),
+                    error_message = $3
+             where status in ('queued', 'running', 'waiting')
+               and (id = $1
+                    or ($1::uuid is null and $2::uuid is not null and $4 = 'reconcile'
+                        and resource_id = $2 and action = 'reconcile'))
+               and not ($4 = 'reconcile' and action = 'delete' and exists (
+                   select 1 from jobs
+                   where job_type = 'reconcile' and resource_id = $2
+                     and operation_id = operations.id
+               ))",
+        )
+        .bind(operation_id)
+        .bind(resource_id)
+        .bind(reason)
+        .bind(job_type)
+        .execute(&mut **tx)
+        .await?;
+        if job_type == "reconcile"
+            && let Some(resource_id) = resource_id
+        {
+            sqlx::query(
+                "update resources
+                 set phase = 'error', error_reason = $2, updated_at = now()
+                 where id = $1 and deleting_at is null
+                   and observed_generation < generation
+                   and (phase <> 'error' or error_reason is distinct from $2)",
+            )
+            .bind(resource_id)
+            .bind(reason)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
     }
 }
