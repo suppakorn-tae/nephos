@@ -70,6 +70,9 @@ jobs:
       - name: Form the two-node cluster
         run: ci/lab/cluster.sh
 
+      - name: Create the EVPN VPC and the test container
+        run: ci/lab/vpc.sh
+
       - name: Show the cluster status
         run: |
           . ci/lab/lib.sh
@@ -84,8 +87,9 @@ jobs:
           mkdir -p ~/pve-nested/lab-diag
           . ci/lab/lib.sh
           for n in 1 2; do
-            lab_ssh "$n" 'journalctl -b --no-pager -u pve-cluster -u pvedaemon -u pveproxy -u corosync | tail -n 300; echo; pvecm status; echo; ip -br link; echo; cat /etc/network/interfaces' > ~/pve-nested/lab-diag/node-$n.txt 2>&1 || true
+            lab_ssh "$n" 'journalctl -b --no-pager -u pve-cluster -u pvedaemon -u pveproxy -u corosync -u frr | tail -n 300; echo; pvecm status; echo; ip -br link; echo; ip vrf show; echo; pvesh get /cluster/sdn/zones --output-format json 2>&1; echo; pvesh get /cluster/sdn/vnets --output-format json 2>&1; echo; systemctl is-active frr; echo; vtysh -c "show bgp summary" 2>&1 | head -n 40; echo; cat /etc/network/interfaces' > ~/pve-nested/lab-diag/node-$n.txt 2>&1 || true
           done
+          lab_ssh 2 'pct list; echo; pct config 10100 2>&1; echo; pct status 10100 2>&1; echo; ip -br addr show labv 2>&1' > ~/pve-nested/lab-diag/node-2-vpc.txt 2>&1 || true
           cp ~/pve-nested/lab-*-serial.log ~/pve-nested/lab-diag/ 2>/dev/null || true
           sudo ip -d link show > ~/pve-nested/lab-diag/runner-links.txt 2>&1 || true
           sudo ip netns exec router ip addr > ~/pve-nested/lab-diag/router-netns.txt 2>&1 || true
