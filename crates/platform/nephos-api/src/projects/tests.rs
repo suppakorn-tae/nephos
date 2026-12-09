@@ -20,6 +20,8 @@ use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 use crate::resources::{KindSpecs, VpcSpecStore};
 
+mod delete_race;
+
 /// A running API router with its own fresh, migrated database.
 struct TestServer {
     app: Router,
