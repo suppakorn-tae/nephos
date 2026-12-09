@@ -8,7 +8,7 @@ use nephos_core::provider::{Outcome, Provider, UserError, ValidationFailure};
 use nephos_core::resource::{Phase, Resource};
 use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in, release_vmid_in};
 use nephos_store::gateways;
-use pve_client::Upid;
+use pve_client::{Error as PveError, Upid};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -57,26 +57,55 @@ impl Provider for GatewayProvider {
                     return Outcome::Failed(pve_error("invalid gateway template task", error));
                 }
             };
-            let state = match ctx.pve.task_state(&upid).await {
-                Ok(state) => state,
-                Err(error) => {
+            match ctx.pve.task_state(&upid).await {
+                Ok(state) if state.status != "stopped" => return template_wait(),
+                Ok(state) => {
+                    r.status.task = None;
+                    let exit = state
+                        .exitstatus
+                        .as_deref()
+                        .unwrap_or("no exit status reported");
+                    if exit != "OK" && !exit.starts_with("WARNINGS") {
+                        return Outcome::Failed(UserError::new(
+                            format!("gateway template download failed: {exit}"),
+                            Some("check the appliance download in Proxmox and retry".into()),
+                        ));
+                    }
+                }
+                Err(PveError::Api {
+                    status: 400,
+                    message,
+                }) if message.contains(r#""upid":"no such task""#) => {
+                    // Proxmox reports a missing task log as an UPID parameter error.
+                    // Ensuring the template below checks storage before starting a download.
+                    r.status.task = None;
+                }
+                Err(
+                    error @ (PveError::Transport(_)
+                    | PveError::Api {
+                        status: 408 | 429 | 500..=599,
+                        ..
+                    }),
+                ) => {
                     tracing::warn!(%error, %upid, "could not check gateway template download");
                     return template_wait();
                 }
-            };
-            if state.status != "stopped" {
-                return template_wait();
-            }
-            r.status.task = None;
-            let exit = state
-                .exitstatus
-                .as_deref()
-                .unwrap_or("no exit status reported");
-            if exit != "OK" && !exit.starts_with("WARNINGS") {
-                return Outcome::Failed(UserError::new(
-                    format!("gateway template download failed: {exit}"),
-                    Some("check the appliance download in Proxmox and retry".into()),
-                ));
+                Err(
+                    error @ PveError::Api {
+                        status: 401 | 403, ..
+                    },
+                ) => {
+                    return Outcome::Failed(pve_error(
+                        "Proxmox denied access to the gateway template task",
+                        error,
+                    ));
+                }
+                Err(error) => {
+                    return Outcome::Failed(pve_error(
+                        "could not read the Proxmox gateway template task",
+                        error,
+                    ));
+                }
             }
         }
 
@@ -237,7 +266,7 @@ fn database_error(error: impl Display) -> UserError {
     )
 }
 
-fn pve_error(reason: &str, error: pve_client::Error) -> UserError {
+fn pve_error(reason: &str, error: PveError) -> UserError {
     tracing::warn!(%error, %reason, "gateway Proxmox operation failed");
     UserError::new(
         reason,

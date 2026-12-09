@@ -20,13 +20,15 @@ use time::OffsetDateTime;
 
 use super::*;
 
+mod template;
+
 const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
 
 #[derive(Debug)]
 enum Call {
     Ensure(&'static str, bool),
     Poll(&'static str, Option<&'static str>),
-    PollUnavailable(&'static str),
+    PollError(&'static str, u16, &'static str),
 }
 
 struct FakePve(Mutex<VecDeque<Call>>);
@@ -72,11 +74,11 @@ impl GatewayPve for FakePve {
                     exitstatus: exit.map(str::to_owned),
                 })
             }
-            Call::PollUnavailable(node) => {
+            Call::PollError(node, status, message) => {
                 assert_eq!(*task, upid(node));
                 Err(pve_client::Error::Api {
-                    status: 503,
-                    message: "test task status unavailable".into(),
+                    status,
+                    message: message.into(),
                 })
             }
             Call::Ensure(..) => panic!("unexpected task poll"),
@@ -313,57 +315,6 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     assert_eq!(f.status().await.node.as_deref(), Some("node-1"));
     f.pve.assert_finished();
-}
-
-#[tokio::test]
-async fn downloads_the_template_once_and_waits_for_the_task() {
-    let Some(f) = Fixture::new([
-        Call::Ensure("node-1", true),
-        Call::PollUnavailable("node-1"),
-        Call::Poll("node-1", None),
-        Call::Poll("node-1", Some("WARNINGS: 1")),
-        Call::Ensure("node-1", false),
-    ])
-    .await
-    else {
-        return;
-    };
-    f.host("node-1").await;
-    for _ in 0..3 {
-        assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-        let status = f.status().await;
-        assert_eq!(status.task, Some(upid("node-1").to_string()));
-        assert_eq!(status.template, None);
-    }
-    for _ in 0..2 {
-        assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-        let status = f.status().await;
-        assert_eq!(status.task, None);
-        assert_eq!(status.template.as_deref(), Some(VOLID));
-    }
-    f.pve.assert_finished();
-
-    let failed = Fixture::new([
-        Call::Ensure("node-2", true),
-        Call::Poll("node-2", Some("checksum mismatch")),
-    ])
-    .await
-    .unwrap();
-    failed.host("node-2").await;
-    assert!(matches!(
-        failed.run().await,
-        ReconcileOutcome::Waiting { .. }
-    ));
-    assert_eq!(
-        failed.run().await,
-        ReconcileOutcome::Errored {
-            reason: "gateway template download failed: checksum mismatch".into(),
-        }
-    );
-    let status = failed.status().await;
-    assert_eq!(status.task, None);
-    assert_eq!(status.template, None);
-    failed.pve.assert_finished();
 }
 
 #[tokio::test]
