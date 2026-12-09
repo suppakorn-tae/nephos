@@ -1,11 +1,12 @@
-// Admin image sources table: every field of SourceView, with an edit action.
+// Admin image sources table: every field of SourceView, with add, edit and delete.
 
 'use client';
 
 import { useState } from 'react';
 import { DataTable, type DataTableColumn } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
-import { EditIcon } from '@/components/ui/icons';
+import { EditIcon, PlusIcon } from '@/components/ui/icons';
+import { SourceCreateDialog } from './source-create';
 import { SourcePanel } from './source-panel';
 import type { components } from '@/api/schema';
 
@@ -132,21 +133,42 @@ function sourceColumns(onEdit: (source: SourceView) => void): DataTableColumn<So
 export function SourcesTable({ initialSources }: SourcesTableProps) {
   const [sources, setSources] = useState<SourceView[]>(initialSources);
   const [editSource, setEditSource] = useState<SourceView | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
 
   function handleSaved(updated: SourceView) {
     setSources(sources.map((s) => (s.id === updated.id ? updated : s)));
     setEditSource(null);
   }
 
+  function handleCreated(created: SourceView) {
+    setSources([...sources, created]);
+    setShowCreate(false);
+  }
+
+  function handleDeleted(id: string) {
+    setSources(sources.filter((s) => s.id !== id));
+    setEditSource(null);
+  }
+
   const emptyState = {
     title: 'No image sources',
     description: 'The tracker has not been given a source to follow yet.',
+    action: (
+      <Button onPress={() => setShowCreate(true)}>
+        <PlusIcon className="size-4" />
+        Add source
+      </Button>
+    ),
   };
 
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-semibold text-fg">Image sources</h1>
+        <Button onPress={() => setShowCreate(true)}>
+          <PlusIcon className="size-4" />
+          Add source
+        </Button>
       </div>
 
       <DataTable
@@ -156,11 +178,18 @@ export function SourcesTable({ initialSources }: SourcesTableProps) {
         emptyState={emptyState}
       />
 
+      <SourceCreateDialog
+        isOpen={showCreate}
+        onOpenChange={(open) => !open && setShowCreate(false)}
+        onCreated={handleCreated}
+      />
+
       <SourcePanel
         key={editSource?.id ?? 'closed'}
         source={editSource}
         onOpenChange={(open) => !open && setEditSource(null)}
         onSaved={handleSaved}
+        onDeleted={handleDeleted}
       />
     </div>
   );
