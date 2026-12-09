@@ -50,41 +50,24 @@ pub(crate) async fn clear_leftover(
         tracing::warn!(%old_node, vmid, "old gateway host unhealthy, leaving its container");
         return Ok(());
     }
-    match remove_found(ctx, status, vmid, deadline).await {
-        Err(Outcome::Failed(error)) => {
-            tracing::warn!(reason = %error.reason, %old_node, "old gateway host unreachable");
-            Err(Outcome::Wait(
-                "old gateway host unreachable".into(),
-                Duration::from_secs(30),
-            ))
-        }
-        other => other,
-    }
+    remove_found(ctx, status, vmid, deadline).await
 }
 
-/// Points the running container's legs at the VPC's live subnets. Bumps the
-/// host config when they changed, so the agent rewrites dnsmasq.
+/// Points the container's legs at the VPC's live subnets. Returns `true` when
+/// Proxmox was asked to change them.
 pub(crate) async fn sync_legs(
     ctx: &GatewayCtx,
     vmid: u32,
-    host_id: Uuid,
     legs: &[LxcNet],
-) -> Result<(), Outcome> {
-    let changed = ctx
-        .pve
+) -> Result<bool, Outcome> {
+    ctx.pve
         .set_lxc_nets(vmid, legs)
         .await
-        .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))?;
-    if changed {
-        gateways::bump_host_config(&ctx.pool, host_id)
-            .await
-            .map_err(|error| Outcome::Failed(database_error(error)))?;
-    }
-    Ok(())
+        .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))
 }
 
-/// Whether the host behind Proxmox node `node` still qualifies for gateways.
-/// A node without a host row is not one Nephos can reach.
+/// Whether to attempt cleanup on `node`. A node without a host row is tried
+/// because there is no host health record indicating it should be skipped.
 async fn node_is_healthy(pool: &PgPool, node: &str) -> Result<bool, Outcome> {
     let host: Option<Uuid> = sqlx::query_scalar("select id from hosts where pve_node = $1")
         .bind(node)
@@ -92,7 +75,7 @@ async fn node_is_healthy(pool: &PgPool, node: &str) -> Result<bool, Outcome> {
         .await
         .map_err(|error| Outcome::Failed(database_error(error)))?;
     let Some(host) = host else {
-        return Ok(false);
+        return Ok(true);
     };
     gateways::host_is_healthy(pool, host)
         .await
