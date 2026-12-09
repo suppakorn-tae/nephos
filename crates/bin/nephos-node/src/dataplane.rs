@@ -26,6 +26,9 @@ pub enum DataPlaneError {
     /// A gateway container could not be configured.
     #[error(transparent)]
     Gateway(#[from] crate::gateway::GatewayError),
+    /// A host command could not be run or exited unsuccessfully.
+    #[error(transparent)]
+    Host(#[from] crate::host::HostError),
     /// The section could not be rendered.
     #[error("render {section}: {source}")]
     Render {
