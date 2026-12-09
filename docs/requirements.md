@@ -438,6 +438,21 @@ Existing VMs (e.g. a daily-driver workstation) can move into Nephos. Once adopt
 | ADP-04 | The original VM is left untouched until the user confirms; then it is stopped and deleted. Rolling back before confirmation leaves no trace.                  | Must     |
 | ADP-05 | If the VM already runs Tailscale, the node keeps its identity and Nephos links it to the VM instead of joining it again.                                      | Should   |
 
+## Updates
+
+Updates keep an installed Nephos current — the panel, the host agents and the VPC gateways — through signed releases, an update wizard in the admin console and a documented manual way (AD-15).
+
+| ID | Requirement | Priority |
+|---|---|---|
+| UPD-01 | Admin → Updates shows the running version of the panel, of each host's agent and of each VPC gateway's template, and the newest release with its notes. | Must |
+| UPD-02 | The panel checks the release feed once a day and on *Check now*. It downloads the agent binary of a new release once and verifies its signature; hosts never need internet access for an update. | Must |
+| UPD-03 | Every release is signed (minisign). The panel and the agent refuse an artifact whose signature does not verify against the public key built into them. | Must |
+| UPD-04 | *Update* runs a wizard: pre-flight (database backup, host health, free disk, protocol compatibility) → host agents one host at a time → panel → VPC gateways one VPC at a time → summary. Each step shows live progress; the run stops at the first failure with the reason and the next step. | Must |
+| UPD-05 | A host agent updates by pulling the new binary from the panel over its mutual-TLS link, checking its signature and checksum, replacing itself and restarting through systemd. Running VMs and networks keep working while it restarts (NFR-01). | Must |
+| UPD-06 | The panel updates through a small updater service in the Compose stack that can only pull and restart Nephos's own images. If the new panel is not healthy within 5 minutes, the updater starts the previous version again. A database schema change cannot be undone by this: going back to before a migration means restoring the pre-flight backup (documented). | Must |
+| UPD-07 | Gateways are rebuilt on the newest gateway template one VPC at a time (each VPC loses DHCP/DNS for a few seconds); the admin can skip this step. | Should |
+| UPD-08 | The manual way stays documented and gives the same result: pin `NEPHOS_VERSION`, `docker compose pull && docker compose up -d`, and install the agent binary from the release by hand. | Must |
+
 ## User experience
 
 |       |                                                                                                                                                                                                                                        |          |
@@ -485,7 +500,7 @@ Each phase is usable on its own. **Phases 1–4 are the current scope**; golden 
 | 1 | Click a VM | Users: password + OIDC · project members, roles · projects, VPCs + subnets · create VM, shapes · image catalog + update rules · cloud-init setup · live progress, console · isolation guards |
 | 2 | Reach it | Tailscale buttons · pseudo-public IPs · Cloudflare tunnel routes · firewall + security groups · adopt existing VMs |
 | 3 | Keep it safe | Block volumes · snapshots · scheduled backups · live resize · VM metrics + alerts |
-| 4 | Polish & share | Toolchain add-ons · custom images · device attach (GPU) · command palette · docs, public release |
+| 4 | Polish & share | Toolchain add-ons · custom images · device attach (GPU) · command palette · docs, public release · update wizard |
 | 5 | Object storage | Garage cluster · buckets + keys per project · VPC and tunnel endpoints |
 | 6 | Functions | Runtime system VM · deploy code or image · HTTP + cron triggers · scale to zero |
 

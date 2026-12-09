@@ -1,4 +1,5 @@
 <!-- Generated from nephos-architecture.tex (LaTeX, formal copy on Tae's Mac). Figures are not reproduced here. Edit the LaTeX and regenerate, or change this file in a PR and note it so the LaTeX is updated. -->
+<!-- AD-15 changed in a PR; update the LaTeX -->
 
 # Nephos — Architecture (v0.1)
 
@@ -456,6 +457,7 @@ Proxmox, Cloudflare, Tailscale, OIDC providers, IP pools, VPC range, image sourc
 | AD-12  | VPC VMs use MTU 1450, set by the gateway’s DHCP                                                                   | room for VXLAN’s 50 bytes without touching switch or host MTU                                         |
 | AD-13  | Storage classes and per-storage disk capacity in placement                                                        | several disks per node; thin pools never run full (STO-09, CAP-07)                                    |
 | AD-14 | Rust for the server and the host agent | resource efficiency: Nephos is built primarily for home labs, where every megabyte must justify its existence; one small native binary per role, no garbage collector |
+| AD-15 | Updates: updater service in the Compose stack, agent binary served by the panel, minisign signatures | one click for home labs without giving the panel container the Docker socket; hosts need no internet; a tampered release is refused (UPD-02..06) |
 
 ## Risks and spikes
 
