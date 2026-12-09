@@ -69,6 +69,9 @@ pub enum Error {
     /// The request could not be sent or the connection failed.
     #[error("transport: {0}")]
     Transport(#[from] reqwest::Error),
+    /// The console WebSocket could not be opened, or failed while open.
+    #[error("console WebSocket: {0}")]
+    Console(String),
     /// Proxmox answered with an error status.
     #[error("proxmox returned {status}: {message}")]
     Api {

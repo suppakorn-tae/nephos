@@ -6,6 +6,9 @@
 //! credential for one console session, so it lives in a [`Secret`] and never
 //! appears in logs or `Debug` output.
 
+mod socket;
+pub use socket::ConsoleSocket;
+
 use serde::Deserialize;
 
 use crate::client::{GuestKind, PveClient};

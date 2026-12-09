@@ -42,7 +42,7 @@ pub use agent::{
 };
 pub use client::{CloneRequest, PveClient, VmConfigUpdate};
 pub use config::{Config, Secret, TlsTrust};
-pub use console::ConsoleTicket;
+pub use console::{ConsoleSocket, ConsoleTicket};
 pub use create::VmCreate;
 pub use error::{Error, GuardViolation, Result};
 pub use firewall::{
