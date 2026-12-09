@@ -73,8 +73,12 @@ jobs:
       - name: Create the EVPN VPC and the test container
         run: ci/lab/vpc.sh
 
-      - name: Set up egress and prove the four assertions
-        run: ci/lab/egress.sh && ci/lab/check-egress.sh
+      # The agent path (#278): the real nephos-node applies the egress itself —
+      # this lab has NOT been set up by hand. agent-egress.sh builds the binary,
+      # applies one fixture per node twice (idempotent), then the same
+      # check-egress.sh judges the four assertions as for the hand-written path.
+      - name: Apply the real agent and prove the four assertions
+        run: ci/lab/agent-egress.sh && ci/lab/check-egress.sh
 
       - name: Show the cluster status
         run: |
