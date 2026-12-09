@@ -186,6 +186,7 @@ for n in 1 2; do
   lab_ssh "$n" 'ip route show vrf '"$VRF"' 2>/dev/null | grep -E "^default" || echo "  no default route in the VRF"' || true
   lab_ssh "$n" 'nft list chain inet nephos guard 2>/dev/null; nft list chain inet nephos post 2>/dev/null' |
     grep -E "counter|drop|snat" || true
+  lab_ssh "$n" 'tail -n 6 /var/log/nephos-egress-notify.log 2>/dev/null' || true
 done
 
 if [ -n "$failures" ]; then
