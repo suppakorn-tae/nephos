@@ -69,7 +69,7 @@ proves it with a container inside:
 | Test container | `10100` on node-2 | unprivileged Debian 13 at `172.16.4.10/24`; checked by pinging the gateway |
 
 The VRF's routing table is not fixed: PVE creates the VRF with `vrf-table auto`, so ifupdown2
-picks the id at apply time. On the last green lab run both nodes reported table **TABLE_ID_PLACEHOLDER**
+picks the id at apply time. On the last green lab run both nodes reported table **1001**
 — re-check any time with:
 
 ```sh

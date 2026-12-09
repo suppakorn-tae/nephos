@@ -99,11 +99,14 @@ fi
 # --- 5. Apply and wait for the SDN task. Polling mirrors pve-client's wait_task:
 # done when the task stops with exit status OK (or WARNINGS).
 log "applying the SDN"
-# Capture the error text too, so an unexpected answer is reported, not just fatal.
-UPID="$(lab_ssh 1 pvesh set /cluster/sdn 2>&1)" || true
+# 'pvesh set' streams the apply task's log lines ("node-X: reloading network
+# config", ...) before printing the UPID, so keep the whole output for the
+# error message but act on the UPID line only.
+apply_out="$(lab_ssh 1 pvesh set /cluster/sdn 2>&1)" || true
+UPID="$(printf '%s\n' "$apply_out" | grep '^UPID:' | tail -n 1 || true)"
 case "$UPID" in
   UPID:*) ;;
-  *) fail "unexpected response to 'pvesh set /cluster/sdn': '$UPID'" ;;
+  *) fail "no UPID in the response to 'pvesh set /cluster/sdn': $apply_out" ;;
 esac
 
 wait_sdn_task() { # wait_sdn_task <upid>
