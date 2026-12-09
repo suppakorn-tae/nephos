@@ -178,6 +178,7 @@ mod tests {
         let response = EnrolmentResponse {
             protocol_version: PROTOCOL_VERSION,
             panel_url: "https://cloud.example.com".into(),
+            host_id: None,
             client_certificate_pem: "CERT".into(),
             ca_certificate_pem: "CA".into(),
         };
