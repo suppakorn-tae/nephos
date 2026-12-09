@@ -96,16 +96,18 @@ async fn concurrent_resizes_cannot_exceed_the_memory_quota() {
     // 2048 + 4096 = 6144, but not two: 4096 + 4096 = 8192.
     set_quota(server.pool(), p, None, Some(6144)).await;
 
+    let path1 = format!("{base}/{id1}");
+    let path2 = format!("{base}/{id2}");
     let (a, b) = tokio::join!(
         patch_json(
             &server,
-            &format!("{base}/{id1}"),
+            &path1,
             json!({"spec": {"memory_mib": 4096}}),
             Some(&token)
         ),
         patch_json(
             &server,
-            &format!("{base}/{id2}"),
+            &path2,
             json!({"spec": {"memory_mib": 4096}}),
             Some(&token)
         ),

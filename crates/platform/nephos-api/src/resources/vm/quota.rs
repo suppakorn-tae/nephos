@@ -67,9 +67,9 @@ pub(super) async fn enforce(
     // 3. The used totals of the project's other VMs, the same join as the
     //    provider's `quota()` (lib.rs), minus this VM.
     let (used_vcpu, used_memory_mib, used_disk_gib): (i64, i64, i64) = sqlx::query_as(
-        "select coalesce(sum(v.vcpu::bigint), 0), \
-                coalesce(sum(v.memory_mib::bigint), 0), \
-                coalesce(sum(v.boot_disk_gib::bigint), 0) \
+        "select coalesce(sum(v.vcpu::bigint), 0)::bigint, \
+                coalesce(sum(v.memory_mib::bigint), 0)::bigint, \
+                coalesce(sum(v.boot_disk_gib::bigint), 0)::bigint \
          from resources r \
          join virtual_machines v on v.id = r.id \
          where r.project_id = $1 and r.kind = 'vm' and r.deleting_at is null \
