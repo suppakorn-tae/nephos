@@ -27,16 +27,20 @@ wait_for "node-2 ssh" 300 lab_ssh 2 true
 # --- node-2 first (hostname, hosts, certificates), then node-1, as the spec orders ---
 for n in 2 1; do
   name="${NODE_NAMES[$((n-1))]}"
+  underlay="${UNDERLAY[$((n-1))]}"
   log "node-$n: hostname -> $name, /etc/hosts, cluster certificate"
-  lab_ssh "$n" bash -s -- "$name" <<'REMOTE'
+  lab_ssh "$n" bash -s -- "$name" "$underlay" <<'REMOTE'
 set -euo pipefail
 name=$1
+underlay=$2
 touch /etc/hosts
-# Make the new node name resolvable before anything (hostnamectl, pvecm,
-# pmxcfs) looks it up: drop any stale 127.0.1.1 line, whatever the base
-# image put there, and add the canonical one.
+# pvecm updatecerts resolves the node name through get_ip_from_hostname, which
+# skips loopback, so the name must map to its real underlay IP. Drop any stale
+# 127.0.1.1 line the base image left, keep the Debian convention, and add the
+# underlay mapping (the corosync link address).
 sed -i "/^127\.0\.1\.1/d" /etc/hosts
 printf '127.0.1.1 %s\n' "$name" >>/etc/hosts
+grep -qF "$underlay $name" /etc/hosts || printf '%s %s\n' "$underlay" "$name" >>/etc/hosts
 getent hosts "$name" >/dev/null ||
   { echo "ERROR: $name does not resolve after /etc/hosts update" >&2; exit 1; }
 hostnamectl set-hostname "$name"
