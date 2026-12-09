@@ -102,24 +102,3 @@ export function specText(spec: unknown, key: string): string | null {
   const value = (spec as Record<string, unknown>)[key];
   return typeof value === 'string' && value ? value : null;
 }
-
-/** Remembers the operation a page started so a reload still shows its steps. */
-const OPERATION_KEY = (vmId: string) => `nephos.vm.${vmId}.operation`;
-
-export function rememberOperation(vmId: string, operationId: string | null): void {
-  if (!operationId || typeof sessionStorage === 'undefined') return;
-  try {
-    sessionStorage.setItem(OPERATION_KEY(vmId), operationId);
-  } catch {
-    /* storage may be blocked; the steps then show until reload */
-  }
-}
-
-export function recalledOperation(vmId: string): string | null {
-  if (typeof sessionStorage === 'undefined') return null;
-  try {
-    return sessionStorage.getItem(OPERATION_KEY(vmId));
-  } catch {
-    return null;
-  }
-}

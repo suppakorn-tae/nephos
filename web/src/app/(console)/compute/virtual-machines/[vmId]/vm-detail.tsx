@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useParams, useSearchParams } from 'next/navigation';
+import { useParams } from 'next/navigation';
 import { useProject } from '@/components/shell/project-provider';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/dialog';
@@ -24,8 +24,6 @@ import {
   desiredPowerOf,
   isBusy,
   operationElapsed,
-  recalledOperation,
-  rememberOperation,
   specNumber,
   specText,
   statusOf,
@@ -51,7 +49,6 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
   const projectId = project?.id ?? '';
   const params = useParams<{ vmId: string }>();
   const vmId = params.vmId ?? '';
-  const searchOperation = useSearchParams().get('operation');
 
   const [loading, setLoading] = useState(true);
   const [vm, setVm] = useState<ResourceDetail | null>(null);
@@ -88,12 +85,14 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
       setError(null);
       setLoading(false);
     }
-    const id = operationId.current ?? searchOperation ?? recalledOperation(vmId);
+    // The action the user just started wins; else the API's newest operation
+    // (#182), so steps survive a refresh, a new tab or a visit from the list.
+    const id = operationId.current ?? result.data?.current_operation_id ?? null;
     if (id) {
       const op = await api.operation(id);
       if (seq === loadSeq.current && op.data) setOperation(op.data);
     }
-  }, [api, projectId, vmId, searchOperation]);
+  }, [api, projectId, vmId]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -129,7 +128,6 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
       return;
     }
     operationId.current = result.data.operationId;
-    rememberOperation(vmId, result.data.operationId);
     toast.success(`${POWER_COPY[next].done} ${vm?.name ?? 'Virtual Machine'}`);
     await load();
   }
@@ -139,7 +137,6 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
     if (result.error) throw new Error(result.error.message);
     vmDeleted.current = true;
     operationId.current = result.data.operationId;
-    rememberOperation(vmId, result.data.operationId);
     await load();
   }
 
