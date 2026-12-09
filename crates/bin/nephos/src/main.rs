@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use ipnet::Ipv4Net;
+use nephos_api::console::PveConsole;
 use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
 use nephos_engine::gate::{ClusterGate, POLL_INTERVAL, QuorumSource};
@@ -121,6 +122,36 @@ async fn serve() -> anyhow::Result<()> {
                 .with(Arc::new(VpcSpecStore::new(db.pool().clone())))
                 .with(Arc::new(SubnetSpecStore::new(db.pool().clone())));
             let state = AppState::new(db).with_kind_specs(kind_specs);
+            // The console backend (VM-07, VM-09): `pve-client` reaches
+            // Proxmox through the stored connection and its guards (ARC-01).
+            // Without a master key or a `proxmox_connections` row the console
+            // stays off (the route answers 503); a restart picks a connection
+            // added later up.
+            let state = match SecretStore::from_env() {
+                Ok(secrets) => {
+                    match nephos_prov_vm::connect_pve(state.db().pool(), &secrets).await {
+                        Ok(client) => state.with_console(Arc::new(PveConsole::new(client))),
+                        Err(nephos_prov_vm::Error::NoProxmoxConnection) => {
+                            info!("no Proxmox connection yet; the console is off");
+                            state
+                        }
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                "could not reach Proxmox for the console; it stays off"
+                            );
+                            state
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "no master key file (NEPHOS_MASTER_KEY_FILE); the console stays off"
+                    );
+                    state
+                }
+            };
             axum::serve(listener, nephos_api::router(state))
                 .with_graceful_shutdown(shutdown_signal())
                 .await
