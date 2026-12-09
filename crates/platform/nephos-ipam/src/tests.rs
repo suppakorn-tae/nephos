@@ -216,7 +216,7 @@ async fn twenty_concurrent_vm_addresses_fill_from_dot_two() {
             "duplicate"
         );
     }
-    let want: BTreeSet<Ipv4Addr> = (2..22).map(|n| Ipv4Addr::new(172, 16, 4, n)).collect();
+    let want: BTreeSet<Ipv4Addr> = (3..23).map(|n| Ipv4Addr::new(172, 16, 4, n)).collect();
     assert_eq!(got, want);
 
     let first = allocate_vm_address(&pool, vms[0]).await.expect("again");
@@ -312,7 +312,7 @@ async fn full_subnet_is_exhausted_and_leaves_the_vm_unchanged() {
     allocate_subnet(&pool, DEFAULT_VPC_RANGE, &new_subnet(subnet, 1, "v"))
         .await
         .expect("subnet");
-    for n in 0..253 {
+    for n in 0..252 {
         let vm = insert_vm(&pool, subnet, n).await;
         allocate_vm_address(&pool, vm).await.expect("fill");
     }

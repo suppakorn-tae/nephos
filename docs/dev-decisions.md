@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-09 — VPC gateway keeps `.2`, VMs start at `.3` (issue #246)
+
+- **VPC gateway (#35, decided by Tae)**: the gateway LXC has `.2` in every subnet of its VPC (VMs start at `.3`); it runs Proxmox's stock Debian 13 standard template (the host agent installs dnsmasq); it is placed on a host whose agent was seen in the last 5 minutes, not in maintenance, with the fewest gateways, and rebuilt elsewhere when that host goes away; size 1 vCPU and 2 GiB rootfs on the default storage class; memory is the admin setting `network.gateway_memory_mib` (default 128 MiB), stored per gateway and counted against host memory only, not vCPU and not project quota (Tae, 2026-12-09).
+
 ## 2026-12-09 — CA stored encrypted in `secrets` (issue #235)
 
 - **Agent mTLS (#198)**: `nephos` terminates agent mutual TLS on its own listener; the panel CA key lives in the encrypted `secrets` table (`agent_ca` row); agent client certs last 1 year, renewal = admin reset + re-enrol.
