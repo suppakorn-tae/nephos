@@ -17,7 +17,7 @@ use super::*;
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 403, description = "Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only)", body = ErrorView),
         (status = 404, description = "Not a member, or unknown kind", body = ErrorView),
-        (status = 409, description = "The name is taken", body = ErrorView),
+        (status = 409, description = "The name is taken, or the project is being deleted", body = ErrorView),
         (status = 422, description = "The spec is refused", body = ErrorView),
         (status = 501, description = "The server cannot create this kind yet", body = ErrorView),
     )
@@ -52,6 +52,9 @@ pub async fn create_resource(
     let spec = store.prepare(pool, &member, spec).await?;
 
     let mut tx = pool.begin().await?;
+    nephos_store::projects::lock_for_resource_write(&mut tx, project)
+        .await
+        .map_err(Error::from)?;
     if let Some(parent) = body.parent_id {
         // The owner must be live and in this project: children are deleted
         // with their parent (ARC-08), so a foreign parent would cross projects.
@@ -118,7 +121,7 @@ pub async fn create_resource(
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 403, description = "Viewers cannot change", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
-        (status = 409, description = "The name is taken, or the resource is being deleted", body = ErrorView),
+        (status = 409, description = "The name is taken, or the project or resource is being deleted", body = ErrorView),
         (status = 422, description = "The spec is refused", body = ErrorView),
         (status = 501, description = "The server cannot change this kind yet", body = ErrorView),
     )
@@ -155,6 +158,9 @@ pub async fn update_resource(
     }
 
     let mut tx = pool.begin().await?;
+    nephos_store::projects::lock_for_resource_write(&mut tx, project)
+        .await
+        .map_err(Error::from)?;
     let current = lock_resource(&mut tx, project, &kind, id).await?;
     if current.deleting_at.is_some() {
         return Err(Error::Conflict("the resource is being deleted").into());
@@ -216,6 +222,7 @@ pub async fn update_resource(
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 403, description = "Viewers cannot delete", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
+        (status = 409, description = "The project is being deleted", body = ErrorView),
     )
 )]
 pub async fn delete_resource(
@@ -237,6 +244,9 @@ pub async fn delete_resource(
         )
     };
     let mut tx = pool.begin().await?;
+    nephos_store::projects::lock_for_resource_write(&mut tx, project)
+        .await
+        .map_err(Error::from)?;
     // The row lock makes concurrent deletes take turns: the second sees
     // `deleting_at` and returns the first one's operation.
     lock_resource(&mut tx, project, &kind, id).await?;

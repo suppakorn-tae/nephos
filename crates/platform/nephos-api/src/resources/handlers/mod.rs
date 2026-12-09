@@ -3,8 +3,8 @@
 //! One set of handlers serves every kind in the `resource_kinds` table. The
 //! per-kind part (the typed subtype row) goes through [`KindSpecStore`].
 //! Every write runs in one transaction (supertype row, subtype row,
-//! operation, reconcile job) and locks the resource row first, so a `202`
-//! always means a job exists and concurrent writes cannot interleave.
+//! operation, reconcile job). The project lock precedes resource row locks
+//! and serializes the write with project teardown. A `202` means a job exists.
 //!
 //! Known limits: the job's dedupe key is `reconcile:{resource}`, so while one
 //! is queued a newer operation replaces its `operation_id`; the reconciler

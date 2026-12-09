@@ -2410,7 +2410,7 @@
             }
           },
           "409": {
-            "description": "The project name is already taken",
+            "description": "The project name is already taken, or the project is being deleted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2611,7 +2611,7 @@
             }
           },
           "409": {
-            "description": "The project name is already taken",
+            "description": "The project name is already taken, or the project is being deleted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2769,6 +2769,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The project is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
           }
         }
       },
@@ -2836,6 +2846,16 @@
           },
           "404": {
             "description": "Not a member of the project, or the user or project does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project is being deleted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2927,6 +2947,16 @@
           },
           "404": {
             "description": "Not a member of the project, or the user or project does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project is being deleted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3137,7 +3167,7 @@
             }
           },
           "409": {
-            "description": "The name is taken",
+            "description": "The name is taken, or the project is being deleted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3308,6 +3338,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The project is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
           }
         }
       },
@@ -3411,7 +3451,7 @@
             }
           },
           "409": {
-            "description": "The name is taken, or the resource is being deleted",
+            "description": "The name is taken, or the project or resource is being deleted",
             "content": {
               "application/json": {
                 "schema": {
