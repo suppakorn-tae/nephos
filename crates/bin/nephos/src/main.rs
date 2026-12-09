@@ -7,7 +7,6 @@
 //!   without reading any configuration or touching a database.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -30,6 +29,8 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+mod worker;
 
 /// Nephos: an on-premise cloud on Proxmox VE.
 #[derive(Debug, Parser)]
@@ -161,8 +162,8 @@ async fn serve() -> anyhow::Result<()> {
         }
         Role::Worker => {
             // Wire the typed providers (VPC, subnet, VM) into the engine,
-            // registered by kind, and run the reconcile loop until
-            // SIGINT/SIGTERM.
+            // registered by kind, and run the worker loop until
+            // SIGINT/SIGTERM, then shut down gracefully.
             let secrets = SecretStore::from_file(&config.master_key_file).with_context(|| {
                 format!(
                     "load the master keys from {}",
@@ -175,27 +176,7 @@ async fn serve() -> anyhow::Result<()> {
                 providers = engine.registry().len(),
                 "engine running"
             );
-            loop {
-                match engine.run_once().await {
-                    Ok(None) => {
-                        // Nothing due: wait for a wake-up from the queue.
-                        engine
-                            .queue()
-                            .listener()
-                            .await
-                            .context("listen for job wake-ups")?
-                            .wait(Duration::from_secs(30))
-                            .await
-                            .ok();
-                    }
-                    Ok(Some(outcome)) => {
-                        info!(outcome = ?outcome, "reconcile job finished");
-                    }
-                    Err(err) => {
-                        warn!(%err, "reconcile job errored");
-                    }
-                }
-            }
+            worker::run_worker(engine).await?;
         }
     }
 
