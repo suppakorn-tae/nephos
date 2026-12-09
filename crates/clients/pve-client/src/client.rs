@@ -10,7 +10,6 @@ use reqwest::{Method, StatusCode, redirect};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::debug;
-use url::Url;
 
 use crate::config::{Config, TlsTrust, parse_fingerprint, pinned_tls_config};
 use crate::error::{Error, GuardViolation, Result};
@@ -67,9 +66,8 @@ pub struct CloneRequest {
 #[derive(Debug, Clone)]
 pub struct PveClient {
     http: reqwest::Client,
-    base: Url,
-    guard: Guard,
-    poll_interval: Duration,
+    /// Base URL, token, TLS trust, guard rules and timings.
+    pub(crate) config: Config,
 }
 
 impl PveClient {
@@ -108,15 +106,13 @@ impl PveClient {
         }
         Ok(Self {
             http: builder.build()?,
-            base: config.base_url,
-            guard: config.guard,
-            poll_interval: config.task_poll_interval,
+            config,
         })
     }
 
     /// The guard rules in force.
     pub fn guard(&self) -> &Guard {
-        &self.guard
+        &self.config.guard
     }
 
     // ---- cluster ---------------------------------------------------------
@@ -161,8 +157,11 @@ impl PveClient {
 
     /// The Nephos pool filtered to one member kind (`qemu`, `lxc`, `storage`).
     pub(crate) async fn pool_members(&self, kind: &str) -> Result<Pool> {
-        self.get(&["pools", self.guard.pool()], &[("type", kind.to_owned())])
-            .await
+        self.get(
+            &["pools", self.config.guard.pool()],
+            &[("type", kind.to_owned())],
+        )
+        .await
     }
 
     /// All Nephos VMs: in the pool, tagged, VMID in range. Everything else on
@@ -177,7 +176,8 @@ impl PveClient {
             .filter_map(|e| {
                 let vm = e.vm;
                 let (vmid, node) = (vm.vmid?, vm.node?);
-                self.guard
+                self.config
+                    .guard
                     .owns(vmid, vm.pool.as_deref(), vm.tags.as_deref().unwrap_or(""))
                     .then_some(VmSummary {
                         vmid,
@@ -208,7 +208,7 @@ impl PveClient {
     /// `Ok(None)` means "not a member of the Nephos pool", which is what a
     /// retried delete wants to see. A member without the tag is an error.
     pub(crate) async fn find_guest(&self, kind: GuestKind, vmid: u32) -> Result<Option<Guest>> {
-        self.guard.check_vmid(vmid)?;
+        self.config.guard.check_vmid(vmid)?;
         let Some(node) = self.pool_member_node(kind, vmid).await? else {
             return Ok(None);
         };
@@ -222,7 +222,7 @@ impl PveClient {
             Some(Value::String(t)) => t.clone(),
             _ => String::new(),
         };
-        self.guard.check_tag(vmid, &tags)?;
+        self.config.guard.check_tag(vmid, &tags)?;
         Ok(Some(Guest {
             vmid,
             node,
@@ -261,7 +261,7 @@ impl PveClient {
         self.find_guest(kind, vmid).await?.ok_or_else(|| {
             GuardViolation::NotInPool {
                 vmid,
-                pool: self.guard.pool().to_owned(),
+                pool: self.config.guard.pool().to_owned(),
             }
             .into()
         })
@@ -327,7 +327,7 @@ impl PveClient {
     /// The clone inherits the source's tags. Returns the task to wait on, or
     /// `None` when `new_vmid` already exists as a Nephos VM (retry-safe).
     pub async fn clone_vm(&self, req: &CloneRequest) -> Result<Option<Upid>> {
-        self.guard.check_vmid(req.new_vmid)?;
+        self.config.guard.check_vmid(req.new_vmid)?;
         let source = self.require_vm(req.source_vmid).await?;
         if self.find_vm(req.new_vmid).await?.is_some() {
             return Ok(None);
@@ -335,7 +335,7 @@ impl PveClient {
         let mut form = vec![
             ("newid", req.new_vmid.to_string()),
             ("full", "1".into()),
-            ("pool", self.guard.pool().to_owned()),
+            ("pool", self.config.guard.pool().to_owned()),
         ];
         if let Some(name) = &req.name {
             form.push(("name", name.clone()));
@@ -371,13 +371,13 @@ impl PveClient {
         let vm = self.require_vm(vmid).await?;
         let tag_removal = || GuardViolation::TagRemoval {
             vmid,
-            tag: self.guard.tag().to_owned(),
+            tag: self.config.guard.tag().to_owned(),
         };
         if update.delete.iter().any(|k| k == "tags") {
             return Err(tag_removal().into());
         }
         if let Some(tags) = update.set.get("tags")
-            && !self.guard.has_tag(tags)
+            && !self.config.guard.has_tag(tags)
         {
             return Err(tag_removal().into());
         }
@@ -556,7 +556,7 @@ impl PveClient {
                     secs: timeout.as_secs(),
                 });
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::time::sleep(self.config.task_poll_interval).await;
         }
     }
 
@@ -579,7 +579,7 @@ impl PveClient {
         query: &[(&str, String)],
         form: &[(&str, String)],
     ) -> Result<Value> {
-        let mut url = self.base.clone();
+        let mut url = self.config.base_url.clone();
         url.path_segments_mut()
             .map_err(|()| Error::Config("base URL cannot carry a path".into()))?
             .pop_if_empty()
