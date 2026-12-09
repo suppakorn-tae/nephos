@@ -419,6 +419,7 @@ Subtype gateway: the VPC's LXC (dnsmasq, cloudflared, tailscaled). Owned by its 
 | `ct_vmid` | `integer` | yes | FK U |  | NULL until allocated |
 | `host_id` | `uuid` | yes | FK |  | NULL until placed |
 | `config_version` | `bigint` |  |  | `0` | in host NodeConfig |
+| `memory_mib` | `integer` | yes |  |  | Memory allocated to the gateway container in MiB (NET-11, CAP-02) |
 
 - **PK** `(id)`
 - **Unique** `(vpc_id)`
@@ -428,6 +429,7 @@ Subtype gateway: the VPC's LXC (dnsmasq, cloudflared, tailscaled). Owned by its 
 - **FK** `(ct_vmid) -> vmids(vmid)` — on delete restrict
 - **FK** `(host_id) -> hosts(id)` — on delete restrict
 - **Check** `kind = 'gateway'`
+- **Check** `memory_mib is null or memory_mib between 64 and 65536`
 - **Index** `(host_id)` — — FK: joins, and delete checks on hosts
 
 ### `subnets`
@@ -1607,7 +1609,7 @@ Admin settings without their own table: VPC range, reserved /24s, disk threshold
 
 | Column | Type | Null | Key | Default | Notes |
 |---|---|---|---|---|---|
-| `key` | `text` |  | PK |  | `compute.default_cpu_type`, `network.vpc_range` |
+| `key` | `text` |  | PK |  | `compute.default_cpu_type`, `network.vpc_range`, `network.gateway_memory_mib`, `network.gateway_cpuunits`, `network.gateway_swap_mib` |
 | `value` | `jsonb` |  |  |  |  |
 | `updated_by` | `uuid` | yes | FK |  |  |
 | `updated_at` | `timestamptz` |  |  | `now()` |  |
