@@ -21,6 +21,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/agent-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/admin/agent-tokens` — create a one-time enrolment token
+         *     (administrators). The plaintext is returned once and never stored.
+         */
+        post: operations["create_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/hosts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/hosts` — every host with its agent status (administrators). */
+        get: operations["admin_list_hosts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/shapes": {
         parameters: {
             query?: never;
@@ -898,6 +935,24 @@ export interface components {
             /** @enum {string} */
             state: "Used";
         };
+        /**
+         * @description The plaintext enrolment token and when it expires.
+         *
+         *     The plaintext is returned only in this response: the row stores only its
+         *     SHA-256, and the token is never logged.
+         */
+        AgentTokenView: {
+            /**
+             * Format: date-time
+             * @description When the token expires (UTC), 15 minutes after creation (ARC-08).
+             */
+            expires_at: string;
+            /**
+             * @description The plaintext token: 32 random bytes, base64url without padding (43 chars).
+             *     Show it to the administrator once; `nephos-node join <token>` redeems it.
+             */
+            token: string;
+        };
         /** @description A tested image build as the API returns it. */
         BuildView: {
             /**
@@ -1142,6 +1197,42 @@ export interface components {
             private_key: string;
             /** @description The public key in OpenSSH format. */
             public_key: string;
+        };
+        /**
+         * @description A host with its agent status, as the admin API returns it.
+         *
+         *     The certificate fingerprint itself is never returned: only whether the
+         *     host has enrolled.
+         */
+        HostAgentView: {
+            /**
+             * Format: date-time
+             * @description When the agent last contacted the panel (UTC), if ever.
+             */
+            agent_seen_at?: string | null;
+            /**
+             * Format: int64
+             * @description The version the host last reported as applied.
+             */
+            applied_version: number;
+            /**
+             * Format: int64
+             * @description The config version the panel last wrote for this host.
+             */
+            config_version: number;
+            /** @description Whether the host has enrolled (`agent_cert_fingerprint` is not null). */
+            enrolled: boolean;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7, AD-09).
+             */
+            id: string;
+            /** @description Host name. */
+            name: string;
+            /** @description The Proxmox node the host runs on. */
+            pve_node: string;
+            /** @description The host's VRRP state, if any. */
+            vrrp_state?: string | null;
         };
         /** @description A host the "Advanced" picker may offer (VM-10). */
         HostView: {
@@ -1813,6 +1904,82 @@ export interface operations {
             };
             /** @description Not signed in */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The enrolment token, shown once */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentTokenView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may create tokens */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_list_hosts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The hosts with their agent status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostAgentView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may list hosts */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
