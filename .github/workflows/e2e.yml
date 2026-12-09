@@ -1,0 +1,116 @@
+name: e2e
+
+# Playwright + axe end-to-end suite (#14) against a real nephos +
+# nephos-web + Postgres stack. A separate, non-required check (it is
+# slower than ci): `ci-ok` does not depend on it. Only runs when something
+# the suite covers changed.
+
+on:
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'crates/**'
+      - 'openapi/**'
+      - 'migrations/**'
+      - '.github/workflows/e2e.yml'
+  push:
+    branches: [main]
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      # Same service and credentials as ci.yml's rust job.
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the API
+        run: cargo build --locked --release -p nephos
+
+      - name: Create the database and the master key
+        run: |
+          PGPASSWORD=postgres createdb -h localhost -U postgres nephos
+          printf '{"version":1,"active_key_id":"k1","keys":{"k1":"%s"}}' \
+            "$(head -c 32 /dev/urandom | base64)" > "$RUNNER_TEMP/master.key"
+
+      - name: Start the API and wait for it to be ready
+        run: |
+          NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
+          NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
+          NEPHOS_PUBLIC_URL=http://localhost:3000 \
+          NEPHOS_BOOTSTRAP_ADMIN=admin \
+          ./target/release/nephos serve > "$RUNNER_TEMP/nephos.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf http://localhost:8080/readyz > /dev/null; then
+              echo "nephos is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::nephos did not become ready within 60 s"
+          cat "$RUNNER_TEMP/nephos.log"
+          exit 1
+
+      - uses: pnpm/action-setup@v4
+        with:
+          # `defaults.run.working-directory` does not apply to actions, so
+          # point the setup at the web package to read its pinned
+          # `packageManager` (same as ci.yml's web job).
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install the dashboard and the browser
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Start the dashboard and wait for it
+        working-directory: web
+        run: |
+          pnpm build
+          NEPHOS_API_URL=http://localhost:8080 pnpm start &
+          for _ in $(seq 1 60); do
+            if curl -sf http://localhost:3000/sign-in > /dev/null; then
+              echo "dashboard is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::dashboard did not serve /sign-in within 60 s"
+          exit 1
+
+      - name: Playwright + axe
+        working-directory: web
+        run: NEPHOS_E2E_URL=http://localhost:3000 pnpm e2e
+
+      - name: Upload the failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: |
+            web/playwright-report
+            web/test-results
+            ${{ runner.temp }}/nephos.log
+          if-no-files-found: ignore
