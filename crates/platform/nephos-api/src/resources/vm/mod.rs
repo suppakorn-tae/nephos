@@ -19,7 +19,7 @@
 //! (the `nephos-prov-vm` contract); the provider owns the status columns.
 
 use async_trait::async_trait;
-use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid};
+use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in};
 use nephos_prov_vm::{MacAddress, VmProvider, VmSpec, row};
 use serde_json::{Map, Value, json};
 use sha_crypt::{PasswordHasher as _, ShaCrypt};
@@ -31,6 +31,7 @@ use crate::auth::ProjectMember;
 
 mod login;
 mod parse;
+mod quota;
 
 use login::*;
 use parse::*;
@@ -92,13 +93,15 @@ const PASSWORD_HASH: &str = "_password_hash";
 /// Validates and stores the spec of `vm` resources.
 #[derive(Clone)]
 pub struct VmSpecStore {
-    pool: PgPool,
+    /// Kept for wiring; writes (VMID, quota, rows) run on the caller's
+    /// transaction connection, never on a second pool connection (#202).
+    _pool: PgPool,
 }
 
 impl VmSpecStore {
-    /// A store over `pool` (VMIDs are allocated through it).
+    /// A store over `pool`.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { _pool: pool }
     }
 }
 
@@ -227,17 +230,21 @@ impl KindSpecStore for VmSpecStore {
         let spec = parse(with_defaults(map), Uuid::nil())?;
         let vmid_min: Option<i32> =
             sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await?;
-        // Allocated through the pool, so an abandoned create leaves a VMID
-        // the orphan reaper frees (ISO-01).
-        let vmid = allocate_vmid(
-            &self.pool,
+        // Allocated on the transaction's connection, so a failed create rolls
+        // its VMID back with it (ISO-01).
+        let vmid = allocate_vmid_in(
+            conn,
             VmidPurpose::Vm,
             vmid_min.unwrap_or(DEFAULT_VMID_MIN).max(DEFAULT_VMID_MIN),
         )
         .await
         .map_err(|e| invalid(format!("no VMID could be allocated: {e}"), "try again"))?;
+        // The quota is re-checked under its row lock: `validate` ran before
+        // the transaction, so concurrent creates could both have passed it
+        // (CAP-01, issue #202).
+        quota::enforce(conn, resource_id, quota::Usage::of(&spec)).await?;
         let mac = MacAddress::from_uuid(resource_id);
         sqlx::query(
             "insert into virtual_machines (id, vmid, subnet_id, pinned_host_id, image_build_id, \
@@ -308,13 +315,24 @@ impl KindSpecStore for VmSpecStore {
         spec: &Value,
     ) -> Result<(), SpecError> {
         let patch = object(spec)?;
-        let Some(current) = row::load(&self.pool, resource_id)
+        // Loaded on the transaction's connection: the write must not hold a
+        // second pool connection while the transaction is open (issue #202).
+        let Some(current) = row::load(&mut *conn, resource_id)
             .await
             .map_err(to_spec_error)?
         else {
             return Err(invalid("the VM has no spec row", "contact an admin"));
         };
         let new = parse(merged(&stored(&current.spec)?, patch), Uuid::nil())?;
+        // A growing edit is re-checked under the quota row lock (CAP-01); a
+        // power-only or shrinking edit is never blocked here, the same rule
+        // as `validate` (the resize re-check of #203 is separate).
+        if new.vcpu > current.spec.vcpu
+            || new.memory_mib > current.spec.memory_mib
+            || new.boot_disk_gib > current.spec.boot_disk_gib
+        {
+            quota::enforce(conn, resource_id, quota::Usage::of(&new)).await?;
+        }
         // Only the columns a user may edit; identity columns never change here.
         sqlx::query(
             "update virtual_machines set shape_id = $2, vcpu = $3, memory_mib = $4, \

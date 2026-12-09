@@ -5,6 +5,7 @@ use super::*;
 
 mod create;
 mod login;
+mod quota;
 
 /// What a VM spec points at: a subnet, a finished image build and a storage class.
 struct VmWorld {

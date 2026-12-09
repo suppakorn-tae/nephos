@@ -379,9 +379,9 @@ async fn quota(
     project: uuid::Uuid,
 ) -> std::result::Result<Option<ProjectQuota>, ValidationFailure> {
     let row: Option<ProjectQuota> = sqlx::query_as(
-        "select q.max_vcpu, coalesce(sum(v.vcpu::bigint), 0), \
-                q.max_memory_mib, coalesce(sum(v.memory_mib::bigint), 0), \
-                q.max_disk_gib, coalesce(sum(v.boot_disk_gib::bigint), 0) \
+        "select q.max_vcpu::bigint, coalesce(sum(v.vcpu::bigint), 0)::bigint, \
+                q.max_memory_mib, coalesce(sum(v.memory_mib::bigint), 0)::bigint, \
+                q.max_disk_gib::bigint, coalesce(sum(v.boot_disk_gib::bigint), 0)::bigint \
          from project_quotas q \
          left join resources r on r.project_id = q.project_id \
              and r.kind = 'vm' and r.deleting_at is null \
