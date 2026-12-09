@@ -49,7 +49,7 @@ export interface paths {
             cookie?: never;
         };
         /** `GET /api/admin/hosts` — every host with its agent status (administrators). */
-        get: operations["list_hosts"];
+        get: operations["admin_list_hosts"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1951,7 +1951,7 @@ export interface operations {
             };
         };
     };
-    list_hosts: {
+    admin_list_hosts: {
         parameters: {
             query?: never;
             header?: never;

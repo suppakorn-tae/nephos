@@ -68,6 +68,7 @@ pub struct AgentTokenView {
     get,
     path = "/api/admin/hosts",
     tag = "admin",
+    operation_id = "admin_list_hosts",
     responses(
         (status = 200, description = "The hosts with their agent status", body = Vec<HostAgentView>),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),

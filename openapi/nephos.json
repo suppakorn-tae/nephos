@@ -112,7 +112,7 @@
           "admin"
         ],
         "summary": "`GET /api/admin/hosts` — every host with its agent status (administrators).",
-        "operationId": "list_hosts",
+        "operationId": "admin_list_hosts",
         "responses": {
           "200": {
             "description": "The hosts with their agent status",
