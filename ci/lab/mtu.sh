@@ -70,7 +70,27 @@ wait_for "container $CT_ID" 120 ct_running
 
 # --- 2. The container answers pings to the subnet gateway (the same wait
 # vpc.sh runs for its container: the SDN steering needs a moment to settle).
-wait_for "container $CT_ID pinging the gateway $GATEWAY" 180 \
-  lab_ssh 1 pct exec "$CT_ID" -- ping -c1 -W2 "$GATEWAY"
+# On timeout, dump both ends' state before failing: wait_for discards the
+# per-attempt ping output, and the plausible causes (the container's eth0
+# never got its address, or the gateway never answers ARP) look identical
+# from the workflow log alone.
+gw_pings() { lab_ssh 1 pct exec "$CT_ID" -- ping -c1 -W2 "$GATEWAY"; }
+if ! wait_for "container $CT_ID pinging the gateway $GATEWAY" 180 gw_pings; then
+  log "diagnostics: one visible ping attempt from container $CT_ID"
+  lab_ssh 1 pct exec "$CT_ID" -- ping -c2 -W2 "$GATEWAY" 2>&1 || true
+  log "diagnostics: container $CT_ID network state"
+  lab_ssh 1 pct exec "$CT_ID" -- ip -br a 2>&1 || true
+  lab_ssh 1 pct exec "$CT_ID" -- ip route 2>&1 || true
+  lab_ssh 1 pct exec "$CT_ID" -- ip neigh 2>&1 || true
+  lab_ssh 1 pct exec "$CT_ID" -- cat /etc/network/interfaces 2>&1 || true
+  log "diagnostics: node-1 L2 and policy state for $VNET"
+  lab_ssh 1 pct config "$CT_ID" 2>&1 || true
+  lab_ssh 1 bridge link show 2>&1 || true
+  lab_ssh 1 ip neigh show dev "$VNET" 2>&1 || true
+  lab_ssh 1 sysctl net.ipv4.conf.all.arp_ignore net.ipv4.conf.all.arp_filter \
+    "net.ipv4.conf.$VNET.arp_ignore" "net.ipv4.conf.$VNET.arp_filter" 2>&1 || true
+  lab_ssh 1 ip route get "$GATEWAY" from "$CT_IP" iif "$VNET" 2>&1 || true
+  fail "container $CT_ID cannot reach the gateway $GATEWAY (state dumped above)"
+fi
 
 log "second test container ready: $CT_ID at $CT_IP on node-1 (bridge $VNET, mtu $CT_MTU, ${SECONDS} s)"
