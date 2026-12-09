@@ -3902,7 +3902,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The project name is already taken */
+            /** @description The project name is already taken, or the project is being deleted */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4063,7 +4063,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The project name is already taken */
+            /** @description The project name is already taken, or the project is being deleted */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4178,6 +4178,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
+            /** @description The project is being deleted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
         };
     };
     remove_member: {
@@ -4230,6 +4239,15 @@ export interface operations {
             };
             /** @description Not a member of the project, or the user or project does not exist */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The project is being deleted */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4295,6 +4313,15 @@ export interface operations {
             };
             /** @description Not a member of the project, or the user or project does not exist */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The project is being deleted */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4442,7 +4469,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The name is taken */
+            /** @description The name is taken, or the project is being deleted */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4559,6 +4586,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
+            /** @description The project is being deleted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
         };
     };
     update_resource: {
@@ -4626,7 +4662,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The name is taken, or the resource is being deleted */
+            /** @description The name is taken, or the project or resource is being deleted */
             409: {
                 headers: {
                     [name: string]: unknown;

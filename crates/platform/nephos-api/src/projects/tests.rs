@@ -447,26 +447,10 @@ async fn resource_write_waits_for_project_state_and_rejects_deletion() {
         Some(&token),
     );
     tokio::pin!(write);
-    let waiting = async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "select exists (select 1 from pg_stat_activity
-                 where datname = current_database() and $1 = any(pg_blocking_pids(pid)))",
-            )
-            .bind(teardown_pid)
-            .fetch_one(server.pool())
-            .await
-            .expect("inspect project lock");
-            if blocked {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
     let timeout = Duration::from_secs(5);
     tokio::select! {
         response = &mut write => panic!("resource write finished before deletion committed: {}", response.status),
-        observed = tokio::time::timeout(timeout, waiting) => observed.expect("write waits on project lock"),
+        observed = tokio::time::timeout(timeout, wait_for_project_lock(server.pool(), teardown_pid)) => observed.expect("write waits on project lock"),
     }
     teardown.commit().await.expect("commit project deletion");
     let response = tokio::time::timeout(timeout, write)
@@ -474,6 +458,76 @@ async fn resource_write_waits_for_project_state_and_rejects_deletion() {
         .expect("resource write completes");
     assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text);
     assert_eq!(response.json()["error"], "the project is being deleted");
+}
+
+async fn wait_for_project_lock(pool: &sqlx::PgPool, blocker: i32) {
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity
+             where datname = current_database() and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(blocker)
+        .fetch_one(pool)
+        .await
+        .expect("inspect project lock");
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn default_provisioning_waits_and_rejects_deletion_without_writes() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let owner = create_user(&server.state, "owner", false).await;
+    let pool = server.pool();
+    // Reproduce project creation after publishing the row but before seeding.
+    let project = nephos_store::projects::create_project(pool, "seed-race", None, owner.id)
+        .await
+        .expect("publish project");
+    let mut teardown = pool.begin().await.expect("teardown transaction");
+    let teardown_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *teardown)
+        .await
+        .expect("teardown connection");
+    sqlx::query("update projects set deleting_at = now() where id = $1")
+        .bind(project.id)
+        .execute(&mut *teardown)
+        .await
+        .expect("mark project deleting");
+
+    let queue = nephos_engine::queue::Queue::new(pool);
+    let seed = nephos_engine::project::create_default_resources(
+        pool,
+        &queue,
+        project.id,
+        time::OffsetDateTime::now_utc(),
+    );
+    tokio::pin!(seed);
+    let timeout = Duration::from_secs(5);
+    tokio::select! {
+        result = &mut seed => panic!("default provisioning finished before deletion committed: {result:?}"),
+        observed = tokio::time::timeout(timeout, wait_for_project_lock(pool, teardown_pid)) => {
+            observed.expect("default provisioning waits on project lock");
+        }
+    }
+    teardown.commit().await.expect("commit project deletion");
+    let error = tokio::time::timeout(timeout, seed)
+        .await
+        .expect("default provisioning completes")
+        .expect_err("default provisioning rejects deletion");
+    let api_error = crate::auth::Error::from(error);
+    assert_eq!(api_error.status(), StatusCode::CONFLICT);
+
+    let counts: (i64, i64) =
+        sqlx::query_as("select (select count(*) from resources), (select count(*) from jobs)")
+            .fetch_one(pool)
+            .await
+            .expect("read resource and job counts");
+    assert_eq!(counts, (0, 0));
 }
 
 #[tokio::test]

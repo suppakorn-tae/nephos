@@ -8,7 +8,7 @@
 //! job runs [`cascade_delete_project`] once none is left (all idempotent).
 
 use nephos_core::ids::ResourceId;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -24,122 +24,89 @@ const DEFAULT_VPC_NAME: &str = "default-vpc";
 /// Name of the project's first (default) subnet.
 const DEFAULT_SUBNET_NAME: &str = "default-subnet";
 
-/// Creates the project's default VPC and subnet as child resources and enqueues
-/// reconcile jobs so the engine can provision them.
-///
-/// The VPC is top-level within the project (`parent_id = null`); the subnet is
-/// owned by the VPC (`parent_id = vpc_id`). Idempotent: existing default
-/// resources are adopted instead of duplicated, and the reconcile jobs use
-/// dedupe keys so enqueueing twice creates no duplicate work.
+/// Creates or adopts the default VPC and its subnet and queues reconciliation.
+/// The project lock keeps both resources and jobs on the same side of teardown.
 pub async fn create_default_resources(
     pool: &PgPool,
     queue: &crate::queue::Queue,
     project_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<(Uuid, Uuid)> {
-    // Adopt each default resource independently so a retry after partial
-    // failure (e.g. VPC committed but subnet insert failed) does not
-    // hard-error on the unique(project_id, kind, name) constraint
-    // (ARC-03).
-    let vpc_id = find_or_create_default_vpc(pool, project_id, now).await?;
-    let subnet_id = find_or_create_default_subnet(pool, project_id, vpc_id, now).await?;
+    let mut tx = pool.begin().await?;
+    nephos_store::projects::lock_for_resource_write(&mut tx, project_id).await?;
+    let vpc_id =
+        find_or_create_default(&mut tx, project_id, "vpc", DEFAULT_VPC_NAME, None, now).await?;
+    let subnet_id = find_or_create_default(
+        &mut tx,
+        project_id,
+        "subnet",
+        DEFAULT_SUBNET_NAME,
+        Some(vpc_id),
+        now,
+    )
+    .await?;
 
-    // Enqueue reconcile jobs so the engine provisions the VPC and subnet.
-    // Dedupe keys make retries safe (ARC-03). Provisioning failure is
-    // surfaced to the caller instead of being silently swallowed.
-    queue
-        .enqueue(
-            &crate::queue::NewJob::new("reconcile", format!("reconcile:vpc:{vpc_id}"))
-                .for_resource(vpc_id),
-        )
-        .await?;
-    queue
-        .enqueue(
-            &crate::queue::NewJob::new("reconcile", format!("reconcile:subnet:{subnet_id}"))
-                .for_resource(subnet_id),
-        )
-        .await?;
-
+    let inserted = sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id)
+         values ('reconcile', $1, $2), ('reconcile', $3, $4)
+         on conflict (dedupe_key) do nothing",
+    )
+    .bind(format!("reconcile:vpc:{vpc_id}"))
+    .bind(vpc_id)
+    .bind(format!("reconcile:subnet:{subnet_id}"))
+    .bind(subnet_id)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() > 0 {
+        sqlx::query("select pg_notify($1, '')")
+            .bind(queue.channel())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok((vpc_id, subnet_id))
 }
 
-/// Returns the id of the project's default VPC, inserting it if missing.
-async fn find_or_create_default_vpc(
-    pool: &PgPool,
+/// Adopt a default that already exists, including one created by a concurrent seed.
+async fn find_or_create_default(
+    conn: &mut PgConnection,
     project_id: Uuid,
+    kind: &str,
+    name: &str,
+    parent: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<Uuid> {
-    match existing_default_vpc(pool, project_id).await? {
-        Some(id) => Ok(id),
-        None => {
-            let vpc_id = ResourceId::new();
-            // VPC resource row: top-level within the project.
-            sqlx::query(
-                "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
-                 values ($1, $2, 'vpc', $3, null, 1, 0, $4, $4)",
-            )
-            .bind(vpc_id.as_uuid())
-            .bind(project_id)
-            .bind(DEFAULT_VPC_NAME)
-            .bind(now)
-            .execute(pool)
-            .await?;
-            Ok(vpc_id.as_uuid())
+    loop {
+        if let Some(id) = sqlx::query_scalar(
+            "select id from resources where project_id = $1 and kind = $2 and name = $3
+             for key share",
+        )
+        .bind(project_id)
+        .bind(kind)
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(id);
+        }
+        if let Some(id) = sqlx::query_scalar(
+            "insert into resources
+             (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
+             values ($1, $2, $3, $4, $5, 1, 0, $6, $6)
+             on conflict (project_id, kind, name) do nothing returning id",
+        )
+        .bind(ResourceId::new().as_uuid())
+        .bind(project_id)
+        .bind(kind)
+        .bind(name)
+        .bind(parent)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(id);
         }
     }
-}
-
-/// Returns the id of the project's default subnet, inserting it if missing.
-/// The subnet is owned by `vpc_id` (`parent_id = vpc_id`).
-async fn find_or_create_default_subnet(
-    pool: &PgPool,
-    project_id: Uuid,
-    vpc_id: Uuid,
-    now: OffsetDateTime,
-) -> Result<Uuid> {
-    match existing_default_subnet(pool, project_id).await? {
-        Some(id) => Ok(id),
-        None => {
-            let subnet_id = ResourceId::new();
-            // Subnet resource row: owned by the VPC.
-            sqlx::query(
-                "insert into resources (id, project_id, kind, name, parent_id, generation, observed_generation, created_at, updated_at)
-                 values ($1, $2, 'subnet', $3, $4, 1, 0, $5, $5)",
-            )
-            .bind(subnet_id.as_uuid())
-            .bind(project_id)
-            .bind(DEFAULT_SUBNET_NAME)
-            .bind(vpc_id)
-            .bind(now)
-            .execute(pool)
-            .await?;
-            Ok(subnet_id.as_uuid())
-        }
-    }
-}
-
-/// Returns the id of the project's default VPC, if it already exists.
-async fn existing_default_vpc(pool: &PgPool, project_id: Uuid) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "select id from resources where project_id = $1 and kind = 'vpc' and name = $2",
-    )
-    .bind(project_id)
-    .bind(DEFAULT_VPC_NAME)
-    .fetch_optional(pool)
-    .await
-    .map_err(Error::Sql)
-}
-
-/// Returns the id of the project's default subnet, if it already exists.
-async fn existing_default_subnet(pool: &PgPool, project_id: Uuid) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "select id from resources where project_id = $1 and kind = 'subnet' and name = $2",
-    )
-    .bind(project_id)
-    .bind(DEFAULT_SUBNET_NAME)
-    .fetch_optional(pool)
-    .await
-    .map_err(Error::Sql)
 }
 
 #[cfg(test)]

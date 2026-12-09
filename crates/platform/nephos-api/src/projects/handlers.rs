@@ -205,7 +205,7 @@ pub async fn list_projects(
         (status = 400, description = "The request cannot be used", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Project creation is restricted to administrators", body = crate::auth::ErrorView),
-        (status = 409, description = "The project name is already taken", body = crate::auth::ErrorView)
+        (status = 409, description = "The project name is already taken, or the project is being deleted", body = crate::auth::ErrorView)
     )
 )]
 pub async fn create_project(
@@ -217,10 +217,7 @@ pub async fn create_project(
     let project =
         store_projects::create_project(pool, &body.name, body.description.as_deref(), caller.id())
             .await?;
-    // Create the project's default VPC and subnet as child resources.
-    // Provisioning failure is surfaced to the client (a 500) so it is not
-    // silently masked: the reconcile jobs are deduped so retries are safe
-    // (ARC-03).
+    // Seed both default resources and their jobs under the project lock.
     let queue = Queue::new(pool);
     project::create_default_resources(pool, &queue, project.id, OffsetDateTime::now_utc()).await?;
     Ok((StatusCode::CREATED, Json(ProjectView::from(project))))
@@ -294,7 +291,7 @@ pub async fn list_members(
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Not allowed to write in the project", body = crate::auth::ErrorView),
         (status = 404, description = "Not a member of the project, or it does not exist", body = crate::auth::ErrorView),
-        (status = 409, description = "The project name is already taken", body = crate::auth::ErrorView)
+        (status = 409, description = "The project name is already taken, or the project is being deleted", body = crate::auth::ErrorView)
     )
 )]
 pub async fn update_project(
@@ -359,7 +356,8 @@ pub async fn delete_project(
         (status = 400, description = "The role is invalid or the user is already a member", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may add members", body = crate::auth::ErrorView),
-        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView)
+        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView),
+        (status = 409, description = "The project is being deleted", body = crate::auth::ErrorView)
     )
 )]
 pub async fn add_member(
@@ -393,7 +391,8 @@ pub async fn add_member(
         (status = 400, description = "The role is invalid or the last Owner would be demoted", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may change roles", body = crate::auth::ErrorView),
-        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView)
+        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView),
+        (status = 409, description = "The project is being deleted", body = crate::auth::ErrorView)
     )
 )]
 pub async fn change_member_role(
@@ -426,7 +425,8 @@ pub async fn change_member_role(
         (status = 400, description = "The last Owner cannot leave the project", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may remove members", body = crate::auth::ErrorView),
-        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView)
+        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView),
+        (status = 409, description = "The project is being deleted", body = crate::auth::ErrorView)
     )
 )]
 pub async fn remove_member(

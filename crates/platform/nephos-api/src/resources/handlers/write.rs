@@ -17,7 +17,7 @@ use super::*;
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 403, description = "Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only)", body = ErrorView),
         (status = 404, description = "Not a member, or unknown kind", body = ErrorView),
-        (status = 409, description = "The name is taken", body = ErrorView),
+        (status = 409, description = "The name is taken, or the project is being deleted", body = ErrorView),
         (status = 422, description = "The spec is refused", body = ErrorView),
         (status = 501, description = "The server cannot create this kind yet", body = ErrorView),
     )
@@ -121,7 +121,7 @@ pub async fn create_resource(
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 403, description = "Viewers cannot change", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
-        (status = 409, description = "The name is taken, or the resource is being deleted", body = ErrorView),
+        (status = 409, description = "The name is taken, or the project or resource is being deleted", body = ErrorView),
         (status = 422, description = "The spec is refused", body = ErrorView),
         (status = 501, description = "The server cannot change this kind yet", body = ErrorView),
     )
@@ -222,6 +222,7 @@ pub async fn update_resource(
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 403, description = "Viewers cannot delete", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
+        (status = 409, description = "The project is being deleted", body = ErrorView),
     )
 )]
 pub async fn delete_resource(
