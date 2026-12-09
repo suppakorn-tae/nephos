@@ -189,11 +189,11 @@ impl VmProvider {
                 "pick a smaller size (CAP-03)",
             );
         }
-        if new.memory_mib < 256 {
-            return bad("memory must be at least 256 MiB", "pick a larger size");
+        if !(256..=1_048_576).contains(&new.memory_mib) {
+            return bad("memory must be between 256 MiB and 1 TiB", "in range");
         }
-        if new.boot_disk_gib < 1 {
-            return bad("the boot disk must be at least 1 GiB", "pick a larger disk");
+        if !(1..=65_536).contains(&new.boot_disk_gib) {
+            return bad("the boot disk must be between 1 GiB and 64 TiB", "in range");
         }
         if let Some(limit) = new.cpu_limit
             && !(1.0..=100.0).contains(&limit)

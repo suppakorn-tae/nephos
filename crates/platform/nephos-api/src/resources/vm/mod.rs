@@ -129,18 +129,15 @@ impl KindSpecStore for VmSpecStore {
                 .map_err(from_failure);
         };
         let old_map = object(old)?.clone();
-        for key in IMMUTABLE {
-            if patch
-                .get(*key)
-                .is_some_and(|v| Some(v) != old_map.get(*key))
-            {
-                return Err(invalid(
-                    format!("`{key}` cannot be changed after the VM is created"),
-                    "create a new VM instead",
-                ));
-            }
-        }
         let old_spec = parse(old_map.clone(), project_id)?;
+        // Ids compare as UUID values, so the same id resubmitted in another
+        // spelling is not a change; login fields are create-only.
+        if let Some(key) = immutable_change(patch, &old_spec) {
+            return Err(invalid(
+                format!("`{key}` cannot be changed after the VM is created"),
+                "create a new VM instead",
+            ));
+        }
         let new_spec = parse(merged(&old_map, patch), project_id)?;
         // A power action must not be blocked by a later change of the world
         // (a removed image, a full quota); only a real edit is re-checked.
@@ -324,9 +321,24 @@ impl KindSpecStore for VmSpecStore {
             return Err(invalid("the VM has no spec row", "contact an admin"));
         };
         let new = parse(merged(&stored(&current.spec)?, patch), Uuid::nil())?;
+        // The handler locked the row before this call, so `current` is newer
+        // than what `validate` saw: a shrink and the immutables are re-checked
+        // here against the locked row (issue #203).
+        if new.boot_disk_gib < current.spec.boot_disk_gib {
+            return Err(invalid(
+                "the boot disk cannot shrink",
+                "pick the current size or larger",
+            ));
+        }
+        if let Some(key) = immutable_change(patch, &current.spec) {
+            return Err(invalid(
+                format!("`{key}` cannot be changed after the VM is created"),
+                "create a new VM instead",
+            ));
+        }
         // A growing edit is re-checked under the quota row lock (CAP-01); a
-        // power-only or shrinking edit is never blocked here, the same rule
-        // as `validate` (the resize re-check of #203 is separate).
+        // power-only or shrinking edit is never blocked by a quota the
+        // project already exceeds.
         if new.vcpu > current.spec.vcpu
             || new.memory_mib > current.spec.memory_mib
             || new.boot_disk_gib > current.spec.boot_disk_gib
