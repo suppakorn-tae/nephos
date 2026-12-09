@@ -102,6 +102,15 @@ impl TestServer {
     }
 
     async fn get(&self, path: &str, token: Option<&str>, extra: &[(&str, &str)]) -> StatusCode {
+        self.get_response(path, token, extra).await.status()
+    }
+
+    async fn get_response(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> Response {
         let mut builder = Request::builder().uri(path);
         if let Some(token) = token {
             builder = builder.header(header::COOKIE, format!("__Host-nephos={token}"));
@@ -110,11 +119,7 @@ impl TestServer {
             builder = builder.header(*name, *value);
         }
         let request = builder.body(Body::empty()).expect("request");
-        self.app()
-            .oneshot(request)
-            .await
-            .expect("response")
-            .status()
+        self.app().oneshot(request).await.expect("response")
     }
 
     /// A signed-in user and their session token.
@@ -257,6 +262,59 @@ async fn nobody_gets_in_without_the_right_role() {
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
+}
+
+#[tokio::test]
+async fn console_in_deleting_project_is_409() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (owner, token) = server.user("owner").await;
+    let project = server.project(&[(owner, "owner")]).await;
+    let vm = server.vm(project, 10_001, "running", true).await;
+    sqlx::query("update projects set deleting_at = now() where id = $1")
+        .bind(project)
+        .execute(server.state.db().pool())
+        .await
+        .expect("mark project for deletion");
+
+    for kind in ["serial", "graphical"] {
+        let response = server
+            .get_response(&format!("/console/{vm}?kind={kind}"), Some(&token), &[])
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
+            json!({ "error": "the project is being deleted" })
+        );
+    }
+}
+
+#[tokio::test]
+async fn console_viewer_is_still_403() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (owner, _) = server.user("owner").await;
+    let (viewer, token) = server.user("viewer").await;
+    let project = server
+        .project(&[(owner, "owner"), (viewer, "viewer")])
+        .await;
+    let vm = server.vm(project, 10_001, "running", true).await;
+    let response = server
+        .get_response(&format!("/console/{vm}"), Some(&token), &[])
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .expect("body");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
+        json!({ "error": "the console takes input, which Viewers cannot give; ask a project member to open it" })
+    );
 }
 
 #[tokio::test]

@@ -4801,7 +4801,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The Virtual Machine is not running or has no serial console */
+            /** @description The project is being deleted, the Virtual Machine is not running, or it has no serial console */
             409: {
                 headers: {
                     [name: string]: unknown;
