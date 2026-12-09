@@ -15,9 +15,10 @@ pub const STATE_DIR: &str = "/run/nephos-node/vrrp";
 /// Not in the proto: every instance advertises at the same rate.
 const ADVERT_INT: u8 = 1;
 
-/// The whole `keepalived.conf`: one `vrrp_instance` per instance, in the shape
-/// `docs/egress-reference.md` proved, with `notify` writing MASTER/BACKUP/FAULT
-/// to [`STATE_DIR`]/`<name>`.
+/// The whole `keepalived.conf`: a `global_defs` block enabling script security
+/// (the notify scripts need it; `--config-test` refuses a conf without it),
+/// then one `vrrp_instance` per instance, in the shape `docs/egress-reference.md`
+/// proved, with `notify` writing MASTER/BACKUP/FAULT to [`STATE_DIR`]/`<name>`.
 ///
 /// Per the reference, each instance starts in `state BACKUP` (so the higher
 /// priority holds the addresses once both nodes run) and preempts: keepalived
@@ -38,6 +39,18 @@ const ADVERT_INT: u8 = 1;
 pub fn render_conf(instances: &[KeepalivedInstance]) -> String {
     let mut out = String::new();
     out.push_str("# Managed by nephos-node. Do not edit: rebuilt from the stored config.\n");
+    // keepalived's global `script_security` defaults to false, and a conf with
+    // a notify script but no script security fails `--config-test` with exit 6
+    // (SECURITY VIOLATION) — the check `apply_conf` runs (#445). The hand-written
+    // reference never hit this because it never ran `--config-test`; the agent's
+    // gate is stricter than keepalived's own runtime behaviour, so the conf
+    // enables script security rather than the check tolerating the violation.
+    out.push_str("global_defs {\n");
+    out.push_str("    enable_script_security\n");
+    out.push_str("}\n");
+    if !instances.is_empty() {
+        out.push('\n');
+    }
     let mut sorted: Vec<&KeepalivedInstance> = instances.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     for (index, instance) in sorted.into_iter().enumerate() {
