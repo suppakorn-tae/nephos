@@ -1,7 +1,9 @@
 //! Running host commands (nft, ip, keepalived, systemctl): one trait so tests can fake them.
 
 use std::io::{self, Read, Write as _};
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Child, Command, Output as ProcessOutput, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,8 +48,9 @@ impl Host for RealHost {
                 "host command is not allowlisted",
             )));
         }
-        let (output, input_result) =
-            run_command(Command::new(program).args(args), stdin, COMMAND_TIMEOUT).map_err(spawn)?;
+        let mut command = Command::new(program);
+        command.args(args);
+        let (output, input_result) = run_command(command, stdin, COMMAND_TIMEOUT).map_err(spawn)?;
 
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() {
@@ -72,52 +75,76 @@ impl Host for RealHost {
 }
 
 fn run_command(
-    command: &mut Command,
+    mut command: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<(ProcessOutput, io::Result<()>)> {
+    let input = if let Some(data) = stdin.filter(|data| !data.is_empty()) {
+        let (parent, child) = command_stream()?;
+        command.stdin(child);
+        Some((parent, data))
+    } else {
+        command.stdin(Stdio::null());
+        None
+    };
+    let (stdout, child_stdout) = command_stream()?;
+    let (stderr, child_stderr) = command_stream()?;
     let mut child = command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .process_group(0)
+        .stdout(child_stdout)
+        .stderr(child_stderr)
         .spawn()?;
-    collect_output(&mut child, stdin, Instant::now() + timeout).inspect_err(|_| {
-        let _ = child.kill();
-        let _ = child.wait();
-    })
+    // The command still owns the configured child descriptors after spawn.
+    drop(command);
+    collect_output(&mut child, input, stdout, stderr, Instant::now() + timeout)
+        .inspect_err(|_| terminate_command_group(&mut child))
+}
+
+fn command_stream() -> io::Result<(UnixStream, Stdio)> {
+    let (parent, child) = UnixStream::pair()?;
+    parent.set_nonblocking(true)?;
+    Ok((parent, Stdio::from(OwnedFd::from(child))))
 }
 
 fn collect_output(
     child: &mut Child,
-    stdin: Option<&[u8]>,
+    mut input: Option<(UnixStream, &[u8])>,
+    stdout: UnixStream,
+    stderr: UnixStream,
     deadline: Instant,
 ) -> io::Result<(ProcessOutput, io::Result<()>)> {
-    let stdout = drain(child.stdout.take())?;
-    let stderr = drain(child.stderr.take())?;
-    let writer = if let Some(data) = stdin {
-        let mut pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("host command stdin is missing"))?;
-        let data = data.to_vec();
-        Some(thread::Builder::new().spawn(move || pipe.write_all(&data))?)
-    } else {
-        None
-    };
-
-    // A command can block on any of the pipes. Use the same deadline for exit
-    // and I/O, including when a descendant inherits a pipe after the child exits.
-    let status = loop {
-        if let Some(status) = child.try_wait()?
-            && stdout.is_finished()
-            && stderr.is_finished()
-            && writer.as_ref().is_none_or(thread::JoinHandle::is_finished)
+    let mut output_pipe = Some(stdout);
+    let mut error_pipe = Some(stderr);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    let mut input_result = Ok(());
+    loop {
+        let output_ready = read_pipe(&mut output_pipe, &mut stdout, &mut buffer)?;
+        let error_ready = read_pipe(&mut error_pipe, &mut stderr, &mut buffer)?;
+        let input_ready = match write_input(&mut input) {
+            Ok(progress) => progress,
+            Err(error) => {
+                input = None;
+                input_result = Err(error);
+                true
+            }
+        };
+        // Reap only after the streams close. Until then the group may have
+        // active descendants, and an unreaped leader keeps its PID reserved.
+        if output_pipe.is_none()
+            && error_pipe.is_none()
+            && input.is_none()
+            && let Some(status) = child.try_wait()?
         {
-            break status;
+            return Ok((
+                ProcessOutput {
+                    status,
+                    stdout,
+                    stderr,
+                },
+                input_result,
+            ));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -126,36 +153,71 @@ fn collect_output(
                 "host command timed out",
             ));
         }
-        thread::sleep(remaining.min(POLL_INTERVAL));
-    };
-    let input_result = match writer {
-        Some(writer) => join_io(writer),
-        None => Ok(()),
-    };
-    Ok((
-        ProcessOutput {
-            status,
-            stdout: join_io(stdout)?,
-            stderr: join_io(stderr)?,
-        },
-        input_result,
-    ))
+        if !output_ready && !error_ready && !input_ready {
+            thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+    }
 }
 
-fn drain(
-    pipe: Option<impl Read + Send + 'static>,
-) -> io::Result<thread::JoinHandle<io::Result<Vec<u8>>>> {
-    let mut pipe = pipe.ok_or_else(|| io::Error::other("host command output pipe is missing"))?;
-    thread::Builder::new().spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    })
+fn read_pipe(
+    pipe: &mut Option<UnixStream>,
+    output: &mut Vec<u8>,
+    buffer: &mut [u8],
+) -> io::Result<bool> {
+    let Some(stream) = pipe else {
+        return Ok(false);
+    };
+    match stream.read(buffer) {
+        Ok(0) => {
+            *pipe = None;
+            Ok(true)
+        }
+        Ok(count) => {
+            output.extend_from_slice(&buffer[..count]);
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
-fn join_io<T>(task: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
-    task.join()
-        .map_err(|_| io::Error::other("host command I/O worker panicked"))?
+fn write_input(input: &mut Option<(UnixStream, &[u8])>) -> io::Result<bool> {
+    let Some((stream, data)) = input else {
+        return Ok(false);
+    };
+    match stream.write(data) {
+        Ok(0) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "host command stdin",
+        )),
+        Ok(count) => {
+            *data = &data[count..];
+            if data.is_empty() {
+                *input = None;
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn terminate_command_group(child: &mut Child) {
+    // Child::kill targets only one PID. Signal the private group by its
+    // unreaped leader's PID to stop descendants that inherited command I/O.
+    let group = format!("-{}", child.id());
+    let signalled = Command::new("/bin/kill")
+        .args(["-KILL", "--", &group])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !signalled.is_ok_and(|status| status.success()) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 /// Runs a command and rejects unsuccessful output. A bare unsuccessful [`Output`]
@@ -256,13 +318,23 @@ mod tests {
     #[test]
     fn times_out_a_child_that_never_reads_stdin() {
         let input = vec![b'x'; 2 * 1024 * 1024];
-        let error = run_command(
-            Command::new("sleep").arg("60"),
-            Some(&input),
-            Duration::from_millis(100),
-        )
-        .unwrap_err();
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let error = run_command(command, Some(&input), Duration::from_millis(100)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn timeout_stops_a_descendant_after_its_parent_exits() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(directory.path());
+        command.args(["-c", "touch started; (sleep 1; touch survived) &"]);
+        let error = run_command(command, None, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(directory.path().join("started").exists());
+        thread::sleep(Duration::from_secs(1));
+        assert!(!directory.path().join("survived").exists());
     }
 
     #[test]
