@@ -9,6 +9,7 @@ import { useProject } from '@/components/shell/project-provider';
 import { Button } from '@/components/ui/button';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/ui';
 import { createVmApi, type VmApi } from '../../vm-api';
+import { GraphicalConsole } from './graphical-console';
 import { SerialTerminal, type ConsoleStatus } from './serial-terminal';
 
 const defaultApi = createVmApi();
@@ -49,7 +50,7 @@ export function ConsoleView({ api = defaultApi }: { api?: VmApi }) {
     document.title = `Console · ${name ?? 'Virtual Machine'}`;
   }, [name]);
 
-  /** Ctrl+] in the terminal calls this: move focus to the selected tab. */
+  /** Ctrl+] in a console calls this: move focus to the selected tab. */
   const leaveTerminal = useCallback(() => {
     const list = tablistRef.current;
     if (!list) return;
@@ -99,7 +100,8 @@ export function ConsoleView({ api = defaultApi }: { api?: VmApi }) {
           <SerialTerminal key={attempt} vmId={vmId} onStatus={setStatus} onLeave={leaveTerminal} />
         </TabPanel>
         <TabPanel id="graphical" aria-label="Graphical console">
-          <p className="text-sm text-fg-secondary">Coming soon.</p>
+          {/* Tabs mount only the selected panel, so switching disconnects the other console. */}
+          <GraphicalConsole key={attempt} vmId={vmId} onStatus={setStatus} onLeave={leaveTerminal} />
         </TabPanel>
       </Tabs>
     </div>
