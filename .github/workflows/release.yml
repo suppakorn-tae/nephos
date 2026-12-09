@@ -123,6 +123,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
       - name: Build the agent
         run: |
           cargo build --release --locked -p nephos-node
