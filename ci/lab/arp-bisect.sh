@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# arp-bisect.sh — triage bisect for the H2 product signal: the egress MASTER
-# node (node-1) receives the container's ARP requests for the anycast gateway
-# 172.16.4.1 on labv and emits no reply anywhere, while the identical container
-# on the BACKUP node resolves fine (the MTU step's failure-path dump captured
-# this verbatim: three well-formed requests on labv + veth10101i0, zero replies
-# on labv/veth/vxlan, arp_ignore=0, arp_filter=0, correct dynamic FDB entry).
+# arp-bisect.sh — triage bisect for the H2 product signal, filed as issue
+# #461 ("fix(node): vpc gateway answers arp for its containers on the egress
+# master"): the egress MASTER node (node-1) receives the container's ARP
+# requests for the anycast gateway 172.16.4.1 on labv and emits no reply
+# anywhere, while the identical container on the BACKUP node resolves fine (the
+# MTU step's failure-path dump captured this verbatim: three well-formed
+# requests on labv + veth10101i0, zero replies on labv/veth/vxlan,
+# arp_ignore=0, arp_filter=0, correct dynamic FDB entry).
 #
 # This script strips the node-1-specific egress MASTER elements one at a time —
 # (1) ip rule pref 900, (2) the table-98 routes, (3) the VIP / keepalived MASTER
