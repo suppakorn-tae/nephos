@@ -2,9 +2,14 @@
 //! provider can be unit-tested with a fake instead of a real cluster.
 
 use std::result::Result as StdResult;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use pve_client::{Upid, Zone, ZoneSpec};
+use nephos_core::provider::{Outcome, UserError, WaitReason};
+use pve_client::{Zone, ZoneSpec};
+use tracing::warn;
+
+use crate::VpcCtx;
 
 /// Abstraction over Proxmox SDN operations so the provider can be unit-tested
 /// with a fake instead of a real cluster.
@@ -16,13 +21,6 @@ pub trait SdnClient: Send + Sync {
     async fn ensure_zone(&self, spec: &ZoneSpec) -> StdResult<bool, pve_client::Error>;
     /// Stage removal of an EVPN zone. `false` when it is already gone.
     async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error>;
-    /// Apply staged SDN changes cluster-wide.
-    async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error>;
-    /// How many times `apply_sdn` has been called (test observability only).
-    async fn apply_count(&self) -> u32 {
-        let _ = self;
-        0
-    }
 }
 
 #[async_trait]
@@ -38,8 +36,27 @@ impl SdnClient for pve_client::PveClient {
     async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error> {
         self.delete_zone(id).await
     }
+}
 
-    async fn apply_sdn(&self) -> StdResult<Upid, pve_client::Error> {
-        self.apply_sdn().await
+/// Take an SDN apply ticket, store it in `ticket_field`, and wait for the
+/// batched applier to apply it. A store error waits too (with a `warn!`)
+/// instead of failing: the applier will catch up.
+pub(crate) async fn take_sdn_ticket(
+    ctx: &VpcCtx,
+    ticket_field: &mut Option<i64>,
+    reason: &str,
+) -> Outcome {
+    let Some(pool) = &ctx.pool else {
+        return Outcome::Failed(UserError::new("no database for the SDN apply", None));
+    };
+    match nephos_store::sdn_apply::request(pool).await {
+        Ok(t) => {
+            *ticket_field = Some(t);
+            Outcome::Wait(WaitReason::new(reason), Duration::from_secs(3))
+        }
+        Err(e) => {
+            warn!("failed to request an SDN apply ticket: {e}");
+            Outcome::Wait(WaitReason::new(reason), Duration::from_secs(3))
+        }
     }
 }
