@@ -4,6 +4,38 @@ One `docker compose up -d` runs Nephos (NFR-05): PostgreSQL, the `nephos`
 server, the `nephos-web` dashboard and Caddy — TLS by Cloudflare DNS-01 —
 all on one origin (`NEPHOS_DOMAIN`).
 
+## System requirements
+
+**Panel machine** (runs the Compose stack)
+
+| | Minimum | Recommended |
+|---|---|---|
+| CPU | 2 vCPU | 2–4 vCPU |
+| Memory | 2 GiB | 4 GiB |
+| Disk | 20 GB | 40 GB (database, backups, agent binaries) |
+
+**Proxmox hosts** (each node with `nephos-node`)
+
+| | Minimum | Recommended |
+|---|---|---|
+| Memory | 16 GiB | 32 GiB or more |
+| CPU | 4 threads | 8 threads or more |
+| Nodes | 1 | 2 or more (a gateway moves to another node when its node fails; two exit nodes, NET-12) |
+
+**Nephos limits per host** (Admin → Hosts, CAP-02/08/09). Nephos never places beyond them:
+
+- **Threads**: default all threads. Lower it to keep cores for your own work (placement only; VMs are not pinned).
+- **Memory**: default the host's memory minus 4 GiB. What is left outside the limit must cover:
+  - Proxmox itself: about 1.5–2 GiB.
+  - ZFS: the ARC limit (Proxmox defaults to 10 % of RAM, at most 16 GiB).
+  - Ceph: about 4–5 GiB per OSD on that node.
+  - **VMs and containers Nephos does not manage on that node** (for example your own workstation VM). Nephos cannot see them (its Proxmox token is limited to its own pool, ISO-02), so the limit is how it leaves room for them.
+- **Disk, per storage**: optional cap in GiB for what Nephos puts on each storage.
+
+A Proxmox node that runs no `nephos-node` agent is never used by Nephos and needs nothing here.
+
+These numbers are a starting point; they will be replaced by measured figures.
+
 ## Install
 
 1. Copy the environment template and fill it in: the public domain, a strong
