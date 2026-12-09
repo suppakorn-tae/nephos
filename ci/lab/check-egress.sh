@@ -16,6 +16,7 @@ CT_ID=10100            # the test container, on node-2
 EGRESS_IP=203.0.113.1  # "the internet" — 203.0.113.1/32 on the router netns lo
 VIP=198.51.100.10      # the shared egress address keepalived moves
 BLOCKED=192.168.10.5   # homelan netns (VLAN 10): the guard must block it
+EGRESS_TABLE=98        # the master's local-egress routing table (egress.sh)
 FAILOVER_TARGET_S=30
 
 SECONDS=0
@@ -35,25 +36,15 @@ vip_on() { # vip_on <1|2> — does this node hold the egress address right now?
     grep -q "inet ${VIP}/24"
 }
 
-# guard_pkts <1|2> — "<rule#> <packets>" per rule of the guard chain, read as
-# JSON (the same perl+JSON::PP pattern vpc.sh uses for task status). Empty when
-# the table is missing.
+# guard_pkts <1|2> — "<rule#> <packets>" per rule of the guard chain, parsed
+# from the human-readable chain dump (rule order = rule number). Empty when the
+# table is missing. (Run #2: parsing the JSON output with perl silently returned
+# nothing and masked a working guard — the human format is what nft -j would
+# also print, minus the quoting.)
 guard_pkts() {
-  lab_ssh "$1" 'nft -j list chain inet nephos guard 2>/dev/null' |
-    perl -MJSON::PP -0777 -ne '
-      my $d = eval { decode_json($_) };
-      exit 1 unless $d;
-      my $i = 0;
-      for my $obj (@{ $d->{nftables} }) {
-        next unless ref $obj eq "HASH" && exists $obj->{rule};
-        my $pkts = 0;
-        for my $e (@{ $obj->{rule}{expr} // [] }) {
-          next unless ref $e eq "HASH" && exists $e->{counter};
-          $pkts += $e->{counter}{pkts} // 0;
-        }
-        printf "rule%d %d\n", $i, $pkts;
-        $i++;
-      }' 2>/dev/null || true
+  lab_ssh "$1" 'nft list chain inet nephos guard 2>/dev/null' |
+    grep -oE 'counter packets [0-9]+' |
+    awk '{ n++; printf "rule%d %d\n", n, $3 }' || true
 }
 
 guard_sum() { # guard_sum <1|2> — total packets dropped by the guard on that node
@@ -127,7 +118,7 @@ else
     log "  node-1 rules: $(guard_pkts 1 | tr '\n' ' ')"
     log "  node-2 rules: $(guard_pkts 2 | tr '\n' ' ')"
   else
-    note_fail 3 "ping to $BLOCKED failed but no guard counter moved — something else dropped it (check the VRF routes); the guard did not"
+    note_fail 3 "ping to $BLOCKED failed but no guard counter moved — something else dropped it; guard node-1: $(guard_pkts 1 | tr '\n' ' '), node-2: $(guard_pkts 2 | tr '\n' ' ')"
   fi
 fi
 
@@ -184,6 +175,7 @@ log "=== final state ==="
 for n in 1 2; do
   log "node-$n: VIP $(vip_on "$n" && echo held || echo not-held), keepalived $(lab_ssh "$n" 'systemctl is-active keepalived' 2>/dev/null || echo unknown)"
   lab_ssh "$n" 'ip route show vrf '"$VRF"' 2>/dev/null | grep -E "^default" || echo "  no default route in the VRF"' || true
+  lab_ssh "$n" 'ip rule show 2>/dev/null | grep "pref 900" || echo "  no egress policy rule (backup state)"; ip route show table '"$EGRESS_TABLE"' 2>/dev/null' || true
   lab_ssh "$n" 'nft list chain inet nephos guard 2>/dev/null; nft list chain inet nephos post 2>/dev/null' |
     grep -E "counter|drop|snat" || true
   lab_ssh "$n" 'tail -n 6 /var/log/nephos-egress-notify.log 2>/dev/null' || true

@@ -6,21 +6,29 @@
 # one run teaches everything — docs/egress-reference.md is built from these
 # why-lines. Never touches a real host; see ci/lab/README.md.
 #
-# What run #1 of this script taught (the #269 lesson, applied):
+# What the lab runs taught (the #269 lesson, applied):
 #   * The SDN apply already programs exit-node steering: the primary (node-1)
 #     originates a default route into the EVPN VRF ('default-originate ipv4' in
 #     'router bgp ... vrf vrf_labz'), and the backup (node-2) installs it as
 #     'default via <primary-underlay> dev vrfbr_labz proto bgp metric 20 onlink'.
-#     So the backup's VPC traffic already rides the VRF-VXLAN to the primary.
+#     So the backup's VPC traffic already rides the VRF-VXLAN to the primary —
+#     the steering data path works.
 #   * But that steering follows the SDN primary, not the VRRP master. SNAT
 #     replies come back to whoever owns the shared egress address, so egress
-#     must leave from the VIP owner. The keepalived notify scripts below flip
-#     the VRF default route with the election: MASTER installs a metric-0
-#     local-egress default (overriding the BGP steering), BACKUP removes it
-#     (the BGP steering takes over again).
-#   * 'ip route replace default ... vrf <name>' works on this iproute2, but the
-#     explicit 'table <id>' form is used everywhere so 'ip route del' matches
-#     unambiguously in the backup script.
+#     must leave from the VIP owner. Fix: a keepalived notify script installs a
+#     policy route on the MASTER only — 'ip rule pref 900 from <vpc-subnet>
+#     lookup <egress-table>' with the local-egress default in that table. The
+#     rule outranks the l3mdev rule (pref 1000), so the VIP owner's VPC traffic
+#     egresses locally; the BACKUP has no rule, so the SDN's BGP steering (in
+#     the VRF table) takes over again. This never touches the BGP routes —
+#     'ip route replace' of a same-prefix route was observed to displace the
+#     BGP-installed one, which a policy route simply never does.
+#   * The guard must except the VPC's own subnet: SNAT replies are forwarded
+#     back into the VPC (dst <vpc-subnet> ⊂ 172.16.0.0/12) and would otherwise
+#     be dropped by the private-range block — run #2 lost every reply this way.
+#   * VRF-routed traffic reaches netfilter with the VRF device as iif
+#     ('iifname "vrf_labz"'), not the physical bridge; the source-address rule
+#     stays as the iif-independent backstop.
 #   * Debian guests ship with net.ipv4.ip_forward=0; the nodes must forward.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -31,15 +39,13 @@ VRF="vrf_${ZONE}" # vrf_labz, created by the SDN apply in vpc.sh
 VNET=labv         # the vnet bridge the test CT hangs off
 SUBNET=172.16.4.0/24
 CT_ID=10100
-CT_IP=172.16.4.10
 EGRESS_IP=203.0.113.1 # "the internet" — 203.0.113.1/32 on the router netns lo
 VIP=198.51.100.10 # the shared egress address keepalived moves
 VIP_MASK=24
 EGRESS_GW=198.51.100.1 # the router netns on VLAN 98 ("the uplink")
-EGRESS_NET=198.51.100.0/24
 VRID=98 # the VRRP group on the VLAN-98 segment
+EGRESS_TABLE=98    # routing table with the local-egress default (master only)
 UNDERLAY=("10.99.0.11" "10.99.0.12")   # node-1, node-2 on vmbr1
-VLAN98_ADDR=("198.51.100.11" "198.51.100.12") # node-1, node-2 on vmbr1.98
 PRIO=("150" "100") # node-1 preempts; it is also the SDN exitnodes-primary
 
 SECONDS=0
@@ -61,10 +67,11 @@ vip_on() { # vip_on <1|2> — does this node hold the egress address right now?
 print_state() {
   local n=$1 label=$2
   log "=== node-$n state ($label, ${SECONDS}s since egress.sh start) ==="
-  lab_ssh "$n" bash -s -- "$VRF" "$VNET" <<'REMOTE' || true
+  lab_ssh "$n" bash -s -- "$VRF" "$VNET" "$EGRESS_TABLE" <<'REMOTE' || true
 set -uo pipefail
 vrf=$1
 vnet=$2
+egress_table=$3
 echo "-- ip -br a --"
 ip -br a
 echo "-- $vnet link (enslaved to the VRF?) --"
@@ -81,6 +88,8 @@ echo "-- main table: VPC subnet and vrf-device routes --"
 ip route show 2>/dev/null | grep -E "172\.16\.4|vrf" || true
 echo "-- ip rule --"
 ip rule show
+echo "-- egress policy table $egress_table (present only on the VIP owner) --"
+ip route show table "$egress_table" 2>&1 || true
 echo "-- nft list ruleset --"
 nft list ruleset 2>&1
 echo "-- keepalived --"
@@ -125,15 +134,14 @@ fi
 REMOTE
 done
 
-# --- 2. state that does not depend on who is master: forwarding, the VRF's
-# uplink route and return route, and the nftables guard+SNAT table. ---
+# --- 2. state that does not depend on who is master: forwarding, the return
+# route into the VRF, and the nftables guard+SNAT table. ---
 for n in 1 2; do
-  log "node-$n: forwarding, VRF uplink/return routes, nft guard+SNAT"
-  lab_ssh "$n" bash -s -- "$VRF" "$SUBNET" "$EGRESS_NET" <<'REMOTE'
+  log "node-$n: forwarding, VPC return route, nft guard+SNAT"
+  lab_ssh "$n" bash -s -- "$VRF" "$SUBNET" <<'REMOTE'
 set -euo pipefail
 vrf=$1
 subnet=$2
-uplink_net=$3
 
 # Why: the node must forward packets between the VRF and vmbr1.98 for the CT's
 # egress to leave at all; a Debian guest ships with forwarding off.
@@ -145,11 +153,6 @@ table="$(ip vrf show "$vrf" | awk '{ print $2 }')"
 [[ "$table" =~ ^[0-9]+$ ]] || { echo "ERROR: no routing table for $vrf" >&2; exit 1; }
 echo "node: $vrf uses routing table $table"
 
-# Why: the local-egress default route's nexthop (the router on VLAN 98) must be
-# reachable inside the VRF table, but vmbr1.98's connected route lives in the
-# main table — the VPC bridge is what the VRF enslaves. Mirror it in.
-ip route replace "$uplink_net" dev vmbr1.98 scope link table "$table"
-
 # Why: SNAT replies arrive on the VIP owner's vmbr1.98 destined for the VPC
 # address after un-NAT; the main table must hand them back into the VRF, or the
 # reply dies here and the container never sees it. The SDN already installs a
@@ -160,11 +163,20 @@ ip route replace "$subnet" dev "$vrf"
 # Why: one table, replaced atomically with 'nft -f', is the whole NAT+guard
 # state (spec). The counters let check-egress.sh prove which rule did what.
 # ('counter' must precede 'snat to' — a terminal statement takes nothing after.)
+# The guard's first rule (accept traffic destined for the VPC) is what makes it
+# survivable: run #2 showed the private-range block also eats the SNAT replies
+# coming back into the VPC, because the VPC subnet sits inside 172.16.0.0/12.
 nft -f - <<'NFT'
 table inet nephos {
     chain guard {
         type filter hook forward priority 0;
-        # (a) the spec's hypothesis: VRF-routed traffic shows the VRF as iif.
+        # Why first: SNAT replies are forwarded back into the VPC, and the VPC
+        # subnet sits inside 172.16.0.0/12 — run #2's guard dropped every reply
+        # and no container ever saw a ping answer. Traffic destined for the VPC
+        # itself is never guarded; everything else private stays blocked.
+        ip daddr 172.16.4.0/24 accept
+        # (a) VRF-routed traffic reaches netfilter with the VRF device as iif
+        # (observed on the lab); the source-address rule below is the backstop.
         iifname "vrf_labz" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
         # (b) the robust form: match the VPC subnet as source, whatever iif is.
         ip saddr 172.16.4.0/24 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
@@ -204,8 +216,9 @@ vrrp_instance nephos_egress {
     virtual_ipaddress {
         $VIP/$VIP_MASK dev vmbr1.98
     }
-    # Egress follows the VIP: the master installs the local-egress default route
-    # (overriding the SDN's BGP steering), the backup removes it so the steering
+    # Egress follows the VIP: the master installs a policy route (ip rule pref
+    # 900 from the VPC subnet -> table 98 with the local-egress default) that
+    # wins over the SDN's BGP steering; the backup removes it, so the steering
     # via the primary exit node takes over again.
     notify_master "/usr/local/sbin/nephos-egress-master.sh"
     notify_backup "/usr/local/sbin/nephos-egress-backup.sh"
@@ -215,7 +228,7 @@ EOF
 
 # The notify scripts are identical on both nodes: they act on the state keepalived
 # reports, not on which node they are. Written before keepalived starts so the
-# first election already flips the routes correctly.
+# first election already installs the egress policy correctly.
 write_notify_scripts() {
   local n=$1
   lab_ssh "$n" 'install -d /usr/local/sbin'
@@ -225,25 +238,31 @@ write_notify_scripts() {
 # keepalived promotes this node to MASTER of the egress VRRP group.
 # Why: egress must leave from the node that holds the shared egress address,
 # because SNAT replies come back to whoever owns it. The SDN steers the backup's
-# VRF traffic to the primary exit node (a BGP default route, metric 20); the
-# master overrides that steering with a metric-0 local-egress default route, so
-# VPC traffic SNATs out of the VIP owner.
+# VRF traffic to the primary exit node (a BGP default route in the VRF table);
+# this node instead wins the routing decision with a policy route — 'ip rule'
+# pref 900 (below the l3mdev rule at pref 1000) sends all VPC-sourced traffic to
+# table 98, whose default egresses locally. The BGP steering route is never
+# touched, so the backup's steering survives every failover.
 exec >>/var/log/nephos-egress-notify.log 2>&1
 echo "$(date -u +%FT%TZ) $(hostname): became MASTER"
-t="$(ip vrf show vrf_labz 2>/dev/null | awk '{ print $2 }')"
-[ -n "$t" ] || { echo "no routing table for vrf_labz"; exit 1; }
-ip route replace default via 198.51.100.1 dev vmbr1.98 table "$t" || exit 1
+# Idempotent: drop any previous policy state, then rebuild it.
+ip rule del pref 900 2>/dev/null || true
+ip route flush table 98 2>/dev/null || true
+ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1
+ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1
+ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1
+echo "$(date -u +%FT%TZ) $(hostname): local-egress policy installed (rule 900 -> table 98)"
 REMOTE
   lab_ssh "$n" 'cat > /usr/local/sbin/nephos-egress-backup.sh' <<'REMOTE'
 #!/bin/bash
 # Generated by ci/lab/egress.sh (issue #270) on the nested lab — runs when
-# keepalived demotes this node to BACKUP: remove the local-egress override so the
+# keepalived demotes this node to BACKUP: remove the local-egress policy so the
 # SDN's BGP-steered default route (via the primary exit node) takes over again.
 exec >>/var/log/nephos-egress-notify.log 2>&1
 echo "$(date -u +%FT%TZ) $(hostname): became BACKUP"
-t="$(ip vrf show vrf_labz 2>/dev/null | awk '{ print $2 }')"
-[ -n "$t" ] || exit 0
-ip route del default via 198.51.100.1 dev vmbr1.98 table "$t" 2>/dev/null || true
+ip rule del pref 900 2>/dev/null || true
+ip route flush table 98 2>/dev/null || true
+echo "$(date -u +%FT%TZ) $(hostname): local-egress policy removed (SDN steering resumes)"
 REMOTE
   lab_ssh "$n" 'chmod +x /usr/local/sbin/nephos-egress-master.sh /usr/local/sbin/nephos-egress-backup.sh'
 }
@@ -276,30 +295,15 @@ done
 # checks below assume the VIP is where egress is supposed to leave from.
 wait_for "node-1 holding the VIP $VIP" 60 vip_on 1
 
-# --- 4. initial egress state, matching the election: the master carries the
-# local-egress default (overriding the SDN's steering), the backup does not.
-# The keepalived notify scripts keep this in sync afterwards; this first
-# application is belt-and-suspenders (the election may have fired the scripts
-# before the routes above existed, and a re-run must not depend on that). ---
-log "node-1: local-egress default route (it holds the VIP)"
-lab_ssh 1 bash -s -- "$VRF" "$EGRESS_GW" <<'REMOTE'
-set -euo pipefail
-vrf=$1
-gw=$2
-t="$(ip vrf show "$vrf" | awk '{ print $2 }')"
-[[ "$t" =~ ^[0-9]+$ ]] || { echo "ERROR: no routing table for $vrf" >&2; exit 1; }
-ip route replace default via "$gw" dev vmbr1.98 table "$t"
-REMOTE
+# --- 4. initial egress state, matching the election: run the notify scripts once
+# more so the policy is in place whether or not the election fired them (a re-run
+# with an unchanged keepalived.conf must not depend on a new election). Both
+# scripts are idempotent (del-then-add). ---
+log "node-1: applying the master policy (it holds the VIP)"
+lab_ssh 1 /usr/local/sbin/nephos-egress-master.sh
 
-log "node-2: no local-egress override (backup; the SDN's BGP steering stays)"
-lab_ssh 2 bash -s -- "$VRF" "$EGRESS_GW" <<'REMOTE' || true
-set -uo pipefail
-vrf=$1
-gw=$2
-t="$(ip vrf show "$vrf" 2>/dev/null | awk '{ print $2 }')"
-[ -n "$t" ] || exit 0
-ip route del default via "$gw" dev vmbr1.98 table "$t" 2>/dev/null || true
-REMOTE
+log "node-2: applying the backup policy (no local egress; the SDN's steering stays)"
+lab_ssh 2 /usr/local/sbin/nephos-egress-backup.sh
 
 # --- 5. probe + state after the change: the diff is the reference material, and
 # the probe's effect on the nft counters shows which node SNATed the traffic ---
@@ -312,4 +316,4 @@ fi
 
 for n in 1 2; do print_state "$n" "after egress setup"; done
 
-log "egress setup done on both nodes (${SECONDS} s): VIP $VIP, VRID $VRID, VRF egress via $EGRESS_GW, guard+SNAT in 'table inet nephos', master/backup route flip via keepalived notify scripts"
+log "egress setup done on both nodes (${SECONDS} s): VIP $VIP, VRID $VRID, local egress via ip rule pref 900 -> table 98 on the VIP owner, guard+SNAT in table inet nephos, policy flip via keepalived notify scripts"
