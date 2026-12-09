@@ -18,6 +18,7 @@ use nephos_api::console::PveConsole;
 use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
 use nephos_engine::gate::{ClusterGate, POLL_INTERVAL, QuorumSource};
+use nephos_engine::maintenance::{VMID_REAP_INTERVAL, run_vmid_reaper};
 use nephos_engine::operations::Registry;
 use nephos_engine::operations::adapter::TypedProvider;
 use nephos_engine::queue::Queue;
@@ -92,13 +93,14 @@ async fn serve() -> anyhow::Result<()> {
     let db = Database::connect(&config.database_url)
         .await
         .context("connect to PostgreSQL; check NEPHOS_DATABASE_URL")?;
+    if matches!(config.role, Role::All | Role::Worker) {
+        tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
+    }
 
     match config.role {
         Role::All | Role::Api => {
-            // AUTH-01: on the very first start there is nobody who can sign
-            // in, so an administrator is created from NEPHOS_BOOTSTRAP_ADMIN
-            // and its password is printed here, once. Does nothing once an
-            // admin exists.
+            // AUTH-01: bootstrap the first administrator from NEPHOS_BOOTSTRAP_ADMIN.
+            // Print its password once. An existing administrator skips bootstrap.
             if let Some(bootstrap) =
                 nephos_api::auth::bootstrap_admin(db.pool(), config.bootstrap_admin.as_deref())
                     .await
@@ -131,11 +133,9 @@ async fn serve() -> anyhow::Result<()> {
                 .with(Arc::new(SubnetSpecStore::new(db.pool().clone())));
             let state = AppState::new(db).with_kind_specs(kind_specs);
             let mut agent_ca: Option<Arc<RcgenCa>> = None;
-            // The console backend (VM-07, VM-09): `pve-client` reaches
-            // Proxmox through the stored connection and its guards (ARC-01).
-            // Without a master key or a `proxmox_connections` row the console
-            // stays off (the route answers 503); a restart picks a connection
-            // added later up.
+            // Console (VM-07, VM-09) uses the guarded stored Proxmox connection (ARC-01).
+            // Without a master key or connection, it answers 503. Restart to pick
+            // up a connection added later.
             let state = match SecretStore::from_env() {
                 Ok(secrets) => {
                     let state = match nephos_prov_vm::connect_pve(state.db().pool(), &secrets).await

@@ -1,6 +1,7 @@
 //! Job queue (SKIP LOCKED), operations/steps, reconcile loop, retries, drift, cluster gate, SDN applier.
 
 pub mod gate;
+pub mod maintenance;
 pub mod operations;
 pub mod project;
 pub mod queue;
