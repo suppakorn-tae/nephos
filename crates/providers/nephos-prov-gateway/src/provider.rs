@@ -161,7 +161,7 @@ async fn allocate_and_place(
         vmid
     };
 
-    let (node, placed) = if let Some(host_id) = host_id
+    let (node, reassigned) = if let Some(host_id) = host_id
         && gateways::host_is_healthy(&mut *tx, host_id)
             .await
             .map_err(database_error)?
@@ -172,17 +172,19 @@ async fn allocate_and_place(
             .await
             .map_err(database_error)?;
         (Some(node), false)
-    } else if let Some((host_id, node)) = gateways::pick_host(&mut *tx)
+    } else if let Some((picked_host, node)) = gateways::pick_host(&mut *tx)
         .await
         .map_err(database_error)?
     {
-        sqlx::query("update vpc_gateways set host_id = $2 where id = $1")
-            .bind(id)
-            .bind(host_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        (Some(node), true)
+        let change = sqlx::query(
+            "update vpc_gateways set host_id = $2 where id = $1 and host_id is distinct from $2",
+        )
+        .bind(id)
+        .bind(picked_host)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        (Some(node), change.rows_affected() > 0)
     } else {
         (None, false)
     };
@@ -190,7 +192,7 @@ async fn allocate_and_place(
     tx.commit().await.map_err(database_error)?;
     status.ct_vmid = Some(vmid as u32);
     if let Some(node) = &node
-        && (placed || status.node.as_ref() != Some(node))
+        && (reassigned || status.node.as_ref() != Some(node))
     {
         // The database may already record a move whose status has not yet
         // been checkpointed. The old node's template and task are unusable.
