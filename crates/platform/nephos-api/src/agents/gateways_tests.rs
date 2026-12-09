@@ -1,0 +1,331 @@
+//! Tests for the gateway section of `GET /api/agent/v1/config` (#255, AD-06).
+//!
+//! Each test starts its own database and returns early when no test PostgreSQL is reachable.
+
+use axum::http::{Method, StatusCode};
+use nephos_proto::VPC_MTU;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::test_support::Server;
+
+/// A host that can pull its config, with the fingerprint its "certificate" has.
+async fn add_enrolled_host(server: &Server, name: &str) -> (Uuid, String) {
+    let id = server.add_host(name).await;
+    let fingerprint = format!("fp-{name}");
+    sqlx::query("update hosts set agent_cert_fingerprint = $2 where id = $1")
+        .bind(id)
+        .bind(&fingerprint)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    (id, fingerprint)
+}
+
+/// One VPC with a subnet, its gateway resource and (optionally) a container on
+/// `host_id`. Returns the ids the tests assert against.
+struct World {
+    project: Uuid,
+    vpc: Uuid,
+    subnet: Uuid,
+    gateway: Uuid,
+}
+
+/// A VPC `net-<n>` with subnet `172.16.<n>.0/24` and a gateway placed on
+/// `host_id` with container vmid `ct_vmid` (NULL: not built yet).
+async fn make_world(server: &Server, host_id: Uuid, n: u16, ct_vmid: Option<i32>) -> World {
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ($1) returning id")
+        .bind(format!("proj-{n}"))
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let vpc = Uuid::now_v7();
+    sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'vpc', $3)")
+        .bind(vpc)
+        .bind(project)
+        .bind(format!("net-{n}"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into vpcs (id, vrf_vni, sdn_zone) values ($1, $2, $3)")
+        .bind(vpc)
+        .bind(6000 + i32::from(n))
+        .bind(format!("nxtest{n}"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    let gateway = Uuid::now_v7();
+    sqlx::query(
+        "insert into resources (id, project_id, kind, name) values ($1, $2, 'gateway', $3)",
+    )
+    .bind(gateway)
+    .bind(project)
+    .bind(format!("gw-{n}"))
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    if let Some(vmid) = ct_vmid {
+        sqlx::query("insert into vmids (vmid, purpose) values ($1, 'gateway')")
+            .bind(vmid)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("insert into vpc_gateways (id, vpc_id, ct_vmid, host_id) values ($1, $2, $3, $4)")
+        .bind(gateway)
+        .bind(vpc)
+        .bind(ct_vmid)
+        .bind(host_id)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    let subnet = Uuid::now_v7();
+    sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'subnet', $3)")
+        .bind(subnet)
+        .bind(project)
+        .bind(format!("sub-{n}"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into subnets (id, vpc_id, cidr, vni, vnet_id) values ($1, $2, $3::cidr, $4, $5)",
+    )
+    .bind(subnet)
+    .bind(vpc)
+    .bind(format!("172.16.{n}.0/24"))
+    .bind(6100 + i32::from(n))
+    .bind(format!("nxsub{n}"))
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    World {
+        project,
+        vpc,
+        subnet,
+        gateway,
+    }
+}
+
+/// The image build and storage class every VM row needs (foreign keys).
+struct VmWorld {
+    build: Uuid,
+    class: Uuid,
+}
+
+async fn vm_world(server: &Server) -> VmWorld {
+    let release: Uuid = sqlx::query_scalar(
+        "insert into image_releases (distro, release, display_name, offered) \
+         values ('debian', '12', 'Debian 12', true) returning id",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let build: Uuid = sqlx::query_scalar(
+        "insert into image_builds (release_id, serial, reason, test_result) \
+         values ($1, '1', 'manual', 'full') returning id",
+    )
+    .bind(release)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let class: Uuid =
+        sqlx::query_scalar("insert into storage_classes (name) values ('flex') returning id")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    VmWorld { build, class }
+}
+
+/// A VM in `subnet` with a MAC and (optionally) an address. `vmid` must be
+/// 100..=255 so the generated MAC stays six groups.
+async fn add_vm(
+    server: &Server,
+    world: &VmWorld,
+    project: Uuid,
+    subnet: Uuid,
+    vmid: i32,
+    name: &str,
+    ip: Option<&str>,
+) -> Uuid {
+    sqlx::query("insert into vmids (vmid, purpose) values ($1, 'vm')")
+        .bind(vmid)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let id = Uuid::now_v7();
+    sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'vm', $3)")
+        .bind(id)
+        .bind(project)
+        .bind(name)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into virtual_machines \
+         (id, vmid, subnet_id, image_build_id, vcpu, memory_mib, boot_disk_gib, \
+          boot_storage_class_id, mac_address, private_ip, login_user) \
+         values ($1, $2, $3, $4, 1, 512, 10, $5, \
+                 ('02:00:00:00:01:' || lpad(to_hex($2), 2, '0'))::macaddr, $6::inet, 'ubuntu')",
+    )
+    .bind(id)
+    .bind(vmid)
+    .bind(subnet)
+    .bind(world.build)
+    .bind(world.class)
+    .bind(ip)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Pulls the host's config and returns its decoded body.
+async fn pull(server: &Server, fingerprint: &str) -> Value {
+    let (status, body) = server
+        .call(
+            Method::GET,
+            super::CONFIG_PATH,
+            Some(fingerprint),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn config_lists_the_gateways_on_this_host_only() {
+    let Some(server) = Server::start(false).await else {
+        return;
+    };
+    let (here, fp_here) = add_enrolled_host(&server, "node-1").await;
+    let (_, fp_there) = add_enrolled_host(&server, "node-2").await;
+    let world = make_world(&server, here, 1, Some(20001)).await;
+    let vms = vm_world(&server).await;
+    add_vm(
+        &server,
+        &vms,
+        world.project,
+        world.subnet,
+        101,
+        "web",
+        Some("172.16.1.3"),
+    )
+    .await;
+
+    let config = pull(&server, &fp_here).await;
+    let gateways = config["gateways"].as_array().expect("gateways array");
+    assert_eq!(gateways.len(), 1, "{config}");
+    let gateway = &gateways[0];
+    assert_eq!(gateway["gateway_id"], world.gateway.to_string());
+    assert_eq!(gateway["vpc_id"], world.vpc.to_string());
+    assert_eq!(gateway["ct_vmid"], 20001);
+    assert_eq!(gateway["dns_domain"], "net-1.internal");
+    assert_eq!(gateway["dhcp_mtu"], VPC_MTU);
+    assert_eq!(gateway["reservations"].as_array().map(Vec::len), Some(1));
+
+    // The other host runs no gateway, so its config lists none.
+    let config = pull(&server, &fp_there).await;
+    assert_eq!(config["gateways"], json!([]), "{config}");
+}
+
+#[tokio::test]
+async fn reservations_cover_every_addressed_vm_of_the_vpc() {
+    let Some(server) = Server::start(false).await else {
+        return;
+    };
+    let (host, fp) = add_enrolled_host(&server, "node-1").await;
+    let world = make_world(&server, host, 2, Some(20002)).await;
+    let vms = vm_world(&server).await;
+    // Two addressed VMs and one without; a VM of another VPC must not appear.
+    let high = add_vm(
+        &server,
+        &vms,
+        world.project,
+        world.subnet,
+        102,
+        "db",
+        Some("172.16.2.4"),
+    )
+    .await;
+    let low = add_vm(
+        &server,
+        &vms,
+        world.project,
+        world.subnet,
+        103,
+        "web",
+        Some("172.16.2.3"),
+    )
+    .await;
+    add_vm(
+        &server,
+        &vms,
+        world.project,
+        world.subnet,
+        104,
+        "dhcp-only",
+        None,
+    )
+    .await;
+    let other_vpc = make_world(&server, host, 3, None).await;
+    add_vm(
+        &server,
+        &vms,
+        other_vpc.project,
+        other_vpc.subnet,
+        105,
+        "elsewhere",
+        Some("172.16.3.3"),
+    )
+    .await;
+
+    let config = pull(&server, &fp).await;
+    let reservations = config["gateways"][0]["reservations"]
+        .as_array()
+        .expect("reservations");
+    assert_eq!(reservations.len(), 2, "{config}");
+    // Ordered by address, with the resource name as the hostname.
+    assert_eq!(reservations[0]["vm_id"], low.to_string());
+    assert_eq!(reservations[0]["hostname"], "web");
+    assert_eq!(reservations[0]["address"], "172.16.2.3");
+    assert_eq!(reservations[0]["mac_address"], "02:00:00:00:01:67");
+    assert_eq!(reservations[1]["vm_id"], high.to_string());
+    assert_eq!(reservations[1]["hostname"], "db");
+    assert_eq!(reservations[1]["address"], "172.16.2.4");
+    assert_eq!(reservations[1]["mac_address"], "02:00:00:00:01:66");
+    // No reservation ever takes the gateway leg (.2, #246): only VM addresses appear.
+    assert!(
+        !reservations
+            .iter()
+            .any(|r| r["address"].as_str() == Some("172.16.2.2")),
+        "{config}"
+    );
+}
+
+#[tokio::test]
+async fn a_gateway_without_a_vmid_is_left_out() {
+    let Some(server) = Server::start(false).await else {
+        return;
+    };
+    let (host, fp) = add_enrolled_host(&server, "node-1").await;
+    let world = make_world(&server, host, 4, None).await;
+    let vms = vm_world(&server).await;
+    add_vm(
+        &server,
+        &vms,
+        world.project,
+        world.subnet,
+        106,
+        "web",
+        Some("172.16.4.3"),
+    )
+    .await;
+
+    // Placed but not yet built: the agent has no container to configure it for.
+    let config = pull(&server, &fp).await;
+    assert_eq!(config["gateways"], json!([]), "{config}");
+}
