@@ -4,6 +4,11 @@ mod cycle;
 mod dataplane;
 mod enrol;
 mod gateway;
+#[allow(
+    dead_code,
+    reason = "Egress call sites will use the runner in follow-up issues"
+)]
+mod host;
 mod panel;
 mod state;
 
