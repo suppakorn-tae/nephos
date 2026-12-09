@@ -1,0 +1,12 @@
+table inet nephos {
+    chain guard {
+        type filter hook forward priority 0;
+        ip daddr 172.16.4.0/24 accept
+        iifname "vrf_labz" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
+        ip saddr 172.16.4.0/24 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
+    }
+    chain post {
+        type nat hook postrouting priority 100;
+        ip saddr 172.16.4.0/24 oifname "vmbr1.98" counter snat to 198.51.100.10
+    }
+}

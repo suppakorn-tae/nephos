@@ -1,8 +1,11 @@
-//! Golden tests for the VRF egress route plane: the exact batch text and the
-//! exact `ip` commands, against a fake host (no route is touched).
+//! Golden tests for the egress planes: the VRF route plane (exact batch text
+//! and `ip` commands, against a fake host — no route is touched) and the
+//! nftables renderer (the reference fixture, byte for byte).
 
-use nephos_proto::{ConfigSection, VPC_MTU, VrfEgressRoute};
+use nephos_core::ResourceId;
+use nephos_proto::{ConfigSection, EgressSnat, NatRule, OneToOneNat, VPC_MTU, VrfEgressRoute};
 
+use super::nft::{GUARDED, render_nft};
 use super::routes::{RoutePlane, route_batch};
 use crate::dataplane::{DataPlane, FileDataPlane};
 use crate::host::{FakeHost, HostCall, HostError, Output};
@@ -198,4 +201,129 @@ fn missing_route_counts_as_not_in_place() {
     // 2: also missing, not an error.
     let (plane, _dir) = route_plane(&rendered, [table_gone()]);
     assert_eq!(plane.current(ConfigSection::VrfRoutes).unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------
+// The nftables renderer (`egress/nft.rs`): the text must reproduce
+// `docs/egress-reference.md` (step 3, proven on the lab) byte for byte.
+// ---------------------------------------------------------------------------
+
+/// The lab's egress rule (`docs/egress-reference.md`, topology table): VPC
+/// subnet `172.16.4.0/24` in `vrf_labz`, SNAT to the shared egress address via
+/// `vmbr1.98`. The random ids never reach the text — only the render fields do.
+fn lab_snat() -> NatRule {
+    snat(1001, "172.16.4.0", "vrf_labz", "vmbr1.98", "198.51.100.10")
+}
+
+fn snat(
+    vrf_id: u32,
+    subnet: &str,
+    vrf_device: &str,
+    egress_interface: &str,
+    source_address: &str,
+) -> NatRule {
+    NatRule::EgressSnat(EgressSnat {
+        vpc_id: ResourceId::new(),
+        subnet_id: ResourceId::new(),
+        subnet: subnet.parse().unwrap(),
+        vrf_id,
+        vrf_device: vrf_device.to_owned(),
+        source_address: source_address.parse().unwrap(),
+        egress_interface: egress_interface.to_owned(),
+    })
+}
+
+fn one_to_one() -> NatRule {
+    NatRule::OneToOne(OneToOneNat {
+        ip_id: ResourceId::new(),
+        vm_id: ResourceId::new(),
+        vpc_id: ResourceId::new(),
+        public_address: "10.10.40.101".parse().unwrap(),
+        private_address: "172.16.7.5".parse().unwrap(),
+        vrf_id: 1003,
+        public_interface: "vmbr0.40".to_owned(),
+    })
+}
+
+#[test]
+fn empty_rules_render_an_empty_table() {
+    // No rules: the table still exists with both chains (base chains without
+    // rules are valid nft — same shape as `/etc/nftables.conf`), so applying an
+    // empty `nat_rules` clears any previous egress state instead of leaving it.
+    assert_eq!(
+        render_nft(&[]),
+        "destroy table inet nephos
+table inet nephos {
+    chain guard {
+        type filter hook forward priority 0;
+    }
+    chain post {
+        type nat hook postrouting priority 100;
+    }
+}
+"
+    );
+}
+
+#[test]
+fn one_subnet_matches_the_reference() {
+    let rendered = render_nft(&[lab_snat()]);
+    let fixture = include_str!("fixtures/one_subnet.nft");
+    // The file first destroys the table (the spec: "first deletes and re-creates
+    // the table"); everything after that line is the reference's step-3 block,
+    // copied verbatim into `fixtures/one_subnet.nft`.
+    let (destroy, table) = rendered
+        .split_once('\n')
+        .expect("rendered text without a newline");
+    assert_eq!(destroy, "destroy table inet nephos");
+    assert_eq!(table, fixture);
+    // The guard blocks exactly the five ranges of the reference.
+    assert_eq!(
+        GUARDED,
+        &[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16"
+        ]
+    );
+}
+
+#[test]
+fn two_vpcs_sorted_and_stable() {
+    let first = snat(1001, "172.16.4.0", "vrf_a", "vmbr0.98", "198.51.100.10");
+    let second = snat(1002, "172.16.5.0", "vrf_b", "vmbr1.98", "198.51.100.11");
+    // Same VRF, smaller subnet: the sort key is (vrf_id, subnet), so this rule
+    // renders before `first` even though it is listed after it.
+    let third = snat(1001, "172.16.3.0", "vrf_a", "vmbr0.98", "198.51.100.10");
+    let rules = vec![second, first.clone(), third.clone()];
+
+    // Sorted by (vrf_id, subnet): 1001/172.16.3.0, 1001/172.16.4.0, 1002/172.16.5.0.
+    let text = render_nft(&rules);
+    let positions = ["172.16.3.0", "172.16.4.0", "172.16.5.0"]
+        .map(|subnet| text.find(subnet).expect("subnet missing from the text"));
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "{positions:?} in {text}"
+    );
+
+    // The same rules in any other input order render the same text.
+    let mut reversed = rules.clone();
+    reversed.reverse();
+    assert_eq!(text, render_nft(&reversed));
+    let mut rotated = rules.clone();
+    rotated.rotate_left(1);
+    assert_eq!(text, render_nft(&rotated));
+}
+
+#[test]
+fn one_to_one_rules_are_ignored() {
+    // Alone, a OneToOne rule renders nothing but the empty table (phase 2, #58).
+    assert_eq!(render_nft(&[one_to_one()]), render_nft(&[]));
+    // Mixed in, it leaves the egress rendering untouched — in either position.
+    let egress = lab_snat();
+    let alone = render_nft(std::slice::from_ref(&egress));
+    assert_eq!(render_nft(&[one_to_one(), egress.clone()]), alone);
+    assert_eq!(render_nft(&[egress, one_to_one()]), alone);
 }
