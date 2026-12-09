@@ -69,8 +69,8 @@ pub use wakeup::{Listener, Wake};
 
 use std::time::Duration;
 
-use sqlx::PgPool;
 use sqlx::postgres::Postgres;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// The default `LISTEN`/`NOTIFY` channel of the queue.
@@ -88,9 +88,8 @@ type Reaped = (Uuid, i32, String, Option<Uuid>, Option<Uuid>);
 /// The connection pool the queue works through.
 type Tx<'a> = sqlx::Transaction<'a, Postgres>;
 
-/// A handle on the `jobs` table: the queue every worker claims from.
-///
-/// Cheap to clone; every clone talks to the database through the same pool.
+/// A handle on the `jobs` table: the queue every worker claims from. Cheap to
+/// clone; every clone talks to the database through the same pool.
 #[derive(Clone, Debug)]
 pub struct Queue {
     pool: PgPool,
@@ -134,15 +133,22 @@ impl Queue {
         Listener::connect(&self.pool, &self.channel).await
     }
 
-    /// Queues a job, once per dedupe key.
-    ///
-    /// Returns the job that is now queued — the new one, or the live job with
-    /// the same key, in which case `created` is `false`. Running this twice
-    /// leaves one job, so a retried request or a restarted server cannot queue
-    /// the same work twice (ARC-03).
+    /// Queues a job, once per dedupe key: returns the new job, or the live
+    /// job with the same key (`created` is `false`). Running this twice leaves
+    /// one job, so a retried request or a restarted server cannot queue the
+    /// same work twice (ARC-03). [`Queue::enqueue_in`] runs the same steps in
+    /// the caller's transaction.
     pub async fn enqueue(&self, job: &NewJob) -> Result<Enqueued> {
-        job.validate()?;
         let mut tx = self.pool.begin().await?;
+        let enqueued = self.enqueue_in(&mut tx, job).await?;
+        tx.commit().await?;
+        Ok(enqueued)
+    }
+
+    /// [`Queue::enqueue`]'s body, in the caller's transaction: nothing is
+    /// committed or rolled back here, so the job shares the caller's fate.
+    pub async fn enqueue_in(&self, conn: &mut PgConnection, job: &NewJob) -> Result<Enqueued> {
+        job.validate()?;
         let (id, created) = loop {
             let inserted: Option<(Uuid,)> = sqlx::query_as(
                 "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
@@ -155,35 +161,32 @@ impl Queue {
             .bind(job.resource_id())
             .bind(job.operation_id())
             .bind(job.run_after_at())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
             if let Some((id,)) = inserted {
                 break (id, true);
             }
             // The key is already queued: that job is the answer. It may be
-            // claimed and completed between the insert and this select, so ask
-            // rather than assume — a vanishing row restarts the insert instead
-            // of erroring out (retry-safe: enqueuing twice gives one job).
+            // claimed and completed since, so ask rather than assume — a
+            // vanishing row restarts the insert (retry-safe: one job).
             if let Some((id,)) = sqlx::query_as("select id from jobs where dedupe_key = $1")
                 .bind(job.dedupe_key())
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?
             {
                 break (id, false);
             }
         };
         if created {
-            Self::notify(&mut tx, &self.channel).await?;
+            Self::notify(conn, &self.channel).await?;
         }
-        tx.commit().await?;
         Ok(Enqueued { id, created })
     }
 
     /// Leases the next ready job to `worker` for `lease`, or returns `None`.
-    ///
-    /// Only jobs that are due (`run_after`) and unleased are considered, and a
-    /// job whose resource is already leased is passed over (ARC-03), as is a
-    /// row another worker holds. The lease runs out at the database's
+    /// Only jobs that are due (`run_after`) and unleased are considered; a job
+    /// whose resource is already leased is passed over (ARC-03), as is a row
+    /// another worker holds. The lease runs out at the database's
     /// `clock_timestamp() + lease`; [`Queue::renew`] extends it.
     pub async fn claim(&self, worker: &WorkerId, lease: Duration) -> Result<Option<Job>> {
         // Candidates passed over because their resource is busy. Kept across
@@ -269,11 +272,10 @@ impl Queue {
     }
 
     /// Records a failed attempt: requeues the job after its backoff, or drops
-    /// it when the retry budget is spent.
-    ///
-    /// The attempt counter moves in the same statement that clears the lease,
-    /// and only while `worker` holds it, so calling this twice for one attempt
-    /// counts it once and waits no longer the second time.
+    /// it when the retry budget is spent. The attempt counter moves in the
+    /// same statement that clears the lease, and only while `worker` holds it,
+    /// so calling this twice for one attempt counts it once and waits no
+    /// longer the second time.
     pub async fn fail(
         &self,
         id: Uuid,
@@ -292,22 +294,20 @@ impl Queue {
     }
 
     /// Ends the attempt of a leased reconcile-style job, unless the work
-    /// changed while it ran.
-    ///
-    /// A request that lands on the job's row while a worker holds it (the API
-    /// swaps `operation_id` and resets `run_after`, or the resource's
-    /// generation moved past `applied_generation`) must not be lost, and must
-    /// not wait out a backoff. So under the job's row lock this compares the
-    /// job with what the worker `claimed`:
+    /// changed while it ran. A request that lands on the job's row while a
+    /// worker holds it (the API swaps `operation_id` and resets `run_after`, or
+    /// the resource's generation moved past `applied_generation`) must not be
+    /// lost and must not wait out a backoff, so under the job's row lock this
+    /// compares the job with what the worker `claimed`:
     ///
     /// - changed: the lease is released, the job is due now with a fresh retry
     ///   budget, and the next claim runs it again ([`Settled::Rerun`]);
     /// - unchanged and `result` is [`Settle::Succeeded`]: the job is removed;
     /// - unchanged and `result` is [`Settle::Failed`]: as [`Queue::fail`].
     ///
-    /// The API's write locks the same row, so it either lands before this
-    /// check (and is seen) or after the delete (and queues a new job): no write
-    /// is lost. Calling this twice changes nothing the second time
+    /// The API's write locks the same row, so it lands before this check (and
+    /// is seen) or after the delete (and queues a new job): no write is lost.
+    /// Calling this twice changes nothing the second time
     /// ([`Settled::NotLeased`]).
     pub async fn settle(
         &self,
@@ -529,13 +529,11 @@ impl Queue {
     }
 
     /// Takes the per-resource claim lock and says whether no job holds the
-    /// resource right now.
-    ///
-    /// Claims for the same resource serialize on a transaction-scoped advisory
-    /// lock; the re-check runs under it in a fresh statement, so it sees a
-    /// lease committed by the claim that held the lock before (a plain
-    /// `NOT EXISTS` in the selecting statement could miss it in a concurrent
-    /// snapshot). A locked resource means "busy": skip this candidate.
+    /// resource right now. Claims for the same resource serialize on a
+    /// transaction-scoped advisory lock; the re-check runs under it in a fresh
+    /// statement, so it sees a lease committed by the claim that held the lock
+    /// before (a plain `NOT EXISTS` in the selecting statement could miss it in
+    /// a concurrent snapshot). A locked resource means "busy": skip it.
     async fn resource_is_free(tx: &mut Tx<'_>, resource_id: Uuid, id: Uuid) -> Result<bool> {
         let locked: bool =
             sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1::text, 0))")
@@ -565,10 +563,10 @@ impl Queue {
     }
 
     /// Notifies the queue's waiters, delivered when the transaction commits.
-    async fn notify(tx: &mut Tx<'_>, channel: &str) -> Result<()> {
+    async fn notify(conn: &mut PgConnection, channel: &str) -> Result<()> {
         sqlx::query("select pg_notify($1, '')")
             .bind(channel)
-            .execute(&mut **tx)
+            .execute(conn)
             .await?;
         Ok(())
     }
