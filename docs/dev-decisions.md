@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-09 — nephos-node runs as root with pct-safe sandboxing (issue #237)
+
+- **nephos-node runs as root (#200)**: `pct exec` for VPC gateways needs root; the unit keeps only sandbox options that `pct`/LXC tolerate (checked on the nested PVE). `User=root` stays; `AmbientCapabilities`, `CapabilityBoundingSet`, `RestrictNamespaces`, `PrivateDevices`, `ProtectSystem=strict` and `MemoryDenyWriteExecute` were removed. `RestrictAddressFamilies` and `NoNewPrivileges` are kept pending the nested-PVE smoke check (`ci/pve/check-node-unit.sh`); if either breaks a smoke command it is dropped and noted in the PR body.
+
 ## 2026-12-09 — VPC gateway keeps `.2`, VMs start at `.3` (issue #246)
 
 - **VPC gateway (#35, decided by Tae)**: the gateway LXC has `.2` in every subnet of its VPC (VMs start at `.3`); it runs Proxmox's stock Debian 13 standard template (the host agent installs dnsmasq); it is placed on a host whose agent was seen in the last 5 minutes, not in maintenance, with the fewest gateways, and rebuilt elsewhere when that host goes away; size 1 vCPU and 2 GiB rootfs on the default storage class; memory is the admin setting `network.gateway_memory_mib` (default 128 MiB), stored per gateway and counted against host memory only, not vCPU and not project quota (Tae, 2026-12-09).

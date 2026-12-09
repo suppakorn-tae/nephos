@@ -17,25 +17,19 @@ Restart=always
 RestartSec=5
 StateDirectory=nephos-node
 StateDirectoryMode=0700
-# The agent edits nftables, routes and keepalived; it needs network admin, not full root.
+# Runs as root: pct exec for VPC gateways needs root (nftables, VRF routes, keepalived); only sandbox options pct/LXC tolerate are kept.
 User=root
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=true
-ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 UMask=0077
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
-RestrictNamespaces=true
 LockPersonality=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
-PrivateDevices=true
 SystemCallArchitectures=native
-MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target
