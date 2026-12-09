@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-09 — no empty-config guard on the agent (issue #199)
+
+- **No empty-config guard**: an empty config is valid (the last VPC removed is an empty config); the panel is the source of truth, and the agent keeps its last config on any fetch error. It never treats an empty config as "delete everything".
+
 ## 2026-12-08 — VPC and subnet spec stores (issue #188, decided by Tae: option A)
 
 - **The API allocates, the provider realizes**: on create, the spec store allocates inside the create transaction through `nephos-ipam` and writes the full row. A VPC gets a derived `sdn_zone` and a `vrf_vni` from the window 1000..5095 (excluding VNIs held by subnets). A subnet gets its `cidr`, `vni` and `vnet_id` (`cidr` and `vni` may be chosen, else picked). A rolled-back create frees everything with it. The providers adopt the row and only touch Proxmox; only the project's default VPC still allocates in the provider.

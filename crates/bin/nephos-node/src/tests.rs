@@ -242,3 +242,130 @@ async fn an_older_config_is_ignored() {
     assert_eq!(agent.run_once(false).await.unwrap(), CycleOutcome::Stale);
     assert_eq!(plane.writes(), writes);
 }
+
+/// Builds a config body for `host_id` at `version` with no sections.
+fn config_bytes(version: u64, host_id: &str) -> Vec<u8> {
+    format!(
+        r#"{{"protocol_version":{{"major":1,"minor":0}},"host_id":"{host_id}","version":{version},
+        "nat_rules":[],"vrf_routes":[],"keepalived_instances":[],"gateways":[],"arp_probes":[]}}"#
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn config_for_another_host_is_rejected_and_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let plane = CountingPlane::default();
+    let state = StateDir::new(dir.path());
+    // Enrol the agent for host id(1); the panel serves a config for host id(2).
+    std::fs::write(
+        dir.path().join("enrolled.json"),
+        r#"{"panel_url":"https://cloud.example.com","host_id":"01936f8a-0000-7000-8000-000000000001"}"#,
+    )
+    .unwrap();
+    let agent = Agent {
+        panel: FakePanel::serving(Some(config_bytes(
+            1,
+            "01936f8a-0000-7000-8000-000000000002",
+        ))),
+        dataplane: &plane,
+        state: state.clone(),
+    };
+    assert_eq!(agent.run_once(false).await.unwrap(), CycleOutcome::Rejected);
+    assert_eq!(plane.writes(), 0, "data plane was touched for another host");
+    assert!(
+        agent.panel.reports.lock().unwrap().is_empty(),
+        "report sent for another host"
+    );
+}
+
+#[tokio::test]
+async fn config_for_this_host_is_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let plane = CountingPlane::default();
+    let state = StateDir::new(dir.path());
+    std::fs::write(
+        dir.path().join("enrolled.json"),
+        r#"{"panel_url":"https://cloud.example.com","host_id":"01936f8a-0000-7000-8000-000000000001"}"#,
+    )
+    .unwrap();
+    let agent = Agent {
+        panel: FakePanel::serving(Some(config_bytes(
+            1,
+            "01936f8a-0000-7000-8000-000000000001",
+        ))),
+        dataplane: &plane,
+        state: state.clone(),
+    };
+    assert!(matches!(
+        agent.run_once(false).await.unwrap(),
+        CycleOutcome::Done {
+            outcome: ApplyOutcome::Applied,
+            ..
+        }
+    ));
+    assert!(plane.writes() > 0, "data plane was not touched");
+    assert!(
+        !agent.panel.reports.lock().unwrap().is_empty(),
+        "no report sent"
+    );
+}
+
+#[tokio::test]
+async fn enrolment_without_host_id_accepts_any_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let plane = CountingPlane::default();
+    let state = StateDir::new(dir.path());
+    // Old enrolment file: no host_id key.
+    std::fs::write(
+        dir.path().join("enrolled.json"),
+        r#"{"panel_url":"https://cloud.example.com"}"#,
+    )
+    .unwrap();
+    let agent = Agent {
+        panel: FakePanel::serving(Some(config_bytes(1, HOST))),
+        dataplane: &plane,
+        state: state.clone(),
+    };
+    let enrolled = agent.state.load_enrolled().unwrap().unwrap();
+    assert!(
+        enrolled.host_id.is_none(),
+        "old enrolment loads without host_id"
+    );
+    assert!(
+        matches!(
+            agent.run_once(false).await.unwrap(),
+            CycleOutcome::Done {
+                outcome: ApplyOutcome::Applied,
+                ..
+            }
+        ),
+        "config accepted without enrolment host_id"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_last_config_is_treated_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let plane = CountingPlane::default();
+    let state = StateDir::new(dir.path());
+    std::fs::write(dir.path().join("last-config.json"), "{not json").unwrap();
+    let agent = Agent {
+        panel: FakePanel::serving(Some(config_bytes(1, HOST))),
+        dataplane: &plane,
+        state: state.clone(),
+    };
+    assert!(
+        matches!(
+            agent.run_once(false).await.unwrap(),
+            CycleOutcome::Done {
+                outcome: ApplyOutcome::Applied,
+                ..
+            }
+        ),
+        "cycle did not recover from a corrupt last config"
+    );
+    // The corrupt file now holds the new config.
+    let last = agent.state.load_last_config().unwrap().unwrap();
+    assert_eq!(last.version, 1);
+}

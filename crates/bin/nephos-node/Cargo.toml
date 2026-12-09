@@ -11,6 +11,7 @@ publish = false
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
+nephos-core = { workspace = true }
 nephos-proto = { workspace = true }
 rcgen = "0.14"
 reqwest = { workspace = true }

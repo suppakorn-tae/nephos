@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::dataplane::{DataPlane, SECTIONS, render, section_name};
 use crate::panel::Panel;
-use crate::state::StateDir;
+use crate::state::{StateDir, StateError};
 
 /// A section whose rendered text differs from what the host has.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,18 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
                 return Ok(CycleOutcome::PanelUnreachable);
             }
         };
-        let last = self.state.load_last_config()?;
+        let last = match self.state.load_last_config() {
+            Ok(last) => last,
+            Err(StateError::Corrupt { path, source }) => {
+                warn!(
+                    path = %path.display(),
+                    error = %source,
+                    "last applied config is corrupt; treating as none"
+                );
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
         let applied_version = last.as_ref().map_or(0, |config| config.version);
 
         let config: DesiredHostConfig = match nephos_proto::decode(&body, PROTOCOL_VERSION) {
@@ -76,6 +87,19 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
                 return Ok(CycleOutcome::Rejected);
             }
         };
+        // Refuse a config meant for another host: the panel would refuse it anyway
+        // (its own host_id check), and we must not send a report for a host we are not.
+        let enrolled = self.state.load_enrolled()?;
+        if let Some(id) = enrolled.and_then(|enrolled| enrolled.host_id)
+            && config.host_id != id
+        {
+            warn!(
+                expected = %id,
+                got = %config.host_id,
+                "refusing a config for another host"
+            );
+            return Ok(CycleOutcome::Rejected);
+        }
         if let Err(error) = config
             .check_supported_by(PROTOCOL_VERSION)
             .map(|_| ())
