@@ -1,0 +1,12 @@
+{$NEPHOS_DOMAIN} {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	@nephos path /api/* /console/*
+	handle @nephos {
+		reverse_proxy nephos:8080
+	}
+	handle {
+		reverse_proxy nephos-web:3000
+	}
+}

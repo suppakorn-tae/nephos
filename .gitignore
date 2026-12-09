@@ -7,3 +7,5 @@ node_modules/
 *.log
 .DS_Store
 /web/out/
+deploy/.env
+deploy/master.key

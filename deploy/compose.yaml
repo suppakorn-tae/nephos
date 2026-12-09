@@ -1,0 +1,34 @@
+name: nephos
+services:
+  postgres:
+    image: postgres:19
+    environment: { POSTGRES_DB: nephos, POSTGRES_USER: nephos, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}" }
+    volumes: [pgdata:/var/lib/postgresql]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U nephos -d nephos"], interval: 5s, timeout: 5s, retries: 20 }
+    restart: unless-stopped
+  nephos:
+    image: ghcr.io/suppakorn-tae/nephos:${NEPHOS_VERSION:-latest}
+    environment:
+      NEPHOS_DATABASE_URL: postgres://nephos:${POSTGRES_PASSWORD}@postgres:5432/nephos
+      NEPHOS_PUBLIC_URL: https://${NEPHOS_DOMAIN:?set NEPHOS_DOMAIN}
+      NEPHOS_MASTER_KEY_FILE: /run/secrets/master_key
+      NEPHOS_BOOTSTRAP_ADMIN: ${NEPHOS_BOOTSTRAP_ADMIN:-}
+      NEPHOS_DEFAULT_TZ: ${NEPHOS_DEFAULT_TZ:-Asia/Bangkok}
+    secrets: [master_key]
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: unless-stopped
+  nephos-web:
+    image: ghcr.io/suppakorn-tae/nephos-web:${NEPHOS_VERSION:-latest}
+    environment: { NEPHOS_API_URL: http://nephos:8080 }
+    depends_on: [nephos]
+    restart: unless-stopped
+  caddy:
+    build: ./caddy
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment: { NEPHOS_DOMAIN: "${NEPHOS_DOMAIN}", CF_API_TOKEN: "${CF_API_TOKEN:?set CF_API_TOKEN}" }
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddy_data:/data, caddy_config:/config]
+    depends_on: [nephos, nephos-web]
+    restart: unless-stopped
+secrets:
+  master_key: { file: ./master.key }
+volumes: { pgdata: {}, caddy_data: {}, caddy_config: {} }
