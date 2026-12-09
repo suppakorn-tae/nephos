@@ -146,10 +146,10 @@ impl FromRequestParts<AppState> for AgentHost {
 
 mod admin;
 
-pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts};
+pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
-pub use admin::{__path_create_token, __path_list_hosts};
+pub use admin::{__path_create_token, __path_list_hosts, __path_reset_host};
 
 /// Builds the agent sub-router.
 pub fn router(state: AppState) -> Router<AppState> {
@@ -159,6 +159,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(REPORT_PATH, post(report))
         .route(admin::HOSTS_PATH, get(admin::list_hosts))
         .route(admin::TOKENS_PATH, post(admin::create_token))
+        .route(admin::RESET_PATH, post(admin::reset_host))
         // The admin routes need the signed-in caller (`401` without a session,
         // `403` without the admin flag); enrol, config and report do not use it.
         .layer(from_fn_with_state(state.clone(), resolve_caller))

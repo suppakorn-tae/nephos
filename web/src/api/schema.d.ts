@@ -58,6 +58,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/hosts/{id}/agent-reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/admin/hosts/{id}/agent-reset` — reset a host's agent identity
+         *     (administrators). Clears the certificate fingerprint and drops any enrolment
+         *     token, so the host can enrol again. Idempotent: resetting an already-reset
+         *     host is still `204`; resetting an unknown host is `404`.
+         */
+        post: operations["reset_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/shapes": {
         parameters: {
             query?: never;
@@ -1980,6 +2002,54 @@ export interface operations {
             };
             /** @description Only administrators may list hosts */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    reset_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The host whose agent identity to reset */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The host's agent identity was reset */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may reset hosts */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No host with this id */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
