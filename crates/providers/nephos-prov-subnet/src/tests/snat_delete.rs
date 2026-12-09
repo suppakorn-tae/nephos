@@ -67,7 +67,8 @@ async fn delete_removes_by_lookup_applies_and_is_idempotent() {
         assert!(sdn.vnets().is_empty());
         assert!(sdn.subnets().is_empty());
     }
-    assert!(sdn.applied_count() >= 2, "removal was applied");
+    let applied = requested_seq(&pool).await;
+    assert!(applied >= 2, "the removal was requested");
 }
 
 #[tokio::test]
@@ -140,9 +141,17 @@ async fn delete_rebuilds_targets_from_db_when_status_lost() {
 
     let mut done = false;
     for _ in 0..10 {
-        if matches!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done) {
-            done = true;
-            break;
+        match SubnetProvider.delete(&ctx, &mut r).await {
+            Outcome::Done => {
+                done = true;
+                break;
+            }
+            Outcome::Wait(..) => {
+                // Simulate the batched applier reaching the removal ticket.
+                apply_ticket(&pool).await;
+            }
+            Outcome::Progress(_) => {}
+            other => panic!("unexpected delete outcome {other:?}"),
         }
     }
     assert!(done, "delete should settle to Done");
@@ -154,7 +163,7 @@ async fn delete_rebuilds_targets_from_db_when_status_lost() {
         sdn.subnets().iter().all(|(v, _, _)| v != &vnet_id),
         "subnet must be removed"
     );
-    assert!(sdn.applied_count() >= 1, "removal must be applied");
+    assert!(requested_seq(&pool).await >= 1, "the removal was requested");
 }
 
 #[tokio::test]
@@ -200,23 +209,37 @@ async fn delete_applies_the_removal_even_when_the_status_write_was_lost() {
     );
     assert!(sdn.delete_subnet(&vnet, &cidr).await.unwrap());
     assert!(sdn.delete_vnet(&vnet).await.unwrap());
-    let applied = sdn.applied_count();
+    let applied = requested_seq(&pool).await;
     r.status = before;
     r.status.needs_apply = false;
-    r.status.apply_task = None;
     r.status.removal_applied = false;
     let mut done = false;
     for _ in 0..8 {
-        if matches!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done) {
-            done = true;
-            break;
+        match SubnetProvider.delete(&ctx, &mut r).await {
+            Outcome::Done => {
+                done = true;
+                break;
+            }
+            Outcome::Wait(..) => {
+                // Simulate the batched applier reaching the removal ticket.
+                apply_ticket(&pool).await;
+            }
+            Outcome::Progress(_) => {}
+            other => panic!("unexpected delete outcome {other:?}"),
         }
     }
-    assert!(done);
-    assert_eq!(sdn.applied_count(), applied + 1, "the removal is applied");
-    // repeating is the same result and applies nothing more
+    assert!(
+        done,
+        "delete must finish once the removal ticket is applied"
+    );
+    assert_eq!(
+        requested_seq(&pool).await,
+        applied + 1,
+        "the removal is applied"
+    );
+    // repeating is the same result and takes no new ticket
     let settled = r.clone();
     assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done);
     assert_eq!(r, settled);
-    assert_eq!(sdn.applied_count(), applied + 1);
+    assert_eq!(requested_seq(&pool).await, applied + 1);
 }

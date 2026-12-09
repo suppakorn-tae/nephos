@@ -8,9 +8,9 @@
 
 use std::net::Ipv4Addr;
 
-use pve_client::{PveClient, SubnetSpec, SubnetUpdate, Upid, VnetSpec};
+use pve_client::{PveClient, SubnetSpec, SubnetUpdate, VnetSpec};
 
-/// An error from staging or applying SDN objects in Proxmox.
+/// An error from staging SDN objects in Proxmox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdnError(pub String);
 
@@ -28,18 +28,9 @@ impl From<pve_client::Error> for SdnError {
     }
 }
 
-/// Where an SDN apply task stands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApplyState {
-    /// Still running on the cluster.
-    Running,
-    /// Finished: every staged change is live.
-    Done,
-    /// Finished with an error (the task's exit status).
-    Failed(String),
-}
-
-/// Stages VNets and subnets in Proxmox SDN (ARC-01).
+/// Stages VNets and subnets in Proxmox SDN (ARC-01). The batched SDN applier
+/// (AD-05) applies staged changes; providers only take an apply ticket and
+/// wait for it via [`nephos_store::sdn_apply`].
 #[async_trait::async_trait]
 pub trait Sdn: Send + Sync {
     /// Stage a VNet in the given zone. `true` when it was created, `false`
@@ -79,15 +70,6 @@ pub trait Sdn: Send + Sync {
     /// Stage removal of a VNet. `true` when removed, `false` when already
     /// gone.
     async fn delete_vnet(&self, vnet_id: &str) -> Result<bool, SdnError>;
-
-    /// `PUT /cluster/sdn`: make every staged change live. Harmless when
-    /// nothing is staged. Returns the task ID (UPID) to follow with
-    /// [`Sdn::apply_state`].
-    async fn apply(&self) -> Result<String, SdnError>;
-
-    /// How the apply task `upid` stands. An `Err` is a failure to ask (the
-    /// task may still be running); a failed task is [`ApplyState::Failed`].
-    async fn apply_state(&self, upid: &str) -> Result<ApplyState, SdnError>;
 }
 
 /// Backed by the real Proxmox client.
@@ -155,28 +137,6 @@ impl Sdn for PveSdn {
     async fn delete_vnet(&self, vnet_id: &str) -> Result<bool, SdnError> {
         self.pve.delete_vnet(vnet_id).await.map_err(SdnError::from)
     }
-
-    async fn apply(&self) -> Result<String, SdnError> {
-        self.pve
-            .apply_sdn()
-            .await
-            .map(|upid| upid.to_string())
-            .map_err(SdnError::from)
-    }
-
-    async fn apply_state(&self, upid: &str) -> Result<ApplyState, SdnError> {
-        let upid = Upid::parse(upid)?;
-        let st = self.pve.task_status(&upid).await?;
-        if st.status != "stopped" {
-            return Ok(ApplyState::Running);
-        }
-        let exit = st.exitstatus.unwrap_or_default();
-        Ok(if exit == "OK" || exit.starts_with("WARNINGS") {
-            ApplyState::Done
-        } else {
-            ApplyState::Failed(exit)
-        })
-    }
 }
 
 /// An in-memory fake SDN for unit tests (feature `test-util`).
@@ -185,7 +145,6 @@ impl Sdn for PveSdn {
 pub struct FakeSdn {
     vnets: VnetStore,
     subnets: SubnetStore,
-    applied: AppliedStore,
     knobs: std::sync::Arc<std::sync::Mutex<Knobs>>,
 }
 
@@ -195,10 +154,6 @@ pub struct FakeSdn {
 struct Knobs {
     /// `ensure_subnet` fails while set.
     fail_ensure_subnet: bool,
-    /// `apply_state` answers `Running` this many more times.
-    running_polls: u32,
-    /// The apply task ends in failure.
-    task_fails: bool,
     /// How many subnets were deleted.
     subnet_deletes: u32,
 }
@@ -207,8 +162,6 @@ struct Knobs {
 type VnetStore = std::sync::Arc<std::sync::Mutex<Vec<(String, String, u32, String)>>>;
 #[cfg(any(test, feature = "test-util"))]
 type SubnetStore = std::sync::Arc<std::sync::Mutex<Vec<(String, String, bool)>>>;
-#[cfg(any(test, feature = "test-util"))]
-type AppliedStore = std::sync::Arc<std::sync::Mutex<u32>>;
 
 #[cfg(any(test, feature = "test-util"))]
 impl FakeSdn {
@@ -216,7 +169,6 @@ impl FakeSdn {
         Self {
             vnets: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             subnets: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            applied: std::sync::Arc::new(std::sync::Mutex::new(0)),
             knobs: std::sync::Arc::default(),
         }
     }
@@ -224,16 +176,6 @@ impl FakeSdn {
     /// Make `ensure_subnet` fail (or work again).
     pub fn fail_ensure_subnet(&self, on: bool) {
         self.knobs.lock().expect("fake sdn lock").fail_ensure_subnet = on;
-    }
-
-    /// The apply task stays `Running` for the next `n` polls.
-    pub fn apply_runs_for(&self, n: u32) {
-        self.knobs.lock().expect("fake sdn lock").running_polls = n;
-    }
-
-    /// The apply task ends in failure.
-    pub fn apply_task_fails(&self, on: bool) {
-        self.knobs.lock().expect("fake sdn lock").task_fails = on;
     }
 
     /// How many times `delete_subnet` removed something.
@@ -247,15 +189,6 @@ impl FakeSdn {
             .lock()
             .expect("fake sdn lock")
             .retain(|(v, c, _)| !(v == vnet_id && c == cidr));
-    }
-
-    pub fn applied(&self) -> bool {
-        self.applied_count() > 0
-    }
-
-    /// How many times `apply` ran.
-    pub fn applied_count(&self) -> u32 {
-        *self.applied.lock().expect("fake sdn lock")
     }
 
     pub fn vnets(&self) -> Vec<(String, String, u32, String)> {
@@ -345,27 +278,5 @@ impl Sdn for FakeSdn {
         let before = vnets.len();
         vnets.retain(|(_, id, _, _)| id != vnet_id);
         Ok(vnets.len() < before)
-    }
-
-    async fn apply(&self) -> Result<String, SdnError> {
-        let mut n = self.applied.lock().expect("fake sdn lock");
-        *n += 1;
-        Ok(format!(
-            "UPID:node-1:0000{:04X}:00000000:00000000:reloadnetwork::root@pam:",
-            *n
-        ))
-    }
-
-    async fn apply_state(&self, _upid: &str) -> Result<ApplyState, SdnError> {
-        let mut k = self.knobs.lock().expect("fake sdn lock");
-        if k.running_polls > 0 {
-            k.running_polls -= 1;
-            return Ok(ApplyState::Running);
-        }
-        Ok(if k.task_fails {
-            ApplyState::Failed("ERROR: reload failed".into())
-        } else {
-            ApplyState::Done
-        })
     }
 }
