@@ -1,4 +1,5 @@
 use sqlx::types::ipnet::Ipv4Net;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::tests::setup;
@@ -179,4 +180,64 @@ async fn vpc_in_reports_a_lost_zone_race() {
         Err(Error::ZoneTaken(got)) => assert_eq!(got, zone),
         other => panic!("expected a lost zone race, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn vpc_and_subnet_racing_for_the_same_vni_never_both_commit() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    // N: the lowest free VRF VNI on a fresh database (VRF_VNI_BASE = 1000).
+    let n = VRF_VNI_BASE;
+    let vpc_id = Uuid::now_v7();
+    let subnet_id = Uuid::now_v7();
+    let subnet_vpc = Uuid::now_v7();
+
+    // tx A: allocate a VPC (picks N) and hold the transaction open.
+    let mut tx_a = pool.begin().await.expect("tx a");
+    let vni_a = allocate_vpc_in(&mut tx_a, vpc_id, "nxaaaaaa")
+        .await
+        .expect("a picks n");
+    assert_eq!(vni_a, n, "tx A picks the lowest free VRF VNI");
+
+    // tx B: ask for the same VNI as a subnet; it must block on the advisory lock.
+    let tx_b = pool.begin().await.expect("tx b");
+    let mut result = tokio::spawn(async move {
+        let mut tx = tx_b;
+        allocate_subnet_in(
+            &mut tx,
+            subnet_id,
+            subnet_vpc,
+            DEFAULT_VPC_RANGE,
+            None,
+            Some(n),
+            true,
+        )
+        .await
+    });
+
+    // B must not finish while A still holds the VNI lock (NET-06).
+    let blocked = tokio::time::timeout(Duration::from_millis(200), &mut result).await;
+    assert!(
+        blocked.is_err(),
+        "tx B must block while tx A holds the VNI lock"
+    );
+
+    // Commit A releases the lock; B then observes the committed VNI and fails.
+    tx_a.commit().await.expect("tx a commit");
+    match result.await.expect("b task") {
+        Err(Error::VniTaken(got)) => assert_eq!(got, n),
+        other => panic!("expected Err(VniTaken({n})), got {other:?}"),
+    }
+
+    // N exists exactly once across vpcs.vrf_vni and subnets.vni.
+    let count: i64 = sqlx::query_scalar(
+        "select (select count(*) from vpcs where vrf_vni = $1) \
+         + (select count(*) from subnets where vni = $1)",
+    )
+    .bind(n)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(count, 1, "N is held exactly once across vpcs and subnets");
 }

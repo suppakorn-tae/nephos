@@ -19,6 +19,22 @@ pub const VRF_VNI_BASE: i32 = 1_000;
 /// The largest VNI: a 24-bit VXLAN network identifier (NET-06).
 pub const VNI_MAX: i32 = 16_777_215;
 
+/// One advisory lock key for every VNI allocation, whether the VNI is a
+/// VPC's VRF VNI or a subnet's VNI. Serializing all VNI picks on this single
+/// lock keeps VRF and subnet VNIs from ever colliding (NET-06).
+const VNI_LOCK_KEY: i64 = 0x6e_65_70_68_76_6e_69;
+
+/// Take one transaction-scoped advisory lock for all VNI allocations. Held
+/// until the caller's transaction ends, so a concurrent allocator blocks
+/// here, then sees the first allocator's committed row (NET-06).
+async fn lock_vnis(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(VNI_LOCK_KEY)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 //
 // The API writes the `vpcs`/`subnets` row in the same transaction as its
 // `resources` row, so the allocation runs on the caller's connection (the
@@ -98,6 +114,7 @@ async fn vni_taken(conn: &mut PgConnection, vni: i32) -> Result<bool> {
 /// [`Error::VniTaken`]/[`Error::ZoneTaken`] (the caller's transaction is
 /// aborted; the client retries the whole create).
 pub async fn allocate_vpc_in(conn: &mut PgConnection, vpc_id: Uuid, sdn_zone: &str) -> Result<i32> {
+    lock_vnis(&mut *conn).await?;
     let held: Option<i32> = sqlx::query_scalar("select vrf_vni from vpcs where id = $1")
         .bind(vpc_id)
         .fetch_optional(&mut *conn)
@@ -151,6 +168,7 @@ pub async fn allocate_subnet_in(
     vni: Option<i32>,
     internet_access: bool,
 ) -> Result<(Ipv4Net, i32, String)> {
+    lock_vnis(&mut *conn).await?;
     check_range(range)?;
     let held: Option<(IpNet, i32, String)> =
         sqlx::query_as("select cidr, vni, vnet_id from subnets where id = $1")
