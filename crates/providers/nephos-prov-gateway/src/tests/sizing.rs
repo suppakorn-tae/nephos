@@ -70,7 +70,8 @@ async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     nephos_store::set_setting(&f.pool, "network.gateway_memory_mib", "512")
         .await
         .unwrap();
-    f.pve.push(create_and_start("node-1"));
+    // The template is already stored, so the retry skips `ensure_appliance`.
+    f.pve.push(create_and_start("node-1").into_iter().skip(1));
     assert_eq!(
         GatewayProvider.reconcile(&f.ctx(), &mut r).await,
         Outcome::Done
