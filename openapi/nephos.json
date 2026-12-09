@@ -4602,6 +4602,14 @@
                 },
                 "description": "What the reconciler observed."
               },
+              "current_operation_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid",
+                "description": "The newest operation of this resource (running or finished), if any."
+              },
               "spec": {
                 "description": "What the user asked for; the shape depends on the kind."
               }

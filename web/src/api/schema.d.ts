@@ -1370,6 +1370,11 @@ export interface components {
         ResourceDetail: components["schemas"]["ResourceView"] & {
             /** @description What the reconciler observed. */
             conditions: components["schemas"]["ConditionView"][];
+            /**
+             * Format: uuid
+             * @description The newest operation of this resource (running or finished), if any.
+             */
+            current_operation_id?: string | null;
             /** @description What the user asked for; the shape depends on the kind. */
             spec?: unknown;
         };
