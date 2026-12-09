@@ -150,6 +150,62 @@
         }
       }
     },
+    "/api/admin/hosts/{id}/agent-reset": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/hosts/{id}/agent-reset` — reset a host's agent identity\n(administrators). Clears the certificate fingerprint and drops any enrolment\ntoken, so the host can enrol again. Idempotent: resetting an already-reset\nhost is still `204`; resetting an unknown host is `404`.",
+        "operationId": "reset_host",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The host whose agent identity to reset",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The host's agent identity was reset"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may reset hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No host with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [

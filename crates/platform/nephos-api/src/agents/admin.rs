@@ -1,7 +1,7 @@
 //! Admin routes for host agents: list hosts, create enrolment tokens.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,6 +18,8 @@ use crate::auth::{Caller, Error};
 pub const HOSTS_PATH: &str = "/api/admin/hosts";
 /// Path of `POST /api/admin/agent-tokens`.
 pub const TOKENS_PATH: &str = "/api/admin/agent-tokens";
+/// Path of `POST /api/admin/hosts/{id}/agent-reset`.
+pub const RESET_PATH: &str = "/api/admin/hosts/{id}/agent-reset";
 
 /// The number of random bytes in an enrolment token (256 bits).
 const TOKEN_BYTES: usize = 32;
@@ -127,6 +129,51 @@ pub async fn create_token(
         StatusCode::CREATED,
         Json(AgentTokenView { token, expires_at }),
     ))
+}
+
+/// `POST /api/admin/hosts/{id}/agent-reset` — reset a host's agent identity
+/// (administrators). Clears the certificate fingerprint and drops any enrolment
+/// token, so the host can enrol again. Idempotent: resetting an already-reset
+/// host is still `204`; resetting an unknown host is `404`.
+#[utoipa::path(
+    post,
+    path = "/api/admin/hosts/{id}/agent-reset",
+    tag = "admin",
+    params(
+        ("id" = Uuid, Path, description = "The host whose agent identity to reset")
+    ),
+    responses(
+        (status = 204, description = "The host's agent identity was reset"),
+        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
+        (status = 403, description = "Only administrators may reset hosts", body = crate::auth::ErrorView),
+        (status = 404, description = "No host with this id", body = crate::auth::ErrorView),
+    )
+)]
+pub async fn reset_host(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Error> {
+    caller.require_admin()?;
+    let pool = state.db().pool();
+    let mut tx = pool.begin().await?;
+    // `id` is the primary key, so 0 rows affected means no such host: 404. An
+    // already-reset host still matches (1 row), so a second reset is 204.
+    let updated = sqlx::query(
+        "update hosts set agent_cert_fingerprint = null, agent_seen_at = null where id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Error::NotFound);
+    }
+    sqlx::query("delete from agent_enrolment_tokens where host_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

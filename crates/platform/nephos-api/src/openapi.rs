@@ -79,6 +79,7 @@ use utoipa::OpenApi;
         crate::console::open_console,
         crate::agents::list_hosts,
         crate::agents::create_token,
+        crate::agents::reset_host,
     ),
     components(schemas(
         crate::health::Ready,
