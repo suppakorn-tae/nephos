@@ -52,11 +52,20 @@ impl Provider for GatewayProvider {
         };
         r.phase = Phase::Provisioning;
         r.clear_error();
-        let Placement::Placed(node, host_id) = placement else {
-            return Outcome::Wait(
-                "no healthy host for the gateway".into(),
-                Duration::from_secs(30),
-            );
+        let (node, host_id) = match placement {
+            Placement::Placed(node, host_id) => (node, host_id),
+            Placement::NoHealthyHost(mem) => {
+                return Outcome::Wait(
+                    format!("no host has {mem} MiB free for a gateway").into(),
+                    Duration::from_secs(30),
+                );
+            }
+            Placement::Deleting => {
+                return Outcome::Wait(
+                    "gateway deletion is in progress".into(),
+                    Duration::from_secs(5),
+                );
+            }
         };
 
         match await_task(ctx.pve.as_ref(), &mut r.status, deadline).await {
@@ -154,7 +163,7 @@ impl Provider for GatewayProvider {
 
 enum Placement {
     Deleting,
-    NoHealthyHost,
+    NoHealthyHost(u32),
     Placed(String, Uuid),
 }
 
@@ -259,9 +268,10 @@ async fn allocate_and_place(
         status.task = None;
         status.config_bumped_generation = None;
     }
-    Ok(placed.map_or(Placement::NoHealthyHost, |(node, host_id)| {
-        Placement::Placed(node, host_id)
-    }))
+    Ok(placed.map_or(
+        Placement::NoHealthyHost(need_memory_mib),
+        |(node, host_id)| Placement::Placed(node, host_id),
+    ))
 }
 
 /// Persists the deletion marker and returns the stored VMID and host, or

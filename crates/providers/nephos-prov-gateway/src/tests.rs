@@ -22,6 +22,7 @@ use super::*;
 
 mod create;
 mod deletion;
+mod sizing;
 mod template;
 
 const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
@@ -410,7 +411,7 @@ async fn waits_when_no_host_is_healthy() {
     assert_eq!(
         GatewayProvider.reconcile(&f.ctx(), &mut resource).await,
         Outcome::Wait(
-            "no healthy host for the gateway".into(),
+            "no host has 128 MiB free for a gateway".into(),
             Duration::from_secs(30)
         )
     );
