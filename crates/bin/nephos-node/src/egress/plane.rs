@@ -1,4 +1,5 @@
-//! Egress NAT rules (NET-04, ARC-03): the data plane that checks the
+//! Egress NAT rules (NET-04, ARC-03): the data plane that ensures IPv4
+//! forwarding (`sysctl -w net.ipv4.ip_forward=1`, #445), checks the
 //! `nat_rules` section with `nft -c`, loads it with `nft -f` and stores the
 //! rendered text — the same wrapper shape as
 //! [`GatewayPlane`](crate::gateway::GatewayPlane), for one section.
@@ -74,6 +75,15 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
     fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
         if section == ConfigSection::NatRules {
             let rules = parse(rendered)?;
+            // The node must forward for any egress to work, and Debian guests
+            // ship with `net.ipv4.ip_forward` off: the reference's step 1 is
+            // `sysctl -w net.ipv4.ip_forward=1` (docs/egress-reference.md), and
+            // without it every egress check fails once the rules load (#445).
+            // `sysctl -w` is idempotent, so a re-run gives the same result
+            // (ARC-03). No rules, no egress, nothing to forward: no command.
+            if !rules.is_empty() {
+                run_ok(&self.host, "sysctl", &["-w", "net.ipv4.ip_forward=1"], None)?;
+            }
             // The rendered text is the whole `nft -f` file (#272, proven on
             // the lab): this plane runs it, it does not re-render. The `-`
             // argument makes `nft` read the ruleset from stdin, so the text

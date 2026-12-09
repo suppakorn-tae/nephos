@@ -162,6 +162,16 @@ mod tests {
         })
     }
 
+    /// The response `sysctl -w net.ipv4.ip_forward=1` prints on success — the
+    /// real format, `key = value` (#445).
+    fn forwarding_on() -> Result<Output, HostError> {
+        Ok(Output {
+            success: true,
+            stdout: "net.ipv4.ip_forward = 1\n".to_owned(),
+            stderr: String::new(),
+        })
+    }
+
     /// The test config has no gateways, so no `pct` command may run.
     struct NoPct;
 
@@ -177,9 +187,17 @@ mod tests {
         let rendered = lab.path().join("rendered");
         let recorder = Arc::new(Recording::new(rendered.clone()));
         // The commands the chain runs for CONFIG on a fresh state dir, in
-        // order: nft check + load, the VRF route batch, the keepalived conf
-        // test + reload. No gateways, so no `pct` command runs at all.
-        let host = Arc::new(FakeHost::new([ok(), ok(), ok(), ok(), ok()]));
+        // order: the IPv4 forwarding prerequisite (the config has nat_rules),
+        // nft check + load, the VRF route batch, the keepalived conf test +
+        // reload. No gateways, so no `pct` command runs at all.
+        let host = Arc::new(FakeHost::new([
+            forwarding_on(),
+            ok(),
+            ok(),
+            ok(),
+            ok(),
+            ok(),
+        ]));
 
         let plane = GatewayPlane::with_host(
             EgressPlane::with_host(
@@ -211,10 +229,11 @@ mod tests {
         let calls = host.calls();
         assert_eq!(
             calls.iter().map(|c| c.program.as_str()).collect::<Vec<_>>(),
-            ["nft", "nft", "ip", "keepalived", "systemctl"]
+            ["sysctl", "nft", "nft", "ip", "keepalived", "systemctl"]
         );
-        assert_eq!(calls[0].args, ["-c", "-f", "-"]);
-        assert_eq!(calls[2].args, ["-force", "-batch", "-"]);
+        assert_eq!(calls[0].args, ["-w", "net.ipv4.ip_forward=1"]);
+        assert_eq!(calls[1].args, ["-c", "-f", "-"]);
+        assert_eq!(calls[3].args, ["-force", "-batch", "-"]);
         // And the innermost plane wrote every section's file.
         for section in SECTIONS {
             assert!(
