@@ -129,27 +129,60 @@ routes, so the backup's steering survives every failover untouched.
    ```
    ip rule del pref 900 2>/dev/null || true
    ip route flush table 98 2>/dev/null || true
+   # #447 re-injection: hand the VPC subnet back into the VRF from table 98 so
+   # VPC-internal destinations (including the gateway) are reached via the VRF
+   # instead of being sent out vmbr1.98 where the router has no return route.
+   ip route replace 172.16.4.0/24 dev vrf_labz table 98
    ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98
    ip route add default via 198.51.100.1 dev vmbr1.98 table 98
+   # #461 exemption: the gateway IP's lookups must resolve in the VRF table
+   # (which carries the `local` route for 172.16.4.1), not table 98. Rule 900
+   # matches the ARP request's sender (a VPC address), so without this the
+   # kernel's ARP locality check enters table 98 first, finds a non-local match
+   # for its own gateway address, and stops answering ARP for 172.16.4.1.
+   # pref 850 < 900, so the gateway wins; container-to-container traffic still
+   # matches table 98. The VRF table id is read dynamically
+   # (`ip vrf show vrf_labz | awk '{ print $2 }'`; 1001 in the lab), never
+   # hardcoded.
+   table="$(ip vrf show vrf_labz | awk '{ print $2 }')"
+   ip rule del pref 850 2>/dev/null || true
+   ip rule add pref 850 to 172.16.4.1 lookup "$table"
    ip rule add pref 900 from 172.16.4.0/24 lookup 98
    ```
 
    The connected route is there so the default's nexthop (the router on VLAN 98) is
-   reachable inside table 98. The rule's preference (900) is below the kernel's l3mdev
-   rule (1000), so VPC-sourced traffic — arriving either on `labv` or steered in via
-   `vrfbr_labz` — is routed by table 98 before the VRF table is ever consulted. The
-   `from <vpc-subnet>` selector keeps it surgical: replies (src = the internet address)
-   and everything else follow the normal tables.
+   reachable inside table 98. The re-injection route (`172.16.4.0/24 dev vrf_labz`
+   in table 98, #447) hands VPC-internal destinations back into the VRF so they are
+   not sent out vmbr1.98 where the router has no return route. The rule's preference
+   (900) is below the kernel's l3mdev rule (1000), so VPC-sourced traffic — arriving
+   either on `labv` or steered in via `vrfbr_labz` — is routed by table 98 before the
+   VRF table is ever consulted. The `from <vpc-subnet>` selector keeps it surgical:
+   replies (src = the internet address) and everything else follow the normal tables.
+
+   The exemption rule (`pref 850 to 172.16.4.1 lookup <vrf-table>`, #461) exists
+   because rule 900 matches the ARP request's sender (a VPC address in
+   172.16.4.0/24). Without it, the kernel's ARP locality check for its own gateway
+   address (172.16.4.1) enters table 98 before the `local` table, finds a non-local
+   match (the connected route in table 98), and stops answering ARP for 172.16.4.1.
+   With pref 850 < 900, the gateway's lookups resolve in the VRF table — which
+   carries the `local` route for 172.16.4.1 — and ARP works. Container-to-container
+   traffic still matches table 98. The VRF table id is read dynamically, never
+   hardcoded.
 
    `nephos-egress-backup.sh` — *Why:* this node lost the VIP; hand egress back to the
-   SDN:
+   SDN — but keep the gateway exemption (#461): ARP reachability of 172.16.4.1 is a
+   property of the gateway's locality, not of the egress policy, so the rule stays in
+   every state (idempotent, del-then-add; the VRF table read dynamically):
 
    ```
+   table="$(ip vrf show vrf_labz | awk '{ print $2 }')"
+   ip rule del pref 850 2>/dev/null || true
+   ip rule add pref 850 to 172.16.4.1 lookup "$table"
    ip rule del pref 900 2>/dev/null || true
    ip route flush table 98 2>/dev/null || true
    ```
 
-   With the rule gone, the VRF table's BGP-steered default (via the SDN primary) takes
+   With rule 900 gone, the VRF table's BGP-steered default (via the SDN primary) takes
    over again — that route was never touched, so steering survives every failover.
 
 ### What differs per node
@@ -166,7 +199,8 @@ state is correct even if a re-run does not trigger a new election.
   `vrfbr_labz`/`vrfvx_labz` VRF-VXLAN, the FRR `default-originate ipv4` on the primary,
   the backup's `default via <primary> dev vrfbr_labz proto bgp metric 20 onlink`, and
   the per-CT `/32` host routes. The agent adds only: forwarding, the static return
-  `/24`, the nft table, keepalived, and the master's policy route.
+  `/24`, the nft table, keepalived, the master's policy route, and the gateway-ARP
+  exemption rule (#461 — kept in both the master and the backup state).
 - **The VRF routing-table id** is assigned by ifupdown2 (`vrf-table auto`) — read it
   dynamically (`ip vrf show <vrf> | awk '{print $2}'`; 1001 in the lab), never hardcode.
 - **`rp_filter=2` (loose)** ships on the nodes — fine as is; no change needed.

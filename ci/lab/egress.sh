@@ -38,7 +38,9 @@ ZONE=labz
 VRF="vrf_${ZONE}" # vrf_labz, created by the SDN apply in vpc.sh
 VNET=labv         # the vnet bridge the test CT hangs off
 SUBNET=172.16.4.0/24
+GATEWAY=172.16.4.1 # the VPC anycast gateway, in vrf_labz on both nodes
 CT_ID=10100
+CT_IP=172.16.4.10  # the test container's address on node-2 (vpc.sh)
 EGRESS_IP=203.0.113.1 # "the internet" — 203.0.113.1/32 on the router netns lo
 VIP=198.51.100.10 # the shared egress address keepalived moves
 VIP_MASK=24
@@ -258,8 +260,21 @@ ip route flush table 98 2>/dev/null || true
 ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1
 ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1
 ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1
+# Exemption: the gateway IP's lookups must resolve in the VRF table (which
+# carries the `local` route for 172.16.4.1), not table 98. Rule 900 matches
+# the ARP request's sender (a VPC address), so without this the kernel's ARP
+# locality check enters table 98 first, finds a non-local match for its own
+# gateway address, and stops answering ARP for 172.16.4.1. pref 850 < 900, so
+# the gateway wins; container-to-container traffic still matches table 98.
+# The VRF table id is read dynamically (ifupdown2 assigns it via
+# 'vrf-table auto'; never hardcode — docs/egress-reference.md mandates the
+# dynamic read).
+table="$(ip vrf show vrf_labz | awk '{ print $2 }')"
+[[ "$table" =~ ^[0-9]+$ ]] || { echo "ERROR: no routing table for vrf_labz" >&2; exit 1; }
+ip rule del pref 850 2>/dev/null || true
+ip rule add pref 850 to 172.16.4.1 lookup "$table" || exit 1
 ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1
-echo "$(date -u +%FT%TZ) $(hostname): local-egress policy installed (rule 900 -> table 98)"
+echo "$(date -u +%FT%TZ) $(hostname): local-egress policy installed (rule 900 -> table 98, gateway exemption rule 850 -> VRF table)"
 REMOTE
   lab_ssh "$n" 'cat > /usr/local/sbin/nephos-egress-backup.sh' <<'REMOTE'
 #!/bin/bash
@@ -268,9 +283,16 @@ REMOTE
 # SDN's BGP-steered default route (via the primary exit node) takes over again.
 exec >>/var/log/nephos-egress-notify.log 2>&1
 echo "$(date -u +%FT%TZ) $(hostname): became BACKUP"
+# The gateway exemption (pref 850) stays: ARP reachability of 172.16.4.1 is
+# independent of which node owns the egress VIP. Rule 900 (local egress) is
+# removed so the SDN's BGP steering resumes. Idempotent: del-then-add.
+table="$(ip vrf show vrf_labz | awk '{ print $2 }')"
+[[ "$table" =~ ^[0-9]+$ ]] || { echo "ERROR: no routing table for vrf_labz" >&2; exit 1; }
+ip rule del pref 850 2>/dev/null || true
+ip rule add pref 850 to 172.16.4.1 lookup "$table" || exit 1
 ip rule del pref 900 2>/dev/null || true
 ip route flush table 98 2>/dev/null || true
-echo "$(date -u +%FT%TZ) $(hostname): local-egress policy removed (SDN steering resumes)"
+echo "$(date -u +%FT%TZ) $(hostname): local-egress policy removed (rule 900 gone; gateway exemption rule 850 -> VRF table kept)"
 REMOTE
   lab_ssh "$n" 'chmod +x /usr/local/sbin/nephos-egress-master.sh /usr/local/sbin/nephos-egress-backup.sh'
 }
@@ -324,4 +346,88 @@ fi
 
 for n in 1 2; do print_state "$n" "after egress setup"; done
 
-log "egress setup done on both nodes (${SECONDS} s): VIP $VIP, VRID $VRID, local egress via ip rule pref 900 -> table 98 on the VIP owner, guard+SNAT in table inet nephos, policy flip via keepalived notify scripts"
+# --- 6. gateway-ARP-reachability check (issue #461) — HARD assertions ---
+# The bug: rule 900 matches the ARP request's sender (a VPC address), so on the
+# node carrying it the kernel's ARP locality check for the gateway IP enters
+# table 98 first, finds a non-local match, and stops answering ARP for
+# 172.16.4.1. The fix is the pref-850 exemption (the VRF table read
+# dynamically), installed by the master script and kept by the backup script
+# across failover. Round 4 (issue comments) verified it on the MASTER node:
+# the route-get flips to 'local ... table vrf_labz', the container's neighbour
+# goes FAILED -> REACHABLE, the wire shows the gateway's ARP reply, egress
+# stays up, and removing the rule re-breaks it. This check proves the same on
+# every run, and it FAILS the script: the four #277 assertions were green
+# WITHOUT the fix (they never exercised the gateway's ARP path), so this is
+# the assertion that makes CI catch a regression — the workflow runs this
+# script and check-egress.sh in one step, so failing here fails CI the same
+# way.
+#   (a) the exemption rule is in place on BOTH nodes, and on the VIP owner —
+#       the node carrying rule 900, where the bug lives — the bisect's own
+#       discriminator holds: 'ip route get <gw> from <vpc-ip> iif labv'
+#       (the ARP target + the ARP sender as source = the kernel's locality
+#       lookup) resolves in the VRF table (local), not table 98. Round 4's
+#       victim container lived on the MASTER node; the permanent lab's only
+#       container is on node-2, so the master side is proven by the
+#       discriminator + the rule's presence, not by a container.
+#   (b) from the test container — on node-2, where it lives and where its own
+#       node answers the gateway's anycast ARP (vpc.sh: the gateway lands in
+#       both nodes' VRF) — with a FRESH neighbour cache and the full policy
+#       state, the container resolves the gateway (neighbour REACHABLE, the
+#       bisect's signal) and egress through the gateway works. The
+#       container's ping to the gateway only provokes ARP; its result is NOT
+#       the signal — under the full policy state the node does not answer ICMP
+#       echo for 172.16.4.1 (a separate, pre-existing behaviour), so gating
+#       on a ping-to-gateway would be a false negative (round 4).
+log "check: gateway exemption rule 850 present on both nodes (issue #461)"
+for n in 1 2; do
+  if ! lab_ssh "$n" ip rule show |
+    grep -qE "^850:[[:space:]]+from all to ${GATEWAY//./\\.} lookup "; then
+    fail "node-$n: gateway exemption rule 'pref 850 to $GATEWAY' is missing; ip rule shows: $(lab_ssh "$n" ip rule show | tr '\n' '; ')"
+  fi
+done
+log "check: gateway-ARP discriminator on the VIP owner (node holding the egress policy) — the gateway IP's lookup must resolve local, not table 98"
+vip_owner=1
+if vip_on 2; then vip_owner=2; fi
+route_get="$(lab_ssh "$vip_owner" "ip route get $GATEWAY from $CT_IP iif $VNET 2>&1" || true)"
+if ! printf '%s\n' "$route_get" | grep -q '^local '; then
+  fail "node-$vip_owner: 'ip route get $GATEWAY from $CT_IP iif $VNET' resolved to '$(printf '%s ' "$route_get")' — with the full policy state the gateway IP's lookup must hit the VRF table (local), not table 98; the exemption rule is not working"
+fi
+log "check: gateway-ARP discriminator OK on node-$vip_owner: the gateway IP's lookup resolves local (round-4 M6 state)"
+log "check: container resolves the gateway with a fresh neighbour cache (CT $CT_ID on node-2)"
+# Fresh neighbour cache — inside the container, where the resolution lives.
+# (Flushing the node's table would prove nothing: 172.16.4.1 is local to the
+# node — the anycast gateway — so the node needs no neighbour entry for it.)
+lab_ssh 2 pct exec "$CT_ID" -- ip neigh flush dev eth0 >/dev/null 2>&1 || true
+# Provoke ARP from the CT; the ping result is ignored — see the comment above.
+lab_ssh 2 pct exec "$CT_ID" -- ping -c2 -W2 "$GATEWAY" >/dev/null 2>&1 || true
+# Wait for the container's neighbour to resolve to REACHABLE.
+resolved=""
+for _ in $(seq 1 10); do
+  if lab_ssh 2 pct exec "$CT_ID" -- ip neigh show "$GATEWAY" 2>/dev/null |
+    grep -q REACHABLE; then
+    resolved=1
+    break
+  fi
+  sleep 1
+done
+if [ -z "$resolved" ]; then
+  fail "container $CT_ID did not resolve the gateway $GATEWAY with a fresh neighbour cache (full policy state): $(lab_ssh 2 pct exec "$CT_ID" -- ip neigh show "$GATEWAY" 2>&1 || true)"
+fi
+log "gateway-ARP OK: container $CT_ID's neighbour for $GATEWAY is REACHABLE (fresh cache)"
+# Egress through the gateway must work with the full policy state (retried —
+# like check-egress.sh assertion 1: the first entries settle right after the
+# cache flush).
+egress_ok=""
+for attempt in 1 2 3; do
+  if lab_ssh 2 pct exec "$CT_ID" -- ping -c1 -W3 "$EGRESS_IP" >/dev/null 2>&1; then
+    egress_ok=$attempt
+    break
+  fi
+  if [ "$attempt" -lt 3 ]; then sleep 3; fi
+done
+if [ -z "$egress_ok" ]; then
+  fail "container $CT_ID could not reach $EGRESS_IP through the gateway after 3 attempts (fresh neighbour cache, full policy state)"
+fi
+log "gateway-egress OK: container $CT_ID reached $EGRESS_IP through the gateway (attempt $egress_ok)"
+
+log "egress setup done on both nodes (${SECONDS} s): VIP $VIP, VRID $VRID, local egress via ip rule pref 900 -> table 98 on the VIP owner, guard+SNAT in table inet nephos, policy flip via keepalived notify scripts; gateway-ARP exemption rule 850 -> VRF table on both nodes"
