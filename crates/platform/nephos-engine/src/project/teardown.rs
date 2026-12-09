@@ -32,7 +32,7 @@ pub fn finalize_project_id(dedupe_key: &str) -> Option<Uuid> {
 /// enqueues its reconcile job with a `delete` operation, the same way
 /// `DELETE /api/projects/{id}/{kind}/{resource_id}` does. The engine then
 /// deletes children first through the providers (ARC-08). Idempotent:
-/// resources already deleting keep their operation.
+/// resources already deleting keep their operation unless it failed.
 ///
 /// Also queues the project's finalize job ([`finalize`]), which removes what
 /// is left once no resource remains. Everything commits in one transaction.
@@ -64,15 +64,15 @@ pub async fn request_delete(pool: &PgPool, project_id: Uuid, actor: Uuid) -> Res
 /// What one finalize run did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finalized {
-    /// The project still has resources: nothing was touched. Run again later.
+    /// The project still has resources. Run again later.
     Waiting,
     /// The leftovers are gone (or there is nothing to finalize): the job ends.
     Done,
 }
 
-/// The final step of a project delete: does nothing while the project still
-/// has resources, and runs the row cascade ([`super::cascade_delete_project`])
-/// once it has none.
+/// The final step of a project delete: requests deletion of unmarked
+/// top-level resources while it waits, and runs the row cascade
+/// ([`super::cascade_delete_project`]) once no resources remain.
 ///
 /// The check and the cascade share one transaction under the project row
 /// lock, which also holds back a resource insert into the project, so the
@@ -91,7 +91,20 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
             .fetch_one(&mut *tx)
             .await?;
     if remaining {
-        tx.rollback().await?;
+        // An API delete can already hold a resource row and wait for its
+        // operation's foreign key to lock the project. Try those rows next time.
+        let leftovers: Vec<Uuid> = sqlx::query_scalar(
+            "select id from resources
+             where project_id = $1 and parent_id is null and deleting_at is null
+             order by id for update skip locked",
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in leftovers {
+            crate::reconcile::request_delete(&mut tx, id, None).await?;
+        }
+        tx.commit().await?;
         return Ok(Finalized::Waiting);
     }
     cascade_in(&mut tx, project_id).await?;

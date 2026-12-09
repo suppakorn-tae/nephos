@@ -17,7 +17,8 @@
 //!   [`Queue::settle`] spends the retry budget, or [`Queue::reap_expired`]
 //!   dead-letters a job, the same transaction fails the job's operation (or the
 //!   resource's open `reconcile` operations when it names none) and moves a
-//!   `reconcile` job's resource to `error`.
+//!   `reconcile` job's resource to `error`. Project finalizers survive lease
+//!   expiry so they can finish after the database recovers.
 //! - **Every step is retry-safe.** [`Queue::enqueue`], [`Queue::renew`],
 //!   [`Queue::complete`], [`Queue::fail`] and [`Queue::reap_expired`] change
 //!   nothing when called a second time with the same input; a step that finds
@@ -56,6 +57,7 @@
 
 mod error;
 mod job;
+mod reap;
 mod retry;
 mod wakeup;
 
@@ -75,15 +77,6 @@ use uuid::Uuid;
 
 /// The default `LISTEN`/`NOTIFY` channel of the queue.
 pub const DEFAULT_CHANNEL: &str = "nephos_jobs";
-
-/// How many times a job may be requeued by an expired lease (ARC-03, retries
-/// are bounded) before the queue dead-letters it. Matches the default
-/// [`RetryPolicy::max_attempts`]: a job whose handler keeps crashing the
-/// worker is dropped after the same budget an explicit failure would use.
-const REAP_DEAD_LETTER_LIMIT: i32 = 10;
-
-/// A reaped job: id, attempts, job type, resource and operation.
-type Reaped = (Uuid, i32, String, Option<Uuid>, Option<Uuid>);
 
 /// The connection pool the queue works through.
 type Tx<'a> = sqlx::Transaction<'a, Postgres>;
@@ -428,104 +421,6 @@ impl Queue {
             .await?;
         Self::notify(tx, channel).await?;
         Ok(FailOutcome::Requeued { attempts, retry_in })
-    }
-
-    /// Queues again every job whose lease ran out, as when its worker died.
-    ///
-    /// Returns how many jobs came back. Safe to run on any interval and from
-    /// several workers at once: the statement claims each expired row once, so
-    /// a second run returns `0`. Each requeue counts as an attempt, so a job
-    /// whose handler never completes — it always crashes the worker and lets
-    /// the lease run out — is dead-lettered after
-    /// [`REAP_DEAD_LETTER_LIMIT`] reaps instead of looping forever.
-    pub async fn reap_expired(&self) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let reaped: Vec<Reaped> = sqlx::query_as(
-            "update jobs
-             set lease_owner = null, lease_expires_at = null, run_after = clock_timestamp(),
-                 attempts = attempts + 1,
-                 last_error = 'lease expired without a completion'
-             where lease_owner is not null and lease_expires_at <= clock_timestamp()
-             returning id, attempts, job_type, resource_id, operation_id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut count = 0u64;
-        for (id, attempts, job_type, resource_id, operation_id) in &reaped {
-            count += 1;
-            if *attempts >= REAP_DEAD_LETTER_LIMIT {
-                sqlx::query("delete from jobs where id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                Self::fail_dead_work(
-                    &mut tx,
-                    job_type,
-                    *resource_id,
-                    *operation_id,
-                    "lease kept expiring without a completion: the worker crashed on this job",
-                )
-                .await?;
-                tracing::warn!(
-                    job_id = %id,
-                    attempts,
-                    "job dead-lettered: its lease kept expiring without a completion"
-                );
-            }
-        }
-        if !reaped.is_empty() {
-            Self::notify(&mut tx, &self.channel).await?;
-        }
-        tx.commit().await?;
-        Ok(count)
-    }
-
-    /// Ends the work of a job that is gone for good (retries spent, or
-    /// dead-lettered by the reaper), in the transaction that deleted it.
-    ///
-    /// The job's operation fails with `reason`; a job without an operation id
-    /// fails the resource's open `reconcile` operations instead (the reconciler
-    /// made its own); other job types never sweep by resource. A `reconcile` job also moves a resource that is not at
-    /// spec to `error`, so the dashboard shows why nothing happens. Running
-    /// this again changes nothing: only open operations and resources not yet
-    /// in `error` are touched.
-    async fn fail_dead_work(
-        tx: &mut Tx<'_>,
-        job_type: &str,
-        resource_id: Option<Uuid>,
-        operation_id: Option<Uuid>,
-        reason: &str,
-    ) -> Result<()> {
-        sqlx::query(
-            "update operations set status = 'failed', finished_at = clock_timestamp(),
-                    error_message = $3
-             where status in ('queued', 'running', 'waiting')
-               and (id = $1
-                    or ($1::uuid is null and $2::uuid is not null and $4 = 'reconcile'
-                        and resource_id = $2 and action = 'reconcile'))",
-        )
-        .bind(operation_id)
-        .bind(resource_id)
-        .bind(reason)
-        .bind(job_type)
-        .execute(&mut **tx)
-        .await?;
-        if job_type == "reconcile"
-            && let Some(resource_id) = resource_id
-        {
-            sqlx::query(
-                "update resources
-                 set phase = 'error', error_reason = $2, updated_at = now()
-                 where id = $1 and deleting_at is null
-                   and observed_generation < generation
-                   and (phase <> 'error' or error_reason is distinct from $2)",
-            )
-            .bind(resource_id)
-            .bind(reason)
-            .execute(&mut **tx)
-            .await?;
-        }
-        Ok(())
     }
 
     /// Takes the per-resource claim lock and says whether no job holds the

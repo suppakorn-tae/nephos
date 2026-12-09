@@ -3,24 +3,26 @@
 use super::*;
 use crate::project::{FINALIZE_EVERY, Finalized, finalize, finalize_project_id};
 
+const FINALIZE_RETRY: StdDuration = StdDuration::from_secs(60);
+
 impl Reconciler {
     /// Runs a claimed `project-finalize:<id>` job.
     ///
     /// While the project still has resources (their provider deletes are
     /// running) the job is put back, due in [`FINALIZE_EVERY`], with a fresh
     /// retry budget; once it has none the leftovers go and the job ends. A
-    /// read-only cluster puts it back too (NFR-06). Failures use the queue's
-    /// retry policy.
+    /// read-only cluster puts it back too (NFR-06). Database errors are logged
+    /// and the job is put back in [`FINALIZE_RETRY`]. If the lease cannot be
+    /// released, [`Queue::reap_expired`] requeues the job after expiry.
     pub(super) async fn run_finalize(
         &self,
         job: &Job,
         worker: &WorkerId,
     ) -> Result<ReconcileOutcome> {
-        let policy = RetryPolicy::default();
         let Some(project_id) = finalize_project_id(&job.dedupe_key) else {
             let err = Error::ResourceNotFound(job.dedupe_key.clone());
             self.queue
-                .fail(job.id, worker, &err.to_string(), &policy)
+                .fail(job.id, worker, &err.to_string(), &RetryPolicy::default())
                 .await?;
             return Err(err);
         };
@@ -39,11 +41,9 @@ impl Reconciler {
                 Ok(ReconcileOutcome::Deleting)
             }
             Err(error) => {
-                let err = Error::from(error);
-                self.queue
-                    .fail(job.id, worker, &err.to_string(), &policy)
-                    .await?;
-                Err(err)
+                tracing::warn!(%project_id, job_id = %job.id, %error, "project finalization failed; retrying");
+                let run_after = self.put_back(job.id, worker, FINALIZE_RETRY).await?;
+                Ok(ReconcileOutcome::Waiting { run_after })
             }
         }
     }
