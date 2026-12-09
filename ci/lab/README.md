@@ -78,6 +78,27 @@ lab_ssh 1 ip vrf show           # lists vrf_labz and its table
 lab_ssh 1 ip vrf show vrf_labz  # "<name> <table>"
 ```
 
+## MTU
+
+The zone runs MTU 1450 (AD-12): 50 bytes of room for VXLAN's overhead on the
+1500-byte underlay, with no change to switches or host MTU (R-04, spike #3).
+`ci/lab/mtu.sh` (idempotent) adds a second unprivileged container `10101`
+(`172.16.4.11/24`, MTU 1450) on **node-1**, next to `10100` on node-2, and
+`ci/lab/check-mtu.sh` proves the path end to end with five numbered assertions:
+
+1. container `10100`'s `eth0` reports `mtu 1450`;
+2. `ping -M do -s 1422` (1422 + 28 = 1450) passes between `10100` and `10101`
+   across the two nodes — no fragmentation;
+3. one byte more (`-s 1423`) is refused locally with "message too long" — the
+   1450 limit is really applied;
+4. 50 MiB of bulk TCP (`nc`) from `10101` to `10100` completes within 60 s with
+   the right byte count;
+5. `ping -M do -s 1422 203.0.113.1` passes through the egress from #270.
+
+Run them after `vpc.sh` and the egress step: `ci/lab/mtu.sh && ci/lab/check-mtu.sh`.
+
+Result on the last green lab run: pending the first green run of #355.
+
 ## Run it locally
 
 Needs Linux with `/dev/kvm`, `qemu-system-x86`, `qemu-utils`, `sshpass`, `iproute2` and sudo —

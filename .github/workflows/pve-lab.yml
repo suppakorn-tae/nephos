@@ -76,6 +76,9 @@ jobs:
       - name: Set up egress and prove the four assertions
         run: ci/lab/egress.sh && ci/lab/check-egress.sh
 
+      - name: Create the second container and prove the five MTU assertions
+        run: ci/lab/mtu.sh && ci/lab/check-mtu.sh
+
       - name: Show the cluster status
         run: |
           . ci/lab/lib.sh
