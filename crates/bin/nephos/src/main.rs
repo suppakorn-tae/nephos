@@ -20,6 +20,7 @@ use nephos_engine::operations::Registry;
 use nephos_engine::operations::adapter::TypedProvider;
 use nephos_engine::queue::Queue;
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
+use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::{VmCtx, VmProvider};
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
@@ -230,11 +231,14 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         r
     };
     let gate = ClusterGate::new();
-    let quorum_source: Arc<dyn QuorumSource> = Arc::new(pve);
+    let quorum_source: Arc<dyn QuorumSource> = Arc::new(pve.clone());
     let gate_poller = gate.clone();
     tokio::spawn(async move {
         gate_poller.run(quorum_source, POLL_INTERVAL).await;
     });
+    // The one batched SDN applier (AD-05): applies staged SDN edits once for
+    // everything requested and records how far it got.
+    tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
     Ok(Engine::new(pool, registry, gate))
 }
 
