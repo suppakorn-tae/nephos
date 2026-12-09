@@ -159,9 +159,22 @@ async fn reconcile_creates_zone_and_waits_for_ticket() {
         .await
         .expect("mark applied");
 
-    // Now the VPC is ready.
+    // The zone is applied: the VPC is ready, and the gateway child step
+    // runs (its rows hang off the `vpcs` row, written once the zone exists
+    // as the API or the allocate step would).
+    insert_vpc_rows(
+        &pool,
+        &r,
+        r.status.sdn_zone.as_deref().expect("zone assigned"),
+        1000,
+    )
+    .await
+    .expect("insert the VPC rows");
     let outcome = provider.reconcile(&ctx, &mut r).await;
-    assert_eq!(outcome, Outcome::Done);
+    assert!(
+        matches!(outcome, Outcome::Progress(step) if step.name == "ensure-gateway"),
+        "the applied VPC should ensure its gateway child, got {outcome:?}"
+    );
     assert!(
         r.status.ready,
         "ready must be set once the ticket is applied"
@@ -170,8 +183,9 @@ async fn reconcile_creates_zone_and_waits_for_ticket() {
 
 #[tokio::test]
 async fn reconcile_step4_ready_resume_reaches_done() {
-    // A VPC whose SDN apply was already applied (ready persisted) must
-    // finish immediately on resume instead of taking a new ticket.
+    // A VPC whose SDN apply was already applied (ready persisted) and whose
+    // gateway child is already ensured must finish immediately on resume
+    // instead of taking a new ticket.
     let provider = VpcProvider;
     let sdn = Box::new(FakeSdn::new().with_zone("nxabc", Some(1000)));
     let ctx = make_ctx(sdn);
@@ -179,6 +193,8 @@ async fn reconcile_step4_ready_resume_reaches_done() {
     r.status.vrf_vni = Some(1000);
     r.status.sdn_zone = Some("nxabc".to_owned());
     r.status.ready = true;
+    // The recorded gateway id skips the gateway child step (NET-11).
+    r.status.gateway_id = Some(Uuid::now_v7());
 
     let outcome = provider.reconcile(&ctx, &mut r).await;
     assert_eq!(
@@ -198,14 +214,17 @@ async fn reconcile_is_idempotent() {
         return;
     };
     let provider = VpcProvider;
-    let sdn = Box::new(FakeSdn::new().with_zone("nxadopted", Some(1000)));
+    let sdn = Box::new(FakeSdn::new().with_zone("nxadopt", Some(1000)));
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
-    r.status.sdn_zone = Some("nxadopted".to_owned());
+    r.status.sdn_zone = Some("nxadopt".to_owned());
+    insert_vpc_rows(&pool, &r, "nxadopt", 1000)
+        .await
+        .expect("insert the VPC rows");
 
     // The zone exists with a matching VRF, so reconcile adopts it and
     // takes a ticket, then waits for the applier.
@@ -234,7 +253,12 @@ async fn reconcile_is_idempotent() {
         .await
         .expect("mark applied");
 
-    // Running again reaches Done.
+    // The applied VPC ensures its gateway child, then settles.
+    let outcome = provider.reconcile(&ctx, &mut r).await;
+    assert!(
+        matches!(outcome, Outcome::Progress(step) if step.name == "ensure-gateway"),
+        "the applied VPC should ensure its gateway child, got {outcome:?}"
+    );
     let outcome = provider.reconcile(&ctx, &mut r).await;
     assert_eq!(outcome, Outcome::Done);
     assert!(r.status.ready);
@@ -304,14 +328,14 @@ async fn existing_zone_is_adopted_with_matching_vrf() {
         return;
     };
     let provider = VpcProvider;
-    let sdn = Box::new(FakeSdn::new().with_zone("nxadopted", Some(1000)));
+    let sdn = Box::new(FakeSdn::new().with_zone("nxadopt", Some(1000)));
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
-    r.status.sdn_zone = Some("nxadopted".to_owned());
+    r.status.sdn_zone = Some("nxadopt".to_owned());
 
     // Should not create a duplicate, should verify VRF matches: the
     // existing zone is adopted and we wait for the apply ticket.
@@ -358,6 +382,9 @@ async fn ready_only_after_the_ticket_is_applied() {
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
     r.status.sdn_zone = Some("nxabc".to_owned());
+    insert_vpc_rows(&pool, &r, "nxabc", 1000)
+        .await
+        .expect("insert the VPC rows");
 
     // Step 4 takes a ticket and waits; ready is not set yet.
     let outcome = provider.reconcile(&ctx, &mut r).await;
@@ -380,7 +407,12 @@ async fn ready_only_after_the_ticket_is_applied() {
         .await
         .expect("mark applied");
 
-    // Now ready and Done.
+    // Now ready: the gateway child step runs, then the VPC settles.
+    let outcome = provider.reconcile(&ctx, &mut r).await;
+    assert!(
+        matches!(outcome, Outcome::Progress(step) if step.name == "ensure-gateway"),
+        "the applied VPC should ensure its gateway child, got {outcome:?}"
+    );
     let outcome = provider.reconcile(&ctx, &mut r).await;
     assert_eq!(outcome, Outcome::Done);
     assert!(r.status.ready);
@@ -400,6 +432,9 @@ async fn resume_after_lost_status_takes_a_new_ticket_and_still_finishes() {
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
     r.status.sdn_zone = Some("nxabc".to_owned());
+    insert_vpc_rows(&pool, &r, "nxabc", 1000)
+        .await
+        .expect("insert the VPC rows");
 
     // First reconcile: take a ticket and wait.
     let outcome = provider.reconcile(&ctx, &mut r).await;
@@ -430,7 +465,12 @@ async fn resume_after_lost_status_takes_a_new_ticket_and_still_finishes() {
         .await
         .expect("mark applied");
 
-    // Finishes.
+    // Finishes: the gateway child step runs, then the VPC settles.
+    let outcome = provider.reconcile(&ctx, &mut r).await;
+    assert!(
+        matches!(outcome, Outcome::Progress(step) if step.name == "ensure-gateway"),
+        "the applied VPC should ensure its gateway child, got {outcome:?}"
+    );
     let outcome = provider.reconcile(&ctx, &mut r).await;
     assert_eq!(outcome, Outcome::Done);
     assert!(r.status.ready);

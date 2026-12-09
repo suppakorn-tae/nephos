@@ -213,6 +213,40 @@ pub(super) async fn insert_resource_row(pool: &PgPool, id: ResourceId, name: &st
     Ok(())
 }
 
+/// Inserts the database rows a ready VPC owns: its project, its `resources`
+/// row and its `vpcs` allocation row. In production the API (issue #188) or
+/// the provider's allocate step writes the `vpcs` row; the gateway child
+/// step (NET-11) hangs its rows off all three by foreign key.
+pub(super) async fn insert_vpc_rows(
+    pool: &PgPool,
+    r: &Resource<VpcSpec, VpcStatus>,
+    zone: &str,
+    vni: i32,
+) -> Result<()> {
+    let db_err = |e: sqlx::Error| Error::InvalidId(format!("sqlx error: {e}"));
+    sqlx::query("insert into projects (id, name) values ($1, $2) on conflict (id) do nothing")
+        .bind(r.project_id.as_uuid())
+        .bind(format!("p-{}", r.name))
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'vpc', $3)")
+        .bind(r.id.as_uuid())
+        .bind(r.project_id.as_uuid())
+        .bind(&r.name)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    sqlx::query("insert into vpcs (id, kind, vrf_vni, sdn_zone) values ($1, 'vpc', $2, $3)")
+        .bind(r.id.as_uuid())
+        .bind(vni)
+        .bind(zone)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn parse_vpc_range_accepts_slash16_and_rejects_others() {
     assert!(parse_vpc_range("172.16.0.0/16").is_ok());
@@ -223,4 +257,5 @@ async fn parse_vpc_range_accepts_slash16_and_rejects_others() {
 }
 
 mod alloc;
+mod gateway_child;
 mod reconcile;

@@ -1,5 +1,6 @@
 //! Provider for kind vpc: EVPN zone + VRF per VPC, short SDN IDs, several
-//! VPCs per project (NET-01, NET-03, NET-04, NET-05, NET-08, NET-14, UC-14).
+//! VPCs per project (NET-01, NET-03, NET-04, NET-05, NET-08, NET-11, NET-14,
+//! UC-14).
 //!
 //! Every VPC becomes a Proxmox SDN `evpn` zone with its own VRF VXLAN ID.
 //! The zone ID is a short SDN ID (`nx` + 6 hex chars) unique across the
@@ -13,12 +14,17 @@
 //! zone) inside its create transaction (issue #188); reconcile adopts it.
 //! When the row is missing (a project's default VPC, created by the engine),
 //! the provider derives the zone and allocates the VNI itself.
+//!
+//! Once the zone is applied, the VPC's gateway becomes its child resource
+//! (NET-11, ARC-08): the provider ensures it once, the engine reconciles it.
 
 use std::time::Duration;
 
 mod alloc;
+mod gateway_child;
 mod sdn;
 
+use gateway_child::finish_ready;
 pub use sdn::SdnClient;
 use sdn::take_sdn_ticket;
 
@@ -34,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::warn;
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 /// The EVPN controller that every zone references. It is cluster-wide and
 /// pre-created; Nephos never creates or changes it.
@@ -83,6 +90,10 @@ pub struct VpcStatus {
     /// Whether the SDN zone is applied and the VPC is ready.
     #[serde(default)]
     pub ready: bool,
+    /// The gateway child's resource id, once the step after the apply has
+    /// ensured it (NET-11): a resume skips the step with this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<Uuid>,
 }
 
 /// The VPC provider: moves a `vpc` resource toward its spec one step at a
@@ -276,8 +287,9 @@ impl Provider for VpcProvider {
         // changes (AD-05). After staging the zone we take an SDN apply
         // ticket; the VPC is ready once `applied_seq >= apply_ticket`. A
         // resume re-checks progress instead of re-issuing the apply (ARC-03).
+        // Once ready, the gateway child step (NET-11) runs before Done.
         if r.status.ready {
-            return Outcome::Done;
+            return finish_ready(ctx, r).await;
         }
         let Some(pool) = &ctx.pool else {
             return Outcome::Failed(UserError::new("no database for the SDN apply", None));
@@ -299,7 +311,7 @@ impl Provider for VpcProvider {
             Ok((applied, err)) => {
                 if applied >= ticket {
                     r.status.ready = true;
-                    return Outcome::Done;
+                    return finish_ready(ctx, r).await;
                 }
                 let reason = err
                     .map(|e| format!("sdn apply failed, retrying: {e}"))
