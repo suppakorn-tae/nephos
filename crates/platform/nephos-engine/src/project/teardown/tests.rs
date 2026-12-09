@@ -342,6 +342,83 @@ async fn finalize_puts_back_on_database_error() {
 }
 
 #[tokio::test]
+async fn finalize_survives_expired_leases_when_put_back_fails() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let actor = insert_user(pool).await;
+    let project = insert_project(pool, "teardown-lease-expiry").await;
+    sqlx::query("update projects set deleting_at = now() where id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .expect("mark project deleting");
+    request_delete(pool, project, actor).await.expect("request");
+    let job: Uuid =
+        sqlx::query_scalar("update jobs set run_after = now() where dedupe_key = $1 returning id")
+            .bind(finalize_key(project))
+            .fetch_one(pool)
+            .await
+            .expect("make finalize due");
+    sqlx::raw_sql(
+        "alter table resources rename column project_id to unavailable_project_id;
+         create function reject_put_back() returns trigger language plpgsql as $$
+         begin
+             raise exception 'injected put_back failure';
+         end;
+         $$;
+         create trigger reject_put_back before update on jobs for each row
+         when (old.lease_owner is not null and new.lease_owner is null and new.last_error is null)
+         execute function reject_put_back();",
+    )
+    .execute(pool)
+    .await
+    .expect("inject finalize and put_back failures");
+
+    let queue = Queue::new(pool);
+    let reconciler = reconciler(pool);
+    for _ in 0..12 {
+        let error = reconciler.run_once().await.expect_err("put_back fails");
+        assert!(
+            error.to_string().contains("injected put_back failure"),
+            "{error}"
+        );
+        sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
+            .bind(job)
+            .execute(pool)
+            .await
+            .expect("expire the lease");
+        assert_eq!(queue.reap_expired().await.expect("reap"), 1);
+    }
+    let attempts: i32 = sqlx::query_scalar("select attempts from jobs where id = $1")
+        .bind(job)
+        .fetch_one(pool)
+        .await
+        .expect("finalizer remains queued");
+    assert_eq!(attempts, 0);
+
+    sqlx::raw_sql(
+        "drop trigger reject_put_back on jobs;
+         alter table resources rename column unavailable_project_id to project_id;",
+    )
+    .execute(pool)
+    .await
+    .expect("restore finalization");
+    assert_eq!(
+        reconciler
+            .run_once()
+            .await
+            .expect("run recovered finalizer"),
+        Some(ReconcileOutcome::Deleting)
+    );
+    assert!(
+        jobs(pool).await.is_empty(),
+        "the recovered finalizer completed"
+    );
+}
+
+#[tokio::test]
 async fn finalize_marks_unmarked_top_level_leftovers() {
     let Some((_test, db)) = test_db().await else {
         return;

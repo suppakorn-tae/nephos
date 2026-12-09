@@ -17,7 +17,8 @@
 //!   [`Queue::settle`] spends the retry budget, or [`Queue::reap_expired`]
 //!   dead-letters a job, the same transaction fails the job's operation (or the
 //!   resource's open `reconcile` operations when it names none) and moves a
-//!   `reconcile` job's resource to `error`.
+//!   `reconcile` job's resource to `error`. Project finalizers survive lease
+//!   expiry so they can finish after the database recovers.
 //! - **Every step is retry-safe.** [`Queue::enqueue`], [`Queue::renew`],
 //!   [`Queue::complete`], [`Queue::fail`] and [`Queue::reap_expired`] change
 //!   nothing when called a second time with the same input; a step that finds
@@ -56,6 +57,7 @@
 
 mod error;
 mod job;
+mod reap;
 mod retry;
 mod wakeup;
 
@@ -75,15 +77,6 @@ use uuid::Uuid;
 
 /// The default `LISTEN`/`NOTIFY` channel of the queue.
 pub const DEFAULT_CHANNEL: &str = "nephos_jobs";
-
-/// How many times a job may be requeued by an expired lease (ARC-03, retries
-/// are bounded) before the queue dead-letters it. Matches the default
-/// [`RetryPolicy::max_attempts`]: a job whose handler keeps crashing the
-/// worker is dropped after the same budget an explicit failure would use.
-const REAP_DEAD_LETTER_LIMIT: i32 = 10;
-
-/// A reaped job: id, attempts, job type, resource and operation.
-type Reaped = (Uuid, i32, String, Option<Uuid>, Option<Uuid>);
 
 /// The connection pool the queue works through.
 type Tx<'a> = sqlx::Transaction<'a, Postgres>;
@@ -428,56 +421,6 @@ impl Queue {
             .await?;
         Self::notify(tx, channel).await?;
         Ok(FailOutcome::Requeued { attempts, retry_in })
-    }
-
-    /// Queues again every job whose lease ran out, as when its worker died.
-    ///
-    /// Returns how many jobs came back. Safe to run on any interval and from
-    /// several workers at once: the statement claims each expired row once, so
-    /// a second run returns `0`. Each requeue counts as an attempt, so a job
-    /// whose handler never completes — it always crashes the worker and lets
-    /// the lease run out — is dead-lettered after
-    /// [`REAP_DEAD_LETTER_LIMIT`] reaps instead of looping forever.
-    pub async fn reap_expired(&self) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let reaped: Vec<Reaped> = sqlx::query_as(
-            "update jobs
-             set lease_owner = null, lease_expires_at = null, run_after = clock_timestamp(),
-                 attempts = attempts + 1,
-                 last_error = 'lease expired without a completion'
-             where lease_owner is not null and lease_expires_at <= clock_timestamp()
-             returning id, attempts, job_type, resource_id, operation_id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut count = 0u64;
-        for (id, attempts, job_type, resource_id, operation_id) in &reaped {
-            count += 1;
-            if *attempts >= REAP_DEAD_LETTER_LIMIT {
-                sqlx::query("delete from jobs where id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                Self::fail_dead_work(
-                    &mut tx,
-                    job_type,
-                    *resource_id,
-                    *operation_id,
-                    "lease kept expiring without a completion: the worker crashed on this job",
-                )
-                .await?;
-                tracing::warn!(
-                    job_id = %id,
-                    attempts,
-                    "job dead-lettered: its lease kept expiring without a completion"
-                );
-            }
-        }
-        if !reaped.is_empty() {
-            Self::notify(&mut tx, &self.channel).await?;
-        }
-        tx.commit().await?;
-        Ok(count)
     }
 
     /// Ends the work of a job that is gone for good (retries spent, or

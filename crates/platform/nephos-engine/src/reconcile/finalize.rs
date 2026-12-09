@@ -12,7 +12,8 @@ impl Reconciler {
     /// running) the job is put back, due in [`FINALIZE_EVERY`], with a fresh
     /// retry budget; once it has none the leftovers go and the job ends. A
     /// read-only cluster puts it back too (NFR-06). Database errors are logged
-    /// and the job is put back in [`FINALIZE_RETRY`].
+    /// and the job is put back in [`FINALIZE_RETRY`]. If the lease cannot be
+    /// released, [`Queue::reap_expired`] requeues the job after expiry.
     pub(super) async fn run_finalize(
         &self,
         job: &Job,

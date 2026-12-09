@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::reap::REAP_DEAD_LETTER_LIMIT;
 use super::*;
 
 /// Now long enough for one queue step in a test.
@@ -373,11 +374,18 @@ async fn a_job_whose_lease_keeps_expiring_is_dead_lettered() {
     let Some((_test, db)) = database().await else {
         return;
     };
-    let queue = Queue::new(db.pool());
-    let enqueued = queue
-        .enqueue(&NewJob::new("reconcile", "crashes"))
-        .await
-        .expect("enqueue");
+    for job in [
+        NewJob::new("reconcile", "crashes"),
+        NewJob::new(crate::project::FINALIZE_JOB, "project-finalize:invalid"),
+        NewJob::new("reconcile", crate::project::finalize_key(Uuid::now_v7())),
+    ] {
+        assert_crash_loop_is_bounded(db.pool(), job).await;
+    }
+}
+
+async fn assert_crash_loop_is_bounded(pool: &PgPool, job: NewJob) {
+    let queue = Queue::new(pool);
+    let enqueued = queue.enqueue(&job).await.expect("enqueue");
 
     // Crash-loop the job: claim it, let the lease expire, reap it — until the
     // reaped-attempt budget is spent. A handler that never completes must not
@@ -391,7 +399,7 @@ async fn a_job_whose_lease_keeps_expiring_is_dead_lettered() {
         assert_eq!(claimed.id, enqueued.id);
         sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
             .bind(claimed.id)
-            .execute(db.pool())
+            .execute(pool)
             .await
             .expect("expire the lease");
         assert_eq!(
@@ -413,10 +421,44 @@ async fn a_job_whose_lease_keeps_expiring_is_dead_lettered() {
     );
     let (count,): (i64,) = sqlx::query_as("select count(*) from jobs where id = $1")
         .bind(enqueued.id)
-        .fetch_one(db.pool())
+        .fetch_one(pool)
         .await
         .expect("count");
     assert_eq!(count, 0, "the crash-looping job was dead-lettered");
+}
+
+#[tokio::test]
+async fn an_expired_finalizer_at_max_attempts_recovers_without_overflow() {
+    let Some((_test, db)) = database().await else {
+        return;
+    };
+    let pool = db.pool();
+    let queue = Queue::new(pool);
+    let key = crate::project::finalize_key(Uuid::now_v7());
+    let job = queue
+        .enqueue(&NewJob::new(crate::project::FINALIZE_JOB, key))
+        .await
+        .expect("enqueue finalizer");
+    queue
+        .claim(&worker("w1"), LEASE)
+        .await
+        .expect("claim")
+        .expect("finalizer");
+    sqlx::query(
+        "update jobs set attempts = $2, lease_expires_at = now() - interval '1 second' where id = $1",
+    )
+    .bind(job.id)
+    .bind(i32::MAX)
+    .execute(pool)
+    .await
+    .expect("expire lease at maximum attempts");
+    assert_eq!(queue.reap_expired().await.expect("reap"), 1);
+    let reclaimed = queue
+        .claim(&worker("w2"), LEASE)
+        .await
+        .expect("claim")
+        .expect("finalizer");
+    assert_eq!((reclaimed.id, reclaimed.attempts), (job.id, 0));
 }
 
 #[tokio::test]
