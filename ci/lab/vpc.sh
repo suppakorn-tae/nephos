@@ -151,7 +151,10 @@ else
   log "node-2: refreshing the template list"
   template="$(lab_ssh 2 bash -s <<'REMOTE'
 set -euo pipefail
-pveam update
+# 'pveam update' prints "update successful" on stdout; silence it so the
+# captured output is exactly the template name (a stale index is fine: the
+# empty-list check below reports it).
+pveam update >/dev/null || true
 # The output is column-aligned; awk splits on any run of whitespace, and only
 # lines whose first column is the section match (the arch is the third column).
 pveam available --section system |
@@ -160,6 +163,8 @@ pveam available --section system |
 REMOTE
 )" || fail "could not select a $TEMPLATE_MATCH template on node-2"
   [ -n "$template" ] || fail "no $TEMPLATE_MATCH template listed for node-2"
+  # One clean word, or the download guard and 'pveam download' would mangle it.
+  [[ "$template" =~ ^[A-Za-z0-9._+-]+$ ]] || fail "unexpected template name: '$template'"
   log "template: $template"
   lab_ssh 2 "test -f /var/lib/vz/template/cache/$template || pveam download local $template"
   log "creating unprivileged container $CT_ID on node-2 (bridge $VNET)"
