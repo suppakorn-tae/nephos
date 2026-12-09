@@ -65,6 +65,91 @@
         }
       }
     },
+    "/api/admin/agent-tokens": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/agent-tokens` — create a one-time enrolment token\n(administrators). The plaintext is returned once and never stored.",
+        "operationId": "create_token",
+        "responses": {
+          "201": {
+            "description": "The enrolment token, shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentTokenView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may create tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/hosts": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/hosts` — every host with its agent status (administrators).",
+        "operationId": "list_hosts",
+        "responses": {
+          "200": {
+            "description": "The hosts with their agent status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HostAgentView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may list hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [
@@ -3654,6 +3739,25 @@
         ],
         "description": "The state of one /24 in the address map (NET-10)."
       },
+      "AgentTokenView": {
+        "type": "object",
+        "description": "The plaintext enrolment token and when it expires.\n\nThe plaintext is returned only in this response: the row stores only its\nSHA-256, and the token is never logged.",
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the token expires (UTC), 15 minutes after creation (ARC-08)."
+          },
+          "token": {
+            "type": "string",
+            "description": "The plaintext token: 32 random bytes, base64url without padding (43 chars).\nShow it to the administrator once; `nephos-node join <token>` redeems it."
+          }
+        }
+      },
       "BuildView": {
         "type": "object",
         "description": "A tested image build as the API returns it.",
@@ -4153,6 +4257,62 @@
           "public_key": {
             "type": "string",
             "description": "The public key in OpenSSH format."
+          }
+        }
+      },
+      "HostAgentView": {
+        "type": "object",
+        "description": "A host with its agent status, as the admin API returns it.\n\nThe certificate fingerprint itself is never returned: only whether the\nhost has enrolled.",
+        "required": [
+          "id",
+          "name",
+          "pve_node",
+          "enrolled",
+          "config_version",
+          "applied_version"
+        ],
+        "properties": {
+          "agent_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the agent last contacted the panel (UTC), if ever."
+          },
+          "applied_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The version the host last reported as applied."
+          },
+          "config_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The config version the panel last wrote for this host."
+          },
+          "enrolled": {
+            "type": "boolean",
+            "description": "Whether the host has enrolled (`agent_cert_fingerprint` is not null)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "pve_node": {
+            "type": "string",
+            "description": "The Proxmox node the host runs on."
+          },
+          "vrrp_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host's VRRP state, if any."
           }
         }
       },

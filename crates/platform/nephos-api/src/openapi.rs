@@ -77,6 +77,8 @@ use utoipa::OpenApi;
         crate::resources::delete_resource,
         crate::resources::get_operation,
         crate::console::open_console,
+        crate::agents::list_hosts,
+        crate::agents::create_token,
     ),
     components(schemas(
         crate::health::Ready,
@@ -118,6 +120,8 @@ use utoipa::OpenApi;
         crate::resources::OperationView,
         crate::resources::StepView,
         crate::console::ConsoleKind,
+        crate::agents::HostAgentView,
+        crate::agents::AgentTokenView,
     ))
 )]
 pub struct ApiDoc;

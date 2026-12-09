@@ -19,6 +19,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nephos_core::ResourceId;
@@ -32,6 +33,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::resolve_caller;
 
 /// Path of `POST` enrolment.
 pub const ENROL_PATH: &str = "/api/agent/v1/enrol";
@@ -142,15 +144,27 @@ impl FromRequestParts<AppState> for AgentHost {
     }
 }
 
+mod admin;
+
+pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts};
+
+#[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
+pub use admin::{__path_create_token, __path_list_hosts};
+
 /// Builds the agent sub-router.
-pub fn router(_state: AppState) -> Router<AppState> {
+pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(ENROL_PATH, post(enrol))
         .route(CONFIG_PATH, get(config))
         .route(REPORT_PATH, post(report))
+        .route(admin::HOSTS_PATH, get(admin::list_hosts))
+        .route(admin::TOKENS_PATH, post(admin::create_token))
+        // The admin routes need the signed-in caller (`401` without a session,
+        // `403` without the admin flag); enrol, config and report do not use it.
+        .layer(from_fn_with_state(state.clone(), resolve_caller))
 }
 
-fn token_hash(token: &str) -> Vec<u8> {
+pub(super) fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -317,6 +331,9 @@ impl AppState {
         self.agent_ca.as_ref()
     }
 }
+
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests;
