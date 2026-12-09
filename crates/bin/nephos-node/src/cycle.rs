@@ -9,6 +9,7 @@ use nephos_proto::{
 use tracing::{info, warn};
 
 use crate::dataplane::{DataPlane, SECTIONS, render, section_name};
+use crate::keepalived::{STATE_DIR, state::read_states};
 use crate::panel::Panel;
 use crate::state::{StateDir, StateError};
 
@@ -172,7 +173,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
             outcome,
             refused_version: None,
             messages,
-            keepalived: Vec::new(),
+            keepalived: read_states(STATE_DIR.as_ref()),
             arp_probes: Vec::new(),
             gateways: Vec::new(),
         };
@@ -236,5 +237,46 @@ pub fn print_plan(plan: &[PlannedChange]) {
     }
     for change in plan {
         println!("would update {}", section_name(change.section));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use nephos_proto::{AgentReport, ApplyOutcome, KeepalivedState, PROTOCOL_VERSION, VrrpState};
+
+    use crate::keepalived::state::read_states;
+
+    /// The report's keepalived field carries the states the `notify` files
+    /// hold: the cycle fills it with `read_states` over the state dir, so the
+    /// entries built from a temp state dir land in the report as they are.
+    #[test]
+    fn report_carries_the_states() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("vrrp-egress"), "MASTER").unwrap();
+
+        let report = AgentReport {
+            protocol_version: PROTOCOL_VERSION,
+            host_id: "01936f8a-0000-7000-8000-000000000007".parse().unwrap(),
+            agent_version: "0.0.0".to_owned(),
+            applied_version: 1,
+            outcome: ApplyOutcome::Applied,
+            refused_version: None,
+            messages: vec![],
+            // The same fill the cycle uses in `run_once`.
+            keepalived: read_states(dir.path()),
+            arp_probes: vec![],
+            gateways: vec![],
+        };
+
+        assert_eq!(
+            report.keepalived,
+            vec![KeepalivedState {
+                instance: "vrrp-egress".to_owned(),
+                state: VrrpState::Master,
+                held_addresses: vec![],
+            }]
+        );
     }
 }

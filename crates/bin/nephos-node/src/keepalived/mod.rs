@@ -7,6 +7,7 @@
 mod tests;
 
 mod render;
+pub mod state;
 
 use std::fs;
 use std::path::PathBuf;
