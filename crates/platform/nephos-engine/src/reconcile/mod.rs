@@ -58,6 +58,7 @@ use nephos_core::resource::Phase;
 
 mod delete;
 mod error;
+mod finalize;
 use self::error::{Error, Result};
 mod run;
 mod sql;
@@ -193,6 +194,9 @@ impl Reconciler {
         let Some(job) = self.queue.claim(&worker, self.lease).await? else {
             return Ok(None);
         };
+        if job.job_type == crate::project::FINALIZE_JOB {
+            return self.run_finalize(&job, &worker).await.map(Some);
+        }
         let Some(resource_id) = job.resource_id else {
             let err = Error::ResourceNotFound(job.id.to_string());
             // The queue fails the job's operation too once the budget is spent.
@@ -232,7 +236,7 @@ impl Reconciler {
     }
 }
 
-pub use sql::request_reconcile;
+pub use sql::{request_delete, request_reconcile};
 
 #[cfg(test)]
 mod tests;

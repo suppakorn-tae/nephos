@@ -312,20 +312,20 @@ pub async fn update_project(
     Ok(Json(ProjectView::from(project)))
 }
 
-/// `DELETE /api/projects/{id}` — mark the project as deleting and cascade
-/// delete all of its child resources.
+/// `DELETE /api/projects/{id}` — mark the project as deleting and tear its
+/// resources down through their providers (`Owner`-only).
 ///
-/// Only the project's Owner may do this. The cascade removes every resource
-/// owned by the project (VMs, volumes, VPCs, subnets, IPs, VMIDs) and releases
-/// their IPAM allocations. Idempotent: deleting an already-deleting project
-/// succeeds. `Owner`-only.
+/// Every top-level resource gets a `delete` operation, as with
+/// `DELETE /api/projects/{id}/{kind}/{resource_id}`; the engine deletes
+/// children first, and a finalize job removes what is left once no resource
+/// remains. Idempotent: deleting an already-deleting project succeeds.
 #[utoipa::path(
     delete,
     path = "/api/projects/{id}",
     tag = "projects",
     params(("id" = Uuid, Path, description = "The project's id")),
     responses(
-        (status = 204, description = "The project is marked as deleting"),
+        (status = 202, description = "The project is deleting; its resources are being torn down"),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may delete a project", body = crate::auth::ErrorView),
         (status = 404, description = "Not a member of the project, or it does not exist", body = crate::auth::ErrorView)
@@ -340,10 +340,8 @@ pub async fn delete_project(
     let member = project_member(pool, &caller, id).await?;
     member.require_owner()?;
     store_projects::delete_project(pool, id).await?;
-    // Cascade delete all child resources and release IPAM/VMID allocations.
-    // Idempotent: safe to retry on partial failure (ARC-03).
-    project::cascade_delete_project(pool, id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    project::request_delete(pool, id, caller.id()).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// `POST /api/projects/{id}/members/{user_id}` — add a member (`Owner`-only).

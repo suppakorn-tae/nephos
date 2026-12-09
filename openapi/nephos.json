@@ -2479,8 +2479,8 @@
         "tags": [
           "projects"
         ],
-        "summary": "`DELETE /api/projects/{id}` — mark the project as deleting and cascade\ndelete all of its child resources.",
-        "description": "Only the project's Owner may do this. The cascade removes every resource\nowned by the project (VMs, volumes, VPCs, subnets, IPs, VMIDs) and releases\ntheir IPAM allocations. Idempotent: deleting an already-deleting project\nsucceeds. `Owner`-only.",
+        "summary": "`DELETE /api/projects/{id}` — mark the project as deleting and tear its\nresources down through their providers (`Owner`-only).",
+        "description": "Every top-level resource gets a `delete` operation, as with\n`DELETE /api/projects/{id}/{kind}/{resource_id}`; the engine deletes\nchildren first, and a finalize job removes what is left once no resource\nremains. Idempotent: deleting an already-deleting project succeeds.",
         "operationId": "delete_project",
         "parameters": [
           {
@@ -2495,8 +2495,8 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "The project is marked as deleting"
+          "202": {
+            "description": "The project is deleting; its resources are being torn down"
           },
           "401": {
             "description": "Not signed in",

@@ -251,7 +251,7 @@ async fn rename_and_soft_delete() {
 
     // Delete marks deleting_at and hides it.
     let deleted = delete_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
+    assert_eq!(deleted.status, StatusCode::ACCEPTED, "{}", deleted.text);
     let gone = get_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
 
@@ -362,4 +362,69 @@ async fn unauthenticated_is_401() {
     assert_eq!(post.status, StatusCode::UNAUTHORIZED, "{}", post.text);
     let get = get_json(&server, "/api/projects", None).await;
     assert_eq!(get.status, StatusCode::UNAUTHORIZED, "{}", get.text);
+}
+
+#[tokio::test]
+async fn delete_project_returns_202_and_enqueues() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (user, token) = signed_in(&server, "tae", false).await;
+    let created = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "doomed" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let id: Uuid = created.json()["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid");
+    let pool = server.pool();
+    let vpc: Uuid =
+        sqlx::query_scalar("select id from resources where project_id = $1 and kind = 'vpc'")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("the default VPC");
+
+    // Asking twice gives the same answer and the same work.
+    for _ in 0..2 {
+        let deleted = delete_json(&server, &format!("/api/projects/{id}"), Some(&token)).await;
+        assert_eq!(deleted.status, StatusCode::ACCEPTED, "{}", deleted.text);
+    }
+
+    // The rows stay until their providers delete them.
+    let deleting: bool =
+        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
+            .bind(vpc)
+            .fetch_one(pool)
+            .await
+            .expect("the VPC is still there");
+    assert!(deleting);
+    let operations: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, actor_id from operations where resource_id = $1 and action = 'delete'",
+    )
+    .bind(vpc)
+    .fetch_all(pool)
+    .await
+    .expect("delete operations");
+    assert_eq!(operations.len(), 1, "one delete operation");
+    assert_eq!(operations[0].1, Some(user.id));
+    let job: Option<Uuid> =
+        sqlx::query_scalar("select operation_id from jobs where dedupe_key = $1")
+            .bind(format!("reconcile:{vpc}"))
+            .fetch_one(pool)
+            .await
+            .expect("the VPC's job");
+    assert_eq!(job, Some(operations[0].0));
+    let finalize: i64 = sqlx::query_scalar("select count(*) from jobs where dedupe_key = $1")
+        .bind(format!("project-finalize:{id}"))
+        .fetch_one(pool)
+        .await
+        .expect("the finalize job");
+    assert_eq!(finalize, 1);
 }

@@ -1,7 +1,7 @@
 //! Deletes project resources children-first and releases their VMIDs.
 
 use nephos_ipam::release_vmid_in;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{Error, Result};
@@ -9,17 +9,41 @@ use super::{Error, Result};
 /// Deletes every resource owned by the project and releases its VMID
 /// allocations in one transaction. Children are deleted before parents
 /// (ARC-08). A missing or already-empty project is a no-op (ARC-03).
+///
+/// This removes rows only, no provider runs: the project's resources are torn
+/// down through their providers first ([`super::request_delete`]), and the
+/// finalize job calls this once none is left.
 pub async fn cascade_delete_project(pool: &PgPool, project_id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
-    // Serialize cascades before reading any VMID a previous cascade might release.
-    let project = sqlx::query_scalar::<_, Uuid>("select id from projects where id = $1 for update")
-        .bind(project_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if project.is_none() {
+    if lock_project(&mut tx, project_id).await?.is_none() {
         return Ok(());
     }
+    cascade_in(&mut tx, project_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
+/// Locks the project row and says whether it is deleting, or `None` when it
+/// does not exist.
+///
+/// Serializes cascades before reading any VMID a previous cascade might
+/// release, and holds back resource inserts (their foreign key needs a share
+/// lock on this row) until the transaction ends.
+pub(super) async fn lock_project(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+) -> Result<Option<bool>> {
+    Ok(
+        sqlx::query_scalar("select deleting_at is not null from projects where id = $1 for update")
+            .bind(project_id)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
+
+/// The cascade itself, in the caller's transaction, which holds the project
+/// row lock ([`lock_project`]).
+pub(super) async fn cascade_in(conn: &mut PgConnection, project_id: Uuid) -> Result<()> {
     // Capture VMIDs before resources are deleted. The `vmids` table is
     // separate from `resources` and has `on delete restrict` FKs from
     // `virtual_machines` and `vpc_gateways`, so VMIDs must be released after
@@ -34,7 +58,7 @@ pub async fn cascade_delete_project(pool: &PgPool, project_id: Uuid) -> Result<(
          where r.project_id = $1 and r.kind = 'gateway' and g.ct_vmid is not null",
     )
     .bind(project_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
 
     // Delete all project resources children-first. The `parent_id` FK is
@@ -51,7 +75,7 @@ pub async fn cascade_delete_project(pool: &PgPool, project_id: Uuid) -> Result<(
                )",
         )
         .bind(project_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         if done.rows_affected() == 0 {
             break;
@@ -61,15 +85,13 @@ pub async fn cascade_delete_project(pool: &PgPool, project_id: Uuid) -> Result<(
     // Release orphaned VMIDs now that nothing references them. Idempotent:
     // releasing an already-released VMID is a no-op.
     for vmid in vmids {
-        release_vmid_in(&mut tx, vmid).await.map_err(|error| {
+        release_vmid_in(&mut *conn, vmid).await.map_err(|error| {
             Error::Sql(match error {
                 nephos_ipam::Error::Sql(source) => source,
                 other => sqlx::Error::Protocol(other.to_string()),
             })
         })?;
     }
-
-    tx.commit().await?;
     Ok(())
 }
 

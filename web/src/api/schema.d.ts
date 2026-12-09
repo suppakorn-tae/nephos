@@ -677,12 +677,12 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * `DELETE /api/projects/{id}` — mark the project as deleting and cascade
-         *     delete all of its child resources.
-         * @description Only the project's Owner may do this. The cascade removes every resource
-         *     owned by the project (VMs, volumes, VPCs, subnets, IPs, VMIDs) and releases
-         *     their IPAM allocations. Idempotent: deleting an already-deleting project
-         *     succeeds. `Owner`-only.
+         * `DELETE /api/projects/{id}` — mark the project as deleting and tear its
+         *     resources down through their providers (`Owner`-only).
+         * @description Every top-level resource gets a `delete` operation, as with
+         *     `DELETE /api/projects/{id}/{kind}/{resource_id}`; the engine deletes
+         *     children first, and a finalize job removes what is left once no resource
+         *     remains. Idempotent: deleting an already-deleting project succeeds.
          */
         delete: operations["delete_project"];
         options?: never;
@@ -3966,8 +3966,8 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The project is marked as deleting */
-            204: {
+            /** @description The project is deleting; its resources are being torn down */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
