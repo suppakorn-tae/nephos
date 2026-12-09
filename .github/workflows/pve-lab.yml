@@ -79,13 +79,13 @@ jobs:
       - name: Create the second container and prove the five MTU assertions
         run: ci/lab/mtu.sh && ci/lab/check-mtu.sh
 
-      # Triage for the H2 product signal (the MASTER node receives the
-      # container's ARP for the anycast gateway and never replies): runs even
-      # when the MTU step failed — that failure is the known state being
-      # bisected. Throwaway tooling for the filed issue; see ci/lab/arp-bisect.sh.
+      # Triage for the H2 product signal (issue #461): round 2 — clean-cache
+      # matrix plus the iif-context / table-shape discriminators, after round 1
+      # (ci/lab/arp-bisect.sh) pinned the suppression to ip rule pref 900.
+      # Runs even when the MTU step failed — that failure is the known state.
       - name: Bisect the H2 ARP-suppression signal (triage)
         if: always()
-        run: ci/lab/arp-bisect.sh
+        run: ci/lab/arp-bisect2.sh
 
       - name: Show the cluster status
         run: |
