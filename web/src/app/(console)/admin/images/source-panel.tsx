@@ -1,14 +1,16 @@
-// Edit form and releases list for one image source (PATCH /api/images/sources/{id}).
+// Edit form, releases list and delete for one image source
+// (PATCH / DELETE /api/images/sources/{id}).
 
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Dialog, Modal } from '@/components/ui/dialog';
+import { ConfirmDialog, Dialog, Modal } from '@/components/ui/dialog';
 import { NumberField, TextField } from '@/components/ui/text-field';
 import { Select, SelectItem } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
+import { TrashIcon } from '@/components/ui/icons';
 import { createNephosClient } from '@/api/client';
 import { toast } from '@/components/ui/toast';
 import type { components } from '@/api/schema';
@@ -21,6 +23,8 @@ export interface SourcePanelProps {
   source: SourceView | null;
   onOpenChange: (open: boolean) => void;
   onSaved: (source: SourceView) => void;
+  /** Runs after the API deleted the source; the parent drops the row. */
+  onDeleted: (id: string) => void;
 }
 
 /** The editable form state; strings for selects, empty string for "no value". */
@@ -113,7 +117,7 @@ function ReleasesList({
   );
 }
 
-export function SourcePanel({ source, onOpenChange, onSaved }: SourcePanelProps) {
+export function SourcePanel({ source, onOpenChange, onSaved, onDeleted }: SourcePanelProps) {
   // The parent keys this panel by source id, so a fresh mount always starts
   // from the source being edited.
   const [form, setForm] = useState<SourceForm | null>(() =>
@@ -121,6 +125,7 @@ export function SourcePanel({ source, onOpenChange, onSaved }: SourcePanelProps)
   );
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [releases, setReleases] = useState<FamilyView[] | null>(null);
   const [releasesLoading, setReleasesLoading] = useState(source != null);
   const [releasesError, setReleasesError] = useState<string | null>(null);
@@ -182,6 +187,20 @@ export function SourcePanel({ source, onOpenChange, onSaved }: SourcePanelProps)
     }
   }
 
+  /**
+   * Deletes the source. Throws on an API error so the confirm dialog shows
+   * it inline (e.g. the source no longer exists) and stays open for a retry.
+   */
+  async function handleDelete() {
+    if (!source) return;
+    const { error } = await client.DELETE('/api/images/sources/{id}', {
+      params: { path: { id: source.id } },
+    });
+    if (error) throw new Error(error.error);
+    toast.success('Source deleted', source.name);
+    onDeleted(source.id);
+  }
+
   const releaseItems = [
     { value: '', label: 'None' },
     ...(releases ?? []).map((release) => ({
@@ -191,146 +210,175 @@ export function SourcePanel({ source, onOpenChange, onSaved }: SourcePanelProps)
   ];
 
   return (
-    <Modal isOpen={!!source && !!form} onOpenChange={onOpenChange} size="lg">
-      <Dialog
-        title={source ? `Edit source: ${source.name}` : 'Edit source'}
-        footer={
-          source && form ? (
-            <>
-              <Button
-                variant="secondary"
-                onPress={() => onOpenChange(false)}
-                isDisabled={isSubmitting}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" form="source-form" isPending={isSubmitting}>
-                Save
-              </Button>
-            </>
-          ) : null
-        }
-      >
-        {source && form ? (
-          <form id="source-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
-            <div className="grid grid-cols-2 gap-4">
+    <>
+      <Modal isOpen={!!source && !!form} onOpenChange={onOpenChange} size="lg">
+        <Dialog
+          title={source ? `Edit source: ${source.name}` : 'Edit source'}
+          footer={
+            source && form ? (
+              <>
+                <Button
+                  variant="danger"
+                  className="mr-auto"
+                  onPress={() => setConfirmingDelete(true)}
+                  isDisabled={isSubmitting}
+                >
+                  <TrashIcon className="size-4" />
+                  Delete
+                </Button>
+                <Button
+                  variant="secondary"
+                  onPress={() => onOpenChange(false)}
+                  isDisabled={isSubmitting}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" form="source-form" isPending={isSubmitting}>
+                  Save
+                </Button>
+              </>
+            ) : null
+          }
+        >
+          {source && form ? (
+            <form id="source-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+              <div className="grid grid-cols-2 gap-4">
+                <TextField
+                  label="Name"
+                  value={form.name}
+                  onChange={(v) => setForm({ ...form, name: v == null ? '' : String(v) })}
+                  errorMessage={formErrors.name}
+                  isRequired
+                />
+                <TextField
+                  label="Distro"
+                  value={form.distro}
+                  onChange={(v) => setForm({ ...form, distro: v == null ? '' : String(v) })}
+                  errorMessage={formErrors.distro}
+                  description="Shown in the release picker, e.g. ubuntu"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <Select
+                  label="Source kind"
+                  value={form.source_kind}
+                  onChange={(v) => setForm({ ...form, source_kind: v == null ? '' : String(v) })}
+                  items={[
+                    { value: 'ubuntu', label: 'Ubuntu' },
+                    { value: 'debian', label: 'Debian' },
+                    { value: 'rocky', label: 'Rocky Linux' },
+                    { value: 'url', label: 'Custom URL' },
+                  ]}
+                >
+                  {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
+                </Select>
+                <Select
+                  label="Track"
+                  value={form.track}
+                  onChange={(v) => setForm({ ...form, track: v == null ? '' : String(v) })}
+                  items={[
+                    { value: 'lts', label: 'LTS only' },
+                    { value: 'stable', label: 'Stable' },
+                    { value: 'all', label: 'All' },
+                  ]}
+                >
+                  {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
+                </Select>
+              </div>
               <TextField
-                label="Name"
-                value={form.name}
-                onChange={(v) => setForm({ ...form, name: v == null ? '' : String(v) })}
-                errorMessage={formErrors.name}
-                isRequired
+                label="Index URL"
+                value={form.index_url}
+                onChange={(v) => setForm({ ...form, index_url: v == null ? '' : String(v) })}
+                placeholder="https://example.com/releases.json"
+                description="Where the release index is fetched from, if the tracker reads it"
               />
+              <div className="grid grid-cols-2 gap-4">
+                <Select
+                  label="Update rule"
+                  value={form.update_rule}
+                  onChange={(v) => setForm({ ...form, update_rule: v == null ? '' : String(v) })}
+                  items={[
+                      { value: 'releases_security', label: 'Releases + security' },
+                    { value: 'manual', label: 'Manual' },
+                  ]}
+                >
+                  {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
+                </Select>
+                <Select
+                  label="Enabled"
+                  value={form.enabled}
+                  onChange={(v) => setForm({ ...form, enabled: v == null ? '' : String(v) })}
+                  items={[
+                    { value: 'true', label: 'Yes' },
+                    { value: 'false', label: 'No' },
+                  ]}
+                >
+                  {(item) => <SelectItem id={item.value} textValue={item.value}>{item.label}</SelectItem>}
+                </Select>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <NumberField
+                  label="Offered releases"
+                  value={form.offered ?? undefined}
+                  onChange={(v) => setForm({ ...form, offered: v })}
+                  errorMessage={formErrors.offered}
+                  minValue={0}
+                  description="How many recent releases are offered for Create Virtual Machine"
+                  isRequired
+                />
+                <NumberField
+                  label="Kept builds"
+                  value={form.keep_builds ?? undefined}
+                  onChange={(v) => setForm({ ...form, keep_builds: v })}
+                  errorMessage={formErrors.keep_builds}
+                  minValue={0}
+                  description="How many builds per release are kept"
+                  isRequired
+                />
+              </div>
               <TextField
-                label="Distro"
-                value={form.distro}
-                onChange={(v) => setForm({ ...form, distro: v == null ? '' : String(v) })}
-                errorMessage={formErrors.distro}
-                description="Shown in the release picker, e.g. ubuntu"
+                label="Default login user"
+                value={form.default_login_user}
+                onChange={(v) => setForm({ ...form, default_login_user: v == null ? '' : String(v) })}
+                description="The default login user for images built from this source"
               />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
               <Select
-                label="Source kind"
-                value={form.source_kind}
-                onChange={(v) => setForm({ ...form, source_kind: v == null ? '' : String(v) })}
-                items={[
-                  { value: 'ubuntu', label: 'Ubuntu' },
-                  { value: 'debian', label: 'Debian' },
-                  { value: 'rocky', label: 'Rocky Linux' },
-                  { value: 'url', label: 'Custom URL' },
-                ]}
+                label="Default release"
+                value={form.default_release_id}
+                onChange={(v) => setForm({ ...form, default_release_id: v == null ? '' : String(v) })}
+                items={releaseItems}
+                isDisabled={releasesLoading || !!releasesError}
               >
                 {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
               </Select>
-              <Select
-                label="Track"
-                value={form.track}
-                onChange={(v) => setForm({ ...form, track: v == null ? '' : String(v) })}
-                items={[
-                  { value: 'lts', label: 'LTS only' },
-                  { value: 'stable', label: 'Stable' },
-                  { value: 'all', label: 'All' },
-                ]}
-              >
-                {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
-              </Select>
-            </div>
-            <TextField
-              label="Index URL"
-              value={form.index_url}
-              onChange={(v) => setForm({ ...form, index_url: v == null ? '' : String(v) })}
-              placeholder="https://example.com/releases.json"
-              description="Where the release index is fetched from, if the tracker reads it"
-            />
-            <div className="grid grid-cols-2 gap-4">
-              <Select
-                label="Update rule"
-                value={form.update_rule}
-                onChange={(v) => setForm({ ...form, update_rule: v == null ? '' : String(v) })}
-                items={[
-                    { value: 'releases_security', label: 'Releases + security' },
-                  { value: 'manual', label: 'Manual' },
-                ]}
-              >
-                {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
-              </Select>
-              <Select
-                label="Enabled"
-                value={form.enabled}
-                onChange={(v) => setForm({ ...form, enabled: v == null ? '' : String(v) })}
-                items={[
-                  { value: 'true', label: 'Yes' },
-                  { value: 'false', label: 'No' },
-                ]}
-              >
-                {(item) => <SelectItem id={item.value} textValue={item.value}>{item.label}</SelectItem>}
-              </Select>
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <NumberField
-                label="Offered releases"
-                value={form.offered ?? undefined}
-                onChange={(v) => setForm({ ...form, offered: v })}
-                errorMessage={formErrors.offered}
-                minValue={0}
-                description="How many recent releases are offered for Create Virtual Machine"
-                isRequired
-              />
-              <NumberField
-                label="Kept builds"
-                value={form.keep_builds ?? undefined}
-                onChange={(v) => setForm({ ...form, keep_builds: v })}
-                errorMessage={formErrors.keep_builds}
-                minValue={0}
-                description="How many builds per release are kept"
-                isRequired
-              />
-            </div>
-            <TextField
-              label="Default login user"
-              value={form.default_login_user}
-              onChange={(v) => setForm({ ...form, default_login_user: v == null ? '' : String(v) })}
-              description="The default login user for images built from this source"
-            />
-            <Select
-              label="Default release"
-              value={form.default_release_id}
-              onChange={(v) => setForm({ ...form, default_release_id: v == null ? '' : String(v) })}
-              items={releaseItems}
-              isDisabled={releasesLoading || !!releasesError}
-            >
-              {(item) => <SelectItem id={item.value} textValue={item.label}>{item.label}</SelectItem>}
-            </Select>
 
-            <ReleasesList
-              releases={releases}
-              isLoading={releasesLoading}
-              error={releasesError}
-            />
-          </form>
-        ) : null}
-      </Dialog>
-    </Modal>
+              <ReleasesList
+                releases={releases}
+                isLoading={releasesLoading}
+                error={releasesError}
+              />
+            </form>
+          ) : null}
+        </Dialog>
+      </Modal>
+
+      <ConfirmDialog
+        isOpen={confirmingDelete && !!source}
+        onOpenChange={(open) => !open && setConfirmingDelete(false)}
+        title="Delete source"
+        description={
+          <>
+            <p>
+              Delete <strong>{source?.name}</strong>? This removes the source along with the
+              releases and builds pulled from it. Existing Virtual Machines keep running.
+            </p>
+          </>
+        }
+        confirmLabel="Delete"
+        tone="danger"
+        confirmName={source?.name ?? ''}
+        onConfirm={handleDelete}
+      />
+    </>
   );
 }

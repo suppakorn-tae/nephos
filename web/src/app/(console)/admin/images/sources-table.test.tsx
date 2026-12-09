@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-// Admin image sources table: lists sources, saves an edit, shows releases.
+// Admin image sources table: lists sources, adds, saves an edit, deletes,
+// shows releases.
 
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -13,6 +14,7 @@ type SourceView = components['schemas']['SourceView'];
 type FamilyView = components['schemas']['FamilyView'];
 
 const SOURCE_ID = '019a0000-0000-7000-8000-000000000001';
+const NEW_SOURCE_ID = '019a0000-0000-7000-8000-000000000002';
 const RELEASE_ID = '019a0000-0000-7000-8000-0000000000aa';
 
 function sourceView(overrides: Partial<SourceView> = {}): SourceView {
@@ -49,10 +51,16 @@ function familyView(overrides: Partial<FamilyView> = {}): FamilyView {
 }
 
 /**
- * A fetch stub answering the two calls the page makes: the releases of the
- * source and the PATCH. Records every request for assertions.
+ * A fetch stub answering the calls the page makes: the releases of the
+ * source, the PATCH, the POST that creates and the DELETE that removes a
+ * source. Records every request for assertions. `options.deleteError` makes
+ * the DELETE fail with that API error instead of a 204.
  */
-function stubApi(sources: SourceView[], releases: FamilyView[]) {
+function stubApi(
+  sources: SourceView[],
+  releases: FamilyView[],
+  options: { deleteError?: string } = {},
+) {
   const requests: { method: string; path: string; body: Record<string, unknown> | null }[] = [];
   const fetchMock = vi.fn(async (input: Request | string, init?: RequestInit) => {
     // openapi-fetch hands us a constructed Request; fall back to input + init.
@@ -68,6 +76,20 @@ function stubApi(sources: SourceView[], releases: FamilyView[]) {
     if (request.method === 'PATCH' && url.pathname === `/api/images/sources/${SOURCE_ID}`) {
       const updated = sources.find((s) => s.id === SOURCE_ID)!;
       return Response.json({ ...updated, ...body });
+    }
+    if (request.method === 'POST' && url.pathname === '/api/images/sources') {
+      const created: SourceView = {
+        ...sourceView(),
+        ...(body as Partial<SourceView>),
+        id: NEW_SOURCE_ID,
+      };
+      return Response.json(created, { status: 201 });
+    }
+    if (request.method === 'DELETE' && url.pathname === `/api/images/sources/${SOURCE_ID}`) {
+      if (options.deleteError) {
+        return Response.json({ error: options.deleteError }, { status: 404 });
+      }
+      return new Response(null, { status: 204 });
     }
     return Response.json({ error: `unexpected ${request.method} ${url.pathname}` }, { status: 404 });
   });
@@ -170,5 +192,132 @@ describe('SourcesTable', () => {
     const defaultSelect = screen.getByRole('button', { name: /Default release/ });
     expect(defaultSelect.textContent).toContain('Ubuntu 24.04 LTS');
     await expectNoA11yViolations();
+  });
+
+  it('creates a source through POST and adds the row', async () => {
+    const { requests } = stubApi([sourceView()], [familyView()]);
+    const user = userEvent.setup();
+    render(
+      <>
+        <SourcesTable initialSources={[sourceView()]} />
+        <Toaster />
+      </>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Add source/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add source' });
+    await expectNoA11yViolations();
+
+    await user.type(within(dialog).getByLabelText('Name'), 'debian-bookworm');
+    await user.type(within(dialog).getByLabelText('Distro'), 'debian');
+    await user.type(within(dialog).getByLabelText('Default login user'), 'debian');
+    await user.click(within(dialog).getByRole('button', { name: /Source kind/ }));
+    const listbox = await screen.findByRole('listbox');
+    await user.click(within(listbox).getByRole('option', { name: 'Debian' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Add source' }));
+
+    await waitFor(() => {
+      const post = requests.find((r) => r.method === 'POST');
+      expect(post).toBeTruthy();
+      expect(post!.path).toBe('/api/images/sources');
+      expect(post!.body).toMatchObject({
+        name: 'debian-bookworm',
+        distro: 'debian',
+        source_kind: 'debian',
+        default_login_user: 'debian',
+        track: 'lts',
+        update_rule: 'releases_security',
+        offered: 3,
+        keep_builds: 3,
+        enabled: true,
+        index_url: null,
+        default_release_id: null,
+      });
+    });
+    // The table now lists both sources.
+    const table = screen.getByRole('grid', { name: 'Image sources' });
+    expect(await within(table).findByText('debian-bookworm')).toBeTruthy();
+    expect(within(table).getByText('ubuntu-lts')).toBeTruthy();
+    expect(screen.getByText('Source added')).toBeTruthy();
+  });
+
+  it('asks to confirm a delete by typing the source name', async () => {
+    stubApi([sourceView()], [familyView()]);
+    const user = userEvent.setup();
+    render(
+      <>
+        <SourcesTable initialSources={[sourceView()]} />
+        <Toaster />
+      </>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Edit/ }));
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+
+    const confirm = await screen.findByRole('alertdialog', { name: 'Delete source' });
+    expect(within(confirm).getByText('Type ubuntu-lts to confirm')).toBeTruthy();
+    const confirmButton = within(confirm).getByRole('button', { name: 'Delete' });
+    expect(confirmButton.hasAttribute('disabled')).toBe(true);
+
+    // A wrong name does not enable the button; the exact one does.
+    const nameInput = within(confirm).getByLabelText('Type ubuntu-lts to confirm');
+    await user.type(nameInput, 'wrong');
+    expect(confirmButton.hasAttribute('disabled')).toBe(true);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'ubuntu-lts');
+    expect(confirmButton.hasAttribute('disabled')).toBe(false);
+    await expectNoA11yViolations();
+  });
+
+  it('deletes the source once the name is typed', async () => {
+    const { requests } = stubApi([sourceView()], [familyView()]);
+    const user = userEvent.setup();
+    render(
+      <>
+        <SourcesTable initialSources={[sourceView()]} />
+        <Toaster />
+      </>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Edit/ }));
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+    const confirm = await screen.findByRole('alertdialog', { name: 'Delete source' });
+    await user.type(within(confirm).getByLabelText('Type ubuntu-lts to confirm'), 'ubuntu-lts');
+    await user.click(within(confirm).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => {
+      const del = requests.find((r) => r.method === 'DELETE');
+      expect(del).toBeTruthy();
+      expect(del!.path).toBe(`/api/images/sources/${SOURCE_ID}`);
+    });
+    // The row is gone and the table is empty again.
+    expect(await screen.findByText('No image sources')).toBeTruthy();
+    expect(screen.getByText('Source deleted')).toBeTruthy();
+  });
+
+  it('shows the API error inline when the delete fails', async () => {
+    stubApi([sourceView()], [familyView()], {
+      deleteError: 'the source does not exist',
+    });
+    const user = userEvent.setup();
+    render(
+      <>
+        <SourcesTable initialSources={[sourceView()]} />
+        <Toaster />
+      </>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Edit/ }));
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+    const confirm = await screen.findByRole('alertdialog', { name: 'Delete source' });
+    await user.type(within(confirm).getByLabelText('Type ubuntu-lts to confirm'), 'ubuntu-lts');
+    await user.click(within(confirm).getByRole('button', { name: 'Delete' }));
+
+    // The error shows inside the dialog, which stays open; the row remains.
+    expect((await screen.findByRole('alert')).textContent).toContain('the source does not exist');
+    expect(screen.getByRole('alertdialog', { name: 'Delete source' })).toBeTruthy();
+    // The open dialogs hide the page behind them from role queries.
+    const table = screen.getByRole('grid', { name: 'Image sources', hidden: true });
+    expect(within(table).getByText('ubuntu-lts')).toBeTruthy();
   });
 });
