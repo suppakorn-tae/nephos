@@ -1,0 +1,102 @@
+name: pve-lab
+
+# Boots a two-node nested Proxmox VE cluster (node-1 + node-2) with a shared lab network on a
+# GitHub runner, so the egress work can be proven on a real cluster before any real host (#268).
+# Never touches a real host; see ci/lab/README.md.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '17 4 * * *' # nightly at 04:17 UTC on main; also keeps the cached image from expiring
+  workflow_dispatch:
+
+concurrency:
+  # A new push to the same PR replaces the running lab. Schedule and manual runs on `main`
+  # use separate groups (`-schedule`, `-workflow_dispatch`) so they never cancel each other.
+  group: pve-lab-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    # Pull requests run the lab only with the label `needs-lab`; schedule and manual runs
+    # always run. Unrelated labels on a PR that already carries `needs-lab` re-run it harmlessly.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.label.name == 'needs-lab' ||
+      contains(toJSON(github.event.pull_request.labels.*.name), '"needs-lab"')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM for QEMU
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install QEMU and helpers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd imagemagick
+
+      # The installed disk depends on the pinned ISO and on the answer file / install scripts.
+      # Same cache key as pve-contract: the lab reuses the very same base image.
+      - name: Restore the installed Proxmox disk
+        id: disk
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/pve-nested/pve-base.qcow2
+          key: pve-base-${{ hashFiles('ci/pve/lib.sh', 'ci/pve/answer.toml', 'ci/pve/install.sh') }}
+      - name: Install Proxmox VE 9 unattended (cache miss)
+        if: steps.disk.outputs.cache-hit != 'true'
+        run: ci/pve/install.sh
+      - name: Save the installed Proxmox disk
+        if: steps.disk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/pve-nested/pve-base.qcow2
+          key: ${{ steps.disk.outputs.cache-primary-key }}
+
+      - name: Set up the lab network (bridge, taps, namespaces)
+        run: sudo ci/lab/net.sh
+
+      - name: Boot the two nested Proxmox nodes
+        run: ci/lab/boot.sh
+
+      - name: Form the two-node cluster
+        run: ci/lab/cluster.sh
+
+      - name: Show the cluster status
+        run: |
+          . ci/lab/lib.sh
+          echo '--- node-1: pvecm status ---'
+          lab_ssh 1 pvecm status
+          echo '--- node-2: pvecm status ---'
+          lab_ssh 2 pvecm status
+
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p ~/pve-nested/lab-diag
+          . ci/lab/lib.sh
+          for n in 1 2; do
+            lab_ssh "$n" 'journalctl -b --no-pager -u pve-cluster -u pvedaemon -u pveproxy -u corosync | tail -n 300; echo; pvecm status; echo; ip -br link; echo; cat /etc/network/interfaces' > ~/pve-nested/lab-diag/node-$n.txt 2>&1 || true
+          done
+          cp ~/pve-nested/lab-*-serial.log ~/pve-nested/lab-diag/ 2>/dev/null || true
+          sudo ip -d link show > ~/pve-nested/lab-diag/runner-links.txt 2>&1 || true
+          sudo ip netns exec router ip addr > ~/pve-nested/lab-diag/router-netns.txt 2>&1 || true
+          sudo ip netns exec homelan ip addr > ~/pve-nested/lab-diag/homelan-netns.txt 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: pve-lab-diagnostics
+          path: /home/runner/pve-nested/lab-diag
+          if-no-files-found: ignore
+
+      - name: Stop the nested Proxmox nodes and tear down the lab network
+        if: always()
+        run: ci/lab/stop.sh
