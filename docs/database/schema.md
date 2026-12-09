@@ -1562,6 +1562,22 @@ subnet edits in Proxmox, then take a ticket with `request`; the applier runs
 - **Check** `id = 1` — one row only
 - **Check** `(running_seq is null) = (running_upid is null)` — running fields are a pair
 
+### `agent_ca`
+
+The panel CA that signs agent client certificates (AD-03). One row; the
+private key lives encrypted in `secrets` (NFR-02) and this row references it.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `id` | `smallint` |  | PK | `1` | always 1 |
+| `cert_pem` | `text` |  |  |  | the CA certificate, PEM |
+| `key_secret_id` | `uuid` |  | FK |  | the encrypted CA private key in `secrets` |
+| `created_at` | `timestamptz` |  |  | `now()` |  |
+
+- **PK** `(id)`
+- **FK** `(key_secret_id) -> secrets(id)` — on delete restrict
+- **Check** `id = 1` — one row only
+
 ### `agent_enrolment_tokens`
 
 Single-use 15-minute tokens for nephos-node join (AD-03).
