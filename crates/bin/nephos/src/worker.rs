@@ -36,41 +36,50 @@ pub async fn run_worker(engine: Engine, workers: usize) -> anyhow::Result<()> {
     let pool = engine.queue().pool().clone();
     let channel = engine.queue().channel().to_owned();
 
+    run_worker_tasks(
+        workers,
+        |signal_tx| {
+            // Only one task awaits the OS signal; the channel fans it out.
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                info!("shutdown signalled; joining workers");
+                let _ = signal_tx.send(());
+            });
+        },
+        |mut shutdown_rx| {
+            let engine = Arc::clone(&engine);
+            let pool = pool.clone();
+            let channel = channel.clone();
+            async move { worker_task(engine, pool, channel, &mut shutdown_rx).await }
+        },
+    )
+    .await?;
+    info!(worker_count = workers, "workers joined; exiting");
+    Ok(())
+}
+
+async fn run_worker_tasks<F>(
+    workers: usize,
+    start_signal_watcher: impl FnOnce(broadcast::Sender<()>),
+    mut run: impl FnMut(broadcast::Receiver<()>) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
 
-    // Subscribe every worker receiver BEFORE spawning the signal watcher.
-    // tokio::sync::broadcast only delivers to receivers subscribed at send
-    // time, so subscribing first guarantees no signal can be lost between
-    // spawning the watcher and creating the workers.
-    let mut receivers = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        receivers.push(shutdown_tx.subscribe());
-    }
-
-    // One task translates the OS signal into a broadcast that every worker
-    // observes. `shutdown_signal` itself is single-consumer, so it must be
-    // awaited exactly once.
-    let signal_tx = shutdown_tx.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        info!("shutdown signalled; joining workers");
-        let _ = signal_tx.send(());
-    });
+    // A broadcast only reaches receivers already subscribed when it is sent.
+    let receivers: Vec<_> = (0..workers).map(|_| shutdown_tx.subscribe()).collect();
+    start_signal_watcher(shutdown_tx.clone());
 
     let mut handles = Vec::with_capacity(workers);
-    for mut shutdown_rx in receivers {
-        let engine = Arc::clone(&engine);
-        let pool = pool.clone();
-        let channel = channel.clone();
-        handles.push(tokio::spawn(async move {
-            worker_task(engine, pool, channel, &mut shutdown_rx).await
-        }));
+    for shutdown_rx in receivers {
+        handles.push(tokio::spawn(run(shutdown_rx)));
     }
 
     for handle in handles {
         handle.await.context("join a worker task")??;
     }
-    info!(worker_count = workers, "workers joined; exiting");
     Ok(())
 }
 
@@ -176,37 +185,24 @@ mod tests {
         assert_eq!(next_backoff(INITIAL_BACKOFF), Duration::from_secs(2));
     }
 
-    /// Subscribing every worker receiver before the signal watcher sends
-    /// guarantees the signal is never lost, even when it fires the instant a
-    /// worker task starts. Hammers the start window: with the old ordering
-    /// (watcher spawned before subscribe) the watcher's send could race ahead
-    /// and a worker would miss the signal, block forever in `recv()`, and hang
-    /// the process on shutdown.
     #[tokio::test]
     async fn shutdown_signal_received_when_sent_at_start() {
-        for _ in 0..100 {
-            let (shutdown_tx, _) = broadcast::channel::<()>(1);
-            let mut receivers = Vec::with_capacity(4);
-            for _ in 0..4 {
-                receivers.push(shutdown_tx.subscribe());
+        timeout(Duration::from_secs(2), async {
+            for _ in 0..100 {
+                run_worker_tasks(
+                    4,
+                    |signal_tx| {
+                        assert!(matches!(signal_tx.send(()), Ok(4)));
+                    },
+                    |mut shutdown_rx| async move {
+                        shutdown_rx.recv().await.context("receive shutdown")
+                    },
+                )
+                .await
+                .expect("every worker must receive shutdown and join");
             }
-
-            let signal_tx = shutdown_tx.clone();
-            let watcher = tokio::spawn(async move {
-                let _ = signal_tx.send(());
-            });
-
-            let mut handles = Vec::with_capacity(4);
-            for mut shutdown_rx in receivers {
-                handles.push(tokio::spawn(async move { shutdown_rx.recv().await }));
-            }
-            for handle in handles {
-                assert!(
-                    handle.await.unwrap().is_ok(),
-                    "every worker must receive the shutdown signal"
-                );
-            }
-            watcher.await.unwrap();
-        }
+        })
+        .await
+        .expect("workers must join after shutdown");
     }
 }
