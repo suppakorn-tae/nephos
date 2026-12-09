@@ -26,6 +26,7 @@ It is not part of the required `ci-ok` check. Add the label `needs-lab` to a PR 
 | lab network (VLAN 98) | `198.51.100.11/24` (node-1), `198.51.100.12/24` (node-2) | on `vmbr1.98`, tagged through `labbr0` |
 | router (namespace) | `198.51.100.1/24` on VLAN 98, `203.0.113.1/32` on `lo` | the uplink; `203.0.113.1` stands for "the internet" |
 | homelan (namespace) | `192.168.10.5/24` on VLAN 10 | stands for the home LAN the VPCs must not reach |
+| EVPN VPC (`vpc.sh`) | subnet `172.16.4.0/24`, gateway `172.16.4.1`, on vnet `labv` | both nodes are exit nodes; VRF `vrf_labz`; see *The EVPN VPC* |
 
 Both nodes' NIC 2 is a tap (`lab1`/`lab2`) on the bridge `labbr0`; NIC 1 is QEMU user-net with the
 forwards above. The bridge itself is plain: 802.1Q tags pass through untouched, and the VLAN work
@@ -44,9 +45,38 @@ happens inside the nodes (`vmbr1`, `vmbr1.98`).
    `pvecm create nephos-lab --link0 10.99.0.11` on node-1 and
    `pvecm add 10.99.0.11 --link0 10.99.0.12 --use_ssh` on node-2; waits until `pvecm status` shows
    `Quorate: Yes` with 2 nodes.
-5. **`stop.sh`**: kills both QEMU processes and removes the runner-side network.
+5. **`vpc.sh`** (idempotent): installs FRR on both nodes, creates the EVPN controller `evpn1`, the
+   zone `labz` (both nodes as exit nodes) and the vnet `labv` with subnet `172.16.4.0/24`, applies
+   the SDN and waits for the task, then creates unprivileged container `10100` on node-2 inside the
+   vnet and checks that `vrf_labz` exists on both nodes and that the container pings the gateway.
+   See *The EVPN VPC* below.
+6. **`stop.sh`**: kills both QEMU processes and removes the runner-side network.
 
-Out of scope here (next issues): SDN, egress routing and the VPCs that use the lab network.
+Out of scope here (next issues): egress routing on top of the VPC — NAT and keepalived.
+
+## The EVPN VPC
+
+`vpc.sh` builds the VPC the way Nephos builds it — the same API calls `pve-client` makes — and
+proves it with a container inside:
+
+| Piece | Value | Notes |
+|---|---|---|
+| EVPN controller | `evpn1`, ASN 65000 | peers are the two nodes' underlay addresses |
+| EVPN zone | `labz` | VRF VXLAN 4000, MTU 1450; exit nodes `node-1` + `node-2`, primary `node-1` |
+| VRF | `vrf_labz` | one per node; the routing table is **auto-assigned** (below) |
+| VNet | `labv` | VNI 5000; PVE names the bridge after the vnet, so containers attach with `bridge=labv` |
+| Subnet | `172.16.4.0/24`, gateway `172.16.4.1` | no SNAT (egress is out of scope); PVE puts the gateway in the zone VRF of **both** nodes (anycast) |
+| Test container | `10100` on node-2 | unprivileged Debian 13 at `172.16.4.10/24`; checked by pinging the gateway |
+
+The VRF's routing table is not fixed: PVE creates the VRF with `vrf-table auto`, so ifupdown2
+picks the id at apply time. On the last green lab run both nodes reported table **TABLE_ID_PLACEHOLDER**
+— re-check any time with:
+
+```sh
+. ci/lab/lib.sh
+lab_ssh 1 ip vrf show           # lists vrf_labz and its table
+lab_ssh 1 ip vrf show vrf_labz  # "<name> <table>"
+```
 
 ## Run it locally
 
@@ -57,6 +87,7 @@ plus the base image from `ci/pve/install.sh` (see `ci/pve/README.md`).
 sudo ci/lab/net.sh   # bridge, taps, namespaces
 ci/lab/boot.sh       # boots node-1 and node-2
 ci/lab/cluster.sh    # forms the cluster, waits for quorum
+ci/lab/vpc.sh        # EVPN VPC + test container, waits for the SDN apply
 . ci/lab/lib.sh && lab_ssh 1 pvecm status && lab_ssh 2 pvecm status
 ci/lab/stop.sh
 ```
