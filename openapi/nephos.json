@@ -3622,7 +3622,7 @@
             }
           },
           "409": {
-            "description": "The Virtual Machine is not running or has no serial console",
+            "description": "The project is being deleted, the Virtual Machine is not running, or it has no serial console",
             "content": {
               "application/json": {
                 "schema": {

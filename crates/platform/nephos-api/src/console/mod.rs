@@ -11,22 +11,21 @@
 //! - Viewer: `403`. A console takes keyboard input, so a read-only role has
 //!   no use for it; viewing it read-only is an open product question;
 //! - a cross-origin browser request: `403` (WebSocket hijacking);
-//! - serial requested on a Virtual Machine without one, or a Virtual
-//!   Machine that is not running: `409`.
+//! - the project is being deleted, the Virtual Machine is not running, or
+//!   serial was requested on a Virtual Machine without one: `409`.
 //!
 //! Only [`ConsoleBackend`] reaches Proxmox. It is installed with
 //! [`crate::AppState::with_console`]; without one the route answers `503`.
 //! Every 30 seconds the session is checked again (still signed in, still a
 //! member with write access), so signing out or removing a member ends it.
 
-use axum::Json;
-use axum::Router;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{FromRequest, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Json, Router};
 use futures::future::BoxFuture;
 use futures::{Sink, Stream, StreamExt};
 use serde::Deserialize;
@@ -155,7 +154,7 @@ struct Target {
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "A Viewer, or a cross-origin request", body = ErrorView),
         (status = 404, description = "No such Virtual Machine in a project you belong to", body = ErrorView),
-        (status = 409, description = "The Virtual Machine is not running or has no serial console", body = ErrorView),
+        (status = 409, description = "The project is being deleted, the Virtual Machine is not running, or it has no serial console", body = ErrorView),
         (status = 502, description = "Proxmox could not open the console", body = ErrorView),
         (status = 503, description = "The console proxy is not configured", body = ErrorView),
     ),
@@ -328,12 +327,13 @@ async fn authorize(
     let member = project_member(state.db().pool(), caller, row.project_id)
         .await
         .map_err(|e| e.into_response())?;
-    if !member.role.may_write() {
-        return Err(refuse(
+    member.require_write().map_err(|error| match error {
+        Error::Forbidden => refuse(
             StatusCode::FORBIDDEN,
             "the console takes input, which Viewers cannot give; ask a project member to open it",
-        ));
-    }
+        ),
+        error => error.into_response(),
+    })?;
     if !origin_allowed(headers, state.public_url()) {
         return Err(refuse(
             StatusCode::FORBIDDEN,
