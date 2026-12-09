@@ -279,6 +279,7 @@ mod tests {
 
         let mut state = AppState::new(db);
         state.public_url = Some("https://cloud.example.com".into());
+        state.agent_url = "https://cloud.example.com:8443".to_string();
         state = state.with_agent_ca(Arc::new(ca));
         let app = crate::router(state).layer(from_fn(fake_tls));
 

@@ -58,6 +58,7 @@ impl Server {
         let pool = database.pool().clone();
         let mut state = AppState::new(database);
         state.public_url = Some("https://cloud.example.com".into());
+        state.agent_url = "https://cloud.example.com:8443".to_string();
         if with_ca {
             state = state.with_agent_ca(Arc::new(FakeCa));
         }

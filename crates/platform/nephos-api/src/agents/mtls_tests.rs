@@ -109,7 +109,7 @@ impl Harness {
         let addr = listener.local_addr().ok()?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let ca_for_listener = ca.clone();
-        let app_for_listener = crate::router(state.clone());
+        let app_for_listener = super::router(state.clone()).with_state(state.clone());
         tokio::spawn(super::mtls::serve_agent_tls(
             listener,
             app_for_listener,

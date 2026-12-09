@@ -183,12 +183,11 @@ async fn enrol(State(state): State<AppState>, body: Bytes) -> Result<Response, A
     let ca = state
         .agent_ca()
         .ok_or(AgentError::Unavailable("the panel CA is not configured"))?;
-    let agent_url = state
-        .public_url()
-        .and_then(|url| {
-            crate::config::host_from_url(url).map(|host| format!("https://{host}:8443"))
-        })
-        .ok_or(AgentError::Unavailable("the panel URL is not configured"))?;
+    let agent_url = state.agent_url();
+    if agent_url.is_empty() {
+        return Err(AgentError::Unavailable("the agent URL is not configured"));
+    }
+    let agent_url = agent_url.to_owned();
 
     let mut tx = state.db().pool().begin().await?;
     // The token row is locked, so two agents racing for one token cannot both win.

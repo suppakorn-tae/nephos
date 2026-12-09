@@ -177,8 +177,10 @@ async fn serve() -> anyhow::Result<()> {
             };
 
             // Shared shutdown signal for the HTTP API and the agent mTLS listener.
-            let shutdown = Arc::new(tokio::sync::Notify::new());
-            let shutdown_handler = shutdown.clone();
+            // Use a broadcast channel so receivers subscribe before the signal
+            // watcher can fire, avoiding the lost-wakeup window (#329 class).
+            let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(16);
+            let signal_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let interrupt = async {
                     if tokio::signal::ctrl_c().await.is_err() {
@@ -198,27 +200,30 @@ async fn serve() -> anyhow::Result<()> {
                 #[cfg(not(unix))]
                 let terminate = std::future::pending::<()>();
                 tokio::select! { () = interrupt => {} () = terminate => {} }
-                shutdown_handler.notify_waiters();
+                let _ = signal_tx.send(());
             });
 
             // Agent mTLS listener: when a CA is installed, bind NEPHOS_AGENT_LISTEN
             // and serve the agent routes over mutual TLS. Without a CA, the agent
             // listener stays off.
             if let Some(ca) = agent_ca.as_ref() {
-                let agent_listen = config.agent_listen;
-                let agent_app = nephos_api::router(state.clone());
-                let agent_host = config.agent_host().unwrap_or("localhost").to_owned();
-                let notify = shutdown.clone();
+                let agent_listen = config.agent.listen;
+                let agent_app = nephos_api::agents::router(state.clone()).with_state(state.clone());
+                let agent_host = config.agent.host().unwrap_or("localhost").to_owned();
+                let mut agent_rx = shutdown_tx.subscribe();
                 let ca = ca.clone();
                 tokio::spawn(async move {
                     match TcpListener::bind(agent_listen).await {
                         Ok(listener) => {
                             info!(listen = %agent_listen, "agent mTLS listener");
-                            let _ =
+                            if let Err(e) =
                                 serve_agent_tls(listener, agent_app, ca, &agent_host, async move {
-                                    notify.notified().await
+                                    let _ = agent_rx.recv().await;
                                 })
-                                .await;
+                                .await
+                            {
+                                warn!(%e, "agent mTLS listener failed");
+                            }
                         }
                         Err(error) => warn!(%error, "could not bind agent listener {agent_listen}"),
                     }
@@ -227,8 +232,11 @@ async fn serve() -> anyhow::Result<()> {
                 info!("agent listener is off (no panel CA installed)");
             }
 
+            let mut main_rx = shutdown_tx.subscribe();
             axum::serve(listener, nephos_api::router(state))
-                .with_graceful_shutdown(async move { shutdown.notified().await })
+                .with_graceful_shutdown(async move {
+                    let _ = main_rx.recv().await;
+                })
                 .await
                 .context("serve the HTTP API")?;
             info!("HTTP API drained; exiting");

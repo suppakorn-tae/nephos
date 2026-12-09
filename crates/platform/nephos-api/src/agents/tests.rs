@@ -48,12 +48,15 @@ struct Server {
 }
 
 impl Server {
-    async fn start(with_ca: bool) -> Option<Self> {
+    async fn start(with_ca: bool, agent_url: Option<&str>) -> Option<Self> {
         let db = TestDatabase::new().await.ok()?;
         let database = Database::connect(db.url()).await.ok()?;
         let pool = database.pool().clone();
         let mut state = AppState::new(database);
         state.public_url = Some("https://cloud.example.com".into());
+        state.agent_url = agent_url
+            .unwrap_or("https://cloud.example.com:8443")
+            .to_string();
         if with_ca {
             state = state.with_agent_ca(Arc::new(FakeCa));
         }
@@ -152,7 +155,7 @@ fn report_body(host: Uuid, applied: u64, vrrp: Option<&str>) -> Value {
 
 #[tokio::test]
 async fn enrolment_redeems_the_token_once_and_stores_the_fingerprint() {
-    let Some(server) = Server::start(true).await else {
+    let Some(server) = Server::start(true, None).await else {
         return;
     };
     let host = server.add_host("node-1").await;
@@ -193,7 +196,7 @@ async fn enrolment_redeems_the_token_once_and_stores_the_fingerprint() {
 
 #[tokio::test]
 async fn enrolment_refuses_expired_unknown_and_unregistered() {
-    let Some(server) = Server::start(true).await else {
+    let Some(server) = Server::start(true, None).await else {
         return;
     };
     server.add_host("node-1").await;
@@ -241,7 +244,7 @@ async fn enrolment_refuses_expired_unknown_and_unregistered() {
 
 #[tokio::test]
 async fn enrolment_without_a_ca_is_unavailable_and_keeps_the_token() {
-    let Some(server) = Server::start(false).await else {
+    let Some(server) = Server::start(false, None).await else {
         return;
     };
     server.add_host("node-1").await;
@@ -265,7 +268,7 @@ async fn enrolment_without_a_ca_is_unavailable_and_keeps_the_token() {
 
 #[tokio::test]
 async fn config_and_report_need_a_verified_certificate() {
-    let Some(server) = Server::start(true).await else {
+    let Some(server) = Server::start(true, None).await else {
         return;
     };
     let host = server.add_host("node-1").await;
@@ -286,7 +289,7 @@ async fn config_and_report_need_a_verified_certificate() {
 
 #[tokio::test]
 async fn pull_then_report_records_the_applied_version() {
-    let Some(server) = Server::start(true).await else {
+    let Some(server) = Server::start(true, None).await else {
         return;
     };
     let host = server.add_host("node-1").await;
@@ -353,4 +356,42 @@ async fn pull_then_report_records_the_applied_version() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn enrol_uses_agent_url_override() {
+    let Some(server) = Server::start(true, Some("https://agents.internal:9443")).await else {
+        return;
+    };
+    server.add_host("node-1").await;
+    server.add_token("good-token", 15).await;
+
+    let (status, body) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("good-token", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["panel_url"], "https://agents.internal:9443");
+}
+
+#[tokio::test]
+async fn enrolment_without_an_agent_url_is_unavailable() {
+    let Some(server) = Server::start(true, Some("")).await else {
+        return;
+    };
+    server.add_host("node-1").await;
+    server.add_token("t", 15).await;
+    let (status, _) = server
+        .call(
+            Method::POST,
+            super::ENROL_PATH,
+            None,
+            Some(enrol_body("t", "node-1")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

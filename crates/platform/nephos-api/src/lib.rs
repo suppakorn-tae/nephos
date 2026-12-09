@@ -5,6 +5,7 @@
 //! mounts [`router`]; `nephos openapi` prints [`openapi`].
 
 pub mod address_map;
+pub mod agent_config;
 pub mod agents;
 pub mod auth;
 pub mod catalog;
@@ -43,6 +44,9 @@ pub struct AppState {
     /// How users reach the panel (`NEPHOS_PUBLIC_URL`); used for OIDC
     /// redirect URIs. `None` on a fresh install.
     public_url: Option<String>,
+    /// Where agents reach the panel after enrolment (mutual TLS).
+    /// Defaults to `https://<host of NEPHOS_PUBLIC_URL>:8443`.
+    agent_url: String,
     /// The encrypted secrets store (NFR-02). `None` when no master key file
     /// is configured; OIDC providers that need a client secret then cannot be
     /// created or used.
@@ -64,11 +68,21 @@ impl AppState {
     /// AD-04) in state the router can share.
     pub fn new(db: Database) -> Self {
         let events = EventBus::new(db.pool().clone());
+        let public_url = std::env::var("NEPHOS_PUBLIC_URL").ok();
+        let agent_url = std::env::var("NEPHOS_AGENT_URL")
+            .ok()
+            .or_else(|| {
+                public_url.as_deref().and_then(|url| {
+                    agent_config::host_from_url(url).map(|host| format!("https://{host}:8443"))
+                })
+            })
+            .unwrap_or_default();
         Self {
             db,
             events,
             auth: auth::AuthState::new(),
-            public_url: std::env::var("NEPHOS_PUBLIC_URL").ok(),
+            public_url,
+            agent_url,
             secrets: SecretStore::from_env().ok(),
             kind_specs: resources::KindSpecs::new(),
             console: None,
@@ -134,6 +148,11 @@ impl AppState {
     /// redirect URIs. `None` on a fresh install.
     pub fn public_url(&self) -> Option<&str> {
         self.public_url.as_deref()
+    }
+
+    /// Where agents reach the panel after enrolment (mutual TLS).
+    pub fn agent_url(&self) -> &str {
+        &self.agent_url
     }
 
     /// The encrypted secrets store, if a master key file is configured.
