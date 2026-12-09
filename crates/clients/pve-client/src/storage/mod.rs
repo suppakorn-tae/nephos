@@ -9,7 +9,7 @@
 //! apply here. Every name that becomes a URL path segment is still validated,
 //! and a volume can only be deleted from the storage named in its own volume
 //! ID.
-
+mod appliance;
 mod templates;
 
 use std::net::ToSocketAddrs;
