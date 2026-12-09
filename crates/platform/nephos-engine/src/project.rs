@@ -10,12 +10,13 @@
 //! are safe to retry.
 
 use nephos_core::ids::ResourceId;
-use nephos_ipam::release_vmid;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod cascade;
 mod error;
+pub use self::cascade::cascade_delete_project;
 pub use self::error::{Error, Result};
 
 /// Name of the project's first (default) VPC.
@@ -141,65 +142,13 @@ async fn existing_default_subnet(pool: &PgPool, project_id: Uuid) -> Result<Opti
     .map_err(Error::Sql)
 }
 
-/// Deletes every resource owned by the project and releases its VMID
-/// allocations. Children are deleted before parents (ARC-08). Idempotent:
-/// already-deleted resources and already-released allocations are no-ops, and
-/// partial failures are safe to retry.
-pub async fn cascade_delete_project(pool: &PgPool, project_id: Uuid) -> Result<()> {
-    // Capture VMIDs before resources are deleted. The `vmids` table is
-    // separate from `resources` and has `on delete restrict` FKs from
-    // `virtual_machines` and `vpc_gateways`, so VMIDs must be released after
-    // the rows that reference them are gone.
-    let vmids: Vec<i32> = sqlx::query_scalar(
-        "select v.vmid from virtual_machines v
-         join resources r on r.id = v.id
-         where r.project_id = $1 and r.kind = 'vm' and v.vmid is not null
-         union
-         select g.ct_vmid from vpc_gateways g
-         join resources r on r.id = g.id
-         where r.project_id = $1 and r.kind = 'gateway' and g.ct_vmid is not null",
-    )
-    .bind(project_id)
-    .fetch_all(pool)
-    .await?;
-
-    // Delete all project resources children-first. The `parent_id` FK is
-    // `on delete restrict`, so a parent cannot be deleted before its
-    // children. Repeatedly delete leaf resources (no children within the
-    // project) until none remain. Subtype rows cascade from `resources`.
-    loop {
-        let done = sqlx::query(
-            "delete from resources r
-             where r.project_id = $1
-               and not exists (
-                 select 1 from resources c
-                 where c.project_id = $1 and c.parent_id = r.id
-               )",
-        )
-        .bind(project_id)
-        .execute(pool)
-        .await?;
-        if done.rows_affected() == 0 {
-            break;
-        }
-    }
-
-    // Release orphaned VMIDs now that nothing references them. Idempotent:
-    // releasing an already-released VMID is a no-op.
-    for vmid in vmids {
-        let _ = release_vmid(pool, vmid).await;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use nephos_store::{Database, TestDatabase};
 
     /// A migrated test database, or `None` when no test server is reachable.
-    async fn test_db() -> Option<(TestDatabase, Database)> {
+    pub(super) async fn test_db() -> Option<(TestDatabase, Database)> {
         let test = match TestDatabase::new().await {
             Ok(t) => t,
             Err(e) => {
@@ -221,7 +170,7 @@ mod tests {
     }
 
     /// Inserts a project row and returns its id.
-    async fn insert_project(pool: &sqlx::PgPool, name: &str) -> Uuid {
+    pub(super) async fn insert_project(pool: &sqlx::PgPool, name: &str) -> Uuid {
         sqlx::query_scalar("insert into projects (name) values ($1) returning id")
             .bind(name)
             .fetch_one(pool)
