@@ -1,0 +1,198 @@
+# Publish versioned panel images and the signed host agent for a release tag.
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AGENT_ASSET: nephos-node-x86_64-linux
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      mode: ${{ steps.release-state.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Match the tag to the workspace version
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
+              raise SystemExit(f"tag {tag} must use stable format vX.Y.Z")
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["workspace"]["package"]["version"]
+          if tag != f"v{version}":
+              raise SystemExit(f"tag {tag} does not match workspace version {version}")
+          PY
+      - name: Check the release state
+        id: release-state
+        env: &release_env
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: &check_release |
+          release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$GITHUB_REF_NAME" '
+              [ .[][] | select(.tag_name == $tag) ] |
+              if length > 1 then error("multiple releases match this tag") else .[0] end
+            ')
+
+          if [ "$release" = null ]; then
+            mode=create
+          elif jq -e '.draft == true' <<< "$release" > /dev/null; then
+            mode=draft
+          elif jq -e --arg asset "$AGENT_ASSET" '
+              [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $uploaded |
+              .draft == false and .prerelease == false and
+              ([$asset, ($asset + ".sha256"), ($asset + ".minisig")] - $uploaded | length == 0)
+            ' <<< "$release" > /dev/null; then
+            echo "Release $GITHUB_REF_NAME is already published with all required assets."
+            mode=complete
+          else
+            echo "Published release $GITHUB_REF_NAME is missing required assets or marked prerelease." >&2
+            exit 1
+          fi
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+
+  images:
+    needs: check
+    if: needs.check.outputs.mode != 'complete'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - name: nephos
+            file: crates/bin/nephos/Dockerfile
+          - name: nephos-web
+            file: web/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }}
+
+  agent:
+    needs: check
+    if: needs.check.outputs.mode != 'complete'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the agent
+        run: |
+          cargo build --release --locked -p nephos-node
+          cp target/release/nephos-node "$AGENT_ASSET"
+          sha256sum "$AGENT_ASSET" > "$AGENT_ASSET.sha256"
+      - name: Install minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      - name: Sign and verify the agent
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "MINISIGN_SECRET_KEY is not set" >&2
+            exit 1
+          fi
+
+          key_file=$(mktemp)
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file"
+          unset MINISIGN_SECRET_KEY
+          minisign -S -s "$key_file" -m "$AGENT_ASSET" -t "nephos-node $GITHUB_REF_NAME"
+          minisign -V -p deploy/nephos-release.pub -m "$AGENT_ASSET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nephos-node-release
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            ${{ env.AGENT_ASSET }}
+            ${{ env.AGENT_ASSET }}.sha256
+            ${{ env.AGENT_ASSET }}.minisig
+
+  release:
+    needs: [images, agent]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Recheck when GitHub retries this job without rerunning successful dependencies.
+      - name: Check the release state
+        id: release-state
+        env: *release_env
+        shell: bash
+        run: *check_release
+      - uses: actions/download-artifact@v4
+        if: steps.release-state.outputs.mode != 'complete'
+        with:
+          name: nephos-node-release
+      - name: Publish the GitHub release
+        if: steps.release-state.outputs.mode != 'complete'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_MODE: ${{ steps.release-state.outputs.mode }}
+        run: |
+          assets=("$AGENT_ASSET" "$AGENT_ASSET.sha256" "$AGENT_ASSET.minisig")
+          case "$RELEASE_MODE" in
+            draft)
+              # Use one matching set, including when the agent job was rebuilt.
+              gh release upload "$GITHUB_REF_NAME" --clobber "${assets[@]}"
+              gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease=false --verify-tag
+              ;;
+            create)
+              gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag "${assets[@]}"
+              ;;
+            *)
+              echo "Unexpected release mode: $RELEASE_MODE" >&2
+              exit 1
+              ;;
+          esac
