@@ -12,6 +12,9 @@ pub const CONFIG_PATH: &str = "/api/agent/v1/config";
 pub const REPORT_PATH: &str = "/api/agent/v1/report";
 /// Path of `POST` enrolment on the panel.
 pub const ENROL_PATH: &str = "/api/agent/v1/enrol";
+/// Maximum number of config bytes the agent accepts from the panel.
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 4 * 1024;
 
 /// Why a panel call failed. Either way the data plane is left as it is.
 #[derive(Debug, Error)]
@@ -19,6 +22,12 @@ pub enum PanelError {
     /// The panel could not be reached (down, network, TLS).
     #[error("panel unreachable: {0}")]
     Unreachable(String),
+    /// The panel returned more config bytes than the agent accepts.
+    #[error("panel response is larger than {limit} bytes")]
+    TooLarge {
+        /// Maximum accepted size in bytes.
+        limit: usize,
+    },
     /// The panel answered with an error status.
     #[error("panel answered {status}: {body}")]
     Status {
@@ -60,6 +69,54 @@ impl HttpPanel {
             base: base_url.trim_end_matches('/').to_owned(),
         })
     }
+
+    #[cfg(test)]
+    fn plain(base: &str) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        Self {
+            client,
+            base: base.to_owned(),
+        }
+    }
+}
+
+enum Overflow {
+    Reject,
+    Truncate,
+}
+
+async fn read_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    overflow: Overflow,
+) -> Result<Vec<u8>, PanelError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| PanelError::Unreachable(e.to_string()))?
+    {
+        let remaining = limit - bytes.len();
+        if chunk.len() > remaining && matches!(overflow, Overflow::Reject) {
+            return Err(PanelError::TooLarge { limit });
+        }
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if bytes.len() == limit && matches!(overflow, Overflow::Truncate) {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+async fn read_capped(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, PanelError> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(PanelError::TooLarge { limit });
+    }
+    read_body(response, limit, Overflow::Reject).await
 }
 
 async fn check(response: reqwest::Response) -> Result<reqwest::Response, PanelError> {
@@ -67,7 +124,12 @@ async fn check(response: reqwest::Response) -> Result<reqwest::Response, PanelEr
         return Ok(response);
     }
     let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
+    let bytes = read_body(response, MAX_ERROR_BYTES, Overflow::Truncate)
+        .await
+        .unwrap_or_default();
+    let mut body = String::from_utf8_lossy(&bytes).into_owned();
+    // Lossy replacement characters can take more bytes than the original sequence.
+    body.truncate(body.floor_char_boundary(MAX_ERROR_BYTES));
     Err(PanelError::Status { status, body })
 }
 
@@ -82,11 +144,7 @@ impl Panel for HttpPanel {
             .await
             .map_err(|e| PanelError::Unreachable(e.to_string()))?;
         let response = check(response).await?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| PanelError::Unreachable(e.to_string()))?;
-        Ok(bytes.to_vec())
+        read_capped(response, MAX_CONFIG_BYTES).await
     }
 
     async fn send_report(&self, report: &AgentReport) -> Result<(), PanelError> {
@@ -101,3 +159,7 @@ impl Panel for HttpPanel {
         check(response).await.map(|_| ())
     }
 }
+
+#[cfg(test)]
+#[path = "panel_tests.rs"]
+mod tests;
