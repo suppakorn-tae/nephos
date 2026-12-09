@@ -134,3 +134,64 @@ async fn gateway_enqueue_failure_does_not_fail_subnet_readiness() {
     assert_eq!(subnet.phase, Phase::Ready);
     assert!(jobs(&pool).await.is_empty());
 }
+
+async fn queue_gateway_job(pool: &PgPool, gateway_id: Uuid, leased: bool) {
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, run_after) \
+         values ('reconcile', $1, $2, now() + interval '5 minutes')",
+    )
+    .bind(format!("reconcile:gateway:{gateway_id}"))
+    .bind(gateway_id)
+    .execute(pool)
+    .await
+    .expect("gateway job");
+    if leased {
+        sqlx::query(
+            "update jobs set lease_owner = 'w', lease_expires_at = now() + interval '1 minute'",
+        )
+        .execute(pool)
+        .await
+        .expect("lease");
+    }
+}
+
+async fn run_after_is_due(pool: &PgPool) -> bool {
+    sqlx::query_scalar("select run_after <= now() from jobs")
+        .fetch_one(pool)
+        .await
+        .expect("run_after")
+}
+
+#[tokio::test]
+async fn wakes_a_gateway_that_is_watching() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+    let gateway_id = insert_gateway(&pool, project, vpc_id).await;
+    queue_gateway_job(&pool, gateway_id, false).await;
+    let ctx = ctx_for(&pool, &FakeSdn::new());
+    let mut subnet = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+
+    run(&SubnetProvider, &ctx, &mut subnet).await;
+
+    assert!(run_after_is_due(&pool).await);
+    assert_gateway_job(&pool, gateway_id).await;
+}
+
+#[tokio::test]
+async fn leaves_a_running_gateway_job_alone() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+    let gateway_id = insert_gateway(&pool, project, vpc_id).await;
+    queue_gateway_job(&pool, gateway_id, true).await;
+    let ctx = ctx_for(&pool, &FakeSdn::new());
+    let mut subnet = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+
+    run(&SubnetProvider, &ctx, &mut subnet).await;
+
+    assert!(!run_after_is_due(&pool).await);
+    assert_gateway_job(&pool, gateway_id).await;
+}
