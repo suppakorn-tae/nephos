@@ -1,5 +1,5 @@
 // The sticky summary rail of the Create Virtual Machine page: what the machine
-// will be so far; the image and subnet lines arrive with #210.
+// will be so far.
 
 'use client';
 
@@ -30,6 +30,18 @@ function shapeLabel(data: CreateVmData, form: CreateVmFormState): string {
   return isPreset ? shape.name : 'Custom';
 }
 
+/** The image line: the picked release's display name (IMG-17). */
+function imageLabel(data: CreateVmData, form: CreateVmFormState): string {
+  const family = data.families.find((f) => f.id === form.releaseId);
+  return family ? family.display_name : '—';
+}
+
+/** The subnet line: the picked subnet's name (VM-01). */
+function subnetLabel(data: CreateVmData, form: CreateVmFormState): string {
+  const subnet = data.subnets.find((s) => s.id === form.subnetId);
+  return subnet ? subnet.name : '—';
+}
+
 function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-baseline justify-between gap-3">
@@ -57,9 +69,8 @@ export function SummaryPanel({
         <Row label="vCPU" value={String(form.vcpu)} />
         <Row label="Memory" value={formatMib(form.memoryMib)} />
         <Row label="Boot disk" value={`${form.bootDiskGib} GiB`} />
-        {/* Image and subnet lines are filled by ImageSection and NetworkSection (#210). */}
-        <Row label="Image" value="—" />
-        <Row label="Subnet" value="—" />
+        <Row label="Image" value={imageLabel(data, form)} />
+        <Row label="Subnet" value={subnetLabel(data, form)} />
       </dl>
       {/* The submit wiring, validation and navigation land with #211. */}
       <Button variant="primary" isDisabled className="w-full">

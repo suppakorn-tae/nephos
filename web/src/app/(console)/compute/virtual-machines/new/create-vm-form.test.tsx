@@ -135,7 +135,9 @@ describe('CreateVmForm', () => {
     expect(summary().getByText('4 GiB')).toBeTruthy();
     expect(summary().getByText('20 GiB')).toBeTruthy();
     expect(summary().getByText('2')).toBeTruthy();
-    expect(summary().getAllByText('—')).toHaveLength(2);
+    // The Image and Subnet lines (#210): the default release and first subnet.
+    expect(summary().getByText('Ubuntu 26.04 LTS')).toBeTruthy();
+    expect(summary().getByText('web')).toBeTruthy();
     await expectNoA11yViolations();
   });
 
