@@ -167,9 +167,18 @@ REMOTE
   [[ "$template" =~ ^[A-Za-z0-9._+-]+$ ]] || fail "unexpected template name: '$template'"
   log "template: $template"
   lab_ssh 2 "test -f /var/lib/vz/template/cache/$template || pveam download local $template"
-  log "creating unprivileged container $CT_ID on node-2 (bridge $VNET)"
+  # The nested install's 'local' storage carries iso/vztemplate/snippets but no
+  # rootdir, so a CT rootfs cannot live there; the repo's proven CT pattern
+  # (ci/pve/check-node-unit.sh) puts CT rootfs on local-lvm. Check up front so
+  # an image change fails here, loudly, instead of inside 'pct create'.
+  if ! lab_ssh 2 pvesh get /storage/local-lvm --output-format json |
+    grep -q '"content":"[^"]*rootdir'; then
+    fail "node-2: storage local-lvm does not offer rootdir content"
+  fi
+  log "creating unprivileged container $CT_ID on node-2 (bridge $VNET, rootfs local-lvm:4)"
   lab_ssh 2 pct create "$CT_ID" "local:vztmpl/$template" \
     --unprivileged 1 \
+    --rootfs local-lvm:4 \
     --net0 "name=eth0,bridge=$VNET,ip=$CT_IP/24,gw=$GATEWAY,mtu=$CT_MTU"
 fi
 
