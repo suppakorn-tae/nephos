@@ -417,6 +417,52 @@ async fn orphan_vmid_reaper_takes_back_only_unreferenced_aged_vmids() {
 }
 
 #[tokio::test]
+async fn reaper_keeps_a_gateways_stale_vmid() {
+    let Some((test, _)) = setup().await else {
+        return;
+    };
+    // Keep foreign keys enabled to exercise the production delete path.
+    let pool = PgPool::connect(test.url()).await.expect("pool");
+    let project = sqlx::query_scalar("insert into projects (name) values ('proj') returning id")
+        .fetch_one(&pool)
+        .await
+        .expect("project");
+    let vpc = resource(&pool, project, "vpc", "net").await;
+    sqlx::query("insert into vpcs (id, vrf_vni, sdn_zone) values ($1, 1000, 'nxa1b2c3')")
+        .bind(vpc)
+        .execute(&pool)
+        .await
+        .expect("vpc subtype");
+    let gateway = resource(&pool, project, "gateway", "gateway").await;
+    let stale_vmid: i32 = sqlx::query_scalar(
+        "insert into vmids (vmid, purpose, allocated_at) \
+         values ($1, 'gateway', now() - interval '2 hours') returning vmid",
+    )
+    .bind(DEFAULT_VMID_MIN)
+    .fetch_one(&pool)
+    .await
+    .expect("stale gateway VMID allocation");
+    sqlx::query(
+        "insert into vpc_gateways (id, vpc_id, stale_ct_vmid, stale_node) \
+         values ($1, $2, $3, 'node-1')",
+    )
+    .bind(gateway)
+    .bind(vpc)
+    .bind(stale_vmid)
+    .execute(&pool)
+    .await
+    .expect("gateway subtype");
+
+    assert_eq!(reap_orphan_vmid(&pool, 0).await.expect("reap"), 0);
+    let kept: i32 = sqlx::query_scalar("select vmid from vmids where vmid = $1")
+        .bind(stale_vmid)
+        .fetch_one(&pool)
+        .await
+        .expect("stale VMID still allocated");
+    assert_eq!(kept, stale_vmid);
+}
+
+#[tokio::test]
 async fn subnet_at_picks_the_requested_block_or_fails_clearly() {
     let Some((_test, pool)) = setup().await else {
         return;
