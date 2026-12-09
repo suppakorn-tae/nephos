@@ -18,7 +18,20 @@ impl PveClient {
     ///
     /// Uses lexicographic filename order to choose the newest template. Returns
     /// its volume ID (e.g. `local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst`)
-    /// and the download task when one starts, or `None` when it already exists.
+    /// and the download task when one starts, or `None` when the completed volume
+    /// already exists.
+    ///
+    /// Any authenticated caller can read the appliance catalog. Listing storage
+    /// content requires `Datastore.Audit` or `Datastore.AllocateSpace` on
+    /// `/storage/{storage}`. Starting a download also requires
+    /// `Datastore.AllocateTemplate` there. The storage must be enabled on `node`
+    /// and support `vztmpl` content.
+    ///
+    /// Persist the returned UPID before polling with [`Self::wait_task`] and wait
+    /// for success before using the volume. The storage check sees completed
+    /// downloads. If a download response is lost, retrying before the file is
+    /// published can start redundant workers. Proxmox verifies the checksum
+    /// before publishing each successful download to the template's destination.
     pub async fn ensure_appliance(
         &self,
         node: &str,
@@ -159,14 +172,11 @@ mod tests {
             )
             .route(
                 APLINFO,
-                post(
-                    move |Form(form): Form<HashMap<String, String>>| async move {
-                        assert_eq!(form.get("storage").map(String::as_str), Some("local"));
-                        assert_eq!(form.get("template").map(String::as_str), Some(TEMPLATE));
-                        assert!(!available.swap(true, Ordering::Relaxed));
-                        Json(json!({"data": UPID}))
-                    },
-                ),
+                post(|Form(form): Form<HashMap<String, String>>| async move {
+                    assert_eq!(form.get("storage").map(String::as_str), Some("local"));
+                    assert_eq!(form.get("template").map(String::as_str), Some(TEMPLATE));
+                    Json(json!({"data": UPID}))
+                }),
             );
         let client = client(app).await;
         let (volid, task) = client
@@ -175,6 +185,16 @@ mod tests {
             .unwrap();
         assert_eq!(volid, VOLID);
         assert_eq!(task.unwrap().as_str(), UPID);
+        assert!(
+            client
+                .storage_content("node-1", "local", Some(StorageContent::VzTmpl))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // The worker publishes the volume after the POST has returned.
+        available.store(true, Ordering::Relaxed);
         let retry = client
             .ensure_appliance("node-1", "local", PREFIX)
             .await
