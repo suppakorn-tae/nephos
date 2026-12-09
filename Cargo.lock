@@ -2018,6 +2018,7 @@ dependencies = [
  "nephos-prov-vm",
  "nephos-store",
  "openidconnect",
+ "pve-client",
  "rand 0.10.4",
  "reqwest 0.12.28",
  "serde",
