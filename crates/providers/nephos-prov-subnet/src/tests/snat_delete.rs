@@ -243,3 +243,184 @@ async fn delete_applies_the_removal_even_when_the_status_write_was_lost() {
     assert_eq!(r, settled);
     assert_eq!(requested_seq(&pool).await, applied + 1);
 }
+
+async fn insert_vm(pool: &sqlx::PgPool, subnet: &Resource<Spec, Status>, number: u8) -> ResourceId {
+    let name = format!("vm-{number}");
+    let storage_class_id: uuid::Uuid =
+        sqlx::query_scalar("insert into storage_classes (name) values ($1) returning id")
+            .bind(&name)
+            .fetch_one(pool)
+            .await
+            .expect("storage class");
+    let release_id: uuid::Uuid = sqlx::query_scalar(
+        "insert into image_releases (distro, release, display_name)
+         values ('ubuntu', $1, 'Ubuntu') returning id",
+    )
+    .bind(&name)
+    .fetch_one(pool)
+    .await
+    .expect("image release");
+    let image_build_id: uuid::Uuid = sqlx::query_scalar(
+        "insert into image_builds (release_id, serial, reason)
+         values ($1, '1', 'manual') returning id",
+    )
+    .bind(release_id)
+    .fetch_one(pool)
+    .await
+    .expect("image build");
+    let vmid = 10_000 + i32::from(number);
+    sqlx::query("insert into vmids (vmid, purpose) values ($1, 'vm')")
+        .bind(vmid)
+        .execute(pool)
+        .await
+        .expect("vmid");
+    let id = ResourceId::new();
+    insert_resource(pool, subnet.project_id.as_uuid(), id, "vm", &name).await;
+    sqlx::query(
+        "insert into virtual_machines (id, vmid, subnet_id, image_build_id, vcpu, memory_mib,
+         boot_disk_gib, boot_storage_class_id, mac_address, login_user)
+         values ($1, $2, $3, $4, 1, 512, 10, $5, $6::macaddr, 'ubuntu')",
+    )
+    .bind(id.as_uuid())
+    .bind(vmid)
+    .bind(subnet.id.as_uuid())
+    .bind(image_build_id)
+    .bind(storage_class_id)
+    .bind(format!("02:00:00:00:00:{number:02x}"))
+    .execute(pool)
+    .await
+    .expect("virtual machine");
+    id
+}
+
+#[tokio::test]
+async fn delete_waits_while_a_deleting_vm_uses_the_subnet() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+    let sdn = FakeSdn::new();
+    let ctx = ctx_for(&pool, &sdn);
+    let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+    run(&SubnetProvider, &ctx, &mut r).await;
+    let deleting_vm = insert_vm(&pool, &r, 1).await;
+    sqlx::query("update resources set deleting_at = now() where id = $1")
+        .bind(deleting_vm.as_uuid())
+        .execute(&pool)
+        .await
+        .expect("mark VM as deleting");
+
+    // A settled ticket must stay unchanged while the VM still uses the subnet.
+    r.status.apply_ticket = Some(requested_seq(&pool).await);
+    let before = r.clone();
+    let expected = Outcome::Wait(
+        WaitReason::new("waiting for the subnet's VMs to be deleted"),
+        Duration::from_secs(10),
+    );
+    assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, expected);
+    insert_vm(&pool, &r, 2).await;
+    assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, expected);
+    sqlx::query("delete from resources where id = $1")
+        .bind(deleting_vm.as_uuid())
+        .execute(&pool)
+        .await
+        .expect("finish VM deletion");
+    assert!(matches!(
+        SubnetProvider.delete(&ctx, &mut r).await,
+        Outcome::Failed(_)
+    ));
+    assert_eq!(r, before);
+    assert_eq!(sdn.vnets().len(), 1);
+    assert_eq!(sdn.subnets().len(), 1);
+    assert_eq!(sdn.subnet_deletes(), 0);
+}
+
+#[tokio::test]
+async fn delete_fails_while_a_live_vm_uses_the_subnet() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+    let sdn = FakeSdn::new();
+    let ctx = ctx_for(&pool, &sdn);
+    let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+    run(&SubnetProvider, &ctx, &mut r).await;
+    insert_vm(&pool, &r, 1).await;
+
+    let before = r.clone();
+    let expected = Outcome::Failed(UserError::new(
+        "the subnet still has virtual machines",
+        Some("delete or move its VMs first".into()),
+    ));
+    for _ in 0..2 {
+        assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, expected);
+    }
+    assert_eq!(r, before);
+    assert_eq!(sdn.vnets().len(), 1);
+    assert_eq!(sdn.subnets().len(), 1);
+    assert_eq!(sdn.subnet_deletes(), 0);
+}
+
+#[tokio::test]
+async fn delete_proceeds_when_no_vm_uses_it() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+    let sdn = FakeSdn::new();
+    let ctx = ctx_for(&pool, &sdn);
+    let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+    run(&SubnetProvider, &ctx, &mut r).await;
+    let mut other = new_subnet(&pool, project, "sub-2", spec_for(vpc_id, None)).await;
+    run(&SubnetProvider, &ctx, &mut other).await;
+    insert_vm(&pool, &other, 1).await;
+
+    assert!(matches!(
+        SubnetProvider.delete(&ctx, &mut r).await,
+        Outcome::Progress(Step {
+            name: "delete-subnet",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SubnetProvider.delete(&ctx, &mut r).await,
+        Outcome::Progress(Step {
+            name: "delete-vnet",
+            ..
+        })
+    ));
+    assert_eq!(
+        SubnetProvider.delete(&ctx, &mut r).await,
+        Outcome::Wait(WaitReason::new("sdn apply"), APPLY_POLL)
+    );
+    apply_ticket(&pool).await;
+    for _ in 0..2 {
+        assert_eq!(SubnetProvider.delete(&ctx, &mut r).await, Outcome::Done);
+    }
+    assert_eq!(sdn.vnets().len(), 1);
+    assert_eq!(sdn.subnets().len(), 1);
+    assert_eq!(sdn.subnet_deletes(), 1);
+}
+
+#[tokio::test]
+async fn delete_waits_if_it_cannot_check_for_vms() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let (project, vpc_id) = insert_project_and_vpc(&pool).await;
+    let sdn = FakeSdn::new();
+    let ctx = ctx_for(&pool, &sdn);
+    let mut r = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+    run(&SubnetProvider, &ctx, &mut r).await;
+    pool.close().await;
+
+    let before = r.clone();
+    assert_eq!(
+        SubnetProvider.delete(&ctx, &mut r).await,
+        Outcome::Wait(WaitReason::new("reading the subnet"), RETRY_AFTER)
+    );
+    assert_eq!(r, before);
+    assert_eq!(sdn.vnets().len(), 1);
+    assert_eq!(sdn.subnets().len(), 1);
+    assert_eq!(sdn.subnet_deletes(), 0);
+}

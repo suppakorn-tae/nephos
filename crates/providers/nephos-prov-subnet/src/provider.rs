@@ -284,6 +284,37 @@ impl Provider for SubnetProvider {
                 return Outcome::Wait(WaitReason::new("reading the subnet"), RETRY_AFTER);
             }
         };
+
+        // Project teardown can delete VMs and the subnet in separate jobs.
+        match sqlx::query_as::<_, (i64, i64)>(
+            "select count(*) filter (where r.deleting_at is not null),
+                    count(*) filter (where r.deleting_at is null)
+             from virtual_machines v join resources r on r.id = v.id
+             where v.subnet_id = $1",
+        )
+        .bind(r.id.as_uuid())
+        .fetch_one(&ctx.pool)
+        .await
+        {
+            Ok((deleting, _)) if deleting > 0 => {
+                return Outcome::Wait(
+                    WaitReason::new("waiting for the subnet's VMs to be deleted"),
+                    Duration::from_secs(10),
+                );
+            }
+            Ok((_, live)) if live > 0 => {
+                return Outcome::Failed(UserError::new(
+                    "the subnet still has virtual machines",
+                    Some("delete or move its VMs first".into()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "checking for VMs using the subnet failed, will retry");
+                return Outcome::Wait(WaitReason::new("reading the subnet"), RETRY_AFTER);
+            }
+        }
+
         let vnet_id = vnet_id.as_str();
         let cidr = cidr.as_str();
 
