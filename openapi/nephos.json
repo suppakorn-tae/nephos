@@ -206,6 +206,47 @@
         }
       }
     },
+    "/api/admin/overview": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/overview` — platform counts and host capacity (administrators).",
+        "operationId": "admin_overview",
+        "responses": {
+          "200": {
+            "description": "Platform counts and host capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read the overview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [
@@ -4412,6 +4453,54 @@
           }
         }
       },
+      "HostCapacityView": {
+        "type": "object",
+        "description": "One host's capacity and use.",
+        "required": [
+          "id",
+          "name",
+          "maintenance",
+          "vcpu_capacity",
+          "vcpu_used",
+          "memory_capacity_mib",
+          "memory_used_mib"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Host id."
+          },
+          "maintenance": {
+            "type": "boolean",
+            "description": "The host takes no new Virtual Machines."
+          },
+          "memory_capacity_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory Nephos may use on the host, MiB."
+          },
+          "memory_used_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory placed on the host, MiB."
+          },
+          "name": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "vcpu_capacity": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`floor(thread limit * overcommit ratio)`."
+          },
+          "vcpu_used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "vCPUs placed on the host (gateways count one each)."
+          }
+        }
+      },
       "HostView": {
         "type": "object",
         "description": "A host the \"Advanced\" picker may offer (VM-10).",
@@ -4609,6 +4698,56 @@
             ],
             "format": "int64",
             "description": "The generation the operation applies."
+          }
+        }
+      },
+      "OverviewView": {
+        "type": "object",
+        "description": "The platform overview.",
+        "required": [
+          "projects",
+          "vms",
+          "vpcs",
+          "subnets",
+          "gateways",
+          "subnet_slots",
+          "hosts"
+        ],
+        "properties": {
+          "gateways": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live gateways."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostCapacityView"
+            },
+            "description": "Every host, by name."
+          },
+          "projects": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Projects not being deleted."
+          },
+          "subnet_slots": {
+            "$ref": "#/components/schemas/SubnetSlots",
+            "description": "The /24 slots of the VPC range."
+          },
+          "subnets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live subnets."
+          },
+          "vms": {
+            "$ref": "#/components/schemas/VmCounts",
+            "description": "Live Virtual Machines."
+          },
+          "vpcs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live VPCs."
           }
         }
       },
@@ -5255,6 +5394,37 @@
           }
         }
       },
+      "SubnetSlots": {
+        "type": "object",
+        "description": "The /24 slots of the VPC range.",
+        "required": [
+          "range",
+          "total",
+          "used",
+          "free"
+        ],
+        "properties": {
+          "free": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`total - used`."
+          },
+          "range": {
+            "type": "string",
+            "description": "The configured VPC range (`network.vpc_range`)."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of /24s in the range."
+          },
+          "used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subnets that exist."
+          }
+        }
+      },
       "SubnetView": {
         "type": "object",
         "description": "A subnet of a project, for the network picker.",
@@ -5671,6 +5841,38 @@
           "username": {
             "type": "string",
             "description": "Unique, lower-case username."
+          }
+        }
+      },
+      "VmCounts": {
+        "type": "object",
+        "description": "Live Virtual Machines by power state.",
+        "required": [
+          "total",
+          "running",
+          "stopped",
+          "other"
+        ],
+        "properties": {
+          "other": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Every other power state."
+          },
+          "running": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Power state `running`."
+          },
+          "stopped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Power state `stopped`."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All live Virtual Machines."
           }
         }
       },

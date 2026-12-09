@@ -80,6 +80,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/overview` — platform counts and host capacity (administrators). */
+        get: operations["admin_overview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/shapes": {
         parameters: {
             query?: never;
@@ -1256,6 +1273,38 @@ export interface components {
             /** @description The host's VRRP state, if any. */
             vrrp_state?: string | null;
         };
+        /** @description One host's capacity and use. */
+        HostCapacityView: {
+            /**
+             * Format: uuid
+             * @description Host id.
+             */
+            id: string;
+            /** @description The host takes no new Virtual Machines. */
+            maintenance: boolean;
+            /**
+             * Format: int64
+             * @description Memory Nephos may use on the host, MiB.
+             */
+            memory_capacity_mib: number;
+            /**
+             * Format: int64
+             * @description Memory placed on the host, MiB.
+             */
+            memory_used_mib: number;
+            /** @description Host name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description `floor(thread limit * overcommit ratio)`.
+             */
+            vcpu_capacity: number;
+            /**
+             * Format: int64
+             * @description vCPUs placed on the host (gateways count one each).
+             */
+            vcpu_used: number;
+        };
         /** @description A host the "Advanced" picker may offer (VM-10). */
         HostView: {
             /**
@@ -1357,6 +1406,35 @@ export interface components {
              * @description The generation the operation applies.
              */
             target_generation?: number | null;
+        };
+        /** @description The platform overview. */
+        OverviewView: {
+            /**
+             * Format: int64
+             * @description Live gateways.
+             */
+            gateways: number;
+            /** @description Every host, by name. */
+            hosts: components["schemas"]["HostCapacityView"][];
+            /**
+             * Format: int64
+             * @description Projects not being deleted.
+             */
+            projects: number;
+            /** @description The /24 slots of the VPC range. */
+            subnet_slots: components["schemas"]["SubnetSlots"];
+            /**
+             * Format: int64
+             * @description Live subnets.
+             */
+            subnets: number;
+            /** @description Live Virtual Machines. */
+            vms: components["schemas"]["VmCounts"];
+            /**
+             * Format: int64
+             * @description Live VPCs.
+             */
+            vpcs: number;
         };
         /** @description Response body for `PATCH /api/profile` and `GET /api/auth/me`. */
         ProfileView: {
@@ -1696,6 +1774,26 @@ export interface components {
             /** @description The class name (`fast`, `bulk`, ...). */
             name: string;
         };
+        /** @description The /24 slots of the VPC range. */
+        SubnetSlots: {
+            /**
+             * Format: int64
+             * @description `total - used`.
+             */
+            free: number;
+            /** @description The configured VPC range (`network.vpc_range`). */
+            range: string;
+            /**
+             * Format: int64
+             * @description Number of /24s in the range.
+             */
+            total: number;
+            /**
+             * Format: int64
+             * @description Subnets that exist.
+             */
+            used: number;
+        };
         /** @description A subnet of a project, for the network picker. */
         SubnetView: {
             /** @description The subnet's range, e.g. `172.16.5.0/24`. */
@@ -1866,6 +1964,29 @@ export interface components {
             timezone?: string | null;
             /** @description Unique, lower-case username. */
             username: string;
+        };
+        /** @description Live Virtual Machines by power state. */
+        VmCounts: {
+            /**
+             * Format: int64
+             * @description Every other power state.
+             */
+            other: number;
+            /**
+             * Format: int64
+             * @description Power state `running`.
+             */
+            running: number;
+            /**
+             * Format: int64
+             * @description Power state `stopped`.
+             */
+            stopped: number;
+            /**
+             * Format: int64
+             * @description All live Virtual Machines.
+             */
+            total: number;
         };
         /** @description Body of `POST` and `PATCH` on a resource. */
         WriteResourceRequest: {
@@ -2050,6 +2171,44 @@ export interface operations {
             };
             /** @description No host with this id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_overview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Platform counts and host capacity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverviewView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may read the overview */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

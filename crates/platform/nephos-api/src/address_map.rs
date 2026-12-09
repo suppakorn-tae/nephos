@@ -34,7 +34,7 @@ fn default_range() -> String {
 const DEFAULT_RANGE: &str = "172.16.0.0/16";
 
 /// The VPC range from the `network.vpc_range` setting (default `172.16.0.0/16`).
-async fn configured_range(pool: &sqlx::PgPool) -> Result<ipnet::Ipv4Net, Error> {
+pub(crate) async fn configured_range(pool: &sqlx::PgPool) -> Result<ipnet::Ipv4Net, Error> {
     let value: Option<String> =
         sqlx::query_scalar("select value #>> '{}' from settings where key = 'network.vpc_range'")
             .fetch_optional(pool)

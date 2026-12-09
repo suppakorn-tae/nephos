@@ -5,6 +5,7 @@
 //! mounts [`router`]; `nephos openapi` prints [`openapi`].
 
 pub mod address_map;
+pub mod admin_overview;
 pub mod agent_config;
 pub mod agents;
 pub mod auth;
@@ -181,6 +182,7 @@ pub fn router(state: AppState) -> Router {
         .merge(catalog::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(address_map::router(state.clone()))
+        .merge(admin_overview::router(state.clone()))
         .merge(agents::router(state.clone()))
         .merge(console::router(state.clone()))
         .merge(images::router(state.clone()))
