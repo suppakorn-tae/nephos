@@ -73,4 +73,7 @@ Measured on `ubuntu-latest` (4 vCPU, 16 GB, KVM):
 
 | Run | Whole job | Of which |
 |---|---|---|
-| Warm (disk from cache) | TBD | boot TBD, cluster TBD |
+| Warm (disk from cache) | ~2 min | boot ~32 s, cluster ~50 s |
+
+A cold run (cache miss) also runs `ci/pve/install.sh` once, which adds roughly 20 min; the nightly
+schedule keeps the cached disk warm so this is rare.
