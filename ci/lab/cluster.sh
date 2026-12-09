@@ -31,9 +31,17 @@ for n in 2 1; do
   lab_ssh "$n" bash -s -- "$name" <<'REMOTE'
 set -euo pipefail
 name=$1
+touch /etc/hosts
+# Make the new node name resolvable before anything (hostnamectl, pvecm,
+# pmxcfs) looks it up: drop any stale 127.0.1.1 line, whatever the base
+# image put there, and add the canonical one.
+sed -i "/^127\.0\.1\.1/d" /etc/hosts
+printf '127.0.1.1 %s\n' "$name" >>/etc/hosts
+getent hosts "$name" >/dev/null ||
+  { echo "ERROR: $name does not resolve after /etc/hosts update" >&2; exit 1; }
 hostnamectl set-hostname "$name"
-# Repoint the installer's 127.0.1.1 entry (pve-contract.example.com) at the node name.
-sed -i "/^127\.0\.1\.1/c\127.0.1.1 $name" /etc/hosts
+getent hosts "$name" >/dev/null ||
+  { echo "ERROR: $name does not resolve after the hostname change" >&2; exit 1; }
 # The base image's certificate was issued for the installer's hostname.
 pvecm updatecerts --force
 REMOTE
