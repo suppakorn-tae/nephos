@@ -30,20 +30,7 @@ impl Fixture {
 
     /// A healthy host with a default storage class on `local-lvm`.
     pub(super) async fn host_with_storage(&self, node: &str) -> uuid::Uuid {
-        let host = self.host(node).await;
-        sqlx::query(
-            "with class as (
-                 insert into storage_classes (name, is_default) values ('standard', true)
-                 on conflict (name) do update set is_default = true returning id
-             )
-             insert into host_storages (host_id, pve_storage, storage_class_id)
-             select $1, 'local-lvm', id from class",
-        )
-        .bind(host)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        host
+        self.host(node).await
     }
 
     pub(super) async fn config_version(&self, host: uuid::Uuid) -> i64 {
@@ -284,7 +271,19 @@ async fn no_default_storage_fails_with_a_hint() {
     let Some(f) = Fixture::new([Call::Ensure("node-1", false), Call::Find(None)]).await else {
         return;
     };
-    f.host("node-1").await;
+    let host = f.host("node-1").await;
+    // The fixture maps a default storage; drop it and pre-place the gateway
+    // so placement keeps this host and the create step hits the missing storage.
+    sqlx::query("delete from host_storages where host_id = $1")
+        .bind(host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update vpc_gateways set host_id = $1")
+        .bind(host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
     assert_eq!(
