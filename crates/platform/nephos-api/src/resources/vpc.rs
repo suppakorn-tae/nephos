@@ -65,6 +65,36 @@ fn map_ipam_error(e: nephos_ipam::Error) -> SpecError {
     }
 }
 
+async fn enforce_quota(conn: &mut PgConnection, resource_id: Uuid) -> Result<(), SpecError> {
+    let quota: Option<(Uuid, Option<i32>)> = sqlx::query_as(
+        "select project_id, max_vpcs from project_quotas \
+         where project_id = (select project_id from resources where id = $1) for update",
+    )
+    .bind(resource_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((project_id, Some(max_vpcs))) = quota else {
+        return Ok(());
+    };
+
+    // Count after acquiring the lock so a concurrent create that just committed is visible.
+    let live: i64 = sqlx::query_scalar(
+        "select count(*) from resources \
+         where project_id = $1 and kind = 'vpc' and deleting_at is null and id <> $2",
+    )
+    .bind(project_id)
+    .bind(resource_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if live >= i64::from(max_vpcs) {
+        return Err(invalid(
+            "the project's VPC quota would be exceeded",
+            "delete a VPC or ask an admin to raise the quota",
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl KindSpecStore for VpcSpecStore {
     fn kind(&self) -> &str {
@@ -93,6 +123,7 @@ impl KindSpecStore for VpcSpecStore {
         if !object(spec)?.is_empty() {
             return Err(no_fields());
         }
+        enforce_quota(conn, resource_id).await?;
         // Derive the zone from the id, probing the held zones (including this
         // transaction's own rows). Allocation and row write are one step.
         let taken: Vec<String> = sqlx::query_scalar("select sdn_zone from vpcs")

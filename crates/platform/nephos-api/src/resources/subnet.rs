@@ -35,6 +35,40 @@ impl SubnetSpecStore {
     }
 }
 
+async fn enforce_quota(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    vpc_id: Uuid,
+) -> Result<(), SpecError> {
+    let quota: Option<Option<i32>> = sqlx::query_scalar(
+        "select max_subnets_per_vpc from project_quotas \
+         where project_id = (select project_id from resources where id = $1) for update",
+    )
+    .bind(resource_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(Some(max_subnets)) = quota else {
+        return Ok(());
+    };
+
+    // Count after acquiring the lock so a concurrent create that just committed is visible.
+    let live: i64 = sqlx::query_scalar(
+        "select count(*) from resources \
+         where parent_id = $1 and kind = 'subnet' and deleting_at is null and id <> $2",
+    )
+    .bind(vpc_id)
+    .bind(resource_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if live >= i64::from(max_subnets) {
+        return Err(invalid(
+            "the VPC's subnet quota would be exceeded",
+            "delete a subnet or ask an admin to raise the quota",
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl KindSpecStore for SubnetSpecStore {
     fn kind(&self) -> &str {
@@ -118,6 +152,11 @@ impl KindSpecStore for SubnetSpecStore {
                 "try again shortly",
             ));
         }
+        let vpc_id: Uuid = sqlx::query_scalar("select parent_id from resources where id = $1")
+            .bind(resource_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        enforce_quota(conn, resource_id, vpc_id).await?;
         // Re-check the world inside the transaction (validate ran before it);
         // each statement gets its own reborrow of the connection.
         let range = configured_range(&mut *conn).await?;
@@ -127,10 +166,6 @@ impl KindSpecStore for SubnetSpecStore {
         if input.vni.is_some() {
             Self::check_vni(&mut *conn, input.vni).await?;
         }
-        let vpc_id: Uuid = sqlx::query_scalar("select parent_id from resources where id = $1")
-            .bind(resource_id)
-            .fetch_one(&mut *conn)
-            .await?;
         nephos_ipam::allocate_subnet_in(
             &mut *conn,
             resource_id,
