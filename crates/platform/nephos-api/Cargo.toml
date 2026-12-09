@@ -26,6 +26,7 @@ nephos-store = { workspace = true }
 pve-client = { workspace = true }
 openidconnect = { workspace = true, features = ["reqwest"] }
 rand = { workspace = true }
+rcgen = { version = "0.14", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -44,6 +45,7 @@ sha-crypt = { version = "0.6", features = ["getrandom"] }
 [dev-dependencies]
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }
+x509-parser = "0.18"
 
 [lints]
 workspace = true
