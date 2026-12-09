@@ -17,6 +17,7 @@ pub mod events;
 pub mod gateways;
 pub mod hosts;
 pub mod identity_providers;
+pub mod ip_pools;
 pub mod projects;
 pub mod sdn_apply;
 pub mod secrets;
@@ -97,6 +98,14 @@ mod tests {
                 None
             }
         }
+    }
+
+    pub(super) async fn fresh_database() -> Option<(TestDatabase, Database)> {
+        let test = fresh().await?;
+        let db = Database::connect(test.url())
+            .await
+            .expect("connect and migrate");
+        Some((test, db))
     }
 
     #[tokio::test]
@@ -189,5 +198,156 @@ mod tests {
         .await
         .expect("count in b");
         assert_eq!(in_b.0, 0, "b is a fresh database");
+    }
+}
+
+#[cfg(test)]
+mod ip_pool_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use super::ip_pools::*;
+    use super::tests::fresh_database as fresh;
+
+    fn pool_input(name: &str, third_octet: u8) -> NewPool {
+        NewPool {
+            name: name.into(),
+            subnet: format!("10.10.{third_octet}.0/24").parse().unwrap(),
+            range_start: Ipv4Addr::new(10, 10, third_octet, 100),
+            range_end: Ipv4Addr::new(10, 10, third_octet, 110),
+            gateway: Ipv4Addr::new(10, 10, third_octet, 1),
+            vlan_id: None,
+            exclusions: Vec::new(),
+        }
+    }
+
+    async fn hold_address(db: &PgPool, pool_id: Uuid, address: Ipv4Addr) {
+        sqlx::query(
+            "with project as (insert into projects (name) values ('test') returning id),
+              resource as (
+                  insert into resources (project_id, kind, name)
+                  select id, 'ip', 'test-ip' from project returning id
+              )
+         insert into pseudo_public_ips (id, pool_id, address)
+         select id, $1, $2 from resource",
+        )
+        .bind(pool_id)
+        .bind(IpAddr::V4(address))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_and_list_counts_size_minus_exclusions() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let mut input = pool_input("first", 40);
+        let in_range = Ipv4Addr::new(10, 10, 40, 102);
+        let outside = Ipv4Addr::new(10, 10, 40, 90);
+        input.exclusions = vec![in_range, outside, in_range];
+        input.vlan_id = Some(40);
+
+        let saved = create_pool(db.pool(), &input).await.unwrap();
+        assert_eq!(saved.size, 10);
+        hold_address(db.pool(), saved.id, Ipv4Addr::new(10, 10, 40, 104)).await;
+        let listed = list_pools(db.pool()).await.unwrap();
+        assert_eq!(
+            listed,
+            vec![Pool {
+                used: 1,
+                exclusions: vec![outside, in_range],
+                ..saved
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn overlap_with_vpc_range_is_invalid() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        crate::set_setting(db.pool(), "network.vpc_range", "\"10.10.0.0/16\"")
+            .await
+            .unwrap();
+        let err = create_pool(db.pool(), &pool_input("first", 40))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn overlap_with_other_pool_is_invalid() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let a = pool_input("first", 40);
+        let mut b = pool_input("second", 40);
+        b.subnet = "10.10.0.0/16".parse().unwrap();
+        let (a, b) = tokio::join!(create_pool(db.pool(), &a), create_pool(db.pool(), &b));
+        assert!(matches!(
+            (a, b),
+            (Ok(_), Err(Error::Invalid(_))) | (Err(Error::Invalid(_)), Ok(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn shrinking_range_past_used_address_conflicts() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let mut input = pool_input("first", 40);
+        let saved = create_pool(db.pool(), &input).await.unwrap();
+        hold_address(db.pool(), saved.id, input.range_end).await;
+        let held = input.range_end;
+
+        input.range_end = Ipv4Addr::new(10, 10, 40, 109);
+        let result = update_pool(db.pool(), saved.id, &input, false).await;
+        assert_conflict(result, &format!("address {held} is in use"));
+
+        input.range_end = held;
+        input.exclusions.push(held);
+        let result = update_pool(db.pool(), saved.id, &input, false).await;
+        assert_conflict(result, &format!("address {held} is in use"));
+        assert_eq!(
+            get_pool(db.pool(), saved.id).await.unwrap(),
+            Some(Pool { used: 1, ..saved })
+        );
+    }
+
+    fn assert_conflict(result: Result<impl std::fmt::Debug>, expected: &str) {
+        assert!(matches!(result, Err(Error::Conflict(message)) if message == expected));
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_used_pool() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let input = pool_input("first", 40);
+        let saved = create_pool(db.pool(), &input).await.unwrap();
+        hold_address(db.pool(), saved.id, input.range_start).await;
+        assert_conflict(
+            delete_pool(db.pool(), saved.id).await,
+            "pool has addresses in use",
+        );
+    }
+
+    #[tokio::test]
+    async fn two_pools_coexist() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let a = create_pool(db.pool(), &pool_input("first", 40))
+            .await
+            .unwrap();
+        let b = create_pool(db.pool(), &pool_input("second", 41))
+            .await
+            .unwrap();
+        assert_eq!(list_pools(db.pool()).await.unwrap(), vec![a, b.clone()]);
+        assert!(delete_pool(db.pool(), b.id).await.unwrap());
     }
 }
