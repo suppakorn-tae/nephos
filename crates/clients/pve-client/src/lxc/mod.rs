@@ -11,7 +11,7 @@ use crate::guard::{valid_name, valid_tag};
 use crate::storage::valid_volume_id;
 use crate::task::Upid;
 use crate::types::{PowerState, VmStatus};
-
+mod nets;
 /// A Nephos container that passed the guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lxc {
