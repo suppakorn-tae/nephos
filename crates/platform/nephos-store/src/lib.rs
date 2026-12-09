@@ -31,9 +31,10 @@ pub use error::{Error, Result};
 pub use settings::{
     DEFAULT_GATEWAY_CPUUNITS, DEFAULT_GATEWAY_MEMORY_MIB, DEFAULT_GATEWAY_SWAP_MIB,
     DEFAULT_PROJECT_QUOTA_KEY, DEFAULT_VM_MEMORY_OVERHEAD_MIB, DefaultQuota, GATEWAY_CPUUNITS_KEY,
-    GATEWAY_MEMORY_MIB_KEY, GATEWAY_SWAP_MIB_KEY, VM_MEMORY_OVERHEAD_MIB_KEY, default_cpu_type,
-    default_project_quota, gateway_cpuunits, gateway_memory_mib, gateway_swap_mib, get_setting,
-    set_setting, vm_memory_overhead_mib,
+    GATEWAY_MEMORY_MIB_KEY, GATEWAY_SWAP_MIB_KEY, MAX_PROJECTS_PER_USER_KEY,
+    VM_MEMORY_OVERHEAD_MIB_KEY, default_cpu_type, default_project_quota, gateway_cpuunits,
+    gateway_memory_mib, gateway_swap_mib, get_setting, max_projects_per_user, set_setting,
+    vm_memory_overhead_mib,
 };
 pub use shapes::{
     Error as ShapeError, NewShape, NewShapeSeries, Shape, ShapeResult, ShapeSeries,

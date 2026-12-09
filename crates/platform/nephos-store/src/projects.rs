@@ -80,6 +80,9 @@ pub enum Error {
     /// The project name is already taken.
     #[error("the project name {0:?} is already taken")]
     NameTaken(String),
+    /// The creator already has the maximum number of live projects.
+    #[error("you can create at most {0} projects")]
+    ProjectLimit(u32),
     /// The user is already a member of the project.
     #[error("user {0} is already a member of the project")]
     MemberExists(Uuid),
@@ -187,12 +190,15 @@ fn generate_name() -> String {
 ///
 /// When `name` is empty, an Oracle-style name is generated and retried until
 /// it is unique. The project, owner membership and any default quota are
-/// written in one transaction.
+/// written in one transaction. With `Some(limit)`, the creator's live projects
+/// are counted under a lock on their user row; a full count is refused with
+/// [`Error::ProjectLimit`].
 pub async fn create_project(
     pool: &PgPool,
     name: &str,
     description: Option<&str>,
     created_by: Uuid,
+    limit: Option<u32>,
 ) -> Result<Project> {
     let generated = name.is_empty();
     let mut name = if generated {
@@ -212,6 +218,22 @@ pub async fn create_project(
             name = generate_name();
         }
         let mut tx = pool.begin().await?;
+        if let Some(limit) = limit {
+            // Serialises one user's creates; the lock lasts until commit.
+            sqlx::query("select 1 from users where id = $1 for update")
+                .bind(created_by)
+                .execute(&mut *tx)
+                .await?;
+            let live: i64 = sqlx::query_scalar(
+                "select count(*) from projects where created_by = $1 and deleting_at is null",
+            )
+            .bind(created_by)
+            .fetch_one(&mut *tx)
+            .await?;
+            if live >= i64::from(limit) {
+                return Err(Error::ProjectLimit(limit));
+            }
+        }
         let project = match sqlx::query_as::<_, Project>(
             "insert into projects (name, description, created_by) \
              values ($1, $2, $3) \
@@ -332,14 +354,14 @@ mod quota_tests {
         )
         .await
         .expect("set initial default");
-        let first = create_project(pool, "first", None, owner)
+        let first = create_project(pool, "first", None, owner, None)
             .await
             .expect("create first");
 
         set_setting(pool, DEFAULT_PROJECT_QUOTA_KEY, r#"{"max_vpcs": 5}"#)
             .await
             .expect("replace default");
-        let second = create_project(pool, "second", None, owner)
+        let second = create_project(pool, "second", None, owner, None)
             .await
             .expect("create second");
         assert_eq!(
@@ -365,7 +387,7 @@ mod quota_tests {
         let Some((_test, db, owner)) = fixture().await else {
             return;
         };
-        let project = create_project(db.pool(), "unlimited", None, owner)
+        let project = create_project(db.pool(), "unlimited", None, owner, None)
             .await
             .expect("create project");
         assert_eq!(stored_quota(db.pool(), project.id).await, None);

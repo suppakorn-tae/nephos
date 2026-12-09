@@ -4052,7 +4052,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Project creation is restricted to administrators */
+            /** @description Project creation is restricted to administrators, or the caller reached the per-user project limit */
             403: {
                 headers: {
                     [name: string]: unknown;

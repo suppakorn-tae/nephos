@@ -487,7 +487,7 @@ async fn default_provisioning_waits_and_rejects_deletion_without_writes() {
     let owner = create_user(&server.state, "owner", false).await;
     let pool = server.pool();
     // Reproduce project creation after publishing the row but before seeding.
-    let project = nephos_store::projects::create_project(pool, "seed-race", None, owner.id)
+    let project = nephos_store::projects::create_project(pool, "seed-race", None, owner.id, None)
         .await
         .expect("publish project");
     let mut teardown = pool.begin().await.expect("teardown transaction");
@@ -608,4 +608,56 @@ async fn delete_project_again_is_allowed() {
         .await
         .expect("the finalize job");
     assert_eq!(finalize, 1);
+}
+
+#[tokio::test]
+async fn user_at_limit_gets_403() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    nephos_store::set_setting(server.pool(), nephos_store::MAX_PROJECTS_PER_USER_KEY, "1")
+        .await
+        .expect("set the limit");
+    let (_, token) = signed_in(&server, "alice", false).await;
+    let first = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "one" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let second = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "two" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::FORBIDDEN, "{}", second.text);
+    assert_eq!(
+        second.json()["error"],
+        "you can create at most 1 projects; delete a project or ask an admin"
+    );
+}
+
+#[tokio::test]
+async fn admin_is_not_capped() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    nephos_store::set_setting(server.pool(), nephos_store::MAX_PROJECTS_PER_USER_KEY, "1")
+        .await
+        .expect("set the limit");
+    let (_, token) = signed_in(&server, "root", true).await;
+    for name in ["one", "two"] {
+        let created = post_json(
+            &server,
+            "/api/projects",
+            json!({ "name": name }),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    }
 }

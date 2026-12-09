@@ -18,6 +18,9 @@ pub const DEFAULT_CPU_TYPE_KEY: &str = "compute.default_cpu_type";
 /// Setting key for the quota every new project gets (ACC-04).
 pub const DEFAULT_PROJECT_QUOTA_KEY: &str = "quota.default";
 
+/// Setting key for the most live projects one user may have created.
+pub const MAX_PROJECTS_PER_USER_KEY: &str = "projects.max_per_user";
+
 /// The default quota for new projects. A field set to `None` is unlimited.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct DefaultQuota {
@@ -104,6 +107,24 @@ pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
     Ok(get_setting(pool, DEFAULT_CPU_TYPE_KEY)
         .await?
         .unwrap_or_else(|| DEFAULT_CPU_TYPE.to_owned()))
+}
+
+/// The most live projects one user may have created. `None` (unlimited) when
+/// the setting is absent or not a JSON integer >= 1 (invalid logs a warning).
+pub async fn max_projects_per_user(pool: &PgPool) -> Result<Option<u32>> {
+    let Some(value) = get_setting(pool, MAX_PROJECTS_PER_USER_KEY).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<u32>(&value) {
+        Ok(limit) if limit >= 1 => Ok(Some(limit)),
+        _ => {
+            tracing::warn!(
+                key = MAX_PROJECTS_PER_USER_KEY,
+                "invalid admin setting, using no project limit"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Reads the default quota. Missing or invalid settings fall back to unlimited.
