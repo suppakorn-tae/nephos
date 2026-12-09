@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use ipnet::Ipv4Net;
+use nephos_api::agents::load_or_create;
 use nephos_api::console::PveConsole;
 use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
@@ -133,7 +134,8 @@ async fn serve() -> anyhow::Result<()> {
             // added later up.
             let state = match SecretStore::from_env() {
                 Ok(secrets) => {
-                    match nephos_prov_vm::connect_pve(state.db().pool(), &secrets).await {
+                    let state = match nephos_prov_vm::connect_pve(state.db().pool(), &secrets).await
+                    {
                         Ok(client) => state.with_console(Arc::new(PveConsole::new(client))),
                         Err(nephos_prov_vm::Error::NoProxmoxConnection) => {
                             info!("no Proxmox connection yet; the console is off");
@@ -146,12 +148,22 @@ async fn serve() -> anyhow::Result<()> {
                             );
                             state
                         }
+                    };
+                    match load_or_create(state.db().pool(), &secrets).await {
+                        Ok(ca) => state.with_agent_ca(Arc::new(ca)),
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                "could not load or create the panel CA; enrolment answers 503"
+                            );
+                            state
+                        }
                     }
                 }
                 Err(error) => {
                     warn!(
                         %error,
-                        "no master key file (NEPHOS_MASTER_KEY_FILE); the console stays off"
+                        "no master key file (NEPHOS_MASTER_KEY_FILE); enrolment answers 503"
                     );
                     state
                 }

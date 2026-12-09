@@ -146,9 +146,11 @@ impl FromRequestParts<AppState> for AgentHost {
 
 mod admin;
 mod ca;
+mod ca_store;
 
 pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
 pub use ca::RcgenCa;
+pub use ca_store::load_or_create;
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use admin::{__path_create_token, __path_list_hosts, __path_reset_host};

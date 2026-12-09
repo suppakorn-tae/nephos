@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-09 — CA stored encrypted in `secrets` (issue #235)
+
+- **Agent mTLS (#198)**: `nephos` terminates agent mutual TLS on its own listener; the panel CA key lives in the encrypted `secrets` table (`agent_ca` row); agent client certs last 1 year, renewal = admin reset + re-enrol.
+
 ## 2026-12-09 — deleting a kind with no provider removes the row (issue #240)
 
 - **Delete without a provider removes the row**: an unregistered kind has no external state the engine knows about, so a delete commits the row removal and finishes the operation as `succeeded` with the step message `no provider for kind <kind>: nothing to clean up`, in the same transaction as the normal delete `Done` path. Reconcile (not delete) of an unregistered kind keeps failing with `ProviderNotRegistered`.
