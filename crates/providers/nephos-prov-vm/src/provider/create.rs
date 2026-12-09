@@ -14,7 +14,8 @@ impl VmProvider {
         row: &mut VmRow,
         now: OffsetDateTime,
     ) -> Result<Outcome> {
-        let candidates = nephos_store::hosts::candidates(&ctx.pool).await?;
+        let overhead_mib = nephos_store::vm_memory_overhead_mib(&ctx.pool).await?;
+        let candidates = nephos_store::hosts::candidates(&ctx.pool, overhead_mib).await?;
         let req = nephos_sched::Request {
             vcpu: row.spec.vcpu,
             memory_mib: i64::try_from(row.spec.memory_mib).map_err(|_| Error::BadRowValue {

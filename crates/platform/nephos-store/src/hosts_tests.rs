@@ -63,7 +63,7 @@ async fn upserts_are_idempotent_and_keep_admin_settings() {
         .await
         .unwrap();
     assert_eq!(s, s2);
-    let c = candidates(pool).await.unwrap();
+    let c = candidates(pool, 0).await.unwrap();
     assert_eq!(c[0].storages.len(), 1);
     assert_eq!(c[0].storages[0].class_id, Some(class.0));
     assert_eq!(c[0].storages[0].used_bytes, Some(300 << 30));
@@ -95,7 +95,7 @@ async fn candidates_feed_placement_and_the_covering_index_serves_the_sums() {
         storage_class: class.0,
         pinned_host: None,
     };
-    let cands = candidates(pool).await.unwrap();
+    let cands = candidates(pool, 0).await.unwrap();
     assert!(
         cands
             .iter()
@@ -107,7 +107,7 @@ async fn candidates_feed_placement_and_the_covering_index_serves_the_sums() {
     // Maintenance takes a host out; the other one is chosen.
     set_maintenance(pool, ids[0], true).await.unwrap();
     set_maintenance(pool, ids[1], false).await.unwrap();
-    let cands = candidates(pool).await.unwrap();
+    let cands = candidates(pool, 0).await.unwrap();
     assert_eq!(
         place(&cands, &req, Thresholds::default()).unwrap().host_id,
         ids[1]
@@ -140,7 +140,7 @@ async fn candidates_default_to_memory_minus_4_gib_and_all_threads() {
     let pool = db.pool();
     let h = upsert_host(pool, &inv("node-1", 16)).await.unwrap();
 
-    let c = candidates(pool).await.unwrap().remove(0);
+    let c = candidates(pool, 0).await.unwrap().remove(0);
     assert_eq!(c.id, h);
     // NULL limit: all 16 threads, and 32 GiB minus the 4 GiB headroom.
     assert_eq!(c.cpu_thread_limit, 16);
@@ -159,14 +159,14 @@ async fn candidates_use_the_set_limits() {
 
     assert!(set_cpu_thread_limit(pool, h, Some(8)).await.unwrap());
     assert!(set_memory_limit_mib(pool, h, Some(16384)).await.unwrap());
-    let c = candidates(pool).await.unwrap().remove(0);
+    let c = candidates(pool, 0).await.unwrap().remove(0);
     assert_eq!(c.cpu_thread_limit, 8);
     assert_eq!(c.memory_limit_mib, 16384);
 
     // NULL goes back to the defaults.
     assert!(set_cpu_thread_limit(pool, h, None).await.unwrap());
     assert!(set_memory_limit_mib(pool, h, None).await.unwrap());
-    let c = candidates(pool).await.unwrap().remove(0);
+    let c = candidates(pool, 0).await.unwrap().remove(0);
     assert_eq!(c.cpu_thread_limit, 16);
     assert_eq!(c.memory_limit_mib, 32768 - 4096);
 
@@ -199,7 +199,7 @@ async fn a_tiny_host_defaults_to_zero_memory() {
     .await
     .unwrap();
 
-    let c = candidates(pool).await.unwrap().remove(0);
+    let c = candidates(pool, 0).await.unwrap().remove(0);
     assert_eq!(c.cpu_thread_limit, 4);
     assert_eq!(c.memory_limit_mib, 0);
     assert_eq!(c.free_memory_mib(), 0);

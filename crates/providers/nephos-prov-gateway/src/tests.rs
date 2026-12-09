@@ -28,6 +28,12 @@ mod template;
 
 const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
 
+/// Capacity counts one core per gateway; it must match what we create.
+#[test]
+fn gateway_cores_match_the_store() {
+    assert_eq!(i64::from(CORES), nephos_store::gateways::GATEWAY_VCPU);
+}
+
 #[derive(Debug)]
 enum Call {
     Ensure(&'static str, bool),
