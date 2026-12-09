@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Builds the second test container (10101) on node-1, attached to the vnet bridge
+# with MTU 1450 (#355), so check-mtu.sh can prove the VXLAN MTU between two
+# hosts and to the internet. Runs after vpc.sh; safe to re-run. The values it
+# creates are documented in ci/lab/README.md.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+# --- the lab values (issue #355; the same addresses as ci/lab/README.md) ---
+VNET=labv
+GATEWAY=172.16.4.1
+CT_ID=10101
+CT_IP=172.16.4.11
+CT_MTU=1450
+TEMPLATE_MATCH=debian-13-standard
+
+SECONDS=0
+
+fail() {
+  log "ERROR: $*"
+  exit 1
+}
+
+# --- 1. Second container on node-1, attached to the vnet bridge. Same pattern
+# as vpc.sh's container 10100 on node-2: the vnet already exists, so the CT only
+# needs the bridge, an address in the subnet and the zone's MTU.
+if lab_ssh 1 "test -f /etc/pve/lxc/$CT_ID.conf"; then
+  log "container $CT_ID already exists"
+else
+  log "node-1: refreshing the template list"
+  template="$(lab_ssh 1 bash -s <<'REMOTE'
+set -euo pipefail
+# 'pveam update' prints "update successful" on stdout; silence it so the
+# captured output is exactly the template name (a stale index is fine: the
+# empty-list check below reports it).
+pveam update >/dev/null || true
+# The output is column-aligned; awk splits on any run of whitespace, and only
+# lines whose first column is the section match (the arch is the third column).
+pveam available --section system |
+  awk '$1 == "system" && $2 ~ /^debian-13-standard_/ && $3 == "amd64" { print $2 }' |
+  sort -V | tail -n 1
+REMOTE
+)" || fail "could not select a $TEMPLATE_MATCH template on node-1"
+  [ -n "$template" ] || fail "no $TEMPLATE_MATCH template listed for node-1"
+  # One clean word, or the download guard and 'pveam download' would mangle it.
+  [[ "$template" =~ ^[A-Za-z0-9._+-]+$ ]] || fail "unexpected template name: '$template'"
+  log "template: $template"
+  lab_ssh 1 "test -f /var/lib/vz/template/cache/$template || pveam download local $template"
+  # The nested install's 'local' storage carries iso/vztemplate/snippets but no
+  # rootdir, so a CT rootfs cannot live there; the repo's proven CT pattern
+  # (ci/pve/check-node-unit.sh) puts CT rootfs on local-lvm. Check up front so
+  # an image change fails here, loudly, instead of inside 'pct create'.
+  if ! lab_ssh 1 pvesh get /storage/local-lvm --output-format json |
+    grep -q '"content":"[^"]*rootdir'; then
+    fail "node-1: storage local-lvm does not offer rootdir content"
+  fi
+  log "creating unprivileged container $CT_ID on node-1 (bridge $VNET, rootfs local-lvm:4, mtu $CT_MTU)"
+  lab_ssh 1 pct create "$CT_ID" "local:vztmpl/$template" \
+    --unprivileged 1 \
+    --rootfs local-lvm:4 \
+    --net0 "name=eth0,bridge=$VNET,ip=$CT_IP/24,gw=$GATEWAY,mtu=$CT_MTU"
+fi
+
+ct_running() { lab_ssh 1 pct status "$CT_ID" 2>/dev/null | grep -q running; }
+if ! ct_running; then
+  log "starting container $CT_ID"
+  lab_ssh 1 pct start "$CT_ID"
+fi
+wait_for "container $CT_ID" 120 ct_running
+
+# --- 2. The container answers pings to the subnet gateway (the same wait
+# vpc.sh runs for its container: the SDN steering needs a moment to settle).
+wait_for "container $CT_ID pinging the gateway $GATEWAY" 180 \
+  lab_ssh 1 pct exec "$CT_ID" -- ping -c1 -W2 "$GATEWAY"
+
+log "second test container ready: $CT_ID at $CT_IP on node-1 (bridge $VNET, mtu $CT_MTU, ${SECONDS} s)"
