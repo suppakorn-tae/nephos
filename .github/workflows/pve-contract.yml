@@ -85,6 +85,7 @@ jobs:
       - name: Build the contract tests
         run: |
           cargo test -p pve-client --features contract --test contract --locked --no-run
+          cargo test -p pve-client --features contract --test contract_console --locked --no-run
           cargo test -p nephos-prov-image --features contract --test contract --locked --no-run
 
       # The installed disk depends on the pinned ISO and on the answer file / install scripts.
@@ -112,6 +113,10 @@ jobs:
         run: |
           cargo test -p pve-client --features contract --test contract --locked -- --nocapture
           cargo test -p nephos-prov-image --features contract --test contract --locked -- --nocapture
+
+      - name: Console contract tests
+        run: |
+          cargo test -p pve-client --features contract --test contract_console --locked -- --nocapture
 
       - name: Collect diagnostics
         if: failure()
