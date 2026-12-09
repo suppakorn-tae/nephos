@@ -81,8 +81,8 @@ These numbers are a starting point; they will be replaced by measured figures.
 docker compose pull && docker compose up -d
 ```
 
-Pin `NEPHOS_VERSION` in `.env` to a release tag instead of `latest` to control
-upgrades.
+GitHub releases use tags such as `vX.Y.Z`. Pin `NEPHOS_VERSION` in `.env` to the matching image tag `X.Y.Z` to control upgrades.
+With the downloaded agent and its `.minisig` file together, verify it before installing with `minisign -V -p nephos-release.pub -m nephos-node-x86_64-linux`.
 
 ## Notes
 
