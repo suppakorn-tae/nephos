@@ -192,11 +192,14 @@ pub async fn candidates(db: &sqlx::PgPool) -> Result<Vec<Candidate>> {
         "SELECT h.id, h.cpu_threads, h.cpu_overcommit_ratio::float8 AS cpu_overcommit_ratio, \
                 h.memory_mib, h.memory_reserve_mib, h.maintenance, \
                 COALESCE(u.vcpu, 0)::bigint AS used_vcpu, \
-                COALESCE(u.memory_mib, 0)::bigint AS used_memory_mib \
+                (COALESCE(u.memory_mib, 0) + COALESCE(g.memory_mib, 0))::bigint AS used_memory_mib \
          FROM hosts h \
          LEFT JOIN (SELECT host_id, sum(vcpu) AS vcpu, sum(memory_mib) AS memory_mib \
                     FROM virtual_machines WHERE host_id IS NOT NULL GROUP BY host_id) u \
                 ON u.host_id = h.id \
+         LEFT JOIN (SELECT host_id, sum(memory_mib) AS memory_mib \
+                    FROM vpc_gateways WHERE host_id IS NOT NULL GROUP BY host_id) g \
+                ON g.host_id = h.id \
          ORDER BY h.id",
     )
     .fetch_all(db)
