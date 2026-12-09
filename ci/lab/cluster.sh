@@ -15,7 +15,9 @@ SECONDS=0
 cluster_ready() { # pvecm status on node-1 shows Quorate: Yes and 2 member rows
   local out members
   out="$(lab_ssh 1 pvecm status 2>/dev/null)" || return 1
-  grep -q "Quorate: Yes" <<<"$out" || return 1
+  # pvecm status column-aligns its values ("Quorate:          Yes"), so match on
+  # whitespace, not a single literal space.
+  grep -qE "Quorate:[[:space:]]+Yes" <<<"$out" || return 1
   members="$(grep -cE '^[[:space:]]*0x[0-9a-f]{8} ' <<<"$out" || true)"
   [ "$members" -ge 2 ]
 }
