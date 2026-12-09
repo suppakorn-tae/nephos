@@ -14,6 +14,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use nephos_engine::project;
 use nephos_engine::queue::Queue;
 use nephos_store::projects as store_projects;
@@ -23,7 +24,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Caller, Error, project_member};
+use crate::auth::{Caller, Error, ErrorView, project_member};
 
 mod members;
 
@@ -106,6 +107,8 @@ impl From<store_projects::Error> for Error {
             store_projects::Error::NameTaken(_) => {
                 Self::Conflict("the project name is already taken")
             }
+            // `create_project` answers this itself (with the limit in the message).
+            store_projects::Error::ProjectLimit(_) => Self::Forbidden,
             store_projects::Error::MemberExists(_) => {
                 Self::BadRequest("the user is already a member of the project")
             }
@@ -153,7 +156,7 @@ pub async fn list_projects(
         (status = 201, description = "The created project", body = ProjectView),
         (status = 400, description = "The request cannot be used", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
-        (status = 403, description = "Project creation is restricted to administrators", body = crate::auth::ErrorView),
+        (status = 403, description = "Project creation is restricted to administrators, or the caller reached the per-user project limit", body = crate::auth::ErrorView),
         (status = 409, description = "The project name is already taken, or the project is being deleted", body = crate::auth::ErrorView)
     )
 )]
@@ -161,15 +164,36 @@ pub async fn create_project(
     State(state): State<AppState>,
     caller: Caller,
     Json(body): Json<CreateProjectRequest>,
-) -> Result<(StatusCode, Json<ProjectView>), Error> {
+) -> Result<Response, Error> {
     let pool = state.db().pool();
-    let project =
-        store_projects::create_project(pool, &body.name, body.description.as_deref(), caller.id())
-            .await?;
+    // Administrators are not capped; no setting means unlimited.
+    let limit = if caller.is_admin() {
+        None
+    } else {
+        nephos_store::max_projects_per_user(pool)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?
+    };
+    let created = store_projects::create_project(
+        pool,
+        &body.name,
+        body.description.as_deref(),
+        caller.id(),
+        limit,
+    )
+    .await;
+    let project = match created {
+        Err(store_projects::Error::ProjectLimit(n)) => {
+            let error =
+                format!("you can create at most {n} projects; delete a project or ask an admin");
+            return Ok((StatusCode::FORBIDDEN, Json(ErrorView { error })).into_response());
+        }
+        other => other?,
+    };
     // Seed both default resources and their jobs under the project lock.
     let queue = Queue::new(pool);
     project::create_default_resources(pool, &queue, project.id, OffsetDateTime::now_utc()).await?;
-    Ok((StatusCode::CREATED, Json(ProjectView::from(project))))
+    Ok((StatusCode::CREATED, Json(ProjectView::from(project))).into_response())
 }
 
 /// `GET /api/projects/{id}` — a project the caller is a member of.

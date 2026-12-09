@@ -30,7 +30,7 @@ async fn new_user(db: &Database, username: &str, is_admin: bool) -> crate::users
 }
 
 async fn make_project(db: &Database, owner: &crate::users::User, name: &str) -> Project {
-    create_project(db.pool(), name, Some("a description"), owner.id)
+    create_project(db.pool(), name, Some("a description"), owner.id, None)
         .await
         .expect("create project")
 }
@@ -74,7 +74,7 @@ async fn create_project_makes_creator_the_owner() {
         return;
     };
     let user = new_user(&db, "tae", false).await;
-    let project = create_project(db.pool(), "demo", None, user.id)
+    let project = create_project(db.pool(), "demo", None, user.id, None)
         .await
         .expect("create project");
     assert_eq!(project.name, "demo");
@@ -95,14 +95,14 @@ async fn empty_name_is_generated() {
         return;
     };
     let user = new_user(&db, "tae", false).await;
-    let project = create_project(db.pool(), "", None, user.id)
+    let project = create_project(db.pool(), "", None, user.id, None)
         .await
         .expect("create project");
     assert!(valid_name(&project.name));
     assert!(!project.name.is_empty());
 
     // Two generated names do not collide.
-    let other = create_project(db.pool(), "", None, user.id)
+    let other = create_project(db.pool(), "", None, user.id, None)
         .await
         .expect("create project");
     assert_ne!(project.name, other.name);
@@ -114,16 +114,16 @@ async fn invalid_and_taken_names_are_refused() {
         return;
     };
     let user = new_user(&db, "tae", false).await;
-    create_project(db.pool(), "demo", None, user.id)
+    create_project(db.pool(), "demo", None, user.id, None)
         .await
         .expect("create project");
 
     assert!(matches!(
-        create_project(db.pool(), "Demo", None, user.id).await,
+        create_project(db.pool(), "Demo", None, user.id, None).await,
         Err(Error::InvalidName)
     ));
     assert!(matches!(
-        create_project(db.pool(), "demo", None, user.id).await,
+        create_project(db.pool(), "demo", None, user.id, None).await,
         Err(Error::NameTaken(_))
     ));
 }
@@ -344,4 +344,54 @@ async fn the_last_owner_cannot_leave_or_be_demoted() {
         remove_member(db.pool(), project.id, owner2.id).await,
         Err(Error::LastOwner)
     ));
+}
+
+#[tokio::test]
+async fn create_project_refuses_past_the_limit() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let other = new_user(&db, "other", false).await;
+    for name in ["one", "two"] {
+        create_project(db.pool(), name, None, user.id, Some(2))
+            .await
+            .expect("under the limit");
+    }
+    assert!(matches!(
+        create_project(db.pool(), "three", None, user.id, Some(2)).await,
+        Err(Error::ProjectLimit(2))
+    ));
+    // The cap is per creator.
+    create_project(db.pool(), "three", None, other.id, Some(2))
+        .await
+        .expect("another user is not capped by this one");
+}
+
+#[tokio::test]
+async fn deleted_projects_do_not_count() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    let first = create_project(db.pool(), "one", None, user.id, Some(1))
+        .await
+        .expect("create");
+    delete_project(db.pool(), first.id).await.expect("delete");
+    create_project(db.pool(), "two", None, user.id, Some(1))
+        .await
+        .expect("a deleting project frees its slot");
+}
+
+#[tokio::test]
+async fn no_limit_is_unlimited() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let user = new_user(&db, "tae", false).await;
+    for name in ["one", "two", "three"] {
+        create_project(db.pool(), name, None, user.id, None)
+            .await
+            .expect("unlimited");
+    }
 }
