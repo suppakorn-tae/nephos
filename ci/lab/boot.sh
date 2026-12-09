@@ -36,7 +36,7 @@ boot_node() { # <1|2> <ssh port> <https port> <tap name> <lab NIC mac>
     -monitor "unix:$PVE_WORK/lab-$n-monitor.sock,server,nowait" \
     -drive "file=$overlay,if=virtio,format=qcow2,cache=unsafe" \
     -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${ssh_port}-:22,hostfwd=tcp:127.0.0.1:${https_port}-:8006" \
-    -nic "tap,model=virtio-net-pci,ifname=$tap,script=no,downscript=no,macaddr=$mac"
+    -nic "tap,model=virtio-net-pci,ifname=$tap,script=no,downscript=no,mac=$mac"
   log "node-$n QEMU started (pid $(cat "$pidfile"))"
 }
 
