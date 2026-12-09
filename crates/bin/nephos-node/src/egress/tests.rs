@@ -6,8 +6,9 @@ use nephos_core::ResourceId;
 use nephos_proto::{ConfigSection, EgressSnat, NatRule, OneToOneNat, VPC_MTU, VrfEgressRoute};
 
 use super::nft::{GUARDED, render_nft};
+use super::plane::EgressPlane;
 use super::routes::{RoutePlane, route_batch};
-use crate::dataplane::{DataPlane, FileDataPlane};
+use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane};
 use crate::host::{FakeHost, HostCall, HostError, Output};
 
 /// The reference's proven values (docs/egress-reference.md): the egress
@@ -326,4 +327,171 @@ fn one_to_one_rules_are_ignored() {
     let alone = render_nft(std::slice::from_ref(&egress));
     assert_eq!(render_nft(&[one_to_one(), egress.clone()]), alone);
     assert_eq!(render_nft(&[egress, one_to_one()]), alone);
+}
+
+// ---------------------------------------------------------------------------
+// The egress NAT plane (`egress/plane.rs`): check → load → store against a
+// fake host — no nftables is touched.
+// ---------------------------------------------------------------------------
+
+/// A plane over a temp-dir data plane holding `stored` (when given), with
+/// `responses` queued for the host commands. The `TempDir` must outlive the
+/// plane; the caller keeps it.
+fn nat_plane(
+    stored: Option<&str>,
+    responses: impl IntoIterator<Item = Result<Output, HostError>>,
+) -> (EgressPlane<FileDataPlane, FakeHost>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = FileDataPlane::new(dir.path().to_owned());
+    if let Some(text) = stored {
+        inner.apply(ConfigSection::NatRules, text).unwrap();
+    }
+    (EgressPlane::with_host(inner, FakeHost::new(responses)), dir)
+}
+
+/// One `nft` call as the fake host records it: the text travels on stdin,
+/// never in the command line.
+fn nft_call(args: &[&str], stdin: Option<&str>) -> HostCall {
+    HostCall {
+        program: "nft".to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        stdin: stdin.map(|text| text.as_bytes().to_vec()),
+    }
+}
+
+/// `nft list table inet nephos` — the liveness check `current` runs.
+fn list_table_call() -> HostCall {
+    nft_call(&["list", "table", "inet", "nephos"], None)
+}
+
+/// The apply runs the check first, the load second — both with the rendered
+/// text on stdin — and only then stores, so `current` matches the host.
+#[test]
+fn apply_checks_then_loads_then_stores() {
+    let rules = vec![lab_snat()];
+    let text = render_nft(&rules);
+    let rendered = serde_json::to_string_pretty(&rules).unwrap();
+    let (plane, dir) = nat_plane(None, [Ok(ok("")), Ok(ok(""))]);
+    plane.apply(ConfigSection::NatRules, &rendered).unwrap();
+
+    assert_eq!(
+        plane.host().calls(),
+        [
+            nft_call(&["-c", "-f", "-"], Some(&text)),
+            nft_call(&["-f", "-"], Some(&text)),
+        ]
+    );
+    // The store happened last, with the section text as rendered.
+    let observer = FileDataPlane::new(dir.path().to_owned());
+    assert_eq!(
+        observer
+            .current(ConfigSection::NatRules)
+            .unwrap()
+            .as_deref(),
+        Some(rendered.as_str())
+    );
+}
+
+/// A failing check loads nothing and stores nothing; a failing load likewise
+/// stores nothing. The error reaches the cycle, and the host keeps running
+/// the previous ruleset.
+#[test]
+fn a_failing_check_loads_nothing_and_stores_nothing() {
+    let rules = vec![lab_snat()];
+    let text = render_nft(&rules);
+    let rendered = serde_json::to_string_pretty(&rules).unwrap();
+    let failed = || -> Result<Output, HostError> {
+        Err(HostError::Failed {
+            program: "nft".to_owned(),
+            code: 1,
+            stderr: "syntax error, expected ...".to_owned(),
+        })
+    };
+
+    // The check fails: no load ran, nothing was stored.
+    let (plane, dir) = nat_plane(None, [failed()]);
+    let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
+    assert!(matches!(
+        error,
+        DataPlaneError::Host(HostError::Failed { .. })
+    ));
+    assert_eq!(
+        plane.host().calls(),
+        [nft_call(&["-c", "-f", "-"], Some(&text))]
+    );
+    let observer = FileDataPlane::new(dir.path().to_owned());
+    assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
+
+    // The check passes but the load fails: same promise — nothing stored.
+    let (plane, dir) = nat_plane(None, [Ok(ok("")), failed()]);
+    let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
+    assert!(matches!(
+        error,
+        DataPlaneError::Host(HostError::Failed { .. })
+    ));
+    assert_eq!(
+        plane.host().calls(),
+        [
+            nft_call(&["-c", "-f", "-"], Some(&text)),
+            nft_call(&["-f", "-"], Some(&text)),
+        ]
+    );
+    let observer = FileDataPlane::new(dir.path().to_owned());
+    assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
+}
+
+/// `current` returns the stored text only while `nft list table inet nephos`
+/// succeeds. A table wiped by a reboot — the list command fails — counts as
+/// not in place, so the next cycle re-applies; with nothing stored, no host
+/// command runs at all.
+#[test]
+fn missing_table_counts_as_not_in_place() {
+    let rules = vec![lab_snat()];
+    let rendered = serde_json::to_string_pretty(&rules).unwrap();
+
+    // The table is there: the stored text stands, after the liveness check.
+    let (plane, _dir) = nat_plane(Some(&rendered), [Ok(ok("table inet nephos {\n}\n"))]);
+    assert_eq!(
+        plane.current(ConfigSection::NatRules).unwrap().as_deref(),
+        Some(rendered.as_str())
+    );
+    assert_eq!(plane.host().calls(), [list_table_call()]);
+
+    // A reboot wiped the in-kernel table: the list fails ⇒ `Ok(None)`.
+    let gone = Err(HostError::Failed {
+        program: "nft".to_owned(),
+        code: 1,
+        stderr: "Could not open file ...: No such file or directory\n".to_owned(),
+    });
+    let (plane, _dir) = nat_plane(Some(&rendered), [gone]);
+    assert_eq!(plane.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(plane.host().calls(), [list_table_call()]);
+
+    // Nothing stored: no host command runs.
+    let (plane, _dir) = nat_plane(None, []);
+    assert_eq!(plane.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(plane.host().calls(), []);
+}
+
+/// Every section that is not `nat_rules` reaches `inner` untouched — no `nft`
+/// command runs and the stored text round-trips, exactly like `GatewayPlane`.
+#[test]
+fn other_sections_pass_through() {
+    let (plane, dir) = nat_plane(None, []);
+    let routes = stored(&[route(1001)]);
+    plane.apply(ConfigSection::VrfRoutes, &routes).unwrap();
+    assert_eq!(plane.host().calls(), []);
+    assert_eq!(
+        plane.current(ConfigSection::VrfRoutes).unwrap().as_deref(),
+        Some(routes.as_str())
+    );
+    // The store went to `inner`, not to the plane.
+    let observer = FileDataPlane::new(dir.path().to_owned());
+    assert_eq!(
+        observer
+            .current(ConfigSection::VrfRoutes)
+            .unwrap()
+            .as_deref(),
+        Some(routes.as_str())
+    );
 }

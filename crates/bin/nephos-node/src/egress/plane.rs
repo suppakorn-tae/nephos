@@ -1,0 +1,101 @@
+//! Egress NAT rules (NET-04, ARC-03): the data plane that checks the
+//! `nat_rules` section with `nft -c`, loads it with `nft -f` and stores the
+//! rendered text — the same wrapper shape as
+//! [`GatewayPlane`](crate::gateway::GatewayPlane), for one section.
+
+use nephos_proto::{ConfigSection, NatRule};
+use tracing::warn;
+
+use crate::dataplane::{DataPlane, DataPlaneError};
+use crate::egress::nft::render_nft;
+use crate::host::{Host, RealHost, run_ok};
+
+/// Applies the `nat_rules` section to the host and stores the rendered text
+/// — the same wrapper shape as [`GatewayPlane`](crate::gateway::GatewayPlane),
+/// for one section.
+pub struct EgressPlane<D, H = RealHost> {
+    inner: D,
+    host: H,
+}
+
+impl<D> EgressPlane<D, RealHost> {
+    /// Wraps `inner`; host commands run on the real machine.
+    pub fn new(inner: D) -> Self {
+        Self {
+            inner,
+            host: RealHost,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<D: DataPlane, H: Host> EgressPlane<D, H> {
+    /// Wraps `inner` with a specific host, so tests can fake `nft`.
+    pub fn with_host(inner: D, host: H) -> Self {
+        Self { inner, host }
+    }
+
+    /// The wrapped host, so tests can assert the commands that ran.
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+}
+
+impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
+    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
+        let stored = self.inner.current(section)?;
+        if section != ConfigSection::NatRules {
+            return Ok(stored);
+        }
+        let Some(text) = stored else {
+            return Ok(None);
+        };
+        // The stored text is only what the host *should* look like. A table
+        // that is gone — a reboot wiped the in-kernel ruleset — counts as not
+        // in place (`Ok(None)`), so the next cycle applies again (ARC-03). A
+        // check that cannot run counts the same way: the cycle applies, and
+        // the apply reports the real error if `nft` itself is broken.
+        // The table is `inet nephos`, the one [`render_nft`] destroys and
+        // re-creates; the words are separate argv elements, as `nft` expects.
+        match run_ok(
+            &self.host,
+            "nft",
+            &["list", "table", "inet", "nephos"],
+            None,
+        ) {
+            Ok(_) => Ok(Some(text)),
+            Err(error) => {
+                warn!(%error, "cannot list the nephos nftables table; counting it as not in place");
+                Ok(None)
+            }
+        }
+    }
+
+    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+        if section == ConfigSection::NatRules {
+            let rules = parse(rendered)?;
+            // The rendered text is the whole `nft -f` file (#272, proven on
+            // the lab): this plane runs it, it does not re-render. The `-`
+            // argument makes `nft` read the ruleset from stdin, so the text
+            // never travels on the command line.
+            let text = render_nft(&rules);
+            // Check before load: `nft -c` parses the file without touching
+            // the kernel, so a bad ruleset fails here and the host keeps
+            // running the previous one.
+            run_ok(&self.host, "nft", &["-c", "-f", "-"], Some(text.as_bytes()))?;
+            run_ok(&self.host, "nft", &["-f", "-"], Some(text.as_bytes()))?;
+        }
+        self.inner.apply(section, rendered)
+    }
+}
+
+/// Parses a stored or rendered `nat_rules` section.
+/// [`DataPlaneError::Render`] is the only variant that carries a
+/// `serde_json::Error`; here it means the section text could not be read back
+/// into NAT rules.
+fn parse(text: &str) -> Result<Vec<NatRule>, DataPlaneError> {
+    serde_json::from_str(text).map_err(|source| DataPlaneError::Render {
+        section: "nat_rules",
+        source,
+    })
+}
