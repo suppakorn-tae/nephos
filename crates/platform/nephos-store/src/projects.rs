@@ -6,8 +6,8 @@
 //! becomes Owner (PRJ-06), and removing or demoting the last Owner is
 //! refused (ACC-01).
 //!
-//! All functions take `&PgPool` so callers can run them inside their own
-//! transactions; the functions that need atomicity begin one themselves.
+//! Public mutations own their transaction. Resource writers can lock an
+//! active project in their existing transaction.
 
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -18,7 +18,8 @@ use thiserror::Error;
 mod mutations;
 
 pub use mutations::{
-    add_member, change_member_role, delete_project, remove_member, update_project,
+    add_member, change_member_role, delete_project, lock_for_resource_write, remove_member,
+    update_project,
 };
 
 /// The prefix of a generated project name (Oracle-style: a short random
@@ -67,6 +68,9 @@ pub enum Error {
     /// No project has this id.
     #[error("no project has this id")]
     NotFound,
+    /// Project teardown has started.
+    #[error("the project is being deleted")]
+    Deleting,
     /// The project name breaks the naming rule.
     #[error(
         "a project name is 1-30 characters: a lower-case letter or digit, \

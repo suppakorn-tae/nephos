@@ -4,6 +4,8 @@
 //! Each test starts its own server over a fresh database and returns early
 //! when no test PostgreSQL is reachable (the harness prints why).
 
+use std::time::Duration;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -417,6 +419,61 @@ async fn write_in_deleting_project_is_409() {
         assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text);
         assert_eq!(response.json()["error"], "the project is being deleted");
     }
+}
+
+#[tokio::test]
+async fn resource_write_waits_for_project_state_and_rejects_deletion() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let project = create_project(&server, &token).await;
+    let mut teardown = server.pool().begin().await.expect("teardown transaction");
+    let teardown_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *teardown)
+        .await
+        .expect("teardown connection");
+    sqlx::query("update projects set deleting_at = now() where id = $1")
+        .bind(project)
+        .execute(&mut *teardown)
+        .await
+        .expect("mark project deleting");
+
+    let path = format!("/api/projects/{project}/vpc");
+    let write = post_json(
+        &server,
+        &path,
+        json!({ "name": "extra-vpc", "spec": {} }),
+        Some(&token),
+    );
+    tokio::pin!(write);
+    let waiting = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity
+                 where datname = current_database() and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(teardown_pid)
+            .fetch_one(server.pool())
+            .await
+            .expect("inspect project lock");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let timeout = Duration::from_secs(5);
+    tokio::select! {
+        response = &mut write => panic!("resource write finished before deletion committed: {}", response.status),
+        observed = tokio::time::timeout(timeout, waiting) => observed.expect("write waits on project lock"),
+    }
+    teardown.commit().await.expect("commit project deletion");
+    let response = tokio::time::timeout(timeout, write)
+        .await
+        .expect("resource write completes");
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text);
+    assert_eq!(response.json()["error"], "the project is being deleted");
 }
 
 #[tokio::test]

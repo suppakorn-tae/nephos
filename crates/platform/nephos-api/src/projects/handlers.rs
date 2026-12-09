@@ -119,11 +119,11 @@ impl From<store_projects::MemberView> for MemberView {
     }
 }
 
-/// Converts store project errors into API errors.
 impl From<store_projects::Error> for Error {
     fn from(error: store_projects::Error) -> Self {
         match error {
             store_projects::Error::NotFound => Self::NotFound,
+            store_projects::Error::Deleting => Self::Conflict("the project is being deleted"),
             store_projects::Error::InvalidName => {
                 Self::BadRequest("the project name breaks the naming rule")
             }

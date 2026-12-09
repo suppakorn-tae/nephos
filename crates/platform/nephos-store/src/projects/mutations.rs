@@ -1,6 +1,41 @@
 //! Transactional writes to projects and their membership.
 
+use sqlx::PgConnection;
+
 use super::{Error, PgPool, Project, Result, Uuid, get, get_project, valid_name};
+
+/// Locks the project for a resource write in the caller's transaction.
+///
+/// Take this lock before any resource row lock. It is shared by concurrent
+/// resource writes and conflicts with updates to the project's deletion marker.
+pub async fn lock_for_resource_write(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    let deleting =
+        sqlx::query_scalar("select deleting_at is not null from projects where id = $1 for share")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?;
+    require_active(deleting)
+}
+
+async fn lock_for_project_update(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    // A rename needs a write lock. Take it up front to avoid competing
+    // upgrades and to serialize membership changes with the last-owner check.
+    let deleting = sqlx::query_scalar(
+        "select deleting_at is not null from projects where id = $1 for no key update",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    require_active(deleting)
+}
+
+fn require_active(deleting: Option<bool>) -> Result<()> {
+    match deleting {
+        Some(false) => Ok(()),
+        Some(true) => Err(Error::Deleting),
+        None => Err(Error::NotFound),
+    }
+}
 
 /// Renames a project and/or changes its description. Only the fields given
 /// change; a name that breaks the naming rule or is already taken is refused.
@@ -11,6 +46,7 @@ pub async fn update_project(
     description: Option<&str>,
 ) -> Result<Project> {
     let mut tx = pool.begin().await?;
+    lock_for_project_update(&mut tx, id).await?;
     if let Some(name) = name {
         if name.is_empty() {
             return Err(Error::InvalidName);
@@ -65,6 +101,7 @@ pub async fn add_member(
     added_by: Uuid,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
+    lock_for_project_update(&mut tx, project_id).await?;
     // The target user must exist.
     let present: (bool,) = sqlx::query_as("select exists (select 1 from users where id = $1)")
         .bind(user_id)
@@ -100,6 +137,7 @@ pub async fn add_member(
 /// Removes `user_id` from the project. Refuses when they are the last Owner.
 pub async fn remove_member(pool: &PgPool, project_id: Uuid, user_id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
+    lock_for_project_update(&mut tx, project_id).await?;
     let role: Option<(String,)> = sqlx::query_as(
         "select m.role::text from project_members m \
          where m.project_id = $1 and m.user_id = $2",
@@ -141,6 +179,7 @@ pub async fn change_member_role(
     role: &str,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
+    lock_for_project_update(&mut tx, project_id).await?;
     let current: Option<(String,)> = sqlx::query_as(
         "select m.role::text from project_members m \
          where m.project_id = $1 and m.user_id = $2",
