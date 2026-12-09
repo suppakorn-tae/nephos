@@ -9,7 +9,9 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{TestServer, get_json, patch_json, post_json, project, signed_in, uuid_of};
+use super::{
+    TestResponse, TestServer, get_json, patch_json, post_json, project, signed_in, uuid_of,
+};
 use crate::AppState;
 use crate::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 
@@ -47,6 +49,122 @@ pub(super) async fn bare_resource(pool: &PgPool, project: Uuid, kind: &str, name
         .await
         .expect("insert resource");
     id
+}
+
+async fn quota_project(
+    max_vpcs: Option<i32>,
+    max_subnets_per_vpc: Option<i32>,
+) -> Option<(TestServer, String, Uuid)> {
+    let server = TestServer::start_net().await?;
+    let (_u, token) = signed_in(&server, "tae", false).await;
+    let p = project(&server, &token).await;
+    if max_vpcs.is_some() || max_subnets_per_vpc.is_some() {
+        sqlx::query(
+            "insert into project_quotas (project_id, max_vpcs, max_subnets_per_vpc) \
+             values ($1, $2, $3)",
+        )
+        .bind(p)
+        .bind(max_vpcs)
+        .bind(max_subnets_per_vpc)
+        .execute(server.pool())
+        .await
+        .expect("set network quotas");
+    }
+    Some((server, token, p))
+}
+
+async fn create_vpc(server: &TestServer, token: &str, p: Uuid, name: &str) -> TestResponse {
+    post_json(
+        server,
+        &format!("/api/projects/{p}/vpc"),
+        json!({"name": name, "spec": {}}),
+        Some(token),
+    )
+    .await
+}
+
+fn assert_one_create_fits(a: TestResponse, b: TestResponse) -> TestResponse {
+    let mut responses = [a, b];
+    responses.sort_unstable_by_key(|r| r.status);
+    let [accepted, refused] = responses;
+    assert_eq!(
+        [accepted.status, refused.status],
+        [StatusCode::ACCEPTED, StatusCode::UNPROCESSABLE_ENTITY],
+        "{}\n{}",
+        accepted.text,
+        refused.text
+    );
+    refused
+}
+
+#[tokio::test]
+async fn vpc_create_is_refused_at_max_vpcs() {
+    let Some((server, token, p)) = quota_project(Some(1), None).await else {
+        return;
+    };
+    // Project creation already made a default VPC, still pending provisioning.
+    let r = create_vpc(&server, &token, p, "extra-vpc").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(
+        r.json()["error"],
+        "the project's VPC quota would be exceeded; delete a VPC or ask an admin to raise the quota"
+    );
+}
+
+#[tokio::test]
+async fn vpc_create_without_quota_row_is_unlimited() {
+    let Some((server, token, p)) = quota_project(None, None).await else {
+        return;
+    };
+    let r = create_vpc(&server, &token, p, "extra-vpc").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+}
+
+#[tokio::test]
+async fn subnet_create_is_refused_at_max_subnets_per_vpc() {
+    let Some((server, token, p)) = quota_project(None, Some(1)).await else {
+        return;
+    };
+    let r = create_vpc(&server, &token, p, "net").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let vpc_id = uuid_of(&r.json(), "resource_id");
+    // The default subnet belongs to another VPC, so one create fits here.
+    let base = format!("/api/projects/{p}/subnet");
+    let create = |name: &str| {
+        post_json(
+            &server,
+            &base,
+            json!({"name": name, "parent_id": vpc_id, "spec": {}}),
+            Some(&token),
+        )
+    };
+    let (a, b) = tokio::join!(create("sub-a"), create("sub-b"));
+    assert_eq!(
+        assert_one_create_fits(a, b).json()["error"],
+        "the VPC's subnet quota would be exceeded; delete a subnet or ask an admin to raise the quota"
+    );
+}
+
+#[tokio::test]
+async fn deleting_vpcs_do_not_count() {
+    let Some((server, token, p)) = quota_project(Some(1), None).await else {
+        return;
+    };
+    let deleting = sqlx::query(
+        "update resources set deleting_at = now() where project_id = $1 and kind = 'vpc'",
+    )
+    .bind(p)
+    .execute(server.pool())
+    .await
+    .expect("mark the default VPC for deletion");
+    assert_eq!(deleting.rows_affected(), 1);
+
+    // The deleting VPC leaves room for exactly one replacement.
+    let (a, b) = tokio::join!(
+        create_vpc(&server, &token, p, "replacement-a"),
+        create_vpc(&server, &token, p, "replacement-b"),
+    );
+    assert_one_create_fits(a, b);
 }
 
 #[tokio::test]
