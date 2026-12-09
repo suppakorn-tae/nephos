@@ -249,8 +249,16 @@ async fn request_delete_retries_after_a_failed_delete() {
 
 #[tokio::test]
 async fn a_stale_failed_delete_cannot_cancel_its_retry() {
-    #[derive(Default)]
-    struct IpDelete(AtomicUsize);
+    retry_after_stale_delete(false).await;
+}
+
+#[tokio::test]
+async fn a_retry_preserves_successive_delete_progress_jobs() {
+    retry_after_stale_delete(true).await;
+}
+
+async fn retry_after_stale_delete(progress: bool) {
+    struct IpDelete(AtomicUsize, bool);
 
     #[async_trait::async_trait]
     impl Provider for IpDelete {
@@ -264,6 +272,10 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
 
         async fn delete(&self, _: &mut EngineResource) -> Step {
             match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 | 3 if self.1 => Step::Progress {
+                    name: "remove network state",
+                    outcome: crate::operations::StepOutcome::Ok,
+                },
                 0 => Step::Wait(Duration::from_secs(5)),
                 1 => Step::Error("IP deletion failed".to_owned()),
                 _ => Step::Done,
@@ -286,7 +298,7 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
         .await
         .expect("hold unrelated jobs");
     let mut registry = Registry::new();
-    registry.register(Box::<IpDelete>::default());
+    registry.register(Box::new(IpDelete(AtomicUsize::new(0), progress)));
     let queue = Queue::new(pool);
     let reconciler = Reconciler::new(pool.clone(), queue.clone(), registry);
     assert!(matches!(
@@ -303,7 +315,11 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
         .await
         .expect("claim continuation")
         .expect("continuation job");
-    assert!(job.dedupe_key.starts_with("reconcile:wait:"));
+    assert!(job.dedupe_key.starts_with(if progress {
+        "reconcile:delete:"
+    } else {
+        "reconcile:wait:"
+    }));
     let first = job.operation_id.expect("first delete operation");
     let failure = ReconcileOutcome::Errored {
         reason: "IP deletion failed".to_owned(),
@@ -315,6 +331,11 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
             .expect("persist failure before the worker crashes"),
         failure
     );
+    if progress {
+        request_delete(pool, project, actor)
+            .await
+            .expect("queue retry before reaping");
+    }
     sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
         .bind(job.id)
         .execute(pool)
@@ -331,6 +352,16 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
         .find(|(id, op, _)| *id == ip && *op != first)
         .expect("new delete operation")
         .1;
+    if progress {
+        assert!(matches!(
+            reconciler
+                .run_once()
+                .await
+                .expect("run explicit retry first"),
+            Some(ReconcileOutcome::Waiting { .. })
+        ));
+        assert!(jobs(pool).await.iter().any(|(_, op)| *op == Some(retry)));
+    }
     assert_eq!(
         reconciler.run_once().await.expect("settle old job"),
         Some(failure)
@@ -342,7 +373,18 @@ async fn a_stale_failed_delete_cannot_cancel_its_retry() {
             .await
             .expect("read delete operation status")
     };
-    assert_eq!(operation_status(retry).await, "queued");
+    if progress {
+        assert!(matches!(
+            reconciler
+                .run_once()
+                .await
+                .expect("continue retry progress"),
+            Some(ReconcileOutcome::Waiting { .. })
+        ));
+        assert_eq!(operation_status(retry).await, "running");
+    } else {
+        assert_eq!(operation_status(retry).await, "queued");
+    }
     assert_eq!(
         reconciler.run_once().await.expect("run explicit retry"),
         Some(ReconcileOutcome::Deleting)

@@ -1,6 +1,7 @@
 //! Deleting a resource: provider delete steps, row removal, follow-up jobs.
 
 use super::*;
+use crate::queue::NewJob;
 
 impl Reconciler {
     /// Deletes `resource`'s owned children first (post-order), then calls the
@@ -79,18 +80,23 @@ impl Reconciler {
                     .await
             }
             Step::Progress { name, outcome } => {
-                self.commit_step(
-                    resource,
-                    operation_id,
-                    seq,
-                    name,
-                    started,
-                    outcome,
-                    Tail::Continue,
+                let finished = OffsetDateTime::now_utc();
+                let mut tx = self.pool.begin().await?;
+                insert_step(&mut tx, operation_id, seq, name, started, finished, outcome).await?;
+                update_resource(&mut tx, resource).await?;
+                for condition in &resource.conditions {
+                    upsert_condition(&mut tx, resource.id, condition).await?;
+                }
+                // Checkpoint and successor commit together. The current job
+                // and jobs left by a previous operation can still be queued.
+                let successor = NewJob::new(
+                    "reconcile",
+                    format!("reconcile:delete:{}:{operation_id}:{seq}", resource.id),
                 )
-                .await?;
-                // Continue the delete on a fresh job, due at once.
-                self.enqueue_delete(resource.id, operation_id).await?;
+                .for_resource(resource.id)
+                .for_operation(operation_id);
+                self.queue.enqueue_in(&mut tx, &successor).await?;
+                tx.commit().await?;
                 Ok(ReconcileOutcome::Waiting {
                     run_after: OffsetDateTime::now_utc(),
                 })
@@ -168,25 +174,6 @@ impl Reconciler {
             .await?;
         tx.commit().await?;
         Ok(ReconcileOutcome::Deleting)
-    }
-
-    /// Queues a job to continue an in-progress delete, due at once. One job
-    /// per resource; re-enqueueing is a no-op (ARC-03).
-    pub(super) async fn enqueue_delete(&self, resource_id: Uuid, operation_id: Uuid) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
-             values ('reconcile', $1, $2, $3, clock_timestamp())
-             on conflict (dedupe_key) do nothing",
-        )
-        .bind(format!("reconcile:delete:{resource_id}"))
-        .bind(resource_id)
-        .bind(operation_id)
-        .execute(&mut *tx)
-        .await?;
-        notify(&mut tx).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Drives one owned child's delete and says whether it holds the parent.
