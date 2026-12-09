@@ -248,6 +248,14 @@ echo "$(date -u +%FT%TZ) $(hostname): became MASTER"
 # Idempotent: drop any previous policy state, then rebuild it.
 ip rule del pref 900 2>/dev/null || true
 ip route flush table 98 2>/dev/null || true
+# Why: rule 900 below matches EVERY packet sourced from the VPC — the gateway's
+# own echo replies (src 172.16.4.1) and cross-host VPC traffic included — so the
+# VPC subnet itself must be in this table, handed back into the VRF (the same
+# route egress.sh installs in the main table). Without it those packets fall to
+# the default and leave via vmbr1.98, where the router drops them (it has no
+# route back to the VPC): CT->gateway pings and same-subnet cross-host traffic
+# would die here. VPC-internal destinations must reach the VRF's BGP/EVPN routes.
+ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1
 ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1
 ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1
 ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1
