@@ -14,6 +14,7 @@ clap = { workspace = true }
 ipnet = { workspace = true }
 nephos-api = { workspace = true }
 nephos-engine = { workspace = true }
+nephos-prov-gateway = { workspace = true }
 nephos-prov-subnet = { workspace = true }
 nephos-prov-vm = { workspace = true }
 nephos-prov-vpc = { workspace = true }

@@ -1,0 +1,28 @@
+[package]
+name = "nephos-prov-gateway"
+description = "Provider for kind gateway: the VPC's unprivileged LXC."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+nephos-core = { workspace = true }
+nephos-ipam = { workspace = true }
+nephos-store = { workspace = true }
+pve-client = { workspace = true }
+serde = { workspace = true }
+sqlx = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+nephos-engine = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
