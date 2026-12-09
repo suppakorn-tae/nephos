@@ -1,0 +1,158 @@
+//! Tests for admin settings (settings.rs).
+
+use super::*;
+use crate::{Database, TestDatabase};
+
+pub(super) async fn fresh() -> Option<(TestDatabase, Database)> {
+    let test = TestDatabase::new().await.ok()?;
+    let db = Database::connect(test.url())
+        .await
+        .expect("connect and migrate");
+    // `test` must outlive `db`: dropping it drops the database (see
+    // testdb docs). Bind it to `_test` so it lives to the end of the test.
+    Some((test, db))
+}
+
+#[tokio::test]
+async fn absent_setting_is_none() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(
+        get_setting(db.pool(), "compute.missing")
+            .await
+            .expect("query"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn setting_reads_back_what_was_written() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    set_setting(db.pool(), "compute.default_cpu_type", "\"host\"")
+        .await
+        .expect("write");
+    assert_eq!(
+        get_setting(db.pool(), "compute.default_cpu_type")
+            .await
+            .expect("read"),
+        Some("\"host\"".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn overwrite_replaces_the_value() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    set_setting(db.pool(), "compute.default_cpu_type", "\"host\"")
+        .await
+        .expect("first write");
+    set_setting(db.pool(), "compute.default_cpu_type", "\"x86-64-v3\"")
+        .await
+        .expect("second write");
+    assert_eq!(
+        get_setting(db.pool(), "compute.default_cpu_type")
+            .await
+            .expect("read"),
+        Some("\"x86-64-v3\"".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn default_cpu_type_falls_back_to_x86_64_v3() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(
+        default_cpu_type(db.pool()).await.expect("default"),
+        DEFAULT_CPU_TYPE
+    );
+}
+
+#[tokio::test]
+async fn gateway_memory_defaults_to_128() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(gateway_memory_mib(db.pool()).await.expect("default"), 128);
+}
+
+#[tokio::test]
+async fn gateway_memory_reads_the_setting() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    set_setting(db.pool(), GATEWAY_MEMORY_MIB_KEY, "256")
+        .await
+        .expect("write");
+    assert_eq!(gateway_memory_mib(db.pool()).await.expect("read"), 256);
+}
+
+#[tokio::test]
+async fn gateway_memory_ignores_an_invalid_setting() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    for value in [r#""abc""#, "32", "65537", "256.0"] {
+        set_setting(db.pool(), GATEWAY_MEMORY_MIB_KEY, value)
+            .await
+            .expect("write");
+        assert_eq!(gateway_memory_mib(db.pool()).await.expect("fallback"), 128);
+    }
+}
+
+#[tokio::test]
+async fn gateway_cpuunits_defaults_to_50_and_reads_the_setting() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(gateway_cpuunits(db.pool()).await.expect("default"), 50);
+    for (value, expected) in [("200", 200), ("0", 50)] {
+        set_setting(db.pool(), GATEWAY_CPUUNITS_KEY, value)
+            .await
+            .expect("write");
+        assert_eq!(gateway_cpuunits(db.pool()).await.expect("read"), expected);
+    }
+}
+
+#[tokio::test]
+async fn gateway_swap_defaults_to_128_and_reads_the_setting() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(gateway_swap_mib(db.pool()).await.expect("default"), 128);
+    for (value, expected) in [("0", 0), ("-1", 128)] {
+        set_setting(db.pool(), GATEWAY_SWAP_MIB_KEY, value)
+            .await
+            .expect("write");
+        assert_eq!(gateway_swap_mib(db.pool()).await.expect("read"), expected);
+    }
+}
+
+#[tokio::test]
+async fn vm_memory_overhead_defaults_to_64() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(
+        vm_memory_overhead_mib(db.pool()).await.expect("default"),
+        64
+    );
+}
+
+#[tokio::test]
+async fn vm_memory_overhead_refuses_above_1024() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    set_setting(db.pool(), VM_MEMORY_OVERHEAD_MIB_KEY, "1025")
+        .await
+        .expect("write");
+    assert_eq!(
+        vm_memory_overhead_mib(db.pool()).await.expect("fallback"),
+        64
+    );
+}

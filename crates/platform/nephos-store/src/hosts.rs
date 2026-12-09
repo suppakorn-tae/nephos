@@ -223,8 +223,11 @@ struct StorageRow {
 
 /// Loads every host with the vCPUs and memory already placed on it and its
 /// storages: the input of `nephos_sched::place`. Uses two plain reads; run
-/// them on one connection or transaction for a consistent view.
-pub async fn candidates(db: &sqlx::PgPool) -> Result<Vec<Candidate>> {
+/// them on one connection or transaction for a consistent view. Capacity
+/// counts a per-VM memory overhead (`overhead_mib`, from
+/// `settings::vm_memory_overhead_mib`) and one core per VPC gateway
+/// ([`crate::gateways::GATEWAY_VCPU`], CAP-11).
+pub async fn candidates(db: &sqlx::PgPool, overhead_mib: u32) -> Result<Vec<Candidate>> {
     // The sums read only (host_id, vcpu, memory_mib, power_state): the
     // covering index of DB-11 answers them without touching the table.
     let hosts: Vec<HostRow> = sqlx::query_as(
@@ -234,18 +237,22 @@ pub async fn candidates(db: &sqlx::PgPool) -> Result<Vec<Candidate>> {
                 coalesce(h.memory_limit_mib, \
                     greatest(h.memory_mib - $1, 0))::bigint AS memory_limit_mib, \
                 h.maintenance, \
-                COALESCE(u.vcpu, 0)::bigint AS used_vcpu, \
-                (COALESCE(u.memory_mib, 0) + COALESCE(g.memory_mib, 0))::bigint AS used_memory_mib \
+                (COALESCE(u.vcpu, 0) + COALESCE(g.gateways, 0) * $3)::bigint AS used_vcpu, \
+                (COALESCE(u.memory_mib, 0) + COALESCE(g.memory_mib, 0) \
+                    + COALESCE(u.vms, 0) * $2)::bigint AS used_memory_mib \
          FROM hosts h \
-         LEFT JOIN (SELECT host_id, sum(vcpu) AS vcpu, sum(memory_mib) AS memory_mib \
+         LEFT JOIN (SELECT host_id, sum(vcpu) AS vcpu, sum(memory_mib) AS memory_mib, \
+                           count(*) AS vms \
                     FROM virtual_machines WHERE host_id IS NOT NULL GROUP BY host_id) u \
                 ON u.host_id = h.id \
-         LEFT JOIN (SELECT host_id, sum(memory_mib) AS memory_mib \
+         LEFT JOIN (SELECT host_id, sum(memory_mib) AS memory_mib, count(*) AS gateways \
                     FROM vpc_gateways WHERE host_id IS NOT NULL GROUP BY host_id) g \
                 ON g.host_id = h.id \
          ORDER BY h.id",
     )
     .bind(DEFAULT_MEMORY_HEADROOM_MIB)
+    .bind(i64::from(overhead_mib))
+    .bind(crate::gateways::GATEWAY_VCPU)
     .fetch_all(db)
     .await?;
     let storages: Vec<StorageRow> = sqlx::query_as(
