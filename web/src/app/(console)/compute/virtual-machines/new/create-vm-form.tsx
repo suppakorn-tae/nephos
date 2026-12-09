@@ -6,17 +6,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useProject } from '@/components/shell/project-provider';
 import { Skeleton } from '@/components/ui/skeleton';
+import { TextField } from '@/components/ui/text-field';
 import { LoadError } from '../vm-status';
-import { createCreateVmApi, type ApiError, type CreateVmApi } from './create-vm-api';
+import {
+  createCreateVmApi,
+  type ApiError,
+  type CreateVmApi,
+  type HostView,
+  type SshKeyView,
+} from './create-vm-api';
 import {
   defaultsFrom,
   type CreateVmData,
   type CreateVmForm as CreateVmFormState,
 } from './create-vm-model';
+import { AdvancedSection } from './advanced-section';
 import { ImageSection } from './image-section';
+import { LoginSection } from './login-section';
 import { NetworkSection } from './network-section';
+import { PrivateKeyDialog } from './private-key-dialog';
 import { ShapeSection } from './shape-section';
 import { SummaryPanel } from './summary-panel';
+import { suggestName, useCreateVm } from './use-create-vm';
 
 const defaultApi = createCreateVmApi();
 
@@ -32,17 +43,23 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
   const [data, setData] = useState<CreateVmData | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [form, setForm] = useState<CreateVmFormState | null>(null);
+  // Hosts are admin-only and saved keys may simply be empty; a failure here
+  // degrades to "no options" instead of blocking the page.
+  const [hosts, setHosts] = useState<HostView[]>([]);
+  const [savedKeys, setSavedKeys] = useState<SshKeyView[]>([]);
   const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
     if (!projectId) return;
     const seq = ++loadSeq.current;
     setStatus('loading');
-    const [shapes, families, builds, subnets] = await Promise.all([
+    const [shapes, families, builds, subnets, hostList, keyList] = await Promise.all([
       api.shapes(),
       api.families(),
       api.builds(),
       api.subnets(projectId),
+      api.hosts(),
+      api.savedKeys(),
     ]);
     if (seq !== loadSeq.current) return;
     if (shapes.error || families.error || builds.error || subnets.error) {
@@ -57,7 +74,12 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       subnets: subnets.data,
     };
     setData(loaded);
-    setForm(defaultsFrom(loaded));
+    setHosts(hostList.error ? [] : hostList.data);
+    setSavedKeys(keyList.error ? [] : keyList.data);
+    // A suggested name keeps the three-click path working (UX-01).
+    const family =
+      loaded.families.find((f) => f.is_default) ?? loaded.families.find((f) => f.offered) ?? null;
+    setForm({ ...defaultsFrom(loaded), name: suggestName(family) });
     setStatus('ready');
   }, [api, projectId]);
 
@@ -65,6 +87,13 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, [load]);
+
+  const { submitting, errors, keyPair, submit, closeKeyDialog, clearError } = useCreateVm({
+    api,
+    projectId,
+    data,
+    form,
+  });
 
   if (!project) {
     return (
@@ -111,15 +140,48 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       </div>
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="flex min-w-0 flex-col gap-6">
+          <TextField
+            label="Name"
+            value={form.name}
+            onChange={(name) => {
+              setForm({ ...form, name: String(name) });
+              clearError('name');
+            }}
+            description="Lowercase letters, digits and hyphens; 1–63 characters."
+            isInvalid={errors.name !== null}
+            errorMessage={errors.name ?? undefined}
+            autoComplete="off"
+            className="sm:max-w-md"
+          />
           <ShapeSection data={data} form={form} onChange={setForm} />
           <ImageSection data={data} form={form} onChange={setForm} />
           <NetworkSection data={data} form={form} onChange={setForm} />
-          {/* LoginSection, AdvancedSection, submit (#211) */}
+          <LoginSection
+            form={form}
+            onChange={setForm}
+            savedKeys={savedKeys}
+            passwordError={errors.password}
+            keysError={errors.keys}
+            clearError={clearError}
+          />
+          <AdvancedSection form={form} onChange={setForm} hosts={hosts} />
         </div>
         <div className="lg:sticky lg:top-16">
-          <SummaryPanel data={data} form={form} />
+          <SummaryPanel
+            data={data}
+            form={form}
+            submitting={submitting}
+            onSubmit={() => void submit()}
+          />
         </div>
       </div>
+      {keyPair ? (
+        <PrivateKeyDialog
+          privateKey={keyPair.privateKey}
+          name={keyPair.name}
+          onClose={closeKeyDialog}
+        />
+      ) : null}
     </div>
   );
 }
