@@ -34,6 +34,7 @@
 
 pub mod cloudinit;
 pub mod configure;
+mod connect;
 pub mod error;
 pub mod lifecycle;
 pub mod mac;
@@ -45,6 +46,7 @@ pub use cloudinit::{
     CloudInitInput, PasswordHash, cloud_init, cloud_init_applied, cloud_init_update,
 };
 pub use configure::{ConfigureInput, configure_diff};
+pub use connect::connect_pve;
 pub use error::{Error, Result};
 pub(crate) use lifecycle::sync_power_state;
 pub use mac::MacAddress;
@@ -56,8 +58,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nephos_core::provider::{Outcome, Provider, UserError, ValidationFailure};
 use nephos_core::resource::Resource;
-use nephos_store::secrets::SecretId;
-use pve_client::{Config, Guard, PveClient, TlsTrust};
+use pve_client::PveClient;
 use sqlx::PgPool;
 
 /// The VM provider (kind `vm`, ARC-07).
@@ -80,18 +81,6 @@ pub struct VmCtx {
 
 /// The default ready window: well past the 2-minute target of VM-04.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// The `proxmox_connections` row returned by [`VmCtx::connect`]:
-/// `(api_url, token_id, token_secret_id, tls_fingerprint, pool, tag, vmid_min)`.
-type ProxmoxConnectionRow = (
-    String,
-    String,
-    uuid::Uuid,
-    Option<String>,
-    String,
-    String,
-    i32,
-);
 
 /// Project quota row:
 /// `(max_vcpu, used_vcpu, max_memory_mib, used_memory_mib, max_disk_gib, used_disk_gib)`.
@@ -118,26 +107,7 @@ impl VmCtx {
         pool: &PgPool,
         secrets: &nephos_store::secrets::SecretStore,
     ) -> Result<Self> {
-        let row: Option<ProxmoxConnectionRow> = sqlx::query_as(
-            "select api_url, token_id, token_secret_id, tls_fingerprint, pool, managed_tag, \
-                     vmid_min from proxmox_connections order by id limit 1",
-        )
-        .fetch_optional(pool)
-        .await?;
-        let (api_url, token_id, secret_id, tls, pool_name, tag, vmid_min) =
-            row.ok_or(Error::NoProxmoxConnection)?;
-        let secret = secrets
-            .get(pool, SecretId::from_uuid(secret_id))
-            .await
-            .map_err(|e| Error::Secret(e.to_string()))?;
-        let secret = String::from_utf8(secret.expose().to_vec())
-            .map_err(|_| Error::Secret("token is not UTF-8".to_owned()))?;
-        let mut cfg = Config::new(&api_url, token_id, secret)?;
-        if let Some(fingerprint) = tls {
-            cfg.trust = TlsTrust::Fingerprint(fingerprint);
-        }
-        cfg.guard = Guard::new(pool_name, tag, vmid_min.max(0) as u32)?;
-        Ok(Self::new(pool.clone(), PveClient::new(cfg)?))
+        Ok(Self::new(pool.clone(), connect_pve(pool, secrets).await?))
     }
 }
 
