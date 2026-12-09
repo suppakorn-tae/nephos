@@ -141,7 +141,7 @@ pub(crate) async fn provision(
         }
         r.status.config_bumped_generation = Some(r.generation);
     }
-    if has_subnets {
+    if has_subnets || state.power() == PowerState::Stopped {
         follow::watching(r)
     } else {
         waiting_for_subnet()

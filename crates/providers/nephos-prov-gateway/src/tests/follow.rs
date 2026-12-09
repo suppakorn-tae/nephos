@@ -147,10 +147,14 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
     .chain(running(true))
     .chain(running(false))
     .chain([Call::Stop(true), Call::Task("vzstop", Some("OK"))])
+    .chain((0..2).flat_map(|_| {
+        [
+            Call::Find(Some("node-1")),
+            Call::State("stopped", None),
+            Call::SetNets(false),
+        ]
+    }))
     .chain([
-        Call::Find(Some("node-1")),
-        Call::State("stopped", None),
-        Call::SetNets(false),
         Call::Find(Some("node-1")),
         Call::State("stopped", None),
         Call::Start(true),
@@ -180,9 +184,11 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
     assert_eq!(f.reconcile(&mut r).await, wait);
     assert_eq!(f.config_version(host).await, 2);
     assert!(!bump_pending(&f).await);
-    // A stopped container stays stopped, with no more bumps.
-    assert_eq!(f.reconcile(&mut r).await, wait);
-    assert_eq!(f.config_version(host).await, 2);
+    // Once stopped, only the periodic watch is needed.
+    for _ in 0..2 {
+        assert_eq!(f.reconcile(&mut r).await, watching());
+        assert_eq!(f.config_version(host).await, 2);
+    }
 
     // A subnet returns: the container starts and gets its leg.
     sqlx::query("update resources set deleting_at = null where name = 'vneta'")
@@ -192,9 +198,9 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.config_version(host).await, 3);
     let sent = f.pve.set_nets();
-    assert_eq!(sent.len(), 4);
-    assert!(sent[..3].iter().all(Vec::is_empty));
-    assert_eq!(bridges(&sent[3]), ["vneta"]);
+    assert_eq!(sent.len(), 5);
+    assert!(sent[..4].iter().all(Vec::is_empty));
+    assert_eq!(bridges(&sent[4]), ["vneta"]);
     f.pve.assert_finished();
 }
 

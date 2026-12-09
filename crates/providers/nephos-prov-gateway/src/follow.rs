@@ -20,7 +20,7 @@ use crate::{GatewayCtx, GatewaySpec, GatewayStatus};
 /// spec changes, so a ready gateway ends with this wait instead.
 pub(crate) const WATCH_EVERY: Duration = Duration::from_secs(300);
 
-/// The outcome of a reconcile that left the gateway running and up to date.
+/// The outcome of a reconcile that left the gateway up to date.
 pub(crate) fn watching(r: &mut Resource<GatewaySpec, GatewayStatus>) -> Outcome {
     r.phase = Phase::Ready;
     Outcome::Wait("watching".into(), WATCH_EVERY)
