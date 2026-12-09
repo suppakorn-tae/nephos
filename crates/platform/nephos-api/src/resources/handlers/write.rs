@@ -239,30 +239,10 @@ pub async fn delete_resource(
     let mut tx = pool.begin().await?;
     // The row lock makes concurrent deletes take turns: the second sees
     // `deleting_at` and returns the first one's operation.
-    let current = lock_resource(&mut tx, project, &kind, id).await?;
-    if current.deleting_at.is_some() {
-        let earlier: Option<(Uuid,)> = sqlx::query_as(
-            "select id from operations where resource_id = $1 and action = 'delete' \
-             order by created_at desc, id desc limit 1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((op,)) = earlier {
-            return Ok(accepted(op));
-        }
-    }
-    let resource: ResourceView = sqlx::query_as(concat!(
-        "update resources set phase = 'deleting', deleting_at = coalesce(deleting_at, now()), \
-         updated_at = now() where id = $1 returning ",
-        cols!(),
-        ""
-    ))
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let op = insert_operation(&mut tx, &member, &resource, "delete", resource.generation).await?;
-    enqueue_reconcile(&mut tx, id, op).await?;
+    lock_resource(&mut tx, project, &kind, id).await?;
+    let op = nephos_engine::reconcile::request_delete(&mut tx, id, Some(caller.id()))
+        .await?
+        .ok_or(Error::NotFound)?;
     tx.commit().await?;
     Ok(accepted(op))
 }

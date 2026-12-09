@@ -331,6 +331,56 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
     f.pve.assert_finished();
 }
 
+#[tokio::test]
+async fn delete_in_deleting_project_removes_container_and_releases_vmid() {
+    let mut calls = create_and_start("node-1");
+    calls.extend([
+        Call::Find(Some("node-1")),
+        Call::State("stopped", None),
+        Call::Destroy(true),
+        Call::Task("vzdestroy", Some("OK")),
+    ]);
+    let Some(f) = Fixture::new(calls).await else {
+        return;
+    };
+    let host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    sqlx::query("update projects set deleting_at = now() where id = $1")
+        .bind(r.project_id.as_uuid())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // The project's finalize job waits for this delete, so it must not wait
+    // for the project: it removes the container and frees the VMID itself.
+    lease(&f, true, false).await;
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
+    assert_eq!(r.status.ct_vmid, None);
+    assert_eq!(f.placement().await, Some((None, Some(host))));
+    let vmids: i64 = sqlx::query_scalar("select count(*) from vmids")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(vmids, 0);
+    // Twice is the same: no Proxmox call, nothing reserved again.
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
+    assert_eq!(f.placement().await, Some((None, Some(host))));
+    f.pve.assert_finished();
+
+    // A stale reconcile in the deleting project still reserves nothing.
+    let mut stale = f.resource().await;
+    assert!(matches!(f.reconcile(&mut stale).await, Outcome::Wait(..)));
+    assert_eq!(f.placement().await, Some((None, Some(host))));
+}
+
 /// Marks the gateway's own reconcile job, and optionally its VPC's job, as
 /// leased by a running worker.
 async fn lease(f: &Fixture, gateway: bool, vpc: bool) {

@@ -18,17 +18,37 @@ impl Reconciler {
         resource: &mut EngineResource,
         adopt: Option<Uuid>,
     ) -> Result<ReconcileOutcome> {
-        let now = OffsetDateTime::now_utc();
-        let children = self.load_children(resource.id).await?;
-        for child_id in children {
-            let mut child = self
-                .load_resource(child_id)
-                .await?
-                .ok_or_else(|| Error::ResourceNotFound(child_id.to_string()))?;
-            if child.deleting_at.is_none() {
-                child.request_deletion(now);
+        // A parent goes only once every child is gone: a child that still
+        // waits, or failed, keeps the parent (ARC-08).
+        let mut blocked = ChildrenBlock::None;
+        for child_id in self.load_children(resource.id).await? {
+            let child = self.child_outcome(child_id).await?;
+            blocked = blocked.and(child);
+        }
+        match blocked {
+            ChildrenBlock::None => {}
+            ChildrenBlock::Wait(run_after) => {
+                let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
+                let started = OffsetDateTime::now_utc();
+                self.commit_step(
+                    resource,
+                    operation_id,
+                    seq,
+                    "wait",
+                    started,
+                    StepOutcome::Ok,
+                    Tail::Wait(run_after, CHILDREN_WAIT_REASON),
+                )
+                .await?;
+                return Ok(ReconcileOutcome::Waiting { run_after });
             }
-            Box::pin(self.delete_resource(&mut child, None)).await?;
+            ChildrenBlock::Failed(reason) => {
+                let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
+                let started = OffsetDateTime::now_utc();
+                return self
+                    .fail_delete(resource, operation_id, seq, started, reason)
+                    .await;
+            }
         }
 
         let (operation_id, seq) = self.acquire_operation(resource, adopt).await?;
@@ -91,33 +111,8 @@ impl Reconciler {
                 Ok(ReconcileOutcome::Waiting { run_after })
             }
             Step::Error(reason) => {
-                resource.set_error(reason.clone(), None);
-                let finished = OffsetDateTime::now_utc();
-                let mut tx = self.pool.begin().await?;
-                insert_step(
-                    &mut tx,
-                    operation_id,
-                    seq,
-                    "delete",
-                    started,
-                    finished,
-                    StepOutcome::Failed,
-                )
-                .await?;
-                update_resource(&mut tx, resource).await?;
-                sqlx::query(
-                    "update operations set status = 'failed', finished_at = $2, error_message = $3
-                     where id = $1",
-                )
-                .bind(operation_id)
-                .bind(finished)
-                .bind(&reason)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                Ok(ReconcileOutcome::Errored {
-                    reason: resource.error_reason.clone().unwrap_or_default(),
-                })
+                self.fail_delete(resource, operation_id, seq, started, reason)
+                    .await
             }
         }
     }
@@ -192,5 +187,115 @@ impl Reconciler {
         notify(&mut tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Drives one owned child's delete and says whether it holds the parent.
+    ///
+    /// The child's marker is persisted first, so its own jobs (a wait, a
+    /// follow-up step) run its delete and never a reconcile that would build
+    /// it again. A child with a job of its own is left to that job, which
+    /// runs under the child's lease: running its provider here as well would
+    /// race it.
+    async fn child_outcome(&self, child_id: Uuid) -> Result<ChildrenBlock> {
+        sqlx::query(
+            "update resources set phase = 'deleting', deleting_at = now(), updated_at = now()
+             where id = $1 and deleting_at is null",
+        )
+        .bind(child_id)
+        .execute(&self.pool)
+        .await?;
+        let own_job: Option<OffsetDateTime> =
+            sqlx::query_scalar("select min(run_after) from jobs where resource_id = $1")
+                .bind(child_id)
+                .fetch_one(&self.pool)
+                .await?;
+        if let Some(run_after) = own_job {
+            let poll = OffsetDateTime::now_utc()
+                + TimeDuration::try_from(CHILD_POLL).unwrap_or(TimeDuration::ZERO);
+            return Ok(ChildrenBlock::Wait(run_after.max(poll)));
+        }
+        // Gone meanwhile: its own job finished the delete.
+        let Some(mut child) = self.load_resource(child_id).await? else {
+            return Ok(ChildrenBlock::None);
+        };
+        Ok(
+            match Box::pin(self.delete_resource(&mut child, None)).await? {
+                ReconcileOutcome::Deleting | ReconcileOutcome::Current => ChildrenBlock::None,
+                ReconcileOutcome::Waiting { run_after } => ChildrenBlock::Wait(run_after),
+                ReconcileOutcome::Errored { reason } => ChildrenBlock::Failed(format!(
+                    "could not delete the owned {} {}: {reason}",
+                    child.kind, child.name
+                )),
+            },
+        )
+    }
+
+    /// Ends a delete that cannot go on: the failed step, the resource's
+    /// `error` state and the failed operation, in one transaction. The row
+    /// stays.
+    async fn fail_delete(
+        &self,
+        resource: &mut EngineResource,
+        operation_id: Uuid,
+        seq: u32,
+        started: OffsetDateTime,
+        reason: String,
+    ) -> Result<ReconcileOutcome> {
+        resource.set_error(reason.clone(), None);
+        let finished = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
+        insert_step(
+            &mut tx,
+            operation_id,
+            seq,
+            "delete",
+            started,
+            finished,
+            StepOutcome::Failed,
+        )
+        .await?;
+        update_resource(&mut tx, resource).await?;
+        sqlx::query(
+            "update operations set status = 'failed', finished_at = $2, error_message = $3
+             where id = $1",
+        )
+        .bind(operation_id)
+        .bind(finished)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ReconcileOutcome::Errored {
+            reason: resource.error_reason.clone().unwrap_or_default(),
+        })
+    }
+}
+
+/// Why a parent's delete waits while it still has children.
+const CHILDREN_WAIT_REASON: &str = "owned resources are still being deleted";
+
+/// How long a parent waits, at least, before it looks at a child that its
+/// own job is deleting.
+const CHILD_POLL: StdDuration = StdDuration::from_secs(5);
+
+/// What the owned children leave for their parent's delete.
+enum ChildrenBlock {
+    /// Every child is gone: the parent may go.
+    None,
+    /// A child is still being deleted; look again at this time.
+    Wait(OffsetDateTime),
+    /// A child's delete failed for this reason; the parent stays.
+    Failed(String),
+}
+
+impl ChildrenBlock {
+    /// Both children's verdicts: a failure wins, then the earliest wait.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Failed(reason), _) | (_, Self::Failed(reason)) => Self::Failed(reason),
+            (Self::Wait(a), Self::Wait(b)) => Self::Wait(a.min(b)),
+            (Self::Wait(at), Self::None) | (Self::None, Self::Wait(at)) => Self::Wait(at),
+            (Self::None, Self::None) => Self::None,
+        }
     }
 }

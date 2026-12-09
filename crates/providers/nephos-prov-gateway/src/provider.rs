@@ -139,22 +139,16 @@ impl Provider for GatewayProvider {
             }
         }
         r.status.task = None;
-        match mark_deleting_and_release_vmid(&ctx.pool, id).await {
-            Ok(Deletion::Released) => {
-                r.status.ct_vmid = None;
-                if let Some((_, Some(host_id))) = placed
-                    && let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await
-                {
-                    return Outcome::Failed(database_error(error));
-                }
-                Outcome::Done
-            }
-            Ok(Deletion::ProjectDeleting) => Outcome::Wait(
-                "project deletion is in progress".into(),
-                Duration::from_secs(5),
-            ),
-            Err(error) => Outcome::Failed(error),
+        if let Err(error) = mark_deleting_and_release_vmid(&ctx.pool, id).await {
+            return Outcome::Failed(error);
         }
+        r.status.ct_vmid = None;
+        if let Some((_, Some(host_id))) = placed
+            && let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await
+        {
+            return Outcome::Failed(database_error(error));
+        }
+        Outcome::Done
     }
 }
 
@@ -267,11 +261,6 @@ async fn allocate_and_place(
     }))
 }
 
-enum Deletion {
-    Released,
-    ProjectDeleting,
-}
-
 /// Persists the deletion marker and returns the stored VMID and host, or
 /// `None` once the gateway row is gone.
 async fn mark_deleting(
@@ -293,14 +282,15 @@ async fn mark_deleting(
         .map_err(database_error)
 }
 
-async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<Deletion, UserError> {
+/// Releases the gateway's VMID, also in a deleting project: the project's
+/// resources are deleted through their providers before its finalize job runs
+/// the row cascade, so the cascade waits for this delete, never the reverse.
+async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<(), UserError> {
     let mut tx = pool.begin().await.map_err(database_error)?;
-    if lock_project_for_vmid(&mut tx, id).await? {
-        // The project cascade releases the captured VMID by number. Keep
-        // the reference until the cascade removes it and frees the number.
-        tx.commit().await.map_err(database_error)?;
-        return Ok(Deletion::ProjectDeleting);
-    }
+    // Only for the lock order (project, then gateway rows), the same as
+    // allocation and the cascade take, so a cascade that still runs, for
+    // whatever reason, serializes with this release.
+    lock_project_for_vmid(&mut tx, id).await?;
 
     // Recursive deletion may only mark the engine's in-memory resource.
     // Persist the marker with the release, locking the resource before its
@@ -331,13 +321,14 @@ async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<Delet
             .map_err(database_error)?;
     }
     tx.commit().await.map_err(database_error)?;
-    Ok(Deletion::Released)
+    Ok(())
 }
 
 async fn lock_project_for_vmid(conn: &mut PgConnection, id: Uuid) -> Result<bool, UserError> {
-    // The cascade marks the project before collecting its VMIDs. This
-    // shared lock makes each reservation or release commit before that
-    // marker, or see the marker and leave the VMID to the cascade.
+    // A shared lock on the project row: the cascade locks it for update
+    // before it collects VMIDs, so a reservation or release commits before
+    // the cascade looks, or after it. Says whether the project is deleting:
+    // a deleting project must not reserve a VMID.
     let deleting: Option<bool> = sqlx::query_scalar(
         "select p.deleting_at is not null
          from projects p join resources r on r.project_id = p.id

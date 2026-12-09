@@ -1,13 +1,11 @@
-//! Project lifecycle: default VPC + subnet on create, full cascade delete on delete.
+//! Project lifecycle: default VPC + subnet on create; on delete, provider
+//! teardown of every resource, then a finalize job.
 //!
-//! Project is a top-level resource kind that is not (yet) part of the closed
-//! [`Kind`](nephos_core::kinds::Kind) set, so its lifecycle is managed here
-//! instead of through a registered provider. On create, a default VPC and
-//! subnet are added as child resources of the project. On delete, every
-//! resource owned by the project is removed children-first (ARC-08) and its
-//! IPAM/VMID allocations are released. Every step is idempotent (ARC-03):
-//! running create or delete twice gives the same result, and partial failures
-//! are safe to retry.
+//! Project is not (yet) part of the closed [`Kind`](nephos_core::kinds::Kind)
+//! set, so its lifecycle is managed here instead of through a provider. On
+//! delete, [`request_delete`] asks the engine to delete every top-level
+//! resource through its provider (children first, ARC-08), and the finalize
+//! job runs [`cascade_delete_project`] once none is left (all idempotent).
 
 use nephos_core::ids::ResourceId;
 use sqlx::PgPool;
@@ -16,8 +14,10 @@ use uuid::Uuid;
 
 mod cascade;
 mod error;
+mod teardown;
 pub use self::cascade::cascade_delete_project;
 pub use self::error::{Error, Result};
+pub use self::teardown::*;
 
 /// Name of the project's first (default) VPC.
 const DEFAULT_VPC_NAME: &str = "default-vpc";

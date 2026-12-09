@@ -92,55 +92,6 @@ async fn stale_reconcile_cannot_reallocate_after_recursive_delete() {
 }
 
 #[tokio::test]
-async fn gateway_delete_waits_for_project_to_release_its_vmid() {
-    let Some(f) = Fixture::new([]).await else {
-        return;
-    };
-    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    let project = f.resource().await.project_id.as_uuid();
-    sqlx::query("update resources set deleting_at = now() where id = $1")
-        .bind(f.id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let mut deletion = f.pool.begin().await.unwrap();
-    sqlx::query("update projects set deleting_at = now() where id = $1")
-        .bind(project)
-        .execute(&mut *deletion)
-        .await
-        .unwrap();
-
-    let mut worker = Box::pin(f.run());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut worker)
-            .await
-            .is_err()
-    );
-    deletion.commit().await.unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .unwrap();
-    assert!(matches!(outcome, ReconcileOutcome::Waiting { .. }));
-
-    // Even on retry, keep the subtype and its reference until the cascade
-    // has captured it. Image test boot allocates without a referencing row.
-    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    assert_eq!(f.placement().await, Some((Some(DEFAULT_VMID_MIN), None)));
-    let other = allocate_vmid(&f.pool, VmidPurpose::Vm, DEFAULT_VMID_MIN)
-        .await
-        .unwrap();
-    assert_eq!(other, DEFAULT_VMID_MIN + 1);
-    cascade_delete_project(&f.pool, project).await.unwrap();
-    assert_eq!(f.placement().await, None);
-    let reused = allocate_vmid(&f.pool, VmidPurpose::Vm, DEFAULT_VMID_MIN)
-        .await
-        .unwrap();
-    assert_eq!(reused, DEFAULT_VMID_MIN);
-    cascade_delete_project(&f.pool, project).await.unwrap();
-    assert_vm_reservations(&f.pool, &[reused, other]).await;
-}
-
-#[tokio::test]
 async fn project_cascade_preserves_a_vmid_reused_after_gateway_delete() {
     let Some(f) = Fixture::new([]).await else {
         return;

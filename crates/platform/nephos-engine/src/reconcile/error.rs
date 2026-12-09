@@ -12,6 +12,9 @@ pub enum Error {
     /// A queue operation failed.
     #[error("queue: {0}")]
     Queue(#[from] crate::queue::Error),
+    /// A project finalize step failed.
+    #[error("project: {0}")]
+    Project(#[from] crate::project::Error),
     /// No provider is registered for the resource's kind.
     #[error("no provider registered for kind {0:?}")]
     ProviderNotRegistered(String),

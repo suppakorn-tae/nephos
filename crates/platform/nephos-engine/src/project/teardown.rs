@@ -1,0 +1,103 @@
+//! Project delete through the providers: delete requests for the top-level resources, then the finalize job.
+
+use std::time::Duration;
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::Result;
+use super::cascade::{cascade_in, lock_project};
+
+/// The job type of the finalize job, one per project (`project-finalize:<id>`).
+pub const FINALIZE_JOB: &str = "project-finalize";
+
+/// How often the finalize job looks again while the project has resources.
+pub const FINALIZE_EVERY: Duration = Duration::from_secs(15);
+
+/// The finalize job's dedupe key for `project_id`.
+pub fn finalize_key(project_id: Uuid) -> String {
+    format!("{FINALIZE_JOB}:{project_id}")
+}
+
+/// The project a finalize job's dedupe key names.
+pub fn finalize_project_id(dedupe_key: &str) -> Option<Uuid> {
+    dedupe_key
+        .strip_prefix(FINALIZE_JOB)?
+        .strip_prefix(':')?
+        .parse()
+        .ok()
+}
+
+/// Marks every live top-level resource of the project as deleting and
+/// enqueues its reconcile job with a `delete` operation, the same way
+/// `DELETE /api/projects/{id}/{kind}/{resource_id}` does. The engine then
+/// deletes children first through the providers (ARC-08). Idempotent:
+/// resources already deleting keep their operation.
+///
+/// Also queues the project's finalize job ([`finalize`]), which removes what
+/// is left once no resource remains. Everything commits in one transaction.
+pub async fn request_delete(pool: &PgPool, project_id: Uuid, actor: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let top_level: Vec<Uuid> = sqlx::query_scalar(
+        "select id from resources where project_id = $1 and parent_id is null order by id",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in top_level {
+        crate::reconcile::request_delete(&mut tx, id, Some(actor)).await?;
+    }
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, run_after)
+         values ($1, $2, clock_timestamp() + $3)
+         on conflict (dedupe_key) do nothing",
+    )
+    .bind(FINALIZE_JOB)
+    .bind(finalize_key(project_id))
+    .bind(FINALIZE_EVERY)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What one finalize run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finalized {
+    /// The project still has resources: nothing was touched. Run again later.
+    Waiting,
+    /// The leftovers are gone (or there is nothing to finalize): the job ends.
+    Done,
+}
+
+/// The final step of a project delete: does nothing while the project still
+/// has resources, and runs the row cascade ([`super::cascade_delete_project`])
+/// once it has none.
+///
+/// The check and the cascade share one transaction under the project row
+/// lock, which also holds back a resource insert into the project, so the
+/// cascade never removes a row whose provider has not torn it down. A
+/// missing project, or one that is not deleting, is `Done` without changes.
+/// Running it twice gives the same result (ARC-03).
+pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
+    let mut tx = pool.begin().await?;
+    if lock_project(&mut tx, project_id).await? != Some(true) {
+        tx.commit().await?;
+        return Ok(Finalized::Done);
+    }
+    let remaining: bool =
+        sqlx::query_scalar("select exists (select 1 from resources where project_id = $1)")
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if remaining {
+        tx.rollback().await?;
+        return Ok(Finalized::Waiting);
+    }
+    cascade_in(&mut tx, project_id).await?;
+    tx.commit().await?;
+    Ok(Finalized::Done)
+}
+
+#[cfg(test)]
+mod tests;

@@ -31,6 +31,63 @@ pub async fn request_reconcile(
     notify(conn).await
 }
 
+/// Asks for the deletion of `resource_id` in the caller's transaction: marks
+/// it deleting, records a `delete` operation by `actor` and queues its
+/// reconcile ([`request_reconcile`]). Returns the delete operation, or `None`
+/// when the resource does not exist.
+///
+/// The resource row is locked first, so concurrent requests take turns. A
+/// resource already deleting keeps its latest delete operation and gets no
+/// second one (ARC-03).
+pub async fn request_delete(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    actor: Option<Uuid>,
+) -> std::result::Result<Option<Uuid>, sqlx::Error> {
+    let deleting: Option<bool> = sqlx::query_scalar(
+        "select deleting_at is not null from resources where id = $1 for update",
+    )
+    .bind(resource_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(deleting) = deleting else {
+        return Ok(None);
+    };
+    if deleting {
+        let earlier: Option<Uuid> = sqlx::query_scalar(
+            "select id from operations where resource_id = $1 and action = 'delete'
+             order by created_at desc, id desc limit 1",
+        )
+        .bind(resource_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if earlier.is_some() {
+            return Ok(earlier);
+        }
+    }
+    sqlx::query(
+        "update resources set phase = 'deleting', deleting_at = coalesce(deleting_at, now()),
+                updated_at = now()
+         where id = $1",
+    )
+    .bind(resource_id)
+    .execute(&mut *conn)
+    .await?;
+    // Kind and name are copied so the operation reads well after the row goes (DB-08).
+    let operation_id: Uuid = sqlx::query_scalar(
+        "insert into operations (project_id, resource_id, resource_kind, resource_name, action,
+                                 actor_id, target_generation)
+         select project_id, id, kind, name, 'delete', $2, generation from resources where id = $1
+         returning id",
+    )
+    .bind(resource_id)
+    .bind(actor)
+    .fetch_one(&mut *conn)
+    .await?;
+    request_reconcile(conn, resource_id, operation_id).await?;
+    Ok(Some(operation_id))
+}
+
 pub(super) async fn notify(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
     sqlx::query("select pg_notify($1, '')")
         .bind(DEFAULT_CHANNEL)
