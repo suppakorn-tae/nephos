@@ -1,0 +1,138 @@
+//! A built gateway follows its VPC and is rebuilt when lost (NET-11, ARC-03).
+
+use super::create::create_and_start;
+use super::*;
+
+/// The calls of a reconcile that finds a running container.
+fn running(sync: bool) -> Vec<Call> {
+    vec![
+        Call::Find(Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(sync),
+    ]
+}
+
+/// A gateway built on node-1 with one subnet, `vneta`.
+async fn built(
+    more: impl IntoIterator<Item = Call>,
+) -> Option<(Fixture, uuid::Uuid, Resource<GatewaySpec, GatewayStatus>)> {
+    let mut calls = create_and_start("node-1");
+    calls.extend(more);
+    let f = Fixture::new(calls).await?;
+    let host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert!(r.status.created);
+    Some((f, host, r))
+}
+
+fn bridges(legs: &[LxcNet]) -> Vec<&str> {
+    legs.iter().map(|leg| leg.bridge.as_str()).collect()
+}
+
+#[tokio::test]
+async fn adding_a_subnet_adds_a_leg_and_bumps_the_host() {
+    let Some((f, host, mut r)) = built(running(true)).await else {
+        return;
+    };
+    assert_eq!(f.config_version(host).await, 1);
+    f.subnet("10.10.41.0/24", "vnetb", false).await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    let sent = f.pve.set_nets();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(bridges(&sent[0]), ["vneta", "vnetb"]);
+    assert_eq!(sent[0][1].ip.as_deref(), Some("10.10.41.2/24"));
+    assert_eq!(sent[0][1].gateway, None);
+    assert_eq!(f.config_version(host).await, 2);
+    assert_eq!(f.pve.created().len(), 1);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn removing_a_subnet_removes_its_leg() {
+    let Some(f) = Fixture::new(create_and_start("node-1").into_iter().chain(running(true))).await
+    else {
+        return;
+    };
+    let host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.subnet("10.10.41.0/24", "vnetb", false).await;
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    sqlx::query("update resources set deleting_at = now() where name = 'vnetb'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    let sent = f.pve.set_nets();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(bridges(&sent[0]), ["vneta"]);
+    assert_eq!(sent[0][0].gateway.as_deref(), Some("10.10.40.1"));
+    assert_eq!(f.config_version(host).await, 2);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn unchanged_subnets_send_no_update() {
+    let Some((f, host, mut r)) = built(running(false)).await else {
+        return;
+    };
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    // Proxmox reported no change: the legs were the created ones and the
+    // host config was not bumped again.
+    let sent = f.pve.set_nets();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(bridges(&sent[0]), ["vneta"]);
+    assert_eq!(sent[0], f.pve.created()[0].nets);
+    assert_eq!(f.config_version(host).await, 1);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_deleted_container_is_recreated() {
+    let Some((f, host, mut r)) = built([
+        Call::Find(None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    assert_eq!(f.config_version(host).await, 1);
+    // The container was created with its legs: no leg update.
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(f.pve.created().len(), 2);
+    assert!(f.pve.set_nets().is_empty());
+    assert!(r.status.created);
+    // The agent is told about the new container.
+    assert_eq!(f.config_version(host).await, 2);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
+    let Some((f, host1, mut r)) = built([
+        Call::Ensure("node-2", false),
+        // Left on the old node: no stop, no delete.
+        Call::Find(Some("node-1")),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    let host2 = f.host_with_storage("node-2").await;
+    f.put_in_maintenance(host1).await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(r.status.node.as_deref(), Some("node-2"));
+    assert_eq!(f.pve.created().len(), 2);
+    assert_eq!(f.placement().await.map(|p| p.1), Some(Some(host2)));
+    assert_eq!(f.config_version(host2).await, 1);
+    assert_eq!(f.config_version(host1).await, 1);
+    f.pve.assert_finished();
+}

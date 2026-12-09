@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pve_client::{Lxc, LxcCreate, PveClient, Result, Upid, VmStatus};
+use pve_client::{Lxc, LxcCreate, LxcNet, PveClient, Result, Upid, VmStatus};
 
 #[async_trait]
 pub trait GatewayPve: Send + Sync {
@@ -28,6 +28,9 @@ pub trait GatewayPve: Send + Sync {
     async fn stop_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
 
     async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
+
+    /// Sets the container's legs; `true` when Proxmox was asked to change them.
+    async fn set_lxc_nets(&self, vmid: u32, nets: &[LxcNet]) -> Result<bool>;
 }
 
 #[async_trait]
@@ -67,5 +70,9 @@ impl GatewayPve for PveClient {
 
     async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
         PveClient::delete_lxc(self, vmid).await
+    }
+
+    async fn set_lxc_nets(&self, vmid: u32, nets: &[LxcNet]) -> Result<bool> {
+        PveClient::set_lxc_nets(self, vmid, nets).await
     }
 }

@@ -14,7 +14,7 @@ use nephos_engine::queue::{NewJob, Queue};
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_ipam::DEFAULT_VMID_MIN;
 use nephos_store::{Database, TestDatabase};
-use pve_client::{Lxc, LxcCreate, Upid, VmStatus};
+use pve_client::{Lxc, LxcCreate, LxcNet, Upid, VmStatus};
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
@@ -22,6 +22,7 @@ use super::*;
 
 mod create;
 mod deletion;
+mod follow;
 mod sizing;
 mod template;
 
@@ -51,11 +52,15 @@ enum Call {
     Task(&'static str, Option<&'static str>),
     /// A container task wait that fails with an API error.
     TaskError(&'static str, u16, &'static str),
+    /// `set_lxc_nets`: whether Proxmox changed a leg. The legs are recorded.
+    SetNets(bool),
 }
 
 struct FakePve {
     calls: Mutex<VecDeque<Call>>,
     created: Mutex<Vec<LxcCreate>>,
+    /// The legs of every `set_lxc_nets` call.
+    nets: Mutex<Vec<Vec<LxcNet>>>,
 }
 
 impl FakePve {
@@ -80,6 +85,10 @@ impl FakePve {
 
     fn created(&self) -> Vec<LxcCreate> {
         self.created.lock().unwrap().clone()
+    }
+
+    fn set_nets(&self) -> Vec<Vec<LxcNet>> {
+        self.nets.lock().unwrap().clone()
     }
 }
 
@@ -220,6 +229,21 @@ impl GatewayPve for FakePve {
             call => panic!("unexpected delete_lxc, expected {call:?}"),
         }
     }
+
+    async fn set_lxc_nets(&self, _vmid: u32, nets: &[LxcNet]) -> pve_client::Result<bool> {
+        match self.next_call() {
+            Call::SetNets(changed) => {
+                self.nets.lock().unwrap().push(nets.to_vec());
+                Ok(changed)
+            }
+            call => panic!("unexpected set_lxc_nets, expected {call:?}"),
+        }
+    }
+}
+
+/// What a reconcile that left the gateway running returns.
+fn watching() -> Outcome {
+    Outcome::Wait("watching".into(), Duration::from_secs(300))
 }
 
 fn upid(node: &str) -> Upid {
@@ -280,6 +304,7 @@ impl Fixture {
             pve: Arc::new(FakePve {
                 calls: Mutex::new(calls.into_iter().collect()),
                 created: Mutex::new(Vec::new()),
+                nets: Mutex::new(Vec::new()),
             }),
             id,
             _test: test,

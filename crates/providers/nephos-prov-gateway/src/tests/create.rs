@@ -46,7 +46,7 @@ impl Fixture {
         host
     }
 
-    async fn config_version(&self, host: uuid::Uuid) -> i64 {
+    pub(super) async fn config_version(&self, host: uuid::Uuid) -> i64 {
         sqlx::query_scalar("select config_version from hosts where id = $1")
             .bind(host)
             .fetch_one(&self.pool)
@@ -54,7 +54,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn reconcile(&self, r: &mut Resource<GatewaySpec, GatewayStatus>) -> Outcome {
+    pub(super) async fn reconcile(&self, r: &mut Resource<GatewaySpec, GatewayStatus>) -> Outcome {
         GatewayProvider.reconcile(&self.ctx(), r).await
     }
 }
@@ -80,7 +80,7 @@ async fn create_with_two_subnets() -> Option<LxcCreate> {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     f.subnet("10.10.42.0/24", "vnetc", true).await;
     let mut r = f.resource().await;
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     f.pve.assert_finished();
     let created = f.pve.created();
     assert_eq!(created.len(), 1);
@@ -157,6 +157,7 @@ async fn a_retry_after_create_does_not_create_twice() {
         Call::State("stopped", None),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
+        Call::SetNets(false),
         // A retry that lost its checkpoint waits for Proxmox's lock.
         Call::Find(Some("node-1")),
         Call::State("stopped", Some("create")),
@@ -170,7 +171,7 @@ async fn a_retry_after_create_does_not_create_twice() {
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     assert_eq!(r.status.task, Some(ct_upid("vzcreate").to_string()));
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.task, None);
     assert_eq!(
         f.reconcile(&mut r).await,
@@ -191,8 +192,10 @@ async fn starts_a_stopped_container() {
         Call::State("stopped", None),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
+        Call::SetNets(false),
         Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::SetNets(false),
     ])
     .await
     else {
@@ -202,7 +205,7 @@ async fn starts_a_stopped_container() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
     for _ in 0..2 {
-        assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+        assert_eq!(f.reconcile(&mut r).await, watching());
         assert_eq!(r.status.task, None);
     }
     assert!(f.pve.created().is_empty());
@@ -211,7 +214,13 @@ async fn starts_a_stopped_container() {
 
 #[tokio::test]
 async fn bumps_the_host_config_once_per_generation() {
-    let running = || [Call::Find(Some("node-1")), Call::State("running", None)];
+    let running = || {
+        [
+            Call::Find(Some("node-1")),
+            Call::State("running", None),
+            Call::SetNets(false),
+        ]
+    };
     let mut calls = vec![Call::Ensure("node-1", false)];
     for _ in 0..3 {
         calls.extend(running());
@@ -223,12 +232,12 @@ async fn bumps_the_host_config_once_per_generation() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
     for _ in 0..2 {
-        assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+        assert_eq!(f.reconcile(&mut r).await, watching());
         assert_eq!(f.config_version(host).await, 1);
         assert_eq!(r.status.config_bumped_generation, Some(r.generation));
     }
     r.bump_generation();
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.config_version(host).await, 2);
     f.pve.assert_finished();
 }
@@ -253,10 +262,18 @@ async fn a_leftover_on_another_node_is_removed_before_create() {
     else {
         return;
     };
+    // The old node's host is healthy (but sorts after node-2), so its
+    // container is removed.
+    let old = f.host("node-1").await;
+    sqlx::query("update hosts set name = 'zz-node-1' where id = $1")
+        .bind(old)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     f.host_with_storage("node-2").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.node.as_deref(), Some("node-2"));
     assert_eq!(f.pve.created().len(), 1);
     f.pve.assert_finished();
@@ -301,7 +318,7 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
     let host = f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.config_version(host).await, 1);
 
     // Delete runs under the gateway's own job: its lease does not block it.
@@ -346,7 +363,7 @@ async fn delete_in_deleting_project_removes_container_and_releases_vmid() {
     let host = f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     sqlx::query("update projects set deleting_at = now() where id = $1")
         .bind(r.project_id.as_uuid())
         .execute(&f.pool)
@@ -425,7 +442,7 @@ async fn recursive_delete_waits_for_a_running_gateway_reconcile() {
     let host = f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
 
     // The VPC's delete recurses into the gateway while another worker still
     // runs the gateway's reconcile: no Proxmox call, nothing released.
@@ -510,7 +527,7 @@ async fn a_container_gone_after_find_waits() {
             Duration::from_secs(5)
         )
     );
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     f.pve.assert_finished();
 }
 
@@ -528,6 +545,7 @@ async fn a_lost_container_task_rechecks_proxmox() {
         Call::State("stopped", None),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
+        Call::SetNets(false),
     ])
     .await
     else {
@@ -537,7 +555,7 @@ async fn a_lost_container_task_rechecks_proxmox() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
-    assert_eq!(f.reconcile(&mut r).await, Outcome::Done);
+    assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.pve.created().len(), 1);
     f.pve.assert_finished();
 }

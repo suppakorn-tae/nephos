@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
+use crate::follow;
 use crate::provider::database_error;
 use crate::task::{TaskKind, pve_call_failed, run_task};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
@@ -50,13 +51,18 @@ pub(crate) async fn provision(
     let create = match existing {
         Some(lxc) if lxc.node != node => {
             // A leftover from an earlier host. Remove it before creating here.
-            if let Err(outcome) = remove_found(ctx, &mut r.status, vmid, deadline).await {
+            if let Err(outcome) =
+                follow::clear_leftover(ctx, &mut r.status, vmid, &lxc.node, deadline).await
+            {
                 return outcome;
             }
             true
         }
         Some(_) => false,
-        None => true,
+        None => {
+            follow::note_missing(&mut r.status);
+            true
+        }
     };
     if create {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
@@ -89,6 +95,7 @@ pub(crate) async fn provision(
             return outcome;
         }
     }
+    r.status.created = true;
 
     let state = match container_state(ctx, vmid).await {
         Ok(state) => state,
@@ -110,13 +117,18 @@ pub(crate) async fn provision(
         }
     }
 
+    // A container created in this run already has these legs.
+    if !create && let Err(outcome) = follow::sync_legs(ctx, vmid, host_id, &legs(&subnets)).await {
+        return outcome;
+    }
+
     if r.status.config_bumped_generation != Some(r.generation) {
         if let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await {
             return Outcome::Failed(database_error(error));
         }
         r.status.config_bumped_generation = Some(r.generation);
     }
-    Outcome::Done
+    follow::watching(r)
 }
 
 /// The container's memory, CPU weight and swap.
@@ -165,7 +177,7 @@ pub(crate) async fn remove_container(
 }
 
 /// Stops and deletes container `vmid`, which was just found.
-async fn remove_found(
+pub(crate) async fn remove_found(
     ctx: &GatewayCtx,
     status: &mut GatewayStatus,
     vmid: u32,
