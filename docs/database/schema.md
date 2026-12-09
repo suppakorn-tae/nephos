@@ -420,6 +420,8 @@ Subtype gateway: the VPC's LXC (dnsmasq, cloudflared, tailscaled). Owned by its 
 | `host_id` | `uuid` | yes | FK |  | NULL until placed |
 | `config_version` | `bigint` |  |  | `0` | in host NodeConfig |
 | `memory_mib` | `integer` | yes |  |  | Memory allocated to the gateway container in MiB (NET-11, CAP-02) |
+| `stale_ct_vmid` | `integer` | yes | FK |  | VMID of a container left behind on another host after a move; NULL once removed and released (NET-11) |
+| `stale_node` | `text` | yes |  |  | Node that still holds the stale container; set together with `stale_ct_vmid` |
 
 - **PK** `(id)`
 - **Unique** `(vpc_id)`
@@ -427,9 +429,11 @@ Subtype gateway: the VPC's LXC (dnsmasq, cloudflared, tailscaled). Owned by its 
 - **FK** `(id, kind) -> resources(id, kind)` — on delete cascade
 - **FK** `(vpc_id) -> vpcs(id)` — on delete restrict
 - **FK** `(ct_vmid) -> vmids(vmid)` — on delete restrict
+- **FK** `(stale_ct_vmid) -> vmids(vmid)` — on delete restrict
 - **FK** `(host_id) -> hosts(id)` — on delete restrict
 - **Check** `kind = 'gateway'`
 - **Check** `memory_mib is null or memory_mib between 64 and 65536`
+- **Check** `(stale_ct_vmid is null) = (stale_node is null)`
 - **Index** `(host_id)` — — FK: joins, and delete checks on hosts
 
 ### `subnets`
