@@ -34,6 +34,7 @@ jobs:
               /^crates\/platform\/nephos-ipam\//,
               /^crates\/clients\/pve-client\//,
               /^crates\/bin\/nephos-node\//,
+              /^crates\/providers\/nephos-prov-gateway\//,
               /^crates\/platform\/nephos-api\/src\/auth\//,
               /^crates\/platform\/nephos-store\/src\/secrets\//,
               /^Cargo\.toml$/,
