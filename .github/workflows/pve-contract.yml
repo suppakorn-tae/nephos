@@ -114,6 +114,9 @@ jobs:
           cargo test -p pve-client --features contract --test contract --locked -- --nocapture
           cargo test -p nephos-prov-image --features contract --test contract --locked -- --nocapture
 
+      - name: Smoke test nephos-node unit sandbox
+        run: ci/pve/check-node-unit.sh
+
       - name: Console contract tests
         run: |
           cargo test -p pve-client --features contract --test contract_console --locked -- --nocapture

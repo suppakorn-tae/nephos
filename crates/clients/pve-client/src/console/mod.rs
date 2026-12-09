@@ -9,12 +9,34 @@
 mod socket;
 pub use socket::ConsoleSocket;
 
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::client::{GuestKind, PveClient};
 use crate::config::Secret;
 use crate::error::{Error, Result};
 use crate::task::Upid;
+
+/// Proxmox sends console ports as numbers or strings (9.3 answers vncproxy
+/// with `"port": "5900"`); accept both forms, still validating the u16 range.
+fn flex_port<'de, D>(d: D) -> std::result::Result<u16, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Value::deserialize(d)? {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| D::Error::custom("console port out of u16 range")),
+        Value::String(s) => s
+            .parse()
+            .map_err(|e| D::Error::custom(format!("invalid console port {s:?}: {e}"))),
+        other => Err(D::Error::custom(format!(
+            "expected a number or string console port, got {other}"
+        ))),
+    }
+}
 
 /// A console ticket, valid for one short session.
 #[derive(Debug, Clone)]
@@ -64,6 +86,7 @@ struct TermProxyResponse {
     #[serde(default)]
     user: String,
     ticket: String,
+    #[serde(deserialize_with = "flex_port")]
     port: u16,
     #[serde(default)]
     upid: Option<String>,
@@ -78,6 +101,7 @@ struct VncProxyResponse {
     password: Option<String>,
     #[serde(default)]
     cert: Option<String>,
+    #[serde(deserialize_with = "flex_port")]
     port: u16,
     #[serde(default)]
     upid: Option<String>,
@@ -168,5 +192,33 @@ mod tests {
         assert!(parse_upid(None).unwrap().is_none());
         assert!(parse_upid(Some(String::new())).unwrap().is_none());
         assert!(parse_upid(Some("nope".into())).is_err());
+    }
+
+    #[test]
+    fn console_ports_accept_number_and_string_forms() {
+        // PVE 9.3 answers vncproxy with the port as a JSON string; numbers
+        // must keep working, and garbage must still fail (both endpoints).
+        let vnc_number: VncProxyResponse =
+            serde_json::from_str(r#"{"ticket":"t","port":5900}"#).unwrap();
+        let vnc_string: VncProxyResponse =
+            serde_json::from_str(r#"{"ticket":"t","port":"5901"}"#).unwrap();
+        assert_eq!(vnc_number.port, 5900);
+        assert_eq!(vnc_string.port, 5901);
+
+        let term_number: TermProxyResponse =
+            serde_json::from_str(r#"{"ticket":"t","port":5900}"#).unwrap();
+        let term_string: TermProxyResponse =
+            serde_json::from_str(r#"{"ticket":"t","port":"5902"}"#).unwrap();
+        assert_eq!(term_number.port, 5900);
+        assert_eq!(term_string.port, 5902);
+
+        assert!(
+            serde_json::from_str::<VncProxyResponse>(r#"{"ticket":"t","port":70000}"#).is_err(),
+            "out-of-range number must fail"
+        );
+        assert!(
+            serde_json::from_str::<VncProxyResponse>(r#"{"ticket":"t","port":"nope"}"#).is_err(),
+            "unparseable string must fail"
+        );
     }
 }
