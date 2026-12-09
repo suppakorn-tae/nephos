@@ -90,6 +90,44 @@ if ! wait_for "container $CT_ID pinging the gateway $GATEWAY" 180 gw_pings; then
   lab_ssh 1 sysctl net.ipv4.conf.all.arp_ignore net.ipv4.conf.all.arp_filter \
     "net.ipv4.conf.$VNET.arp_ignore" "net.ipv4.conf.$VNET.arp_filter" 2>&1 || true
   lab_ssh 1 ip route get "$GATEWAY" from "$CT_IP" iif "$VNET" 2>&1 || true
+  # Mechanism evidence for the ARP failure (product-signal triage): where the
+  # container's MAC lives in each node's FDB (local veth or VXLAN tunnel), the
+  # full IPv4 picture on node-1 (gateway vs egress VIP), and the wire-level ARP
+  # exchange during a fresh ping — captured on labv, the container's veth and
+  # the VXLAN device, so a reply node-1 emits but the bridge misdirects into
+  # the tunnel shows up as labv TX without veth RX.
+  log "diagnostics: FDB on node-1 and node-2 (where does the container's MAC point?)"
+  lab_ssh 1 bridge fdb show 2>&1 || true
+  lab_ssh 2 bridge fdb show 2>&1 || true
+  log "diagnostics: node-1 IPv4 addresses (gateway $GATEWAY vs the egress VIP)"
+  lab_ssh 1 ip -4 -br addr 2>&1 || true
+  log "diagnostics: wire capture during a fresh ping (labv, veth, vxlan)"
+  # Quoted heredoc: the container id, gateway and device names below are this
+  # script's own values, written out literally like the rest of the dump.
+  lab_ssh 1 bash -s <<'REMOTE' 2>&1 || true
+set -u
+# veth10101i0 is PVE's host-side name for container 10101's net0 (confirmed in
+# this run's 'bridge link' output); a missing device degrades to an error line
+# in the capture file rather than failing the dump.
+command -v tcpdump >/dev/null 2>&1 || {
+  apt-get update -qq >/dev/null 2>&1 || true
+  apt-get install -y -q tcpdump >/dev/null 2>&1 || true
+}
+cap() { timeout 20 tcpdump -eni "$1" arp or icmp 2>&1; }
+cap labv > /tmp/mtu-cap-labv.txt &
+p1=$!
+cap veth10101i0 > /tmp/mtu-cap-veth.txt &
+p2=$!
+cap vxlan_labv > /tmp/mtu-cap-vxlan.txt &
+p3=$!
+sleep 1
+pct exec 10101 -- ping -c2 -W2 172.16.4.1 || true
+sleep 2
+wait "$p1" "$p2" "$p3" 2>/dev/null || true
+echo "--- capture on labv ---"; cat /tmp/mtu-cap-labv.txt
+echo "--- capture on veth10101i0 ---"; cat /tmp/mtu-cap-veth.txt
+echo "--- capture on vxlan_labv ---"; cat /tmp/mtu-cap-vxlan.txt
+REMOTE
   fail "container $CT_ID cannot reach the gateway $GATEWAY (state dumped above)"
 fi
 
