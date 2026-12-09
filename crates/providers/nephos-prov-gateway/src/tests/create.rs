@@ -6,7 +6,7 @@ use super::*;
 
 impl Fixture {
     /// Adds a subnet resource to the gateway's VPC.
-    async fn subnet(&self, cidr: &str, vnet: &str, deleting: bool) {
+    pub(super) async fn subnet(&self, cidr: &str, vnet: &str, deleting: bool) {
         sqlx::query(
             "with vpc as (select parent_id as id, project_id from resources where id = $1),
              res as (
@@ -29,7 +29,7 @@ impl Fixture {
     }
 
     /// A healthy host with a default storage class on `local-lvm`.
-    async fn host_with_storage(&self, node: &str) -> uuid::Uuid {
+    pub(super) async fn host_with_storage(&self, node: &str) -> uuid::Uuid {
         let host = self.host(node).await;
         sqlx::query(
             "with class as (
@@ -60,7 +60,7 @@ impl Fixture {
 }
 
 /// The calls of a first reconcile that creates and starts the container.
-fn create_and_start(node: &'static str) -> Vec<Call> {
+pub(super) fn create_and_start(node: &'static str) -> Vec<Call> {
     vec![
         Call::Ensure(node, false),
         Call::Find(None),
@@ -117,7 +117,7 @@ async fn creates_one_leg_per_subnet_at_dot_two_with_mtu_1450() {
     assert_eq!(req.vmid, DEFAULT_VMID_MIN as u32);
     assert_eq!(req.ostemplate, VOLID);
     assert_eq!(req.hostname.as_deref(), Some("gw-testvpc"));
-    assert_eq!((req.cores, req.memory_mib), (Some(CORES), Some(MEMORY_MIB)));
+    assert_eq!((req.cores, req.memory_mib), (Some(CORES), Some(128)));
     assert_eq!(req.storage.as_deref(), Some("local-lvm"));
     assert_eq!(req.rootfs_gib, Some(ROOTFS_GIB));
     assert_eq!(req.tags, ["gateway"]);

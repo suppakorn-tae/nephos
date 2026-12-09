@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::provider::database_error;
 use crate::task::{TaskKind, pve_call_failed, run_task};
-use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, MEMORY_MIB, ROOTFS_GIB};
+use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
 
 /// Steps 4-7: legs, create, start and host config.
 pub(crate) async fn provision(
@@ -67,9 +67,15 @@ pub(crate) async fn provision(
             Ok(None) => return no_default_storage(&ctx.pool, host_id).await,
             Err(error) => return Outcome::Failed(database_error(error)),
         };
+        let size = match container_size(&ctx.pool, id).await {
+            Ok(size) => size,
+            Err(error) => return Outcome::Failed(database_error(error)),
+        };
         let mut req = LxcCreate::new(node, vmid, template)
             .hostname(format!("gw-{zone}"))
-            .resources(CORES, MEMORY_MIB)
+            .resources(CORES, size.memory_mib)
+            .cpuunits(size.cpuunits)
+            .swap(size.swap_mib)
             .rootfs(storage, ROOTFS_GIB)
             .tag("gateway");
         for net in legs(&subnets) {
@@ -111,6 +117,36 @@ pub(crate) async fn provision(
         r.status.config_bumped_generation = Some(r.generation);
     }
     Outcome::Done
+}
+
+/// The container's memory, CPU weight and swap.
+struct Size {
+    memory_mib: u32,
+    cpuunits: u32,
+    swap_mib: u32,
+}
+
+/// Records the memory setting on the gateway row if it has none, then reads
+/// it back, so a retry after the setting changed keeps the stored size.
+async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
+    let setting = nephos_store::gateway_memory_mib(pool).await?;
+    sqlx::query("update vpc_gateways set memory_mib = $2 where id = $1 and memory_mib is null")
+        .bind(id)
+        .bind(i32::try_from(setting).unwrap_or(i32::MAX))
+        .execute(pool)
+        .await?;
+    let stored: Option<i32> =
+        sqlx::query_scalar("select memory_mib from vpc_gateways where id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    Ok(Size {
+        memory_mib: stored
+            .and_then(|m| u32::try_from(m).ok())
+            .unwrap_or(setting),
+        cpuunits: nephos_store::gateway_cpuunits(pool).await?,
+        swap_mib: nephos_store::gateway_swap_mib(pool).await?,
+    })
 }
 
 /// Stops and deletes container `vmid`, waiting on each task. A no-op when it
