@@ -35,7 +35,7 @@ pub struct CloudInitInput {
     pub password_hash: Option<PasswordHash>,
     /// The guest hostname: the resource name.
     pub hostname: String,
-    /// The nameserver: the subnet gateway (`.1`).
+    /// The nameserver: the VPC gateway (`.2`, NET-11).
     pub nameserver: Option<Ipv4Addr>,
     /// The search domain: `<vpc-name>.internal`.
     pub search_domain: Option<String>,
@@ -145,7 +145,7 @@ mod tests {
             ],
             password_hash: None,
             hostname: "web-1".into(),
-            nameserver: Some(Ipv4Addr::new(172, 16, 5, 1)),
+            nameserver: Some(Ipv4Addr::new(172, 16, 5, 2)),
             search_domain: Some("vpc-1.internal".into()),
             package_upgrade: true,
             serial_console: true,
@@ -161,7 +161,7 @@ mod tests {
             "ssh-ed25519%20AAAA%20test%40nephos%0Assh-rsa%20BBBB%20other%40nephos"
         );
         assert_eq!(set.get("ipconfig0").unwrap(), "dhcp");
-        assert_eq!(set.get("nameserver").unwrap(), "172.16.5.1");
+        assert_eq!(set.get("nameserver").unwrap(), "172.16.5.2");
         assert_eq!(set.get("hostname").unwrap(), "web-1");
         assert_eq!(set.get("searchdomain").unwrap(), "vpc-1.internal");
         assert_eq!(set.get("ciupgrade").unwrap(), "1");

@@ -119,12 +119,6 @@ pub(crate) fn sync_power(r: &mut Resource<VmSpec, VmStatus>, row: &mut VmRow, po
     }
 }
 
-/// The gateway of a subnet: network address plus one (`.1`).
-fn gateway_of(cidr: Ipv4Net) -> Option<std::net::Ipv4Addr> {
-    let network = cidr.network();
-    Some(std::net::Ipv4Addr::from(u32::from(network) + 1))
-}
-
 /// Whether Proxmox made the VM visible within a short window. A racing retry
 /// may have started the clone under the call that failed.
 async fn wait_for_visible(ctx: &VmCtx, vmid: u32) -> Result<bool> {

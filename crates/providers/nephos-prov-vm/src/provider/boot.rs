@@ -85,7 +85,8 @@ impl VmProvider {
             ssh_keys,
             password_hash: password_hash.map(PasswordHash),
             hostname: r.name.clone(),
-            nameserver: gateway_of(cidr),
+            // The VPC gateway at `.2` runs dnsmasq (NET-11, #246).
+            nameserver: Some(nephos_ipam::gateway_leg_address(cidr)),
             search_domain: vpc_name.map(|n| format!("{n}.internal")),
             package_upgrade: row.spec.package_upgrade,
             serial_console: row.spec.serial_console,
@@ -294,5 +295,21 @@ impl VmProvider {
             crate::gateway_bump::bump_gateway(&ctx.pool, r.spec.subnet_id).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The nameserver a VM gets is the VPC gateway at `.2` (NET-11, #246),
+    /// not the SDN anycast router at `.1`, which serves no DNS.
+    #[test]
+    fn nameserver_is_the_gateway_at_dot_two() {
+        let cidr: Ipv4Net = "172.16.5.0/24".parse().unwrap();
+        assert_eq!(
+            Some(nephos_ipam::gateway_leg_address(cidr)),
+            Some(std::net::Ipv4Addr::new(172, 16, 5, 2))
+        );
     }
 }
