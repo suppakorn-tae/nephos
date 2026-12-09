@@ -15,7 +15,7 @@ pub use pve::GatewayPve;
 pub const TEMPLATE_STORAGE: &str = "local";
 pub const TEMPLATE_PREFIX: &str = "debian-13-standard";
 pub const CORES: u32 = 1;
-pub const MEMORY_MIB: u32 = 256;
+pub const MEMORY_MIB: u32 = 128;
 pub const ROOTFS_GIB: u32 = 2;
 
 /// The gateway takes its configuration from its owning VPC.
