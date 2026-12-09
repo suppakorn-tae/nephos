@@ -46,11 +46,38 @@ async fn create_sends_the_guard_pool_and_tag_and_is_retry_safe() {
         assert!(body.contains(want), "{body}");
     }
     assert!(!body.contains("start="), "{body}");
+    assert!(!body.contains("cpuunits="), "{body}");
+    assert!(!body.contains("swap="), "{body}");
 
     // the container exists now: the retry creates nothing
     f.lxc(10_100, TAG, false).pool_of("lxc", &[10_100]);
     assert_eq!(c.create_lxc(&create()).await.unwrap(), None);
     assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn create_sends_cpuunits() {
+    let f = Fake::start().await;
+    f.pool_of("lxc", &[]);
+    f.on("POST", "/nodes/node-1/lxc", json!(UPID));
+
+    f.client().create_lxc(&create().cpuunits(50)).await.unwrap();
+    let body = &f.mutations()[0].body;
+    assert!(
+        body.split('&').any(|field| field == "cpuunits=50"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn create_sends_swap_zero() {
+    let f = Fake::start().await;
+    f.pool_of("lxc", &[]);
+    f.on("POST", "/nodes/node-1/lxc", json!(UPID));
+
+    f.client().create_lxc(&create().swap(0)).await.unwrap();
+    let body = &f.mutations()[0].body;
+    assert!(body.split('&').any(|field| field == "swap=0"), "{body}");
 }
 
 #[tokio::test]
