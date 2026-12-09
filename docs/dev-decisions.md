@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-09 — Egress design proven on the nested lab (issues #31, #270)
+
+- **Egress design proven on the nested lab (#31, #270)**: VPC internet access works end to end on the nested two-node PVE cluster — a VRF default route behind a keepalived-managed shared egress address (VIP `198.51.100.10`, VRID 98, preemption), nftables SNAT to that address behind a guard blocking private ranges, and measured failover/failback of 2 s / 5 s (target ≤ 30 s). Two findings shaped the design: the guard must except the VPC's own subnet (the private-range block otherwise eats the SNAT replies coming back into the VPC — 172.16.4.0/24 ⊂ 172.16.0.0/12), and the SDN's exit-node steering follows the *SDN primary*, not the VRRP master, so the agent makes egress follow the VIP with a policy route installed on the master only (`ip rule pref 900 from <vpc-subnet> lookup <egress-table>` via keepalived `notify` scripts) and never touches PVE's BGP routes (`ip route replace` was observed to displace them). The exact commands per node in order, one why-line each, what Proxmox already does that the agent must not redo, and the failed-run lessons are in [docs/egress-reference.md](egress-reference.md). Proven by the four assertions of issue #270 twice in a row on the `pve-lab` workflow (runs 48335770740 and 48336788578).
+
 ## 2026-12-09 — nephos-node runs as root with pct-safe sandboxing (issue #237)
 
 - **nephos-node runs as root (#200)**: `pct exec` for VPC gateways needs root; the unit keeps only sandbox options that `pct`/LXC tolerate (checked on the nested PVE). `User=root` stays; `AmbientCapabilities`, `CapabilityBoundingSet`, `RestrictNamespaces`, `PrivateDevices`, `ProtectSystem=strict` and `MemoryDenyWriteExecute` were removed. `RestrictAddressFamilies` and `NoNewPrivileges` are kept pending the nested-PVE smoke check (`ci/pve/check-node-unit.sh`); if either breaks a smoke command it is dropped and noted in the PR body.
