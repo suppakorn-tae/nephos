@@ -13,6 +13,8 @@ import {
   type CreateVmData,
   type CreateVmForm as CreateVmFormState,
 } from './create-vm-model';
+import { ImageSection } from './image-section';
+import { NetworkSection } from './network-section';
 import { ShapeSection } from './shape-section';
 import { SummaryPanel } from './summary-panel';
 
@@ -110,8 +112,8 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="flex min-w-0 flex-col gap-6">
           <ShapeSection data={data} form={form} onChange={setForm} />
-          {/* ImageSection (#210) */}
-          {/* NetworkSection (#210) */}
+          <ImageSection data={data} form={form} onChange={setForm} />
+          <NetworkSection data={data} form={form} onChange={setForm} />
           {/* LoginSection, AdvancedSection, submit (#211) */}
         </div>
         <div className="lg:sticky lg:top-16">
