@@ -1,6 +1,7 @@
 //! Gateway apply tests against a fake `pct` (no container is touched).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Mutex;
 
 use nephos_proto::{ApplyOutcome, ConfigSection, Severity};
@@ -8,6 +9,7 @@ use nephos_proto::{ApplyOutcome, ConfigSection, Severity};
 use super::*;
 use crate::cycle::{Agent, CycleOutcome};
 use crate::dataplane::FileDataPlane;
+use crate::host::{FakeHost, Host, HostCall, HostError};
 use crate::state::StateDir;
 use crate::tests::{FakePanel, HOST};
 
@@ -22,6 +24,10 @@ struct FakePct {
     files: Mutex<HashMap<u32, String>>,
     active: Mutex<HashSet<u32>>,
     fail_restarts: Mutex<u32>,
+    /// Containers whose dnsmasq is missing; every other container has it installed.
+    no_dnsmasq: Mutex<HashSet<u32>>,
+    /// How many more `dpkg -i` calls fail before one succeeds.
+    fail_dpkg: Mutex<u32>,
     /// Every `pct` call: the joined args and the stdin text.
     calls: Mutex<Vec<(String, Option<String>)>>,
 }
@@ -35,6 +41,7 @@ impl FakePct {
     fn is_read_only(call: &str) -> bool {
         call.starts_with("config ")
             || call.contains(" -- cat /etc/")
+            || call.contains(" -- dpkg-query")
             || call.contains("systemctl is-active")
     }
     fn mutating(&self) -> Vec<(String, Option<String>)> {
@@ -101,12 +108,35 @@ impl Pct for FakePct {
                     );
                     ok("")
                 }
+                "dpkg-query" => {
+                    if self.no_dnsmasq.lock().unwrap().contains(&vmid) {
+                        fail(
+                            "dpkg-query: package 'dnsmasq' is not installed and no information is available",
+                        )
+                    } else {
+                        ok("install ok installed\n")
+                    }
+                }
+                "dpkg" => {
+                    let mut left = self.fail_dpkg.lock().unwrap();
+                    if *left > 0 {
+                        *left -= 1;
+                        return fail("dpkg: dnsmasq: dependency problems");
+                    }
+                    drop(left);
+                    self.no_dnsmasq.lock().unwrap().remove(&vmid);
+                    ok("")
+                }
                 "systemctl" if args[4] == "is-active" => {
                     if self.active.lock().unwrap().contains(&vmid) {
                         ok("")
                     } else {
                         fail("")
                     }
+                }
+                "systemctl" if args[4] == "enable" => {
+                    self.active.lock().unwrap().insert(vmid);
+                    ok("")
                 }
                 "systemctl" => {
                     let mut left = self.fail_restarts.lock().unwrap();
@@ -119,7 +149,53 @@ impl Pct for FakePct {
                 }
                 _ => ok(""),
             },
+            "push" => ok(""),
             _ => fail("unexpected"),
+        }
+    }
+}
+
+/// A fake host for the install path: `lxc-info` answers with a fixed PID and
+/// `apt-get` "downloads" a fake .deb into the archives directory it was given.
+/// Every call is recorded, so tests can check the exact arguments.
+#[derive(Default)]
+struct FakeDownloader {
+    calls: Mutex<Vec<HostCall>>,
+}
+
+impl Host for FakeDownloader {
+    fn run(&self, program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, HostError> {
+        self.calls.lock().unwrap().push(HostCall {
+            program: program.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            stdin: stdin.map(<[u8]>::to_vec),
+        });
+        let ok = |stdout: &str| {
+            Ok(Output {
+                success: true,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+            })
+        };
+        match program {
+            "lxc-info" => ok("4321\n"),
+            "apt-get" => {
+                let dir = args
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("Dir::Cache::archives="))
+                    .expect("apt-get without an archives directory");
+                std::fs::write(
+                    Path::new(dir).join("dnsmasq_2.90-1_all.deb"),
+                    b"fake package\n",
+                )
+                .unwrap();
+                ok("Get:1 dnsmasq\n")
+            }
+            other => Err(HostError::Failed {
+                program: other.to_owned(),
+                code: 1,
+                stderr: "unexpected host command".to_owned(),
+            }),
         }
     }
 }
@@ -146,10 +222,12 @@ fn plane(pct: FakePct, dir: &tempfile::TempDir) -> GatewayPlane<FileDataPlane, F
 #[test]
 fn applying_twice_is_a_no_op() {
     let pct = FakePct::with_managed(&[10_500]);
+    let host = FakeHost::new([]); // dnsmasq is installed: no host command may run
+    let state = tempfile::tempdir().unwrap();
     let g = gateway();
-    assert!(apply_gateway(&pct, &g).unwrap());
+    assert!(apply_gateway(&pct, &host, &g, state.path()).unwrap());
     let after_first = pct.mutating().len();
-    assert!(!apply_gateway(&pct, &g).unwrap());
+    assert!(!apply_gateway(&pct, &host, &g, state.path()).unwrap());
     assert_eq!(pct.mutating().len(), after_first);
     assert!(in_place(&pct, &g).unwrap());
 }
@@ -157,19 +235,23 @@ fn applying_twice_is_a_no_op() {
 #[test]
 fn a_changed_reservation_rewrites_once() {
     let pct = FakePct::with_managed(&[10_500]);
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
     let mut g = gateway();
-    apply_gateway(&pct, &g).unwrap();
+    apply_gateway(&pct, &host, &g, state.path()).unwrap();
     g.reservations[0].hostname = "api".to_owned();
-    assert!(apply_gateway(&pct, &g).unwrap());
-    assert!(!apply_gateway(&pct, &g).unwrap());
+    assert!(apply_gateway(&pct, &host, &g, state.path()).unwrap());
+    assert!(!apply_gateway(&pct, &host, &g, state.path()).unwrap());
 }
 
 #[test]
 fn a_vmid_below_the_floor_is_refused_without_any_exec() {
     let pct = FakePct::with_managed(&[100]);
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
     let g = gateway_with(100, "app.internal");
     assert!(matches!(
-        apply_gateway(&pct, &g),
+        apply_gateway(&pct, &host, &g, state.path()),
         Err(GatewayError::Refused { .. })
     ));
     assert!(matches!(
@@ -182,9 +264,11 @@ fn a_vmid_below_the_floor_is_refused_without_any_exec() {
 #[test]
 fn an_untagged_container_is_refused_before_any_exec() {
     let pct = FakePct::default(); // 10500 exists but is not tagged
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
     let g = gateway();
     assert!(matches!(
-        apply_gateway(&pct, &g),
+        apply_gateway(&pct, &host, &g, state.path()),
         Err(GatewayError::Refused { .. })
     ));
     assert!(matches!(
@@ -203,20 +287,24 @@ fn an_untagged_container_is_refused_before_any_exec() {
 #[test]
 fn a_failed_restart_is_retried_on_the_next_apply() {
     let pct = FakePct::with_managed(&[10_500]);
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
     *pct.fail_restarts.lock().unwrap() = 1;
     let g = gateway();
-    assert!(apply_gateway(&pct, &g).is_err());
+    assert!(apply_gateway(&pct, &host, &g, state.path()).is_err());
     assert!(!in_place(&pct, &g).unwrap());
-    assert!(apply_gateway(&pct, &g).unwrap());
+    assert!(apply_gateway(&pct, &host, &g, state.path()).unwrap());
     assert_eq!(pct.restarts(), 2);
-    assert!(!apply_gateway(&pct, &g).unwrap());
+    assert!(!apply_gateway(&pct, &host, &g, state.path()).unwrap());
     assert_eq!(pct.restarts(), 2);
 }
 
 #[test]
 fn the_write_argv_is_fixed_and_the_config_text_only_travels_on_stdin() {
     let pct = FakePct::with_managed(&[10_500]);
-    apply_gateway(&pct, &gateway()).unwrap();
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
+    apply_gateway(&pct, &host, &gateway(), state.path()).unwrap();
     let calls = pct.calls.lock().unwrap();
     let writes: Vec<_> = calls.iter().filter(|(c, _)| c.contains(" sh ")).collect();
     assert_eq!(writes.len(), 1);
@@ -385,11 +473,146 @@ fn a_failed_move_removes_the_temp_file() {
         }
     }
     let pct = FailMv(FakePct::with_managed(&[10_500]));
-    assert!(apply_gateway(&pct, &gateway()).is_err());
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
+    assert!(apply_gateway(&pct, &host, &gateway(), state.path()).is_err());
     let calls = pct.0.calls.lock().unwrap();
     assert!(
         calls
             .iter()
             .any(|(c, _)| c.ends_with("rm -f /etc/dnsmasq.d/.nephos.conf.tmp"))
     );
+}
+
+#[test]
+fn installed_dnsmasq_skips_the_download() {
+    let state = tempfile::tempdir().unwrap();
+    // dnsmasq is installed (the fake's default), so no host command may run at all.
+    let host = FakeHost::new([]);
+    let pct = FakePct::with_managed(&[10_500]);
+    let installed = super::install::ensure_dnsmasq(&pct, &host, 10_500, state.path()).unwrap();
+    assert!(!installed);
+    assert!(host.calls().is_empty());
+    let calls = pct.calls.lock().unwrap();
+    assert!(calls.iter().any(|(c, _)| c.contains("dpkg-query")));
+    assert!(
+        !calls
+            .iter()
+            .any(|(c, _)| c.contains("push ") || c.contains("dpkg -i"))
+    );
+}
+
+#[test]
+fn missing_dnsmasq_downloads_with_the_container_status_file_and_installs() {
+    let state = tempfile::tempdir().unwrap();
+    let pkgs = state.path().join("pkgs-10500");
+    let pct = FakePct::with_managed(&[10_500]);
+    pct.no_dnsmasq.lock().unwrap().insert(10_500);
+    let host = FakeDownloader::default();
+
+    let installed = super::install::ensure_dnsmasq(&pct, &host, 10_500, state.path()).unwrap();
+    assert!(installed);
+
+    // The host first read the container's init PID, then downloaded with the
+    // container's own dpkg status into a per-vmid directory under the state root.
+    let calls = host.calls.lock().unwrap();
+    let lxc = &calls[0];
+    assert_eq!(lxc.program, "lxc-info");
+    assert_eq!(lxc.args, ["-n", "10500", "-p", "-H"]);
+    let apt = calls
+        .iter()
+        .find(|call| call.program == "apt-get")
+        .expect("no apt-get call");
+    let archives = format!("Dir::Cache::archives={}", pkgs.display());
+    assert!(apt.args.iter().any(|a| a == "--download-only"));
+    assert!(apt.args.iter().any(|a| a == "dnsmasq"));
+    assert!(
+        apt.args
+            .iter()
+            .any(|a| { a == "Dir::State::status=/proc/4321/root/var/lib/dpkg/status" })
+    );
+    assert!(apt.args.iter().any(|a| a == &archives));
+    drop(calls);
+
+    // The package was pushed in, installed, removed from the container's /tmp, and
+    // dnsmasq enabled. The host download directory is gone again.
+    let pct_calls = pct.calls.lock().unwrap();
+    let text: Vec<&str> = pct_calls.iter().map(|(c, _)| c.as_str()).collect();
+    let deb = format!("{}/dnsmasq_2.90-1_all.deb", pkgs.display());
+    assert!(
+        text.contains(&format!("push 10500 {deb} /tmp/dnsmasq_2.90-1_all.deb").as_str()),
+        "{text:?}"
+    );
+    assert!(text.contains(&"exec 10500 -- dpkg -i /tmp/dnsmasq_2.90-1_all.deb"));
+    assert!(text.contains(&"exec 10500 -- rm -f /tmp/dnsmasq_2.90-1_all.deb"));
+    assert!(text.contains(&"exec 10500 -- systemctl enable --now dnsmasq"));
+    drop(pct_calls);
+    assert!(!pkgs.exists());
+    assert!(pct.active.lock().unwrap().contains(&10_500));
+}
+
+#[test]
+fn a_failed_dpkg_is_reported_and_retried_next_cycle() {
+    let state = tempfile::tempdir().unwrap();
+    let pct = FakePct::with_managed(&[10_500]);
+    pct.no_dnsmasq.lock().unwrap().insert(10_500);
+    *pct.fail_dpkg.lock().unwrap() = 1;
+    let host = FakeDownloader::default();
+
+    // The first install fails at `dpkg -i`; the error names the failing command.
+    let error = super::install::ensure_dnsmasq(&pct, &host, 10_500, state.path()).unwrap_err();
+    assert!(error.to_string().contains("dpkg -i"), "{error}");
+    // dnsmasq is still missing, so the package was not marked installed.
+    assert!(pct.no_dnsmasq.lock().unwrap().contains(&10_500));
+
+    // The next cycle downloads and installs again, and this time succeeds.
+    assert!(super::install::ensure_dnsmasq(&pct, &host, 10_500, state.path()).unwrap());
+    assert!(!pct.no_dnsmasq.lock().unwrap().contains(&10_500));
+    // A third call sees dnsmasq installed and does nothing.
+    assert!(!super::install::ensure_dnsmasq(&pct, &host, 10_500, state.path()).unwrap());
+}
+
+#[test]
+fn the_guard_runs_before_any_install() {
+    let state = tempfile::tempdir().unwrap();
+    let host = FakeHost::new([]); // any host command would panic: none may run
+
+    // An untagged container is refused by the guard before any exec or host command.
+    let pct = FakePct::default(); // 10500 exists but is not tagged
+    let error = apply_gateway(&pct, &host, &gateway(), state.path()).unwrap_err();
+    assert!(matches!(error, GatewayError::Refused { .. }));
+    assert!(host.calls().is_empty());
+    assert!(
+        pct.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(c, _)| c.starts_with("config ")),
+        "only the guard's config read may run"
+    );
+
+    // A vmid below the floor is refused before any pct or host command at all.
+    let below = FakePct::with_managed(&[100]);
+    assert!(matches!(
+        apply_gateway(
+            &below,
+            &host,
+            &gateway_with(100, "app.internal"),
+            state.path()
+        ),
+        Err(GatewayError::Refused { .. })
+    ));
+    assert!(below.calls.lock().unwrap().is_empty());
+    assert!(host.calls().is_empty());
+
+    // The same holds through the data plane: the guard still precedes any install.
+    let dir = tempfile::tempdir().unwrap();
+    let plane = GatewayPlane::with_host(
+        FileDataPlane::new(dir.path().to_owned()),
+        FakePct::default(),
+        FakeHost::new([]),
+        state.path(),
+    );
+    let rendered = serde_json::to_string(&vec![gateway()]).unwrap();
+    assert!(plane.apply(ConfigSection::Gateways, &rendered).is_err());
 }

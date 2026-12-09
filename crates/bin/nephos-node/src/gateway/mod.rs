@@ -1,13 +1,17 @@
 //! VPC gateway containers: dnsmasq reservations, DNS and MTU, written via `pct exec` (NET-11, AD-06).
 
+mod install;
 mod pct;
 mod render;
+
+use std::path::{Path, PathBuf};
 
 use nephos_proto::{ConfigSection, GatewayConfig};
 use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::dataplane::{DataPlane, DataPlaneError};
+use crate::host::{Host, RealHost};
 
 pub use pct::{Output, Pct, RealPct};
 pub use render::{CONFIG_PATH, render_dnsmasq};
@@ -59,6 +63,17 @@ pub enum GatewayError {
         step: &'static str,
         /// What the command wrote to stderr.
         stderr: String,
+    },
+    /// A host command (`apt-get`, `lxc-info`) could not be run or exited unsuccessfully.
+    #[error("host command failed: {0}")]
+    Host(#[from] crate::host::HostError),
+    /// The package download directory under the state directory could not be used.
+    #[error("package dir {path}: {source}")]
+    PackageDir {
+        /// The directory.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
     },
     /// The stored gateway section is not readable.
     #[error("stored gateway section: {0}")]
@@ -154,14 +169,23 @@ pub fn in_place(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayE
     Ok(file_matches(pct, vmid, &wanted)? && dnsmasq_active(pct, vmid)?)
 }
 
-/// Brings the container to the config, only as far as it differs: writes (checked
-/// with `dnsmasq --test` before the move) and restarts dnsmasq. A matching file with
-/// a stopped dnsmasq (a restart that failed last time) is restarted. Returns whether
-/// anything changed, so a second call is a no-op (ARC-03).
-pub fn apply_gateway(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayError> {
+/// Brings the container to the config, only as far as it differs: installs dnsmasq
+/// when the stock gateway lacks it (the host downloads it; the gateway may have no
+/// internet), writes (checked with `dnsmasq --test` before the move) and restarts
+/// dnsmasq. A matching file with a stopped dnsmasq (a restart that failed last
+/// time) is restarted. `state_root` is the agent's state directory, where package
+/// downloads land. Returns whether anything changed, so a second call is a no-op
+/// (ARC-03).
+pub fn apply_gateway(
+    pct: &dyn Pct,
+    host: &dyn Host,
+    gateway: &GatewayConfig,
+    state_root: &Path,
+) -> Result<bool, GatewayError> {
     let vmid = gateway.ct_vmid;
     guard(pct, vmid)?;
     let wanted = render_dnsmasq(gateway)?;
+    install::ensure_dnsmasq(pct, host, vmid, state_root)?;
     let matches = file_matches(pct, vmid, &wanted)?;
     if matches && dnsmasq_active(pct, vmid)? {
         return Ok(false);
@@ -229,15 +253,41 @@ pub fn apply_gateway(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, Gat
 /// from the stored config (NET-11). A gateway that cannot even be checked counts
 /// as "not in place" so the apply step runs and reports its error, instead of
 /// the error stopping the whole cycle.
-pub struct GatewayPlane<D, P> {
+pub struct GatewayPlane<D, P, H = RealHost> {
     inner: D,
     pct: P,
+    /// Host commands (`apt-get`, `lxc-info`) for the dnsmasq install.
+    host: H,
+    /// The agent's state directory; package downloads land in `<root>/pkgs-<vmid>`.
+    state_root: PathBuf,
 }
 
-impl<D, P> GatewayPlane<D, P> {
-    /// Wraps `inner`, using `pct` for the gateway containers.
+/// The agent's state directory by default: the unit's `StateDirectory`.
+const DEFAULT_STATE_ROOT: &str = "/var/lib/nephos-node";
+
+impl<D, P> GatewayPlane<D, P, RealHost> {
+    /// Wraps `inner`, using `pct` for the gateway containers and the real host.
     pub fn new(inner: D, pct: P) -> Self {
-        Self { inner, pct }
+        Self {
+            inner,
+            pct,
+            host: RealHost,
+            state_root: PathBuf::from(DEFAULT_STATE_ROOT),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<D: DataPlane, P: Pct, H: Host> GatewayPlane<D, P, H> {
+    /// Wraps `inner` with a chosen host runner and state directory root, so tests
+    /// can fake the host commands.
+    pub fn with_host(inner: D, pct: P, host: H, state_root: impl Into<PathBuf>) -> Self {
+        Self {
+            inner,
+            pct,
+            host,
+            state_root: state_root.into(),
+        }
     }
 }
 
@@ -245,7 +295,7 @@ fn parse(text: &str) -> Result<Vec<GatewayConfig>, GatewayError> {
     Ok(serde_json::from_str(text)?)
 }
 
-impl<D: DataPlane, P: Pct> DataPlane for GatewayPlane<D, P> {
+impl<D: DataPlane, P: Pct, H: Host> DataPlane for GatewayPlane<D, P, H> {
     fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
         let stored = self.inner.current(section)?;
         if section != ConfigSection::Gateways {
@@ -270,7 +320,8 @@ impl<D: DataPlane, P: Pct> DataPlane for GatewayPlane<D, P> {
             // Try every gateway; one broken container must not hide the others.
             let mut errors = Vec::new();
             for gateway in parse(rendered)? {
-                if let Err(error) = apply_gateway(&self.pct, &gateway) {
+                if let Err(error) = apply_gateway(&self.pct, &self.host, &gateway, &self.state_root)
+                {
                     errors.push(error.to_string());
                 }
             }
