@@ -46,23 +46,15 @@ pub async fn create_default_resources(
     )
     .await?;
 
-    let inserted = sqlx::query(
-        "insert into jobs (job_type, dedupe_key, resource_id)
-         values ('reconcile', $1, $2), ('reconcile', $3, $4)
-         on conflict (dedupe_key) do nothing",
-    )
-    .bind(format!("reconcile:vpc:{vpc_id}"))
-    .bind(vpc_id)
-    .bind(format!("reconcile:subnet:{subnet_id}"))
-    .bind(subnet_id)
-    .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() > 0 {
-        sqlx::query("select pg_notify($1, '')")
-            .bind(queue.channel())
-            .execute(&mut *tx)
-            .await?;
-    }
+    // Both reconcile jobs go through the queue's own insert, in this
+    // transaction: they commit, are adopted or roll back with the resources.
+    let vpc_job = crate::queue::NewJob::new("reconcile", format!("reconcile:vpc:{vpc_id}"))
+        .for_resource(vpc_id);
+    queue.enqueue_in(&mut tx, &vpc_job).await?;
+    let subnet_job =
+        crate::queue::NewJob::new("reconcile", format!("reconcile:subnet:{subnet_id}"))
+            .for_resource(subnet_id);
+    queue.enqueue_in(&mut tx, &subnet_job).await?;
     tx.commit().await?;
     Ok((vpc_id, subnet_id))
 }

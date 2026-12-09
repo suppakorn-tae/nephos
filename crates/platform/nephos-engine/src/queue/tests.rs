@@ -111,6 +111,32 @@ async fn enqueue_keeps_one_job_per_dedupe_key() {
 }
 
 #[tokio::test]
+async fn enqueue_in_rolls_back_with_the_transaction() {
+    let Some((_test, db)) = database().await else {
+        return;
+    };
+    let pool = db.pool();
+    let queue = Queue::new(pool);
+
+    let mut tx = pool.begin().await.expect("begin");
+    let enqueued = queue
+        .enqueue_in(&mut tx, &NewJob::new("reconcile", "rolled-back"))
+        .await
+        .expect("enqueue_in");
+    assert!(
+        enqueued.created,
+        "the job is created inside the transaction"
+    );
+    tx.rollback().await.expect("rollback");
+
+    assert_eq!(
+        jobs_in_queue(pool).await,
+        0,
+        "no job row survives the rollback"
+    );
+}
+
+#[tokio::test]
 async fn run_after_holds_a_job_back() {
     let Some((_test, db)) = database().await else {
         return;
