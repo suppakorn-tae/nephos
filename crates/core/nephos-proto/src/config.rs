@@ -190,6 +190,12 @@ pub struct EgressSnat {
     pub subnet: Ipv4Addr,
     /// Routing table id of the VPC's VRF (`vpcs.vrf_vni`).
     pub vrf_id: u32,
+    /// The VRF's network device name, e.g. `vrf_labz`: what the egress guard's
+    /// `iifname` rule matches on, which `vrf_id` (the routing table id) cannot
+    /// yield. Optional on the wire — a panel that does not send it decodes as
+    /// `""`.
+    #[serde(default)]
+    pub vrf_device: String,
     /// The address on the egress network that the subnet's traffic is rewritten
     /// to; IPv4 today, IPv6 when the egress network is dual stack.
     pub source_address: IpAddr,
@@ -506,25 +512,6 @@ mod tests {
             NatRule::OneToOne(rule).validate(),
             Err(ProtocolError::OutOfRange {
                 field: "vrf_id",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn egress_snat_requires_a_slash_24_subnet() {
-        let rule = EgressSnat {
-            vpc_id: id(3),
-            subnet_id: id(4),
-            subnet: Ipv4Addr::new(172, 16, 7, 5),
-            vrf_id: 7,
-            source_address: IpAddr::V4(Ipv4Addr::new(10, 10, 40, 1)),
-            egress_interface: "vmbr0.98".to_owned(),
-        };
-        assert!(matches!(
-            rule.validate(),
-            Err(ProtocolError::NotSubnet {
-                field: "subnet",
                 ..
             })
         ));

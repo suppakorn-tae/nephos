@@ -50,6 +50,7 @@ fn config() -> DesiredHostConfig {
                 subnet_id: id(5),
                 subnet: Ipv4Addr::new(172, 16, 7, 0),
                 vrf_id: 7,
+                vrf_device: "vrf_labz".to_owned(),
                 source_address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
                 egress_interface: "vmbr0.98".to_owned(),
             }),
@@ -236,6 +237,7 @@ const CONFIG_JSON: &str = r#"{
       "subnet_id": "01936f8a-0000-7000-8000-000000000005",
       "subnet": "172.16.7.0",
       "vrf_id": 7,
+      "vrf_device": "vrf_labz",
       "source_address": "192.0.2.2",
       "egress_interface": "vmbr0.98"
     }
@@ -428,6 +430,55 @@ fn desired_host_config_wire_format_is_stable() {
         .check_supported_by(PROTOCOL_VERSION)
         .expect("this build's own config");
     assert_pinned(&config, CONFIG_JSON, "DesiredHostConfig");
+}
+
+#[test]
+fn egress_snat_requires_a_slash_24_subnet() {
+    let rule = EgressSnat {
+        vpc_id: id(3),
+        subnet_id: id(4),
+        subnet: Ipv4Addr::new(172, 16, 7, 5),
+        vrf_id: 7,
+        source_address: IpAddr::V4(Ipv4Addr::new(10, 10, 40, 1)),
+        egress_interface: "vmbr0.98".to_owned(),
+        vrf_device: String::new(),
+    };
+    assert!(matches!(
+        NatRule::EgressSnat(rule).validate(),
+        Err(ProtocolError::NotSubnet {
+            field: "subnet",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn egress_snat_vrf_device_round_trips() {
+    // `vrf_device` is optional on the wire (rule 2): a set value survives
+    // serialize → deserialize unchanged, and a payload from a panel that does
+    // not send it decodes with the empty default.
+    let rule = EgressSnat {
+        vpc_id: id(4),
+        subnet_id: id(5),
+        subnet: Ipv4Addr::new(172, 16, 7, 0),
+        vrf_id: 1001,
+        source_address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        egress_interface: "vmbr0.98".to_owned(),
+        vrf_device: "vrf_labz".to_owned(),
+    };
+    NatRule::EgressSnat(rule.clone())
+        .validate()
+        .expect("valid rule");
+
+    let decoded: EgressSnat = serde_json::from_str(&json_of(&rule)).expect("round trip");
+    assert_eq!(decoded, rule);
+    assert_eq!(decoded.vrf_device, "vrf_labz");
+
+    let mut value = serde_json::to_value(&rule).expect("serialize");
+    value.as_object_mut().expect("object").remove("vrf_device");
+    let decoded: EgressSnat = serde_json::from_value(value).expect("older payload decodes");
+    assert_eq!(decoded.vrf_device, "");
+    assert_eq!(decoded.subnet, rule.subnet);
 }
 
 #[test]
