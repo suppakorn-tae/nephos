@@ -1,7 +1,11 @@
 //! Provider trait impl: validate, reconcile and delete a subnet.
 
+#[path = "gateway_wake.rs"]
+mod gateway_wake;
+
 use crate::alloc::sync_internet_access;
 use crate::*;
+use gateway_wake::wake_gateway;
 
 #[async_trait]
 impl Provider for SubnetProvider {
@@ -262,6 +266,7 @@ impl Provider for SubnetProvider {
             r.generation,
             now,
         ));
+        wake_gateway(&ctx.pool, r.spec.vpc_id).await;
         Outcome::Done
     }
 
@@ -278,7 +283,10 @@ impl Provider for SubnetProvider {
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
         let (vnet_id, cidr) = match self.delete_targets(ctx, r).await {
             Ok(Some(t)) => t,
-            Ok(None) => return Outcome::Done, // nothing was ever allocated
+            Ok(None) => {
+                wake_gateway(&ctx.pool, r.spec.vpc_id).await;
+                return Outcome::Done; // nothing was ever allocated
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "reading the subnet row failed, will retry");
                 return Outcome::Wait(WaitReason::new("reading the subnet"), RETRY_AFTER);
@@ -382,6 +390,7 @@ impl Provider for SubnetProvider {
         }
 
         r.phase = Phase::Deleting;
+        wake_gateway(&ctx.pool, r.spec.vpc_id).await;
         Outcome::Done
     }
 }

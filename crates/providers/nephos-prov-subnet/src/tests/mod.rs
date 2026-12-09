@@ -205,4 +205,5 @@ pub(super) async fn new_subnet(
 
 mod allocate;
 mod apply;
+mod gateway_wake;
 mod snat_delete;
