@@ -53,6 +53,7 @@ A hotspot is a file whose change can break other agents' work, the API contract,
 | `crates/platform/nephos-ipam/**` | allocation of addresses, subnets and VMIDs |
 | `crates/clients/pve-client/**` | the isolation guards (ISO-01/02): never touch non-Nephos VMs |
 | `crates/bin/nephos-node/**` | changes nftables, VRF routes, keepalived on real hosts |
+| `crates/providers/nephos-prov-gateway/**` | creates and moves the VPC gateway container on real hosts; its waits drive the engine's job lifecycle |
 | `crates/platform/nephos-api/src/auth/**`, `crates/platform/nephos-store/src/secrets/**` | sign-in, sessions, roles, secret encryption |
 | `Cargo.toml` (workspace root), `rust-toolchain.toml`, `web/package.json`, `.github/**`, `deploy/**`, `AGENTS.md` | build, CI, release and these rules |
 
