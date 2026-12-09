@@ -1,4 +1,4 @@
-//! Running host commands (nft, ip, keepalived, systemctl): one trait so tests can fake them.
+//! Running host commands (nft, ip, keepalived, systemctl, sysctl): one trait so tests can fake them.
 
 use std::io::{self, Read, Write as _};
 use std::os::fd::OwnedFd;
@@ -41,7 +41,7 @@ impl Host for RealHost {
         };
         if !matches!(
             program,
-            "nft" | "ip" | "keepalived" | "systemctl" | "apt-get" | "lxc-info"
+            "nft" | "ip" | "keepalived" | "systemctl" | "sysctl" | "apt-get" | "lxc-info"
         ) {
             return Err(spawn(io::Error::new(
                 io::ErrorKind::InvalidInput,

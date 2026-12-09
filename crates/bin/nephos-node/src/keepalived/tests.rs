@@ -79,10 +79,17 @@ fn config_test_call(dir: &Path) -> HostCall {
 
 /// The reference's conf for node-1: priority 150, `state BACKUP`, VRID 98, the
 /// shared address on the egress VLAN, `advert_int 1`, and `notify` writing
-/// MASTER/BACKUP/FAULT into the state dir. Node-2 differs only in priority.
+/// MASTER/BACKUP/FAULT into the state dir — plus the `global_defs` block that
+/// enables script security, without which `keepalived --config-test` exits 6
+/// (SECURITY VIOLATION) on a conf with notify scripts (#445). Node-2 differs
+/// only in priority.
 #[test]
 fn conf_matches_the_reference() {
     let node_1 = r#"# Managed by nephos-node. Do not edit: rebuilt from the stored config.
+global_defs {
+    enable_script_security
+}
+
 vrrp_instance nephos-egress {
     state BACKUP
     interface vmbr1.98
@@ -111,6 +118,18 @@ vrrp_instance nephos-egress {
         render_conf(&[instance("nephos-egress", 100)]),
         node_2,
         "node-2's conf must differ from node-1's only in priority"
+    );
+
+    // The explicit contract (#445): the rendered conf always enables script
+    // security — even with no instances — so `--config-test` cannot exit 6 on
+    // a conf the agent wrote.
+    assert!(
+        render_conf(&[instance("nephos-egress", 150)]).contains("enable_script_security"),
+        "the conf must enable script security for the notify scripts"
+    );
+    assert!(
+        render_conf(&[]).contains("enable_script_security"),
+        "even an empty conf enables script security"
     );
 }
 

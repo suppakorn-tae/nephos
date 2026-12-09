@@ -364,19 +364,36 @@ fn list_table_call() -> HostCall {
     nft_call(&["list", "table", "inet", "nephos"], None)
 }
 
-/// The apply runs the check first, the load second — both with the rendered
-/// text on stdin — and only then stores, so `current` matches the host.
+/// `sysctl -w net.ipv4.ip_forward=1` — the forwarding prerequisite the plane
+/// runs before the rules load (#445).
+fn forwarding_call() -> HostCall {
+    HostCall {
+        program: "sysctl".to_owned(),
+        args: ["-w", "net.ipv4.ip_forward=1"].map(String::from).to_vec(),
+        stdin: None,
+    }
+}
+
+/// The exact output `sysctl -w` prints on success (real format: `key = value`).
+fn forwarding_on() -> Result<Output, HostError> {
+    Ok(ok("net.ipv4.ip_forward = 1\n"))
+}
+
+/// The apply ensures IPv4 forwarding first — the reference's step 1, needed
+/// because Debian guests ship with it off (#445) — then runs the check, the
+/// load, and only then stores, so `current` matches the host.
 #[test]
 fn apply_checks_then_loads_then_stores() {
     let rules = vec![lab_snat()];
     let text = render_nft(&rules);
     let rendered = serde_json::to_string_pretty(&rules).unwrap();
-    let (plane, dir) = nat_plane(None, [Ok(ok("")), Ok(ok(""))]);
+    let (plane, dir) = nat_plane(None, [forwarding_on(), Ok(ok("")), Ok(ok(""))]);
     plane.apply(ConfigSection::NatRules, &rendered).unwrap();
 
     assert_eq!(
         plane.host().calls(),
         [
+            forwarding_call(),
             nft_call(&["-c", "-f", "-"], Some(&text)),
             nft_call(&["-f", "-"], Some(&text)),
         ]
@@ -389,6 +406,47 @@ fn apply_checks_then_loads_then_stores() {
             .unwrap()
             .as_deref(),
         Some(rendered.as_str())
+    );
+}
+
+/// The forwarding prerequisite gates the load: with `nat_rules` present
+/// `sysctl -w net.ipv4.ip_forward=1` runs first (the sequence above asserts
+/// it); when `sysctl` itself fails, the apply reports it, no `nft` command
+/// runs, and nothing is stored — the host keeps the previous ruleset.
+#[test]
+fn a_failing_forwarding_step_loads_nothing() {
+    let rules = vec![lab_snat()];
+    let rendered = serde_json::to_string_pretty(&rules).unwrap();
+    let failed = Err(HostError::Failed {
+        program: "sysctl".to_owned(),
+        code: 1,
+        stderr: "sysctl: cannot stat /proc/sys/net/ipv4/ip_forward: Permission denied\n".to_owned(),
+    });
+    let (plane, dir) = nat_plane(None, [failed]);
+    let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
+    assert!(matches!(
+        error,
+        DataPlaneError::Host(HostError::Failed { .. })
+    ));
+    assert_eq!(plane.host().calls(), [forwarding_call()]);
+    let observer = FileDataPlane::new(dir.path().to_owned());
+    assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
+}
+
+/// No rules: no egress to forward for, so no `sysctl` runs — the empty table
+/// still loads and clears any previous egress state.
+#[test]
+fn empty_rules_do_not_touch_forwarding() {
+    let empty = render_nft(&[]);
+    let (plane, _dir) = nat_plane(None, [Ok(ok("")), Ok(ok(""))]);
+    plane.apply(ConfigSection::NatRules, "[]").unwrap();
+    assert_eq!(
+        plane.host().calls(),
+        [
+            nft_call(&["-c", "-f", "-"], Some(&empty)),
+            nft_call(&["-f", "-"], Some(&empty)),
+        ],
+        "no sysctl may run for empty nat_rules"
     );
 }
 
@@ -409,7 +467,7 @@ fn a_failing_check_loads_nothing_and_stores_nothing() {
     };
 
     // The check fails: no load ran, nothing was stored.
-    let (plane, dir) = nat_plane(None, [failed()]);
+    let (plane, dir) = nat_plane(None, [forwarding_on(), failed()]);
     let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
     assert!(matches!(
         error,
@@ -417,13 +475,13 @@ fn a_failing_check_loads_nothing_and_stores_nothing() {
     ));
     assert_eq!(
         plane.host().calls(),
-        [nft_call(&["-c", "-f", "-"], Some(&text))]
+        [forwarding_call(), nft_call(&["-c", "-f", "-"], Some(&text))]
     );
     let observer = FileDataPlane::new(dir.path().to_owned());
     assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
 
     // The check passes but the load fails: same promise — nothing stored.
-    let (plane, dir) = nat_plane(None, [Ok(ok("")), failed()]);
+    let (plane, dir) = nat_plane(None, [forwarding_on(), Ok(ok("")), failed()]);
     let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
     assert!(matches!(
         error,
@@ -432,6 +490,7 @@ fn a_failing_check_loads_nothing_and_stores_nothing() {
     assert_eq!(
         plane.host().calls(),
         [
+            forwarding_call(),
             nft_call(&["-c", "-f", "-"], Some(&text)),
             nft_call(&["-f", "-"], Some(&text)),
         ]
