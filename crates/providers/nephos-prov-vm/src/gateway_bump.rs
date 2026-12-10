@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use nephos_ipam::Error as IpamError;
 use nephos_store::gateways;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -37,7 +37,9 @@ pub(crate) async fn allocate_and_bump(
         .bind(subnet_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if current_host.flatten() != host {
+        if current_host.flatten() != host
+            || (current_host.is_none() && lock_vpc_and_check_gateway(&mut tx, subnet_id).await?)
+        {
             tx.rollback().await?;
             continue;
         }
@@ -63,6 +65,26 @@ pub(crate) async fn allocate_and_bump(
         return Ok(ip);
     }
     Err(IpamError::Contended("subnet addresses").into())
+}
+
+/// When there is no gateway row to lock, block inserts at their VPC foreign
+/// key check. An insert that already held KEY SHARE may commit while we wait.
+async fn lock_vpc_and_check_gateway(conn: &mut PgConnection, subnet_id: Uuid) -> Result<bool> {
+    let vpc_id: Uuid = sqlx::query_scalar(
+        "select v.id from vpcs v join subnets s on s.vpc_id = v.id
+         where s.id = $1 for update of v",
+    )
+    .bind(subnet_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    // Use a fresh snapshot and take no gateway or host lock here. If the
+    // gateway appeared, the caller releases the VPC before trying host-first.
+    Ok(
+        sqlx::query_scalar("select exists (select 1 from vpc_gateways where vpc_id = $1)")
+            .bind(vpc_id)
+            .fetch_one(conn)
+            .await?,
+    )
 }
 
 /// Bumps the config version of the host running this subnet's VPC gateway,

@@ -310,9 +310,15 @@ async fn insert_unplaced_vm(
 
 /// Places the seeded subnet's VPC gateway on the seeded host.
 async fn place_gateway(pool: &sqlx::PgPool, subnet_id: Uuid, host_id: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    insert_gateway(&mut tx, subnet_id, host_id).await;
+    tx.commit().await.unwrap();
+}
+
+async fn insert_gateway(conn: &mut sqlx::PgConnection, subnet_id: Uuid, host_id: Uuid) {
     let vpc_id: Uuid = sqlx::query_scalar("select vpc_id from subnets where id = $1")
         .bind(subnet_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .expect("read vpc_id");
     // The gateway is a child resource of the VPC (vpc_gateways.id, kind
@@ -324,14 +330,14 @@ async fn place_gateway(pool: &sqlx::PgPool, subnet_id: Uuid, host_id: Uuid) {
     )
     .bind(gateway_id)
     .bind(vpc_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .expect("insert gateway resource");
     sqlx::query("insert into vpc_gateways (id, vpc_id, host_id) values ($1, $2, $3)")
         .bind(gateway_id)
         .bind(vpc_id)
         .bind(host_id)
-        .execute(pool)
+        .execute(conn)
         .await
         .expect("insert vpc_gateway");
 }
@@ -623,7 +629,7 @@ async fn placement_rechecks_capacity_under_the_host_lock() {
     );
 }
 
-/// Wait until the workers are blocked in the database before releasing the host.
+/// Wait until the workers are blocked by the test's database locks.
 async fn wait_for_lock_waiters(pool: &sqlx::PgPool, expected: i64, blocker: Option<i32>) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -643,7 +649,7 @@ async fn wait_for_lock_waiters(pool: &sqlx::PgPool, expected: i64, blocker: Opti
         }
     })
     .await
-    .expect("placement reached the host lock");
+    .expect("worker reached the database lock");
 }
 
 async fn seed_fallback(pool: &sqlx::PgPool, storage_class: Uuid) -> (Uuid, Uuid) {
@@ -774,4 +780,5 @@ async fn concurrent_placements_can_only_record_one_vm_when_one_fits() {
     );
 }
 
+mod gateway_races;
 mod placement;

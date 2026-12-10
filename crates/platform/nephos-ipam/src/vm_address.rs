@@ -12,14 +12,8 @@ use crate::{Error, MAX_ATTEMPTS, Result, host_v4, lost_race};
 /// `.3` to `.254`; `.0` network, `.1` the anycast router on every host, `.2` the VPC gateway, `.255` broadcast.
 /// Returns the address it already has, if any. The VM row must exist.
 pub async fn allocate_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<Ipv4Addr> {
-    for _ in 0..MAX_ATTEMPTS {
-        let mut conn = pool.acquire().await?;
-        match allocate_vm_address_in(&mut conn, vm_id).await {
-            Err(Error::Contended(_)) => {}
-            result => return result,
-        }
-    }
-    Err(Error::Contended("subnet addresses"))
+    let mut conn = pool.acquire().await?;
+    allocate_address(&mut conn, vm_id, true).await
 }
 
 /// Reserves a VM address using the same rules as [`allocate_vm_address`].
@@ -27,6 +21,14 @@ pub async fn allocate_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<Ipv4Addr>
 /// with the caller's other writes. On [`Error::Contended`], roll back the
 /// transaction before retrying, as a uniqueness violation may have aborted it.
 pub async fn allocate_vm_address_in(conn: &mut PgConnection, vm_id: Uuid) -> Result<Ipv4Addr> {
+    allocate_address(conn, vm_id, false).await
+}
+
+async fn allocate_address(
+    conn: &mut PgConnection,
+    vm_id: Uuid,
+    retry_conflicts: bool,
+) -> Result<Ipv4Addr> {
     for _ in 0..MAX_ATTEMPTS {
         let current: Option<(Option<IpNet>,)> =
             sqlx::query_as("select private_ip from virtual_machines where id = $1")
@@ -69,8 +71,12 @@ pub async fn allocate_vm_address_in(conn: &mut PgConnection, vm_id: Uuid) -> Res
                     return Err(Error::Exhausted("subnet addresses"));
                 }
             }
+            // Pool statements autocommit, so a lost race consumes one pass
+            // just like a no-row retry and can safely reuse the connection.
             Err(e) if lost_race(&e, "private_ip") => {
-                return Err(Error::Contended("subnet addresses"));
+                if !retry_conflicts {
+                    return Err(Error::Contended("subnet addresses"));
+                }
             }
             Err(e) => return Err(e.into()),
         }
@@ -87,4 +93,68 @@ pub async fn release_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<bool> {
     .execute(pool)
     .await?;
     Ok(done.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DEFAULT_VPC_RANGE, NewSubnet, allocate_subnet, tests::setup};
+
+    #[tokio::test]
+    async fn pool_allocation_shares_one_budget_for_both_kinds_of_race() {
+        let Some((test, seed_pool)) = setup().await else {
+            return;
+        };
+        allocate_subnet(
+            &seed_pool,
+            DEFAULT_VPC_RANGE,
+            &NewSubnet {
+                id: Uuid::now_v7(),
+                vpc_id: Uuid::now_v7(),
+                vni: 1001,
+                vnet_id: "vmretry",
+            },
+        )
+        .await
+        .unwrap();
+        // Emulate a competing allocation that lands after the initial read
+        // and is released before the next pass. Inject a unique violation
+        // midway through the same run. The sequence counts failed writes too.
+        let pool = PgPool::connect(test.url()).await.unwrap();
+        sqlx::raw_sql(
+            "alter table virtual_machines rename to original_virtual_machines;
+             create sequence vm_address_attempts;
+             create view virtual_machines as
+             select '00000000-0000-0000-0000-000000000000'::uuid as id,
+                    s.id as subnet_id,
+                    case when current_query() like 'select private_ip is null%'
+                         then '172.16.4.3/32'::inet end as private_ip
+             from subnets s;
+             create function race_vm_address() returns trigger language plpgsql as $$
+             declare attempt bigint := nextval('vm_address_attempts');
+             begin
+               if attempt = 256 then
+                 raise unique_violation using constraint = 'virtual_machines_private_ip_key';
+               end if;
+               if attempt <= 512 then
+                 return null;
+               end if;
+               return new;
+             end
+             $$;
+             create trigger race_vm_address instead of update on virtual_machines
+             for each row execute function race_vm_address();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let result = allocate_vm_address(&pool, Uuid::nil()).await;
+        let attempts: i64 = sqlx::query_scalar("select last_value from vm_address_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, i64::try_from(MAX_ATTEMPTS).unwrap(), "{result:?}");
+        assert!(matches!(result, Err(Error::Contended("subnet addresses"))));
+    }
 }
