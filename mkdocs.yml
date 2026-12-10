@@ -6,6 +6,7 @@ repo_name: suppakorn-tae/nephos
 edit_uri: edit/main/docs/
 theme:
   name: material
+  font: false
   custom_dir: docs/overrides
   logo: brand/nephos-mark-light.svg
   favicon: brand/nephos-mark-light.svg

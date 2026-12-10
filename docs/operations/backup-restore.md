@@ -8,11 +8,12 @@ This guide covers the PostgreSQL database, keyring, and deployment configuration
 It does not back up Proxmox Virtual Machines. Proxmox backups and workload
 restores follow a separate procedure; see [STO-06](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#storage-and-backup).
 
-The objective is a database backup at least hourly
-([NFR-03](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#quality-targets)). Backup scheduling,
-retention automation, and a bundled backup or restore command are **not available
-yet**. An operator must arrange and monitor them. Use only disposable credentials
-for a rehearsal.
+!!! warning
+    The objective is a database backup at least hourly
+    ([NFR-03](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#quality-targets)). Backup scheduling,
+    retention automation, and a bundled backup or restore command are **not available
+    yet**. An operator must arrange and monitor them. Use only disposable credentials
+    for a rehearsal.
 
 ## Back up
 

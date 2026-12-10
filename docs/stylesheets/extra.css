@@ -1,4 +1,7 @@
 /* Nephos colors, documentation layout, and reading controls. */
+body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+code, kbd, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
 [data-md-color-scheme="default"] {
   --md-primary-fg-color: #3d4fe0;
   --md-accent-fg-color: #3d4fe0;
@@ -212,6 +215,7 @@ summary.docs-nav-heading::-webkit-details-marker { display: none; }
 
 .md-typeset h2 { line-height: 1.25; }
 .md-nav--secondary .md-nav__title { color: var(--docs-muted); }
+.docs-breadcrumbs { color: var(--docs-muted); font-size: .73rem; margin-bottom: .6rem; }
 
 .page-actions {
   display: flex;
@@ -235,6 +239,7 @@ summary.docs-nav-heading::-webkit-details-marker { display: none; }
 }
 
 .page-actions button { cursor: pointer; }
+.md-typeset .page-actions button[hidden] { display: none; }
 .md-typeset .page-actions button { padding-inline-start: 0; }
 .md-typeset .page-actions a:last-child { border-inline-end: 0; }
 

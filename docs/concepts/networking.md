@@ -22,7 +22,8 @@ Proxmox applies SDN changes cluster-wide. The planned batched applier serializes
 
 ![Planned access paths: LAN through exit node NAT, tailnet directly to a machine or through a VPC gateway, internet HTTP through Cloudflare and a gateway, and LAN or tailnet through private DNS to the dashboard.](access-paths.drawio.svg)
 
-All four paths below are planned and not available yet as complete Nephos workflows. Network access and firewall permission are both required; adding a route does not by itself grant access.
+!!! warning
+    All four paths below are planned and not available yet as complete Nephos workflows. Network access and firewall permission are both required; adding a route does not by itself grant access.
 
 ### LAN pseudo-public address
 

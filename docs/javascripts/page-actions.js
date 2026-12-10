@@ -1,7 +1,7 @@
 // Copy the source Markdown and report the result without interrupting the reader.
 const copyPage = document.querySelector("[data-copy-page]");
 
-if (copyPage) {
+if (copyPage && navigator.clipboard && navigator.clipboard.writeText) {
   const label = copyPage.querySelector("span");
   const status = document.querySelector(".page-action-status");
   let resetLabel;
@@ -28,4 +28,5 @@ if (copyPage) {
       resetLabel = setTimeout(() => { label.textContent = "Copy page"; }, 2500);
     }
   });
+  copyPage.hidden = false;
 }

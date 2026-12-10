@@ -1,5 +1,14 @@
 {# Insert document actions immediately after the page title. #}
 {% include "partials/tags.html" %}
+{% if page.parent and page.parent.title %}
+  <nav class="docs-breadcrumbs" aria-label="Breadcrumb">
+    <a href="{{ nav.homepage.url | url }}">{{ nav.homepage.title }}</a>
+    {% for ancestor in page.ancestors | reverse %}
+      {% if ancestor.title %}<span aria-hidden="true"> / </span><span>{{ ancestor.title }}</span>{% endif %}
+    {% endfor %}
+    <span aria-hidden="true"> / </span><span aria-current="page">{{ page.title }}</span>
+  </nav>
+{% endif %}
 {% set title, end, body = page.content.partition("</h1>") %}
 {% if end %}
   {{ title }}{{ end }}
@@ -10,7 +19,7 @@
   {% set raw_url = "https://raw.githubusercontent.com/suppakorn-tae/nephos/main/docs/" ~ (page.file.src_uri | urlencode) %}
   {% set claude_prompt = "Read " ~ page.canonical_url ~ " and help me with Nephos" %}
   <div class="page-actions" role="group" aria-label="Page actions">
-    <button type="button" data-copy-page="{{ raw_url | e }}">
+    <button type="button" data-copy-page="{{ raw_url | e }}" hidden>
       {% include ".icons/material/content-copy.svg" %}
       <span>Copy page</span>
     </button>

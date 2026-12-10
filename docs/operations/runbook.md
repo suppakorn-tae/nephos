@@ -19,15 +19,16 @@ Identify and respond to common control-plane incidents.
     member can read that project's operations; only an administrator can read an
     operation with no project. Avoid sharing secrets from logs.
 
-The internal `GET /healthz` returns HTTP 200 when the server process answers;
-it does not check dependencies. Internal `GET /readyz` checks PostgreSQL:
-HTTP 200 with `status: ready` and `database: ok` means the query worked;
-HTTP 503 with `status: not ready` indicates a database error. Its
-`cluster_read_only` field reports the last quorum gate state. A direct
-Proxmox reachability check in readiness is **not available yet**. Both routes
-are internal and are not exposed by the shipped Caddy routing. Ask an
-administrator with internal network access to inspect them; a packaged command
-for that access is **not available yet**.
+!!! info
+    The internal `GET /healthz` returns HTTP 200 when the server process answers;
+    it does not check dependencies. Internal `GET /readyz` checks PostgreSQL:
+    HTTP 200 with `status: ready` and `database: ok` means the query worked;
+    HTTP 503 with `status: not ready` indicates a database error. Its
+    `cluster_read_only` field reports the last quorum gate state. A direct
+    Proxmox reachability check in readiness is **not available yet**. Both routes
+    are internal and are not exposed by the shipped Caddy routing. Ask an
+    administrator with internal network access to inspect them; a packaged command
+    for that access is **not available yet**.
 
 ## Dashboard or API unavailable
 

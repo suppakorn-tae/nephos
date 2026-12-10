@@ -21,10 +21,12 @@ Tae on a disposable or nested-Proxmox installation.
 
 2. Review the target release's `migrations/` against the current release and
     the release notes. The server embeds migrations and applies pending ones in
-    filename order when it connects to PostgreSQL at startup. A separate migration
-    preview or downgrade command is **not available yet**. Plan for a restore if
-    startup may have applied a migration; do not assume the previous image can
-    use the upgraded database.
+    filename order when it connects to PostgreSQL at startup.
+
+    !!! warning
+        A separate migration preview or downgrade command is **not available yet**.
+        Plan for a restore if startup may have applied a migration; do not assume
+        the previous image can use the upgraded database.
 
     Expected result: migration changes and the recovery decision are understood.
     Stop if database compatibility or the recovery path is unclear.
