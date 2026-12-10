@@ -158,10 +158,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /**
-         * Replaces a project's quota. Omitted or null caps are unlimited.
-         *     An empty quota clears all caps. Limits may be lower than current usage.
-         */
+        /** Replaces a project's quota with caps that may be lower than current usage. */
         put: operations["admin_set_project_quota"];
         post?: never;
         delete?: never;
@@ -1696,17 +1693,17 @@ export interface components {
         /** @description Configured project caps. A null limit means unlimited. */
         QuotaView: {
             /** Format: int32 */
-            max_disk_gib?: number | null;
+            max_disk_gib: number | null;
             /** Format: int64 */
-            max_memory_mib?: number | null;
+            max_memory_mib: number | null;
             /** Format: int32 */
-            max_pseudo_public_ips?: number | null;
+            max_pseudo_public_ips: number | null;
             /** Format: int32 */
-            max_subnets_per_vpc?: number | null;
+            max_subnets_per_vpc: number | null;
             /** Format: int32 */
-            max_vcpu?: number | null;
+            max_vcpu: number | null;
             /** Format: int32 */
-            max_vpcs?: number | null;
+            max_vpcs: number | null;
         };
         /** @description Body of `GET /readyz`. */
         Ready: {
@@ -1805,6 +1802,21 @@ export interface components {
              * @description The shape ID to make default.
              */
             shape_id: string;
+        };
+        /** @description Replacement quota caps. Omitted and null limits are unlimited. */
+        SetProjectQuotaRequest: {
+            /** Format: int32 */
+            max_disk_gib?: number | null;
+            /** Format: int64 */
+            max_memory_mib?: number | null;
+            /** Format: int32 */
+            max_pseudo_public_ips?: number | null;
+            /** Format: int32 */
+            max_subnets_per_vpc?: number | null;
+            /** Format: int32 */
+            max_vcpu?: number | null;
+            /** Format: int32 */
+            max_vpcs?: number | null;
         };
         /** @description A shape series with its shapes, as the API returns it. */
         ShapeSeriesView: {
@@ -2670,7 +2682,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["QuotaView"];
+                "application/json": components["schemas"]["SetProjectQuotaRequest"];
             };
         };
         responses: {
@@ -2717,6 +2729,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Invalid quota fields or values */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
                 };
             };
         };

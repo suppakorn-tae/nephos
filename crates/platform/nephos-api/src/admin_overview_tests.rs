@@ -456,6 +456,28 @@ async fn sets_a_quota() {
 }
 
 #[tokio::test]
+async fn unknown_quota_key_preserves_stored_quota() {
+    let Some(server) = start().await else { return };
+    let (project, _) = add_vpc(&server.pool, 1, false).await;
+    let admin = sign_in(&server, "admin", true).await;
+    let (status, before) = put_quota(&server, project, Some(&admin), json!({"max_vcpu": 4})).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+
+    let (status, body) = put_quota(&server, project, Some(&admin), json!({"max_vcpus": 8})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, after) = send(
+        &server.app,
+        Method::GET,
+        PROJECT_USAGE_PATH,
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, json!([before]));
+}
+
+#[tokio::test]
 async fn all_null_deletes_the_row() {
     let Some(server) = start().await else { return };
     let (project, _) = add_vpc(&server.pool, 1, false).await;

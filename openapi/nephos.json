@@ -566,7 +566,7 @@
         "tags": [
           "admin"
         ],
-        "summary": "Replaces a project's quota. Omitted or null caps are unlimited.\nAn empty quota clears all caps. Limits may be lower than current usage.",
+        "summary": "Replaces a project's quota with caps that may be lower than current usage.",
         "operationId": "admin_set_project_quota",
         "parameters": [
           {
@@ -584,7 +584,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/QuotaView"
+                "$ref": "#/components/schemas/SetProjectQuotaRequest"
               }
             }
           },
@@ -637,6 +637,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid quota fields or values",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -5529,6 +5539,14 @@
       "QuotaView": {
         "type": "object",
         "description": "Configured project caps. A null limit means unlimited.",
+        "required": [
+          "max_vcpu",
+          "max_memory_mib",
+          "max_disk_gib",
+          "max_vpcs",
+          "max_subnets_per_vpc",
+          "max_pseudo_public_ips"
+        ],
         "properties": {
           "max_disk_gib": {
             "type": [
@@ -5755,6 +5773,55 @@
             "description": "The shape ID to make default."
           }
         }
+      },
+      "SetProjectQuotaRequest": {
+        "type": "object",
+        "description": "Replacement quota caps. Omitted and null limits are unlimited.",
+        "properties": {
+          "max_disk_gib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max_pseudo_public_ips": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_subnets_per_vpc": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_vcpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_vpcs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        },
+        "additionalProperties": false
       },
       "ShapeSeriesView": {
         "type": "object",

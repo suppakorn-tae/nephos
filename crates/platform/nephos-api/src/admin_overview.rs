@@ -1,16 +1,10 @@
 //! Admin overview, per-project usage and quota endpoints (CAP-05, ACC-02, ACC-04).
-//!
-//! One call with the size of the platform: live counts, free /24s and how full
-//! each host is. Host numbers come from `nephos_store::hosts::candidates`, the
-//! same input the scheduler uses, so they follow the effective limits.
 
-use axum::Json;
-use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::middleware;
 use axum::response::ErrorResponse;
 use axum::routing::{get, put};
+use axum::{Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -119,6 +113,24 @@ pub struct ProjectUsageView {
 /// Configured project caps. A null limit means unlimited.
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct QuotaView {
+    #[schema(required = true)]
+    pub max_vcpu: Option<i32>,
+    #[schema(required = true)]
+    pub max_memory_mib: Option<i64>,
+    #[schema(required = true)]
+    pub max_disk_gib: Option<i32>,
+    #[schema(required = true)]
+    pub max_vpcs: Option<i32>,
+    #[schema(required = true)]
+    pub max_subnets_per_vpc: Option<i32>,
+    #[schema(required = true)]
+    pub max_pseudo_public_ips: Option<i32>,
+}
+
+/// Replacement quota caps. Omitted and null limits are unlimited.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetProjectQuotaRequest {
     pub max_vcpu: Option<i32>,
     pub max_memory_mib: Option<i64>,
     pub max_disk_gib: Option<i32>,
@@ -282,31 +294,30 @@ const PROJECT_USAGE_SQL: &str = "with vm_usage as (
          left join vm_usage v on v.project_id = p.id
          left join network_usage n on n.project_id = p.id
          left join project_quotas q on q.project_id = p.id
-         where p.deleting_at is null and ($1::uuid is null or p.id = $1)
-         order by p.name";
+         where p.deleting_at is null and ($1::uuid is null or p.id = $1) order by p.name";
 
-/// Replaces a project's quota. Omitted or null caps are unlimited.
-/// An empty quota clears all caps. Limits may be lower than current usage.
+/// Replaces a project's quota with caps that may be lower than current usage.
 #[utoipa::path(
     put,
     path = "/api/admin/projects/{id}/quota",
     tag = "admin",
     operation_id = "admin_set_project_quota",
     params(("id" = Uuid, Path, description = "The project's id")),
-    request_body = QuotaView,
+    request_body = SetProjectQuotaRequest,
     responses(
         (status = 200, description = "Live usage and the updated quota", body = ProjectUsageView),
         (status = 400, description = "A quota limit is negative", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only administrators may change quotas", body = crate::auth::ErrorView),
         (status = 404, description = "The project does not exist or is being deleted", body = crate::auth::ErrorView),
+        (status = 422, description = "Invalid quota fields or values", body = String, content_type = "text/plain"),
     )
 )]
 pub async fn admin_set_project_quota(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<Uuid>,
-    Json(quota): Json<QuotaView>,
+    Json(quota): Json<SetProjectQuotaRequest>,
 ) -> Result<Json<ProjectUsageView>, ErrorResponse> {
     caller.require_admin()?;
     let limits = [
@@ -320,7 +331,6 @@ pub async fn admin_set_project_quota(
     if limits.iter().flatten().any(|&limit| limit < 0) {
         return Err(Error::BadRequest("quota limits must be non-negative").into());
     }
-
     let mut tx = state.db().pool().begin().await.map_err(internal)?;
     // Serialize with quota writes, resource writes and project deletion.
     sqlx::query_scalar::<_, Uuid>(
@@ -331,12 +341,8 @@ pub async fn admin_set_project_quota(
     .await
     .map_err(internal)?
     .ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorView {
-                error: "no active project has this id".to_owned(),
-            }),
-        )
+        let error = "no active project has this id".to_owned();
+        (StatusCode::NOT_FOUND, Json(ErrorView { error }))
     })?;
     if limits.iter().all(Option::is_none) {
         sqlx::query("delete from project_quotas where project_id = $1")
