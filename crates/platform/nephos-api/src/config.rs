@@ -128,6 +128,9 @@ pub struct Config {
     /// connection routes use. Unset means Cloudflare's real API; only tests
     /// point it at a fake server.
     pub cloudflare_api_base: Option<String>,
+    /// `NEPHOS_TAILSCALE_API_BASE`: the Tailscale API base URL the
+    /// connection routes use; unset means Tailscale's real API (tests only).
+    pub tailscale_api_base: Option<String>,
 }
 
 impl Config {
@@ -221,6 +224,7 @@ impl Config {
         let api_url = get("NEPHOS_API_URL").unwrap_or(DEFAULT_API_URL).to_owned();
         let bootstrap_admin = get("NEPHOS_BOOTSTRAP_ADMIN").map(str::to_owned);
         let cloudflare_api_base = get("NEPHOS_CLOUDFLARE_API_BASE").map(str::to_owned);
+        let tailscale_api_base = get("NEPHOS_TAILSCALE_API_BASE").map(str::to_owned);
 
         Ok(Self {
             database_url,
@@ -234,6 +238,7 @@ impl Config {
             api_url,
             bootstrap_admin,
             cloudflare_api_base,
+            tailscale_api_base,
         })
     }
 }
@@ -264,6 +269,7 @@ mod tests {
         assert_eq!(config.public_url, None);
         assert_eq!(config.bootstrap_admin, None);
         assert_eq!(config.cloudflare_api_base, None);
+        assert_eq!(config.tailscale_api_base, None);
     }
 
     #[test]
@@ -279,6 +285,7 @@ mod tests {
             ("NEPHOS_API_URL", "http://api.example.com:8080"),
             ("NEPHOS_BOOTSTRAP_ADMIN", "admin"),
             ("NEPHOS_CLOUDFLARE_API_BASE", "http://127.0.0.1:9/"),
+            ("NEPHOS_TAILSCALE_API_BASE", "http://127.0.0.1:9/"),
         ])
         .expect("valid config");
         assert_eq!(config.database_url, DATABASE_URL);
@@ -300,6 +307,8 @@ mod tests {
             config.cloudflare_api_base.as_deref(),
             Some("http://127.0.0.1:9/")
         );
+        let tailscale_base = config.tailscale_api_base.as_deref();
+        assert_eq!(tailscale_base, Some("http://127.0.0.1:9/"));
     }
 
     #[test]

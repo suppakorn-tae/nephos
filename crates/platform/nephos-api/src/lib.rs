@@ -68,6 +68,9 @@ pub struct AppState {
     /// The Cloudflare API base URL override (`NEPHOS_CLOUDFLARE_API_BASE`).
     /// `None` uses Cloudflare's real API; tests point it at a fake server.
     cloudflare_api_base: Option<String>,
+    /// The Tailscale API base URL override (`NEPHOS_TAILSCALE_API_BASE`).
+    /// `None` uses Tailscale's real API; tests point it at a fake server.
+    tailscale_api_base: Option<String>,
 }
 
 impl AppState {
@@ -93,6 +96,9 @@ impl AppState {
         let cloudflare_api_base = std::env::var("NEPHOS_CLOUDFLARE_API_BASE")
             .ok()
             .filter(|value| !value.is_empty());
+        let tailscale_api_base = std::env::var("NEPHOS_TAILSCALE_API_BASE")
+            .ok()
+            .filter(|value| !value.is_empty());
         Self {
             db,
             events,
@@ -105,6 +111,7 @@ impl AppState {
             agent_ca: None,
             cluster_gate: None,
             cloudflare_api_base,
+            tailscale_api_base,
         }
     }
 
@@ -181,6 +188,12 @@ impl AppState {
     /// Cloudflare's real API; tests point it at a fake server.
     pub fn cloudflare_api_base(&self) -> Option<&str> {
         self.cloudflare_api_base.as_deref()
+    }
+
+    /// The Tailscale API base URL override, if configured. `None` uses
+    /// Tailscale's real API; tests point it at a fake server.
+    pub fn tailscale_api_base(&self) -> Option<&str> {
+        self.tailscale_api_base.as_deref()
     }
 }
 

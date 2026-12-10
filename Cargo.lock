@@ -2081,6 +2081,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "tracing",
+ "ts-client",
  "utoipa",
  "uuid",
  "x509-parser",
