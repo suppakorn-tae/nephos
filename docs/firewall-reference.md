@@ -9,19 +9,25 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (attempt #6 pending — enforcement-layer characterization):** run
-> 48584844134 (attempt #5) confirmed the config side end to end — cluster firewall
-> `enable:1` with `policy_in/out/forward: ACCEPT`, both node firewalls enabled, the
-> guest `.fw` present with `policy_in: DROP`, pve-firewall restarted cleanly — yet
-> assertions 4/5/6 still failed. The cluster-firewall gate (source-verified last
-> round, recorded below) was necessary but not sufficient: the config layer is now
-> exhausted and the remaining gap lives at the kernel/nft **enforcement** layer, the
-> one place enforcement physically lives and the one no run had yet inspected. The
-> next run adds `nft list ruleset` (both nodes) and a full `.fw` dump to the
-> diagnostics to see whether pve-firewall compiled, hooked, and populated the guest
-> chains. The configuration below is what `ci/lab/firewall.sh` applies; the six
-> assertions are judged by `ci/lab/check-firewall.sh`. The "what the first run
-> taught" section grows with every CI round.
+> **Status (resolved — landed non-blocking; enforcement is a nested-PVE build anomaly):**
+> attempt #6 (run 48588615468, branch `373-forge` @ `1100899`) characterized the
+> enforcement layer and settled it: the config side is applied end to end (cluster
+> firewall `enable:1` with `policy_in/out/forward: ACCEPT`, both node firewalls
+> enabled, the guest `.fw` present with `policy_in: DROP`, pve-firewall restarted
+> cleanly) — yet `nft list ruleset` on both nodes shows **only** the SDN's own table
+> (`table inet nephos`), with **zero** `PVEFW*` / guest chains, `iptables PVE-FORWARD`
+> does not exist, and the pve-firewall journal is empty. **pve-firewall compiles and
+> applies nothing on this nested-PVE build — a build anomaly, not a script bug** (the
+> SDN's own nft rules are present, so the nft backend works). Assertions 4/5/6, which
+> need real packet filtering, therefore cannot pass here.
+>
+> **Decision (Tae, 2026-12-11, #373):** land the scripts and this reference; the CI
+> firewall step is **non-blocking** (`continue-on-error` in `pve-lab.yml`) so PRs don't
+> fail while enforcement can't be validated on this build. **#563** tracks investigating
+> the anomaly and validating enforcement on real hardware / VMs. The configuration below
+> is what `ci/lab/firewall.sh` applies; the six assertions are judged by
+> `ci/lab/check-firewall.sh`. The "what the first run taught" section grows with every
+> CI round.
 
 ## Lab topology (the values used)
 
