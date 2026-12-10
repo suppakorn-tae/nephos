@@ -26,6 +26,9 @@ pub const TOKEN_HASH_LEN: usize = 32;
 /// `api_token`). For `oidc`, `identity_id` names the linked `user_identities`
 /// row; for other methods it must be `None` (the schema enforces this).
 ///
+/// The OIDC insert locks the enabled user to serialize with account disable.
+/// A disabled or missing user returns [`Error::NotFound`].
+///
 /// Expired sessions are swept in the same call, so the table stays small
 /// without a separate scheduler (the schema's hourly cleanup, DB-11).
 pub async fn create_session(
@@ -40,16 +43,28 @@ pub async fn create_session(
     delete_expired_sessions(pool).await?;
     let sql = "insert into sessions (token_hash, user_id, method, source_ip, user_agent, expires_at, identity_id) \
                values ($1, $2, $3::login_method, $4::inet, $5, $6, $7)";
-    sqlx::query(sql)
+    let insert = sqlx::query(sql)
         .bind(new.token_hash)
         .bind(new.user_id)
         .bind(method)
         .bind(new.source_ip.map(|ip| ip.to_string()))
         .bind(new.user_agent)
         .bind(new.expires_at)
-        .bind(identity_id)
-        .execute(pool)
-        .await?;
+        .bind(identity_id);
+    if method == "oidc" {
+        let mut tx = pool.begin().await?;
+        sqlx::query_scalar::<_, Uuid>(
+            "select id from users where id = $1 and disabled_at is null for no key update",
+        )
+        .bind(new.user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound(new.user_id))?;
+        insert.execute(&mut *tx).await?;
+        tx.commit().await?;
+    } else {
+        insert.execute(pool).await?;
+    }
     Ok(())
 }
 
@@ -118,4 +133,154 @@ pub async fn delete_expired_sessions(pool: &PgPool) -> Result<u64> {
         .await?
         .rows_affected();
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::users::tests::{fresh, new_user};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn user_creation_can_retry_and_roll_back_with_its_caller() {
+        let Some((_test, db)) = fresh().await else {
+            return;
+        };
+        let pool = db.pool();
+        let mut tx = pool.begin().await.expect("outer transaction");
+        let new = new_user("provisioned", false);
+        let created = create_in_tx(&mut tx, None, &new)
+            .await
+            .expect("create user");
+        assert!(matches!(
+            create_in_tx(&mut tx, None, &new).await,
+            Err(Error::UsernameTaken(name)) if name == new.username
+        ));
+        let found = find_by_username(&mut *tx, &new.username)
+            .await
+            .expect("lookup");
+        assert_eq!(found.as_ref(), Some(&created));
+        assert!(created.has_password);
+        tx.rollback().await.expect("rollback");
+        let found = find_by_username(pool, &new.username).await.expect("lookup");
+        assert!(found.is_none());
+        assert!(matches!(
+            password_credential(pool, created.id).await,
+            Ok(None)
+        ));
+    }
+
+    async fn oidc_identity(pool: &PgPool, user_id: Uuid) -> Uuid {
+        sqlx::query_scalar(
+            "with secret as (
+                 insert into secrets (purpose, key_id, nonce, ciphertext)
+                 values ('oidc', 'test', repeat('a', 24)::bytea, ''::bytea) returning id
+             ), provider as (
+                 insert into identity_providers (name, issuer_url, client_id, client_secret_id)
+                 select 'test', 'https://example.com', 'test', id from secret returning id
+             )
+             insert into user_identities (user_id, provider_id, subject)
+             select $1, id, 'test-subject' from provider returning id",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("identity fixture")
+    }
+
+    async fn oidc_session(pool: &PgPool, user_id: Uuid, identity_id: Uuid) -> Result<()> {
+        create_session(
+            pool,
+            &NewSession {
+                token_hash: &[4; TOKEN_HASH_LEN],
+                user_id,
+                source_ip: None,
+                user_agent: None,
+                expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
+            },
+            "oidc",
+            Some(identity_id),
+        )
+        .await
+    }
+
+    async fn wait_for_locks(pool: &PgPool, expected: i64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "select count(*) from pg_stat_activity
+                     where datname = current_database() and wait_event_type = 'Lock'",
+                )
+                .fetch_one(pool)
+                .await
+                .expect("count lock waiters");
+                if waiting == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("operations reached their locks");
+    }
+
+    #[tokio::test]
+    async fn oidc_session_and_disable_serialize_in_both_orders() {
+        for session_first in [false, true] {
+            let Some((_test, db)) = fresh().await else {
+                return;
+            };
+            let pool = db.pool();
+            let user = create(pool, None, &new_user("provisioned", false))
+                .await
+                .expect("user");
+            let identity = oidc_identity(pool, user.id).await;
+            let mut gate = pool.begin().await.expect("lock gate transaction");
+            sqlx::query("select id from users where id = $1 for update")
+                .bind(user.id)
+                .execute(&mut *gate)
+                .await
+                .expect("hold user row lock");
+
+            let start_session = || {
+                let pool = pool.clone();
+                tokio::spawn(async move { oidc_session(&pool, user.id, identity).await })
+            };
+            let disable = || {
+                let pool = pool.clone();
+                let change = UserChange {
+                    first_name: user.first_name.clone(),
+                    last_name: user.last_name.clone(),
+                    email: None,
+                    is_admin: false,
+                    disabled: true,
+                };
+                tokio::spawn(async move { update(&pool, user.id, &change).await })
+            };
+            let (session, disable) = if session_first {
+                let first = start_session();
+                wait_for_locks(pool, 1).await;
+                (first, disable())
+            } else {
+                let first = disable();
+                wait_for_locks(pool, 1).await;
+                (start_session(), first)
+            };
+            wait_for_locks(pool, 2).await;
+            gate.commit().await.expect("release both queued operations");
+            let session = session.await.expect("session task");
+            let disabled = disable.await.expect("disable task").expect("disable");
+            assert!(disabled.disabled);
+            if session_first {
+                session.expect("session commits before disable");
+            } else {
+                assert!(matches!(session, Err(Error::NotFound(id)) if id == user.id));
+            }
+            let remaining: i64 = sqlx::query_scalar("select count(*) from sessions")
+                .fetch_one(pool)
+                .await
+                .expect("count sessions");
+            assert_eq!(remaining, 0);
+        }
+    }
 }

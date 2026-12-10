@@ -217,7 +217,10 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<User> {
 ///
 /// Sign-in passes [`normalize_username`] output here, so "Admin" finds
 /// "admin"; the stored form is always lower-case.
-pub async fn find_by_username(pool: &PgPool, username: &str) -> Result<Option<User>> {
+pub async fn find_by_username<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    username: &str,
+) -> Result<Option<User>> {
     let sql = concat!(
         "select ",
         user_fields!(),
@@ -225,7 +228,7 @@ pub async fn find_by_username(pool: &PgPool, username: &str) -> Result<Option<Us
     );
     let user = sqlx::query_as::<_, User>(sql)
         .bind(username)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
     Ok(user)
 }
@@ -250,24 +253,31 @@ pub async fn list(pool: &PgPool) -> Result<Vec<User>> {
 /// test processes never collide on the `uuidv7()` timestamp.
 pub async fn create(pool: &PgPool, id: Option<Uuid>, new: &NewUser) -> Result<User> {
     let mut tx = pool.begin().await?;
+    let user = create_in_tx(&mut tx, id, new).await?;
+    tx.commit().await?;
+    Ok(user)
+}
+
+/// Creates a user and optional password inside the caller's transaction.
+/// A duplicate username leaves the transaction usable for a retry.
+pub async fn create_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Option<Uuid>,
+    new: &NewUser,
+) -> Result<User> {
     let sql = "insert into users (id, username, first_name, last_name, email, is_admin) \
-               values (COALESCE($1, uuidv7()), $2, $3, $4, $5, $6) returning id";
-    let id: Uuid = match sqlx::query_scalar(sql)
+               values (COALESCE($1, uuidv7()), $2, $3, $4, $5, $6) \
+               on conflict on constraint users_username_key do nothing returning id";
+    let id: Uuid = sqlx::query_scalar(sql)
         .bind(id)
         .bind(&new.username)
         .bind(&new.first_name)
         .bind(&new.last_name)
         .bind(new.email.as_deref())
         .bind(new.is_admin)
-        .fetch_one(&mut *tx)
-        .await
-    {
-        Ok(id) => id,
-        Err(sqlx::Error::Database(error)) if error.constraint() == Some("users_username_key") => {
-            return Err(Error::UsernameTaken(new.username.clone()));
-        }
-        Err(error) => return Err(error.into()),
-    };
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Error::UsernameTaken(new.username.clone()))?;
 
     if let Some(hash) = &new.password_hash {
         let sql = "insert into password_credentials (user_id, password_hash, must_change) \
@@ -276,13 +286,11 @@ pub async fn create(pool: &PgPool, id: Option<Uuid>, new: &NewUser) -> Result<Us
             .bind(id)
             .bind(hash)
             .bind(new.must_change)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
 
-    let user = by_id(&mut *tx, id).await?.ok_or(Error::NotFound(id))?;
-    tx.commit().await?;
-    Ok(user)
+    by_id(&mut **tx, id).await?.ok_or(Error::NotFound(id))
 }
 
 /// Writes the complete state of a user back, refusing to leave the platform
