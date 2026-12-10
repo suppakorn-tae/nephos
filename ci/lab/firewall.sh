@@ -267,18 +267,19 @@ set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
 # a NEW connection at the destination guest, so the established-accept alone may not
 # cover it). policy_out is deliberately NOT set: Proxmox's default ACCEPT is
 # FW-01's "allow outbound", and setting it would only restate the default.
-# The guest-firewall pvesh calls below run through fw_ssh / fw_ssh_try. Runs
-# 48563542849 and its rerun died inside the first such call with an ssh error
-# from within the nested lab — "proxy handler failed: ssh: connect to host
-# 0.0.0.2 port 22: Connection refused" after ~75 s — with no trace in either
-# node's journal and the diagnostics' own lab_ssh calls succeeding
-# milliseconds later. Root cause (found in this script): the pvesh path was
-# built with the lab node NUMBER ("2") instead of the node NAME ("node-2");
-# PVE resolved "2" as the IP 0.0.0.2 (inet_aton) and tried to ssh there — an
-# immediate refusal, hence the RST rather than a firewall drop. Fixed by using
-# node names; the wrappers stay so that if a call still misbehaves, the next
-# run's log carries the daemon-side truth (node-1's journals + the guest's
-# pct status/config) instead of just an exit code.
+# The guest-firewall pvesh calls below run through fw_ssh. Runs 48563542849
+# and its rerun died inside the first such call with an ssh error from within
+# the nested lab — "proxy handler failed: ssh: connect to host 0.0.0.2 port
+# 22: Connection refused" after ~75 s — with no trace in either node's journal
+# and the diagnostics' own lab_ssh calls succeeding milliseconds later. Root
+# cause (found in this script): the pvesh path was built with the lab node
+# NUMBER ("2") instead of the node NAME ("node-2"); PVE resolved "2" as the IP
+# 0.0.0.2 (inet_aton) and tried to ssh there — an immediate refusal, hence the
+# RST rather than a firewall drop. Fixed by using node names (confirmed by run
+# 48571306524: every guest-firewall call then succeeded); the wrapper stays so
+# that if a call still misbehaves, the next run's log carries the daemon-side
+# truth (node-1's journals + the guest's pct status/config) instead of just an
+# exit code.
 fw_diag() { # fw_diag <ct> — collect the daemon-side truth after a failed guest-firewall call
   log "diagnostics: node-1 daemon journals (pvedaemon/pve-firewall/pvestatd, last 3 min)"
   lab_ssh 1 'journalctl --since "-3 min" --no-pager -u pvedaemon -u pve-firewall -u pvestatd 2>&1 | tail -60' || true
@@ -299,18 +300,6 @@ fw_ssh() { # fw_ssh <ct> <pvesh args...> — a guest-firewall call that must suc
   exit 1
 }
 
-fw_ssh_try() { # fw_ssh_try <ct> <pvesh args...> — the same call, but returns the exit
-  # status instead of exiting (the live-attempt probe in set_guest_fw).
-  local ct=$1 rc=0
-  shift
-  lab_ssh 1 pvesh "$@" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    log "WARN: the call on ct $ct failed (exit $rc): pvesh $*"
-    fw_diag "$ct"
-  fi
-  return "$rc"
-}
-
 guest_fw_apply() { # guest_fw_apply <node> <ct> <marker> <subnet> <runner>
   local node=$1 ct=$2 marker=$3 subnet=$4 runner=$5
   local base="/nodes/node-$node/lxc/$ct/firewall" # the node NAME, not the lab number
@@ -329,31 +318,45 @@ guest_fw_apply() { # guest_fw_apply <node> <ct> <marker> <subnet> <runner>
 ct_up() { lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
 ct_stopped() { ! lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
 
+fw_enforce_diag() { # fw_enforce_diag <lab-node-number> <ct> — always-on enforcement
+  # diagnostics after every set_guest_fw (run 48571306524: the config was
+  # written but assertions 4/5 proved it was not enforced): the node firewall
+  # options (is enable=1?), the pve-firewall unit state, the guest's rules file
+  # on the node, and the pve-firewall journal. The next run's log settles
+  # mechanism (a) — the node firewall being off gates pve-firewall's
+  # compilation entirely — vs (b) — only boot-time application enforces.
+  local node=$1 ct=$2
+  log "=== enforcement diagnostics: ct $ct on node-$node ==="
+  log "--- node-$node firewall options ---"
+  lab_ssh "$node" "pvesh get /nodes/node-$node/firewall/options --output-format json 2>&1 | head -8" || true
+  log "--- node-$node pve-firewall unit state ---"
+  lab_ssh "$node" "systemctl is-active pve-firewall 2>&1" || true
+  log "--- node-$node guest rules file /etc/pve/firewall/$ct.rules ---"
+  lab_ssh "$node" "cat /etc/pve/firewall/$ct.rules 2>&1 | head -20" || true
+  log "--- node-$node pve-firewall journal (last 3 min) ---"
+  lab_ssh "$node" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
+}
+
 set_guest_fw() { # set_guest_fw <lab-node-number> <ct> <marker> <subnet>
   local node=$1 ct=$2 marker=$3 subnet=$4
 
-  # First attempt: change the firewall while the container runs. Changing
-  # firewall options on a running guest is an ordinary PVE operation (the GUI
-  # does it), and the reference should record what works live — that is also
-  # what the product will do.
-  if guest_fw_apply "$node" "$ct" "$marker" "$subnet" fw_ssh_try; then
-    return 0
-  fi
-
-  # Fallback: stop -> set -> start. A few seconds' downtime per container,
-  # lab-only and safe — keepalived and the egress guard run on the nodes, not
-  # inside the containers — and it sidesteps anything pathological in the
-  # live-apply path of this nested PVE build. The six assertions run after
-  # this section, so every container must be running when they do; the
-  # wait_for below guarantees it. If a fallback call fails, fw_ssh dumps the
-  # daemon-side truth and exits.
-  log "ct $ct: the live change failed — stopping it, applying the firewall, starting it again"
+  # stop -> set -> start, ALWAYS. Run 48571306524: the live-apply attempt
+  # wrote the config (readback: enable=1, policy_in=DROP on all three
+  # containers) but assertions 4/5 proved it did not ENFORCE within the
+  # assertion window; boot-time application is the reliable path in this
+  # nested build. A few seconds' downtime per container, lab-only and safe —
+  # keepalived and the egress guard run on the nodes, not inside the
+  # containers. The six assertions run after this section, so every container
+  # must be running when they do; the wait_for below guarantees it. If a call
+  # fails, fw_ssh dumps the daemon-side truth and exits.
+  log "ct $ct: stopping it, applying the firewall, starting it again"
   lab_ssh "$node" pct stop "$ct"
   wait_for "container $ct stopped" 60 ct_stopped "$node" "$ct" ||
     log "WARN: ct $ct did not report stopped within 60 s — continuing anyway"
   guest_fw_apply "$node" "$ct" "$marker" "$subnet" fw_ssh
   lab_ssh "$node" pct start "$ct"
   wait_for "container $ct running again" 120 ct_up "$node" "$ct"
+  fw_enforce_diag "$node" "$ct"
 }
 set_guest_fw "$CT1_NODE" "$CT1_ID" "$M_GUEST_IN_1" "$SUBNET1"
 set_guest_fw "$CT3_NODE" "$CT3_ID" "$M_GUEST_IN_1" "$SUBNET1"

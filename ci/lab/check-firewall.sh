@@ -65,15 +65,20 @@ tcp_open() {
 # listing carries each rule's 'pos' — the same field pve-client puts in the delete
 # path.
 rule_pos() {
+  # The marker goes in via an ENVIRONMENT VARIABLE, not a trailing argument:
+  # a trailing argument makes perl treat it as an INPUT FILENAME, so <> reads
+  # the marker "file" instead of the rules JSON on STDIN (the FILEARG bug of
+  # run 48571306524: "Can't open nephos-lab:fw03-ssh22: No such file or
+  # directory.", pos always empty, assertion 6's lookup always failing).
   lab_ssh 1 pvesh get "$1/rules" --output-format json 2>/dev/null |
-    perl -MJSON::PP -0777 -ne '
+    RULE_MARKER="$2" perl -MJSON::PP -0777 -ne '
       my $rules = eval { decode_json($_) } // [];
       for my $r (@$rules) {
-        if (defined $r->{comment} && $r->{comment} eq $ARGV[0]) {
+        if (defined $r->{comment} && $r->{comment} eq $ENV{RULE_MARKER}) {
           print $r->{pos} // "";
           last;
         }
-      }' "$2"
+      }'
 }
 
 # ensure_ssh22_rule — the explicit inbound accept rule of assertion 5: tcp/22 from
