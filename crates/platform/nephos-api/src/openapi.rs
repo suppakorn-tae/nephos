@@ -62,6 +62,7 @@ use utoipa::OpenApi;
         crate::address_map::address_map,
         crate::admin_overview::admin_overview,
         crate::admin_overview::admin_project_usage,
+        crate::admin_overview::admin_set_project_quota,
         crate::auth::shapes::list_shapes,
         crate::auth::shapes::create_shape_or_series,
         crate::auth::shapes::update_shape_or_series,
@@ -114,6 +115,7 @@ use utoipa::OpenApi;
         crate::admin_overview::HostCapacityView,
         crate::admin_overview::ProjectUsageView,
         crate::admin_overview::QuotaView,
+        crate::admin_overview::SetProjectQuotaRequest,
         crate::auth::shapes::ShapeSeriesView,
         crate::auth::shapes::ShapeView,
         crate::auth::shapes::CreateSeriesRequest,
@@ -154,6 +156,40 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_quota_request_fields_are_optional_and_response_fields_are_required() {
+        let document = serde_json::to_value(super::openapi()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        let request = &schemas["SetProjectQuotaRequest"];
+        let response = &schemas["QuotaView"];
+        assert_eq!(
+            document["paths"]["/api/admin/projects/{id}/quota"]["put"]["requestBody"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/SetProjectQuotaRequest"
+        );
+        assert_eq!(
+            schemas["ProjectUsageView"]["properties"]["quota"]["oneOf"][0]["$ref"],
+            "#/components/schemas/QuotaView"
+        );
+        let fields = response["properties"].as_object().unwrap();
+        let required = response["required"].as_array().unwrap();
+        assert_eq!(fields.len(), 6);
+        assert_eq!(required.len(), fields.len());
+        for (name, schema) in fields {
+            assert!(required.iter().any(|field| field == name.as_str()));
+            assert!(
+                schema["type"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == "null")
+            );
+        }
+        assert_eq!(request["properties"], response["properties"]);
+        assert!(request.get("required").is_none());
+        assert_eq!(request["additionalProperties"], false);
+    }
+
     /// The committed contract matches the code. CI runs the same comparison
     /// through `nephos openapi`; this fails earlier, in `cargo test`.
     #[test]

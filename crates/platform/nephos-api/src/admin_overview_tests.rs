@@ -1,4 +1,4 @@
-//! Tests for the admin overview and per-project usage endpoints.
+//! Tests for the admin overview, per-project usage and quota endpoints.
 //!
 //! Each test starts its own database and prints a reason if PostgreSQL is unavailable.
 
@@ -208,7 +208,7 @@ async fn add_vm(pool: &PgPool, project: Uuid, subnet: Uuid, n: i32, state: &str)
 }
 
 #[tokio::test]
-async fn non_admin_gets_403() {
+async fn overview_is_admin_only() {
     let Some(server) = start().await else { return };
     let (status, _, _) = send(&server.app, Method::GET, OVERVIEW_PATH, None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -388,4 +388,187 @@ async fn project_usage_is_admin_only() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+async fn put_quota(
+    server: &Server,
+    project: Uuid,
+    cookie: Option<&str>,
+    quota: Value,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        &server.app,
+        Method::PUT,
+        &format!("/api/admin/projects/{project}/quota"),
+        cookie,
+        Some(quota),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn sets_a_quota() {
+    let Some(server) = start().await else { return };
+    let (project, _) = add_vpc(&server.pool, 1, false).await;
+    let admin = sign_in(&server, "admin", true).await;
+    let quota = json!({
+        "max_vcpu": 8, "max_memory_mib": 4_294_967_296_i64, "max_disk_gib": 100,
+        "max_vpcs": 3, "max_subnets_per_vpc": 4, "max_pseudo_public_ips": 2,
+    });
+    let (status, body) = put_quota(&server, project, Some(&admin), quota.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "id": project, "name": "p1", "vms": 0, "vcpu": 0, "memory_mib": 0,
+            "disk_gib": 0, "vpcs": 1, "subnets": 0, "quota": quota,
+        })
+    );
+
+    let other_admin = sign_in(&server, "other-admin", true).await;
+    for _ in 0..2 {
+        let (status, body) = put_quota(
+            &server,
+            project,
+            Some(&other_admin),
+            json!({"max_memory_mib": 512, "max_disk_gib": null}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["quota"],
+            json!({
+                "max_vcpu": null, "max_memory_mib": 512, "max_disk_gib": null,
+                "max_vpcs": null, "max_subnets_per_vpc": null, "max_pseudo_public_ips": null,
+            })
+        );
+    }
+    let updated_by: String = sqlx::query_scalar(
+        "select u.username from project_quotas q join users u on u.id = q.updated_by
+         where q.project_id = $1",
+    )
+    .bind(project)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated_by, "other-admin");
+}
+
+#[tokio::test]
+async fn invalid_quota_body_preserves_stored_quota() {
+    let Some(server) = start().await else { return };
+    let (project, _) = add_vpc(&server.pool, 1, false).await;
+    let admin = sign_in(&server, "admin", true).await;
+    let (status, before) = put_quota(&server, project, Some(&admin), json!({"max_vcpu": 4})).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+
+    for quota in [
+        json!({"max_vcpus": 8}),
+        json!([null, null, null, null, null, null]),
+    ] {
+        let (status, body) = put_quota(&server, project, Some(&admin), quota.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{quota}: {body}");
+        let (status, _, after) = send(
+            &server.app,
+            Method::GET,
+            PROJECT_USAGE_PATH,
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after, json!([before]));
+    }
+}
+
+#[tokio::test]
+async fn all_null_deletes_the_row() {
+    let Some(server) = start().await else { return };
+    let (project, _) = add_vpc(&server.pool, 1, false).await;
+    let admin = sign_in(&server, "admin", true).await;
+    let (status, body) = put_quota(&server, project, Some(&admin), json!({"max_vcpu": 8})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for quota in [
+        json!({
+            "max_vcpu": null, "max_memory_mib": null, "max_disk_gib": null,
+            "max_vpcs": null, "max_subnets_per_vpc": null, "max_pseudo_public_ips": null,
+        }),
+        json!({}),
+    ] {
+        let (status, body) = put_quota(&server, project, Some(&admin), quota).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.get("quota"), Some(&Value::Null));
+    }
+    let rows: i64 = sqlx::query_scalar("select count(*) from project_quotas where project_id = $1")
+        .bind(project)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn cap_below_use_is_accepted() {
+    let Some(server) = start().await else { return };
+    let (project, vpc) = add_vpc(&server.pool, 1, false).await;
+    let subnet = add_subnet(&server.pool, project, vpc, 10).await;
+    add_vm(&server.pool, project, subnet, 0, "running").await;
+    let admin = sign_in(&server, "admin", true).await;
+    let (status, body) = put_quota(&server, project, Some(&admin), json!({"max_vcpu": 0})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vcpu"], 1);
+    assert_eq!(body["quota"]["max_vcpu"], 0);
+    let power_state: String =
+        sqlx::query_scalar("select power_state::text from virtual_machines where vmid = 100")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(power_state, "running");
+}
+
+#[tokio::test]
+async fn negative_is_400() {
+    let Some(server) = start().await else { return };
+    let (project, _) = add_vpc(&server.pool, 1, false).await;
+    let admin = sign_in(&server, "admin", true).await;
+    for field in [
+        "max_vcpu",
+        "max_memory_mib",
+        "max_disk_gib",
+        "max_vpcs",
+        "max_subnets_per_vpc",
+        "max_pseudo_public_ips",
+    ] {
+        let (status, body) = put_quota(&server, project, Some(&admin), json!({field: -1})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn non_admin_gets_403() {
+    let Some(server) = start().await else { return };
+    let (project, _) = add_vpc(&server.pool, 1, false).await;
+    let member = sign_in(&server, "member", false).await;
+    let quota = json!({"max_vcpu": 8});
+    let (status, _) = put_quota(&server, project, None, quota.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = put_quota(&server, project, Some(&member), quota).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn unknown_or_deleting_project_is_404() {
+    let Some(server) = start().await else { return };
+    let (deleting, _) = add_vpc(&server.pool, 1, false).await;
+    exec(&server.pool, "update projects set deleting_at = now()").await;
+    let admin = sign_in(&server, "admin", true).await;
+    for project in [Uuid::now_v7(), deleting] {
+        for quota in [json!({"max_vcpu": 8}), json!({})] {
+            let (status, body) = put_quota(&server, project, Some(&admin), quota).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{project}: {body}");
+            assert_eq!(body["error"], "no active project has this id");
+        }
+    }
 }

@@ -1,26 +1,28 @@
-//! Admin overview and per-project usage endpoints (CAP-05, ACC-02, ACC-04).
-//!
-//! One call with the size of the platform: live counts, free /24s and how full
-//! each host is. Host numbers come from `nephos_store::hosts::candidates`, the
-//! same input the scheduler uses, so they follow the effective limits.
+//! Admin overview, per-project usage and quota endpoints (CAP-05, ACC-02, ACC-04).
 
-use axum::Json;
-use axum::Router;
-use axum::extract::State;
-use axum::middleware;
-use axum::routing::get;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::ErrorResponse;
+use axum::routing::{get, put};
+use axum::{Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Caller, Error};
+use crate::auth::{Caller, Error, ErrorView};
+
+mod quota;
+pub use quota::SetProjectQuotaRequest;
 
 /// Path of `GET /api/admin/overview`.
 pub const OVERVIEW_PATH: &str = "/api/admin/overview";
 
 /// Path of `GET /api/admin/project-usage`.
 pub const PROJECT_USAGE_PATH: &str = "/api/admin/project-usage";
+
+/// Path of `PUT /api/admin/projects/{id}/quota`.
+pub const PROJECT_QUOTA_PATH: &str = "/api/admin/projects/{id}/quota";
 
 /// Live Virtual Machines by power state.
 #[derive(Debug, Serialize, ToSchema)]
@@ -245,19 +247,28 @@ pub async fn admin_project_usage(
     caller: Caller,
 ) -> Result<Json<Vec<ProjectUsageView>>, Error> {
     caller.require_admin()?;
-    let usage = sqlx::query_as(
-        "with vm_usage as (
+    let usage = sqlx::query_as(PROJECT_USAGE_SQL)
+        .bind(None::<Uuid>)
+        .fetch_all(state.db().pool())
+        .await
+        .map_err(internal)?;
+    Ok(Json(usage))
+}
+
+const PROJECT_USAGE_SQL: &str = "with vm_usage as (
              select r.project_id, count(*) as vms, sum(v.vcpu::bigint)::bigint as vcpu,
                     sum(v.memory_mib::bigint)::bigint as memory_mib,
                     sum(v.boot_disk_gib::bigint)::bigint as disk_gib
              from resources r join virtual_machines v on v.id = r.id
              where r.kind = 'vm' and r.deleting_at is null
+                 and ($1::uuid is null or r.project_id = $1)
              group by r.project_id
          ), network_usage as (
              select project_id, count(*) filter (where kind = 'vpc') as vpcs,
                     count(*) filter (where kind = 'subnet') as subnets
              from resources
              where kind in ('vpc', 'subnet') and deleting_at is null
+                 and ($1::uuid is null or project_id = $1)
              group by project_id
          )
          select p.id, p.name,
@@ -274,20 +285,101 @@ pub async fn admin_project_usage(
          left join vm_usage v on v.project_id = p.id
          left join network_usage n on n.project_id = p.id
          left join project_quotas q on q.project_id = p.id
-         where p.deleting_at is null
-         order by p.name",
+         where p.deleting_at is null and ($1::uuid is null or p.id = $1) order by p.name";
+
+/// Replaces a project's quota with caps that may be lower than current usage.
+#[utoipa::path(
+    put,
+    path = "/api/admin/projects/{id}/quota",
+    tag = "admin",
+    operation_id = "admin_set_project_quota",
+    params(("id" = Uuid, Path, description = "The project's id")),
+    request_body = SetProjectQuotaRequest,
+    responses(
+        (status = 200, description = "Live usage and the updated quota", body = ProjectUsageView),
+        (status = 400, description = "A quota limit is negative", body = crate::auth::ErrorView),
+        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
+        (status = 403, description = "Only administrators may change quotas", body = crate::auth::ErrorView),
+        (status = 404, description = "The project does not exist or is being deleted", body = crate::auth::ErrorView),
+        (status = 422, description = "Invalid quota fields or values", body = String, content_type = "text/plain"),
     )
-    .fetch_all(state.db().pool())
+)]
+pub async fn admin_set_project_quota(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+    Json(quota): Json<SetProjectQuotaRequest>,
+) -> Result<Json<ProjectUsageView>, ErrorResponse> {
+    caller.require_admin()?;
+    let limits = [
+        quota.max_vcpu.map(i64::from),
+        quota.max_memory_mib,
+        quota.max_disk_gib.map(i64::from),
+        quota.max_vpcs.map(i64::from),
+        quota.max_subnets_per_vpc.map(i64::from),
+        quota.max_pseudo_public_ips.map(i64::from),
+    ];
+    if limits.iter().flatten().any(|&limit| limit < 0) {
+        return Err(Error::BadRequest("quota limits must be non-negative").into());
+    }
+    let mut tx = state.db().pool().begin().await.map_err(internal)?;
+    // Serialize with quota writes, resource writes and project deletion.
+    sqlx::query_scalar::<_, Uuid>(
+        "select id from projects where id = $1 and deleting_at is null for no key update",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(internal)?;
+    .map_err(internal)?
+    .ok_or_else(|| {
+        let error = "no active project has this id".to_owned();
+        (StatusCode::NOT_FOUND, Json(ErrorView { error }))
+    })?;
+    if limits.iter().all(Option::is_none) {
+        sqlx::query("delete from project_quotas where project_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    } else {
+        sqlx::query(
+            "insert into project_quotas (project_id, max_vcpu, max_memory_mib, max_disk_gib,
+                 max_vpcs, max_subnets_per_vpc, max_pseudo_public_ips, updated_by)
+             values ($1, $2, $3, $4, $5, $6, $7, $8)
+             on conflict (project_id) do update set
+                 max_vcpu = excluded.max_vcpu, max_memory_mib = excluded.max_memory_mib,
+                 max_disk_gib = excluded.max_disk_gib, max_vpcs = excluded.max_vpcs,
+                 max_subnets_per_vpc = excluded.max_subnets_per_vpc,
+                 max_pseudo_public_ips = excluded.max_pseudo_public_ips,
+                 updated_by = excluded.updated_by, updated_at = now()",
+        )
+        .bind(id)
+        .bind(quota.max_vcpu)
+        .bind(quota.max_memory_mib)
+        .bind(quota.max_disk_gib)
+        .bind(quota.max_vpcs)
+        .bind(quota.max_subnets_per_vpc)
+        .bind(quota.max_pseudo_public_ips)
+        .bind(caller.id())
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    }
+    let usage = sqlx::query_as(PROJECT_USAGE_SQL)
+        .bind(Some(id))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     Ok(Json(usage))
 }
 
-/// Builds the admin overview and usage sub-router for signed-in callers.
+/// Builds the admin overview and quota routes for signed-in callers.
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(OVERVIEW_PATH, get(admin_overview))
         .route(PROJECT_USAGE_PATH, get(admin_project_usage))
+        .route(PROJECT_QUOTA_PATH, put(admin_set_project_quota))
         .layer(middleware::from_fn_with_state(
             state,
             crate::auth::resolve_caller,
