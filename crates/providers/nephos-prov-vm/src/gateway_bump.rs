@@ -1,18 +1,16 @@
 //! Bumps the gateway host's config version when a VM's address changes.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
-use ipnet::IpNet;
 use nephos_ipam::Error as IpamError;
 use nephos_store::gateways;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
 /// Reserve the DHCP address and publish the gateway version in one commit.
-/// The pool-only IPAM allocator cannot join this transaction.
 pub(crate) async fn allocate_and_bump(
     pool: &PgPool,
     vm_id: Uuid,
@@ -43,66 +41,28 @@ pub(crate) async fn allocate_and_bump(
             tx.rollback().await?;
             continue;
         }
-        let held: Option<IpNet> = sqlx::query_scalar(
-            "select private_ip from virtual_machines where id = $1 for no key update",
+        let had_address: bool = sqlx::query_scalar(
+            "select private_ip is not null from virtual_machines where id = $1 for no key update",
         )
         .bind(vm_id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::RowMissing(vm_id))?;
-        if let Some(ip) = held {
-            tx.rollback().await?;
-            return ipv4(ip);
-        }
-
-        let ip = match reserve_address(&mut tx, vm_id).await {
-            Ok(Some(ip)) => ipv4(ip)?,
-            Ok(None) => return Err(IpamError::Exhausted("subnet addresses").into()),
-            Err(error) if address_conflict(&error) => {
+        let ip = match nephos_ipam::allocate_vm_address_in(&mut tx, vm_id).await {
+            Ok(ip) => ip,
+            Err(IpamError::Contended(_)) => {
                 tx.rollback().await?;
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some(host) = host {
+        if !had_address && let Some(host) = host {
             gateways::bump_host_config(&mut *tx, host).await?;
         }
         tx.commit().await?;
         return Ok(ip);
     }
     Err(IpamError::Contended("subnet addresses").into())
-}
-
-/// Same lowest-free address rule as IPAM (NET-03), with the VM already locked.
-async fn reserve_address(db: &mut PgConnection, vm_id: Uuid) -> sqlx::Result<Option<IpNet>> {
-    sqlx::query_scalar(
-        "update virtual_machines v set private_ip = c.ip
-         from subnets s, lateral (
-           select set_masklen(network(s.cidr)::inet + n, 32) as ip
-           from generate_series(3, 254) as n
-           where not exists (select 1 from virtual_machines o
-                             where o.private_ip = set_masklen(network(s.cidr)::inet + n, 32))
-           order by n limit 1
-         ) c
-         where v.id = $1 and s.id = v.subnet_id
-         returning v.private_ip",
-    )
-    .bind(vm_id)
-    .fetch_optional(db)
-    .await
-}
-
-fn address_conflict(error: &sqlx::Error) -> bool {
-    error.as_database_error().is_some_and(|error| {
-        error.is_unique_violation() && error.constraint() == Some("virtual_machines_private_ip_key")
-    })
-}
-
-fn ipv4(ip: IpNet) -> Result<Ipv4Addr> {
-    match ip.addr() {
-        IpAddr::V4(ip) => Ok(ip),
-        IpAddr::V6(ip) => Err(IpamError::InvalidRange(ip.to_string()).into()),
-    }
 }
 
 /// Bumps the config version of the host running this subnet's VPC gateway,
