@@ -71,6 +71,18 @@ pub(super) async fn assert_token_unauthorized(server: &TestServer, token: &str) 
 }
 
 #[tokio::test]
+async fn non_admin_bearer_cannot_list_users() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    create_user(&server.state, "tae", PASSWORD, false).await;
+    let cookie = sign_in(&server, "tae", PASSWORD).await;
+    let (_, token) = create_api_token(&server, &cookie).await;
+    let response = bearer(&server, HttpMethod::GET, USERS_PATH, None, &token).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn bearer_uses_its_owners_project_role() {
     let Some(server) = TestServer::start().await else {
         return;

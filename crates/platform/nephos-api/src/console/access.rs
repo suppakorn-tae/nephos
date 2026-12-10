@@ -1,13 +1,31 @@
 //! The database-side checks of the console route: the Virtual Machine row
 //! and the still-signed-in recheck (VM-07, VM-09).
 
+use axum::extract::{FromRequestParts, Path, Query, Request};
+use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{Caller, Credential, Error, ProjectRole, project_member};
 
+use super::ConsoleQuery;
 use super::relay::Recheck;
+
+/// Parses the route parameters after the handler checks for a browser session.
+pub(super) async fn parse_console_request(
+    request: Request,
+    state: &AppState,
+) -> Result<(Uuid, ConsoleQuery, Request), Response> {
+    let (mut parts, body) = request.into_parts();
+    let Path(vm) = Path::<Uuid>::from_request_parts(&mut parts, state)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let Query(query) = Query::<ConsoleQuery>::from_request_parts(&mut parts, state)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    Ok((vm, query, Request::from_parts(parts, body)))
+}
 
 pub(super) fn session_recheck(state: AppState, token_hash: Vec<u8>, project_id: Uuid) -> Recheck {
     Box::new(move || {

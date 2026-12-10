@@ -920,9 +920,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_tokens"];
+        get: operations["list_api_tokens"];
         put?: never;
-        post: operations["create_token"];
+        post: operations["create_api_token"];
         delete?: never;
         options?: never;
         head?: never;
@@ -939,7 +939,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        delete: operations["revoke_token"];
+        delete: operations["revoke_api_token"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1566,7 +1566,7 @@ export interface components {
         CreateTokenRequest: {
             /** Format: int32 */
             expires_in_days: number;
-            /** @description A name unique to the owner, 1–64 characters after trimming. */
+            /** @description A name unique to the owner, 1–64 characters after trimming and without control characters. */
             name: string;
         };
         /** @description The one-time response that contains the new token. */
@@ -5573,7 +5573,7 @@ export interface operations {
             };
         };
     };
-    list_tokens: {
+    list_api_tokens: {
         parameters: {
             query?: never;
             header?: never;
@@ -5611,7 +5611,7 @@ export interface operations {
             };
         };
     };
-    create_token: {
+    create_api_token: {
         parameters: {
             query?: never;
             header?: never;
@@ -5671,7 +5671,7 @@ export interface operations {
             };
         };
     };
-    revoke_token: {
+    revoke_api_token: {
         parameters: {
             query?: never;
             header?: never;

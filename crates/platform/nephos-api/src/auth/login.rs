@@ -93,32 +93,30 @@ pub async fn login(
         return Err(Error::InvalidCredentials);
     };
     let credential = users::password_credential(pool, user.id).await?;
-    let matches = match &credential {
-        Some(credential) => password::verify(&credential.hash, &body.password),
-        None => {
+    let Some(verified) = credential
+        .as_ref()
+        .filter(|credential| password::verify(&credential.hash, &body.password))
+    else {
+        if credential.is_none() {
             password::verify_dummy(&body.password);
-            false
         }
-    };
-    if !matches {
         limiter.record_failure(&username, address);
         return Err(Error::InvalidCredentials);
-    }
+    };
     if user.disabled {
         return Err(Error::AccountDisabled);
     }
 
-    limiter.record_success(&username, address);
     let replace = session::cookie_hash(&jar);
-    let cookie = session::start(
+    let cookie = session::start_password(
         &state,
         user.id,
         &headers,
         replace.as_deref(),
-        "password",
-        None,
+        &verified.hash,
     )
     .await?;
+    limiter.record_success(&username, address);
     users::record_login(pool, user.id).await?;
     let user = users::get(pool, user.id).await?;
     Ok((jar.add(cookie), Json(UserView::from(&user))))
@@ -205,4 +203,79 @@ pub async fn change_password(
             other => other.into(),
         })?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::test_support::{TestServer, create_user, post_json, sign_in};
+    use crate::auth::tests::PASSWORD;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn password_login_rejects_a_credential_replaced_during_sign_in() {
+        let Some(server) = TestServer::start().await else {
+            return;
+        };
+        let user = create_user(&server.state, "tae", PASSWORD, false).await;
+        sign_in(&server, "tae", PASSWORD).await;
+        let mut reset = server.pool().begin().await.expect("begin reset");
+        // Block both the old insert's foreign-key check and the user lock in
+        // the guarded path. Neither can proceed until the new hash commits.
+        let blocker: i32 =
+            sqlx::query_scalar("select pg_backend_pid() from users where id = $1 for update")
+                .bind(user.id)
+                .fetch_one(&mut *reset)
+                .await
+                .expect("lock user");
+        let hash = password::hash("another good password").expect("replacement hash");
+        sqlx::query("update password_credentials set password_hash = $2 where user_id = $1")
+            .bind(user.id)
+            .bind(&hash)
+            .execute(&mut *reset)
+            .await
+            .expect("replace password");
+        sqlx::query("delete from sessions where user_id = $1")
+            .bind(user.id)
+            .execute(&mut *reset)
+            .await
+            .expect("revoke existing sessions");
+        let (response, ()) = tokio::join!(
+            post_json(
+                &server,
+                LOGIN_PATH,
+                json!({"username": "tae", "password": PASSWORD}),
+                None,
+            ),
+            async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "select exists (select from pg_stat_activity \
+                             where datname = current_database() and $1 = any(pg_blocking_pids(pid)))",
+                        )
+                        .bind(blocker)
+                        .fetch_one(server.pool())
+                        .await
+                        .expect("check login is waiting");
+                        if waiting {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("login reached the user lock after verifying the old password");
+                reset.commit().await.expect("commit reset");
+            }
+        );
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        assert!(response.set_cookie().is_none());
+        let session_count: i64 = sqlx::query_scalar("select count(*) from sessions")
+            .fetch_one(server.pool())
+            .await
+            .expect("count sessions");
+        assert_eq!(session_count, 0);
+    }
 }

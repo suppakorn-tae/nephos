@@ -194,8 +194,8 @@ pub use sessions::{
     delete_sessions, session_user, touch_session,
 };
 pub use tokens::{
-    ApiToken, api_token_user, create_api_token, list_api_tokens, revoke_api_token, set_password,
-    set_password_and_end_credentials,
+    ApiToken, api_token_user, create_api_token, create_password_session, list_api_tokens,
+    revoke_api_token, set_password, set_password_and_end_credentials,
 };
 
 /// One user by id, or `None`.

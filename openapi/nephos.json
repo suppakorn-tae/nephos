@@ -3513,7 +3513,7 @@
         "tags": [
           "auth"
         ],
-        "operationId": "list_tokens",
+        "operationId": "list_api_tokens",
         "responses": {
           "200": {
             "description": "The caller's personal API tokens",
@@ -3554,7 +3554,7 @@
         "tags": [
           "auth"
         ],
-        "operationId": "create_token",
+        "operationId": "create_api_token",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3624,7 +3624,7 @@
         "tags": [
           "auth"
         ],
-        "operationId": "revoke_token",
+        "operationId": "revoke_api_token",
         "parameters": [
           {
             "name": "id",
@@ -5927,7 +5927,7 @@
           },
           "name": {
             "type": "string",
-            "description": "A name unique to the owner, 1–64 characters after trimming."
+            "description": "A name unique to the owner, 1–64 characters after trimming and without control characters."
           }
         }
       },

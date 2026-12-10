@@ -20,7 +20,7 @@
 //! member with write access), so signing out or removing a member ends it.
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{FromRequest, Path, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{FromRequest, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -60,9 +60,11 @@ pub enum ConsoleKind {
 
 /// Query of `GET /console/{vm}`.
 #[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ConsoleQuery {
     /// `serial` (the default when the Virtual Machine has a serial port) or
     /// `graphical`.
+    #[param(nullable)]
     kind: Option<ConsoleKind>,
 }
 
@@ -120,8 +122,7 @@ pub trait ConsoleBackend: Send + Sync {
     fn open(&self, vmid: u32, kind: ConsoleKind) -> BoxFuture<'_, Result<Upstream, BackendError>>;
 }
 
-/// The console sub-router. `resolve_caller` runs first so the handler sees
-/// the signed-in caller, or answers `401`.
+/// The console sub-router, with caller resolution ahead of the handler.
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(CONSOLE_PATH, get(open_console))
@@ -162,15 +163,16 @@ struct Target {
 pub async fn open_console(
     State(state): State<AppState>,
     caller: Caller,
-    Path(vm): Path<Uuid>,
-    Query(query): Query<ConsoleQuery>,
     request: Request,
 ) -> Response {
     let Some(token_hash) = caller.session_token_hash() else {
         return browser_session_required();
     };
-    let headers = request.headers().clone();
-    let target = match authorize(&state, &caller, vm, query.kind, &headers).await {
+    let (vm, query, request) = match access::parse_console_request(request, &state).await {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let target = match authorize(&state, &caller, vm, query.kind, request.headers()).await {
         Ok(target) => target,
         Err(response) => return response,
     };

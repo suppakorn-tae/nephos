@@ -19,7 +19,7 @@
 //!   cookie) is the CSRF control: a cross-site request never carries it.
 //!
 //! Sign-in always mints a fresh token and, when the request already carried a
-//! live session, deletes that session first: a token an attacker slipped in
+//! live session, replaces it: a token an attacker slipped in
 //! does not survive the sign-in (session fixation).
 
 use std::net::IpAddr;
@@ -129,39 +129,18 @@ fn user_agent(headers: &HeaderMap) -> Option<&str> {
     Some(trim_user_agent(trimmed))
 }
 
-/// Starts a session for `user_id` and returns the cookie to set.
-///
-/// `method` is one of the `login_method` enum values; for `oidc`,
-/// `identity_id` names the linked `user_identities` row. The previous session
-/// of the same request, if the caller passes its token hash, is deleted first
-/// (see the module note on session fixation).
-pub async fn start(
-    state: &AppState,
+fn new_session<'a>(
     user_id: uuid::Uuid,
-    headers: &HeaderMap,
-    replace: Option<&[u8]>,
-    method: &str,
-    identity_id: Option<uuid::Uuid>,
-) -> Result<Cookie<'static>, Error> {
-    if let Some(previous) = replace {
-        users::delete_session(state.db().pool(), previous).await?;
+    headers: &'a HeaderMap,
+    token_hash: &'a [u8],
+) -> NewSession<'a> {
+    NewSession {
+        token_hash,
+        user_id,
+        source_ip: client_ip(headers),
+        user_agent: user_agent(headers),
+        expires_at: OffsetDateTime::now_utc() + SESSION_TTL,
     }
-    let (token, hash) = new_token();
-    let expires_at = OffsetDateTime::now_utc() + SESSION_TTL;
-    users::create_session(
-        state.db().pool(),
-        &NewSession {
-            token_hash: &hash,
-            user_id,
-            source_ip: client_ip(headers),
-            user_agent: user_agent(headers),
-            expires_at,
-        },
-        method,
-        identity_id,
-    )
-    .await?;
-    Ok(cookie(token))
 }
 
 /// Starts an OIDC session for `user_id`, linked to `identity_id`.
@@ -172,7 +151,44 @@ pub async fn start_oidc(
     replace: Option<&[u8]>,
     identity_id: Option<uuid::Uuid>,
 ) -> Result<Cookie<'static>, Error> {
-    start(state, user_id, headers, replace, "oidc", identity_id).await
+    if let Some(previous) = replace {
+        users::delete_session(state.db().pool(), previous).await?;
+    }
+    let (token, hash) = new_token();
+    users::create_session(
+        state.db().pool(),
+        &new_session(user_id, headers, &hash),
+        "oidc",
+        identity_id,
+    )
+    .await?;
+    Ok(cookie(token))
+}
+
+/// Starts a session for the credential that was checked during sign-in.
+pub(super) async fn start_password(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    headers: &HeaderMap,
+    replace: Option<&[u8]>,
+    verified_hash: &str,
+) -> Result<Cookie<'static>, Error> {
+    let (token, hash) = new_token();
+    let created = users::create_password_session(
+        state.db().pool(),
+        &new_session(user_id, headers, &hash),
+        verified_hash,
+        replace,
+    )
+    .await
+    .map_err(|error| match error {
+        users::Error::NotFound(_) => Error::InvalidCredentials,
+        other => other.into(),
+    })?;
+    if !created {
+        return Err(Error::InvalidCredentials);
+    }
+    Ok(cookie(token))
 }
 
 /// Ends the session named by the request's cookie and returns the cookie that

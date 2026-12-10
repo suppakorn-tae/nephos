@@ -128,7 +128,7 @@ impl From<ApiToken> for ApiTokenView {
 /// The name and lifetime of a new personal API token.
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct CreateTokenRequest {
-    /// A name unique to the owner, 1–64 characters after trimming.
+    /// A name unique to the owner, 1–64 characters after trimming and without control characters.
     name: String,
     #[schema(minimum = 1, maximum = 365)]
     expires_in_days: i32,
@@ -146,6 +146,7 @@ pub(crate) struct CreateTokenResponse {
 
 #[utoipa::path(
     get, path = "/api/profile/tokens", tag = "auth",
+    operation_id = "list_api_tokens",
     responses(
         (status = 200, description = "The caller's personal API tokens", body = [ApiTokenView]),
         (status = 401, description = "Not signed in", body = ErrorView),
@@ -162,6 +163,7 @@ pub(crate) async fn list_tokens(
 
 #[utoipa::path(
     post, path = "/api/profile/tokens", tag = "auth",
+    operation_id = "create_api_token",
     request_body = CreateTokenRequest,
     responses(
         (status = 201, description = "Created; save the token now", body = CreateTokenResponse),
@@ -177,6 +179,11 @@ pub(crate) async fn create_token(
     body: Result<Json<CreateTokenRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Error> {
     let Json(body) = body.map_err(|_| Error::BadRequest("a token name and expiry are required"))?;
+    if body.name.chars().any(char::is_control) {
+        return Err(Error::BadRequest(
+            "a token name cannot contain control characters",
+        ));
+    }
     let name = body.name.trim();
     if !(1..=64).contains(&name.chars().count()) {
         return Err(Error::BadRequest("a token name must be 1 to 64 characters"));
@@ -217,6 +224,7 @@ pub(crate) async fn create_token(
 
 #[utoipa::path(
     delete, path = "/api/profile/tokens/{id}", tag = "auth",
+    operation_id = "revoke_api_token",
     params(("id" = Uuid, Path, description = "The token's ID")),
     responses(
         (status = 204, description = "Token revoked"),
@@ -314,6 +322,16 @@ mod tests {
                 status
             );
         }
+        for name in ["bad\0name", "bad\u{7f}name", "name\t"] {
+            let body = json!({"name": name, "expires_in_days": 1});
+            assert_eq!(
+                post_json(&server, TOKENS_PATH, body, Some(&cookie))
+                    .await
+                    .status,
+                StatusCode::BAD_REQUEST,
+                "{name:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -361,6 +379,8 @@ mod tests {
             (Method::GET, format!("/api/auth/oidc/{id}/authorize")),
             (Method::GET, oidc::OIDC_CALLBACK_PATH.to_owned()),
             (Method::GET, format!("/console/{id}")),
+            (Method::GET, format!("/console/{id}?kind=invalid")),
+            (Method::GET, "/console/invalid".to_owned()),
         ] {
             let response = bearer(&server, method, &path, None, &token).await;
             assert_eq!(response.status, StatusCode::FORBIDDEN, "{path}");

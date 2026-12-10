@@ -1,6 +1,6 @@
 //! Personal API token storage and transactional credential revocation.
 
-use super::{Error, Result, User};
+use super::{Error, NewSession, Result, TOKEN_HASH_LEN, User, delete_expired_sessions};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -105,6 +105,48 @@ pub async fn api_token_user(pool: &PgPool, token_hash: &[u8]) -> Result<Option<(
     Ok(token.map(|token| (token.token_id, token.user)))
 }
 
+/// Starts a session only if the verified password hash still belongs to an
+/// enabled user. The user lock serializes issuance with credential revocation.
+pub async fn create_password_session(
+    pool: &PgPool,
+    new: &NewSession<'_>,
+    verified_hash: &str,
+    replace: Option<&[u8]>,
+) -> Result<bool> {
+    if new.token_hash.len() != TOKEN_HASH_LEN {
+        return Err(Error::TokenHashLength(new.token_hash.len()));
+    }
+    delete_expired_sessions(pool).await?;
+    let mut tx = pool.begin().await?;
+    lock_user(&mut tx, new.user_id).await?;
+    let inserted = sqlx::query(
+        "insert into sessions (token_hash, user_id, method, source_ip, user_agent, expires_at) \
+         select $1, u.id, 'password', $3::inet, $4, $5 \
+         from users u join password_credentials pc on pc.user_id = u.id \
+         where u.id = $2 and u.disabled_at is null and pc.password_hash = $6",
+    )
+    .bind(new.token_hash)
+    .bind(new.user_id)
+    .bind(new.source_ip.map(|ip| ip.to_string()))
+    .bind(new.user_agent)
+    .bind(new.expires_at)
+    .bind(verified_hash)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(false);
+    }
+    if let Some(previous) = replace {
+        sqlx::query("delete from sessions where token_hash = $1")
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Resets the password and ends every session and API token.
 pub async fn set_password(pool: &PgPool, id: Uuid, hash: &str, must_change: bool) -> Result<()> {
     replace_password(pool, id, hash, must_change, None).await
@@ -192,4 +234,83 @@ pub(super) async fn end_credentials(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, TestDatabase};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn concurrent_token_lookups_share_one_usage_update() {
+        let Ok(test) = TestDatabase::new().await else {
+            return;
+        };
+        let db = Database::connect(test.url()).await.expect("migrate");
+        let pool = db.pool();
+        let hash = [42u8; TOKEN_HASH_LEN];
+        let id: Uuid = sqlx::query_scalar(
+            "with owner as (insert into users (username, first_name, last_name) \
+             values ('tester', 'Example', 'User') returning id) \
+             insert into api_tokens (user_id, name, token_hash, expires_at, last_used_at) \
+             select id, 'script', $1, now() + interval '1 day', now() - interval '1 minute' \
+             from owner returning id",
+        )
+        .bind(hash.as_slice())
+        .fetch_one(pool)
+        .await
+        .expect("token at the usage threshold");
+        sqlx::raw_sql(
+            "create table token_usage_writes (token_id uuid); \
+             create function record_token_usage_write() returns trigger language plpgsql as $$ \
+             begin insert into token_usage_writes values (new.id); return new; end; $$; \
+             create trigger token_usage_write after update of last_used_at on api_tokens \
+             for each row execute function record_token_usage_write()",
+        )
+        .execute(pool)
+        .await
+        .expect("observe each token write");
+
+        let mut tx = pool.begin().await.expect("begin row lock");
+        sqlx::query("select id from api_tokens where id = $1 for update")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("lock token");
+        let (one, two, ()) = tokio::join!(
+            api_token_user(pool, &hash),
+            api_token_user(pool, &hash),
+            async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        let waiting: i64 = sqlx::query_scalar(
+                            "select count(*) from pg_stat_activity \
+                             where datname = current_database() and wait_event_type = 'Lock'",
+                        )
+                        .fetch_one(pool)
+                        .await
+                        .expect("count waiting lookups");
+                        if waiting == 2 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("both lookups attempted the usage update");
+                tx.commit().await.expect("unlock token");
+            }
+        );
+        for lookup in [one, two] {
+            assert_eq!(lookup.expect("lookup").expect("active token").0, id);
+        }
+        let writes: i64 =
+            sqlx::query_scalar("select count(*) from token_usage_writes where token_id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("count usage writes");
+        assert_eq!(writes, 1);
+    }
 }
