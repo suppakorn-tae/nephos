@@ -2,8 +2,9 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use reqwest::{RequestBuilder, Response, StatusCode, redirect};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, redirect};
 use serde::Deserialize;
+use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use url::Url;
@@ -126,26 +127,43 @@ impl TsClient {
 
     /// Verify the OAuth credentials and tailnet by listing devices.
     pub async fn check(&self) -> Result<()> {
-        let mut url = self.endpoint(&["tailnet", &self.tailnet, "devices"])?;
+        let mut url = self.devices_endpoint()?;
         url.query_pairs_mut().append_pair("fields", "default");
+        let response = self.authenticated_request(Method::GET, url, None).await?;
+        require_success(response.status())
+    }
+
+    pub(crate) async fn authenticated_request(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+    ) -> Result<Response> {
+        let request = |token: &str| {
+            let builder = self
+                .http
+                .request(method.clone(), url.clone())
+                .bearer_auth(token);
+            match body {
+                Some(body) => builder.json(body),
+                None => builder,
+            }
+        };
+
         let token = self.access_token().await?;
-        let status = self.devices_status(&url, &token).await?;
-        if status != StatusCode::UNAUTHORIZED {
-            return require_success(status);
+        let response = send(request(&token)).await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
         }
+        drop(response);
 
         self.invalidate(&token).await;
         let token = self.access_token().await?;
-        let status = self.devices_status(&url, &token).await?;
-        if status == StatusCode::UNAUTHORIZED {
+        let response = send(request(&token)).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
             self.invalidate(&token).await;
         }
-        require_success(status)
-    }
-
-    async fn devices_status(&self, url: &Url, token: &str) -> Result<StatusCode> {
-        let response = send(self.http.get(url.clone()).bearer_auth(token)).await?;
-        Ok(response.status())
+        Ok(response)
     }
 
     async fn invalidate(&self, rejected: &str) {
@@ -156,7 +174,11 @@ impl TsClient {
         }
     }
 
-    fn endpoint(&self, segments: &[&str]) -> Result<Url> {
+    pub(crate) fn devices_endpoint(&self) -> Result<Url> {
+        self.endpoint(&["tailnet", &self.tailnet, "devices"])
+    }
+
+    pub(crate) fn endpoint(&self, segments: &[&str]) -> Result<Url> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| Error::Config("invalid API base path".into()))?
@@ -173,7 +195,7 @@ async fn send(request: RequestBuilder) -> Result<Response> {
         .map_err(|error| transport_error(&error))
 }
 
-fn transport_error(error: &reqwest::Error) -> Error {
+pub(crate) fn transport_error(error: &reqwest::Error) -> Error {
     let message = if error.is_timeout() {
         "HTTP request timed out"
     } else {
@@ -182,7 +204,7 @@ fn transport_error(error: &reqwest::Error) -> Error {
     Error::Transport(message.into())
 }
 
-fn require_success(status: StatusCode) -> Result<()> {
+pub(crate) fn require_success(status: StatusCode) -> Result<()> {
     if status.is_success() {
         return Ok(());
     }
