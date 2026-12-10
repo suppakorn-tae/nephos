@@ -1,7 +1,6 @@
-//! Tests for `GET /api/admin/overview`: counts, subnet slots and host capacity.
+//! Tests for the admin overview and per-project usage endpoints.
 //!
-//! Each test starts its own database and returns early when no test PostgreSQL
-//! is reachable (the harness prints why).
+//! Each test starts its own database and prints a reason if PostgreSQL is unavailable.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -12,7 +11,7 @@ use sqlx::PgPool;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use super::OVERVIEW_PATH;
+use super::{OVERVIEW_PATH, PROJECT_USAGE_PATH};
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 
@@ -25,8 +24,16 @@ struct Server {
 }
 
 async fn start() -> Option<Server> {
-    let db = TestDatabase::new().await.ok()?;
-    let database = Database::connect(db.url()).await.ok()?;
+    let db = match TestDatabase::new().await {
+        Ok(db) => db,
+        Err(error) => {
+            eprintln!("skipping admin endpoint test: {error}");
+            return None;
+        }
+    };
+    let database = Database::connect(db.url())
+        .await
+        .expect("migrate test database");
     let pool = database.pool().clone();
     let app = crate::router(AppState::new(database));
     Some(Server { app, pool, _db: db })
@@ -98,10 +105,9 @@ async fn sign_in(server: &Server, username: &str, is_admin: bool) -> String {
         .expect("a session cookie")
 }
 
-async fn overview(server: &Server) -> Value {
+async fn get_as_admin(server: &Server, path: &str) -> Value {
     let cookie = sign_in(server, "admin", true).await;
-    let (status, _, body) =
-        send(&server.app, Method::GET, OVERVIEW_PATH, Some(&cookie), None).await;
+    let (status, _, body) = send(&server.app, Method::GET, path, Some(&cookie), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
@@ -222,7 +228,7 @@ async fn counts_live_resources_only() {
         "update projects set deleting_at = now() where name = 'p2'",
     )
     .await;
-    let body = overview(&server).await;
+    let body = get_as_admin(&server, OVERVIEW_PATH).await;
     assert_eq!(body["projects"], 1, "{body}");
     assert_eq!(body["vpcs"], 1);
     assert_eq!(body["subnets"], 1);
@@ -240,7 +246,7 @@ async fn vm_counts_split_by_power_state() {
     {
         add_vm(&server.pool, p, s, n as i32, state).await;
     }
-    let body = overview(&server).await;
+    let body = get_as_admin(&server, OVERVIEW_PATH).await;
     assert_eq!(
         body["vms"],
         json!({"total": 4, "running": 2, "stopped": 1, "other": 1})
@@ -254,7 +260,7 @@ async fn subnet_slots_follow_the_vpc_range() {
     for octet in [10, 11, 12] {
         add_subnet(&server.pool, p, v, octet).await;
     }
-    let body = overview(&server).await;
+    let body = get_as_admin(&server, OVERVIEW_PATH).await;
     assert_eq!(
         body["subnet_slots"],
         json!({"range": "172.16.0.0/16", "total": 256, "used": 3, "free": 253})
@@ -270,7 +276,7 @@ async fn host_capacity_uses_ratio_and_reserve() {
          values ('node-1', 'node-1', 32, 131072)",
     )
     .await;
-    let body = overview(&server).await;
+    let body = get_as_admin(&server, OVERVIEW_PATH).await;
     let host = &body["hosts"][0];
     assert_eq!(host["name"], "node-1");
     assert_eq!(host["maintenance"], false);
@@ -278,4 +284,108 @@ async fn host_capacity_uses_ratio_and_reserve() {
     assert_eq!(host["vcpu_used"], 0);
     assert_eq!(host["memory_capacity_mib"], 128 * 1024 - 4 * 1024);
     assert_eq!(host["memory_used_mib"], 0);
+}
+
+#[tokio::test]
+async fn project_usage_sums_live_vms() {
+    let Some(server) = start().await else { return };
+    let (p2, v2) = add_vpc(&server.pool, 2, false).await;
+    let (p1, v1) = add_vpc(&server.pool, 1, false).await;
+    add_vpc(&server.pool, 3, false).await;
+    let s1 = add_subnet(&server.pool, p1, v1, 10).await;
+    add_subnet(&server.pool, p1, v1, 11).await;
+    add_subnet(&server.pool, p1, v1, 12).await;
+    let s2 = add_subnet(&server.pool, p2, v2, 20).await;
+    add_vm(&server.pool, p1, s1, 0, "running").await;
+    add_vm(&server.pool, p1, s1, 1, "stopped").await;
+    add_vm(&server.pool, p1, s1, 2, "running").await;
+    add_vm(&server.pool, p2, s2, 3, "running").await;
+    exec(
+        &server.pool,
+        "update virtual_machines set vcpu = 3, memory_mib = 1024, boot_disk_gib = 20 \
+         where vmid = 101",
+    )
+    .await;
+    exec(
+        &server.pool,
+        "update resources set deleting_at = now() where name in ('vm-2', 's12')",
+    )
+    .await;
+    exec(
+        &server.pool,
+        "update projects set deleting_at = now() where name = 'p3'",
+    )
+    .await;
+    exec(
+        &server.pool,
+        "insert into project_quotas (project_id, max_vcpu, max_memory_mib, max_disk_gib, \
+                                    max_vpcs, max_subnets_per_vpc, max_pseudo_public_ips) \
+         select id, 8, 4294967296, 100, 3, 4, 2 from projects where name = 'p1'",
+    )
+    .await;
+
+    assert_eq!(
+        get_as_admin(&server, PROJECT_USAGE_PATH).await,
+        json!([
+            {
+                "id": p1, "name": "p1", "vms": 2, "vcpu": 4, "memory_mib": 1536,
+                "disk_gib": 30, "vpcs": 1, "subnets": 2,
+                "quota": {
+                    "max_vcpu": 8, "max_memory_mib": 4_294_967_296_i64, "max_disk_gib": 100,
+                    "max_vpcs": 3, "max_subnets_per_vpc": 4, "max_pseudo_public_ips": 2,
+                },
+            },
+            {
+                "id": p2, "name": "p2", "vms": 1, "vcpu": 1, "memory_mib": 512,
+                "disk_gib": 10, "vpcs": 1, "subnets": 1, "quota": null,
+            },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn project_without_quota_row_has_null_quota() {
+    let Some(server) = start().await else { return };
+    exec(
+        &server.pool,
+        "insert into projects (name) values ('empty'), ('unlimited')",
+    )
+    .await;
+    exec(
+        &server.pool,
+        "insert into project_quotas (project_id) select id from projects where name = 'unlimited'",
+    )
+    .await;
+
+    let body = get_as_admin(&server, PROJECT_USAGE_PATH).await;
+    assert_eq!(body[0]["name"], "empty");
+    assert_eq!(body[0].get("quota"), Some(&Value::Null));
+    for field in ["vms", "vcpu", "memory_mib", "disk_gib", "vpcs", "subnets"] {
+        assert_eq!(body[0][field], 0, "{field}");
+    }
+    assert_eq!(body[1]["name"], "unlimited");
+    assert_eq!(
+        body[1]["quota"],
+        json!({
+            "max_vcpu": null, "max_memory_mib": null, "max_disk_gib": null,
+            "max_vpcs": null, "max_subnets_per_vpc": null, "max_pseudo_public_ips": null,
+        })
+    );
+}
+
+#[tokio::test]
+async fn project_usage_is_admin_only() {
+    let Some(server) = start().await else { return };
+    let (status, _, _) = send(&server.app, Method::GET, PROJECT_USAGE_PATH, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let cookie = sign_in(&server, "member", false).await;
+    let (status, _, _) = send(
+        &server.app,
+        Method::GET,
+        PROJECT_USAGE_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
