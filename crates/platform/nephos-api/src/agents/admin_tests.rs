@@ -11,7 +11,8 @@ use sqlx;
 use time::OffsetDateTime;
 
 use super::super::test_support::{Server, enrol_body, session_cookie};
-use super::super::{CONFIG_PATH, ENROL_PATH};
+use super::super::tests::report_body;
+use super::super::{CONFIG_PATH, ENROL_PATH, REPORT_PATH};
 use super::{HOSTS_PATH, RESET_PATH, TOKENS_PATH};
 use crate::auth::{LOGIN_PATH, hash};
 use uuid::Uuid;
@@ -126,6 +127,45 @@ async fn list_hosts_shows_enrolled_flag_without_fingerprint() {
     for host in &hosts {
         assert!(host.get("agent_cert_fingerprint").is_none());
     }
+}
+
+#[tokio::test]
+async fn list_hosts_returns_the_agent_version() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let host = server.add_host("node-1").await;
+    sqlx::query("update hosts set agent_cert_fingerprint = 'fp-node-1' where id = $1")
+        .bind(host)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let cookie = admin_cookie(&server).await;
+    let (status, hosts) = server
+        .call(Method::GET, HOSTS_PATH, None, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{hosts}");
+    assert_eq!(hosts[0].get("agent_version"), Some(&Value::Null));
+
+    let mut report = report_body(host, 1, None);
+    report["agent_version"] = json!("0.3.1");
+    let (status, body) = server
+        .call(
+            Method::POST,
+            REPORT_PATH,
+            Some("fp-node-1"),
+            None,
+            Some(report),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, hosts) = server
+        .call(Method::GET, HOSTS_PATH, None, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{hosts}");
+    assert_eq!(hosts[0]["id"], host.to_string());
+    assert_eq!(hosts[0]["agent_version"], "0.3.1");
 }
 
 #[tokio::test]

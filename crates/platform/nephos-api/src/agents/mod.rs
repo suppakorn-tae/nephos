@@ -302,17 +302,31 @@ async fn report(
     if report.host_id.as_uuid() != host_id {
         return Err(AgentError::WrongHost);
     }
+    let agent_version = report.agent_version.trim();
+    if agent_version.chars().count() > 64 {
+        return Err(AgentError::BadRequest(
+            "agent_version is longer than 64 characters".into(),
+        ));
+    }
+    // PostgreSQL text cannot store a NUL character.
+    if agent_version.contains('\0') {
+        return Err(AgentError::BadRequest(
+            "agent_version contains a NUL character".into(),
+        ));
+    }
     let applied = i64::try_from(report.applied_version)
         .map_err(|_| AgentError::BadRequest("applied_version is out of range".into()))?;
     let vrrp = summarise_vrrp(&report);
     // The applied version can never exceed the version the panel wrote (schema check).
     sqlx::query(
         "update hosts set applied_version = least($2, config_version), \
-         vrrp_state = coalesce($3, vrrp_state), agent_seen_at = now() where id = $1",
+         vrrp_state = coalesce($3, vrrp_state), agent_version = $4, agent_seen_at = now() \
+         where id = $1",
     )
     .bind(host_id)
     .bind(applied)
     .bind(vrrp)
+    .bind(agent_version)
     .execute(state.db().pool())
     .await?;
     Ok(StatusCode::NO_CONTENT)

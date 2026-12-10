@@ -134,7 +134,7 @@ fn enrol_body(token: &str, host: &str) -> Value {
     })
 }
 
-fn report_body(host: Uuid, applied: u64, vrrp: Option<&str>) -> Value {
+pub(super) fn report_body(host: Uuid, applied: u64, vrrp: Option<&str>) -> Value {
     let keepalived = vrrp.map_or(
         json!([]),
         |state| json!([{"instance": "VI_1", "state": state, "held_addresses": []}]),
@@ -151,6 +151,100 @@ fn report_body(host: Uuid, applied: u64, vrrp: Option<&str>) -> Value {
         "arp_probes": [],
         "gateways": []
     })
+}
+
+async fn add_version_reporter(server: &Server) -> Uuid {
+    let host = server.add_host("node-1").await;
+    sqlx::query("update hosts set agent_cert_fingerprint = 'fp-node-1' where id = $1")
+        .bind(host)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    host
+}
+
+#[tokio::test]
+async fn report_stores_the_agent_version() {
+    let Some(server) = Server::start(true, None).await else {
+        return;
+    };
+    let host = add_version_reporter(&server).await;
+    let max_length_version = "é".repeat(64);
+    for (version, expected) in [
+        ("0.3.1", "0.3.1"),
+        ("  0.3.2\n", "0.3.2"),
+        (max_length_version.as_str(), max_length_version.as_str()),
+    ] {
+        let mut report = report_body(host, 4, None);
+        report["agent_version"] = json!(version);
+        let (status, body) = server
+            .call(
+                Method::POST,
+                super::REPORT_PATH,
+                Some("fp-node-1"),
+                Some(report),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let stored: Option<String> =
+            sqlx::query_scalar("select agent_version from hosts where id = $1")
+                .bind(host)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn report_refuses_an_agent_version_over_64_chars() {
+    assert_report_version_rejected(
+        &"v".repeat(65),
+        "agent_version is longer than 64 characters",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn report_refuses_an_agent_version_with_a_nul_character() {
+    assert_report_version_rejected("0.3.\0.2", "agent_version contains a NUL character").await;
+}
+
+async fn assert_report_version_rejected(agent_version: &str, detail: &str) {
+    let Some(server) = Server::start(true, None).await else {
+        return;
+    };
+    let host = add_version_reporter(&server).await;
+    sqlx::query(
+        "update hosts set agent_version = '0.3.1', agent_seen_at = '2000-01-01 00:00:00+00'
+         where id = $1",
+    )
+    .bind(host)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let mut report = report_body(host, 4, Some("MASTER"));
+    report["agent_version"] = json!(agent_version);
+    let (status, body) = server
+        .call(
+            Method::POST,
+            super::REPORT_PATH,
+            Some("fp-node-1"),
+            Some(report),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["detail"], detail);
+    let stored: (Option<String>, i64, Option<String>, bool) = sqlx::query_as(
+        "select agent_version, applied_version, vrrp_state,
+                agent_seen_at = '2000-01-01 00:00:00+00'::timestamptz
+         from hosts where id = $1",
+    )
+    .bind(host)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (Some("0.3.1".into()), 0, None, true));
 }
 
 #[tokio::test]

@@ -1266,6 +1266,8 @@ export interface components {
              * @description When the agent last contacted the panel (UTC), if ever.
              */
             agent_seen_at?: string | null;
+            /** @description The agent version the host last reported, if any. */
+            agent_version?: string | null;
             /**
              * Format: int64
              * @description The version the host last reported as applied.
