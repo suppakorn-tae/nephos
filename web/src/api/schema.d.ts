@@ -41,6 +41,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/cloudflare-zones/{id}/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * `PUT /api/admin/cloudflare-zones/{id}/default` — pick the global default
+         *     zone (administrators). The previous default loses the flag.
+         */
+        put: operations["set_default_zone"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/connections/cloudflare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/admin/connections/cloudflare` — every connection with its zones
+         *     (administrators). The token is never part of the answer.
+         */
+        get: operations["list_connections"];
+        put?: never;
+        /**
+         * `POST /api/admin/connections/cloudflare` — verify the token against
+         *     Cloudflare, store it encrypted and fetch the zones (administrators).
+         *     Nothing is stored unless Cloudflare accepts the token and sees zones.
+         */
+        post: operations["create_connection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/connections/cloudflare/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/admin/connections/cloudflare/{id}` — remove a connection,
+         *     its zones, the project limits that pointed at them and the encrypted
+         *     token (administrators). A connection with published routes is refused
+         *     with the store's conflict message.
+         */
+        delete: operations["delete_connection"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/connections/cloudflare/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/admin/connections/cloudflare/{id}/sync` — re-read the zones
+         *     the connection's token sees (administrators). Zones that disappeared are
+         *     pruned unless a published route still uses them.
+         */
+        post: operations["sync_connection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/hosts": {
         parameters: {
             query?: never;
@@ -143,6 +231,28 @@ export interface paths {
         /** `GET /api/admin/project-usage` returns usage and quotas by project name. */
         get: operations["admin_project_usage"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/projects/{id}/cloudflare-zones": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * `PUT /api/admin/projects/{id}/cloudflare-zones` — replace the zones a
+         *     project may use (administrators). An empty list falls back to the global
+         *     default zone. Unknown projects and zones are refused before the store's
+         *     foreign keys would turn them into a server error.
+         */
+        put: operations["set_project_zones"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1160,10 +1270,39 @@ export interface components {
             type: string;
         };
         /**
+         * @description A Cloudflare connection as the API returns it: metadata and zones,
+         *     never the token.
+         */
+        ConnectionView: {
+            /** @description The Cloudflare account id the token belongs to. */
+            account_id: string;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7, AD-09).
+             */
+            id: string;
+            /** @description The name the administrator gave the connection. */
+            name: string;
+            /** @description The connection's zones, in name order. */
+            zones: components["schemas"]["ZoneView"][];
+        };
+        /**
          * @description Which console to open.
          * @enum {string}
          */
         ConsoleKind: "serial" | "graphical";
+        /** @description Body of `POST /api/admin/connections/cloudflare`. */
+        CreateCloudflareConnectionRequest: {
+            /** @description The Cloudflare account id the token belongs to. */
+            account_id: string;
+            /**
+             * @description A Cloudflare API token scoped to Cloudflare Tunnel and DNS edit.
+             *     It is stored encrypted and never returned again.
+             */
+            api_token: string;
+            /** @description Name for the connection, unique across connections. */
+            name: string;
+        };
         /** @description A pool definition. New pools are enabled by default. */
         CreateIpPoolRequest: {
             /** @description IPv4 addresses to exclude from allocation. Defaults to an empty list. */
@@ -1837,6 +1976,14 @@ export interface components {
              */
             shape_id: string;
         };
+        /** @description Body of `PUT /api/admin/projects/{id}/cloudflare-zones`. */
+        SetProjectCloudflareZonesRequest: {
+            /**
+             * @description The zones the project may use. An empty list falls back to the
+             *     global default zone.
+             */
+            zone_ids: string[];
+        };
         /** @description Replacement quota caps. Omitted and null limits are unlimited. */
         SetProjectQuotaRequest: {
             /** Format: int32 */
@@ -2243,6 +2390,18 @@ export interface components {
              */
             spec?: unknown;
         };
+        /** @description A Cloudflare zone as the API returns it. */
+        ZoneView: {
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7, AD-09); the other zone routes take this id.
+             */
+            id: string;
+            /** @description Whether this is the global default zone. */
+            is_default: boolean;
+            /** @description The zone name, e.g. `example.com`. */
+            name: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -2322,6 +2481,295 @@ export interface operations {
             };
             /** @description Only administrators may create tokens */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    set_default_zone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The zone to make default */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The zone is now the default */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may set the default zone */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No zone with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_connections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connections with their zones */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may list connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCloudflareConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description The stored connection with its zones */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Cloudflare rejected the token or it sees no zones */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may create connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The connection name is already taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The secrets store is not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The connection to delete */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connection was deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may delete connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No connection with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The connection has published routes */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The secrets store is not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    sync_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The connection to sync */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connection with its re-read zones */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Cloudflare rejected the token */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may sync connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No connection with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The secrets store is not configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2711,6 +3159,58 @@ export interface operations {
             };
             /** @description Only administrators may read project usage */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    set_project_zones: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project whose zones to limit */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetProjectCloudflareZonesRequest"];
+            };
+        };
+        responses: {
+            /** @description The project's zone limits were replaced */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may change zone limits */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No active project or zone with this id */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

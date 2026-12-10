@@ -13,6 +13,7 @@ axum = { workspace = true }
 axum-extra = { workspace = true }
 async-trait = { workspace = true }
 base64 = "0.22"
+cf-client = { workspace = true }
 des = "0.9"
 futures = { workspace = true }
 nephos-core = { workspace = true }

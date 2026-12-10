@@ -124,6 +124,10 @@ pub struct Config {
     /// `NEPHOS_BOOTSTRAP_ADMIN`: the first admin's username; the password is
     /// printed once on first start. Unset once the first admin exists.
     pub bootstrap_admin: Option<String>,
+    /// `NEPHOS_CLOUDFLARE_API_BASE`: the Cloudflare API base URL the
+    /// connection routes use. Unset means Cloudflare's real API; only tests
+    /// point it at a fake server.
+    pub cloudflare_api_base: Option<String>,
 }
 
 impl Config {
@@ -216,6 +220,7 @@ impl Config {
 
         let api_url = get("NEPHOS_API_URL").unwrap_or(DEFAULT_API_URL).to_owned();
         let bootstrap_admin = get("NEPHOS_BOOTSTRAP_ADMIN").map(str::to_owned);
+        let cloudflare_api_base = get("NEPHOS_CLOUDFLARE_API_BASE").map(str::to_owned);
 
         Ok(Self {
             database_url,
@@ -228,6 +233,7 @@ impl Config {
             role,
             api_url,
             bootstrap_admin,
+            cloudflare_api_base,
         })
     }
 }
@@ -257,6 +263,7 @@ mod tests {
         assert_eq!(config.api_url, "http://nephos:8080");
         assert_eq!(config.public_url, None);
         assert_eq!(config.bootstrap_admin, None);
+        assert_eq!(config.cloudflare_api_base, None);
     }
 
     #[test]
@@ -271,6 +278,7 @@ mod tests {
             ("NEPHOS_ROLE", "worker"),
             ("NEPHOS_API_URL", "http://api.example.com:8080"),
             ("NEPHOS_BOOTSTRAP_ADMIN", "admin"),
+            ("NEPHOS_CLOUDFLARE_API_BASE", "http://127.0.0.1:9/"),
         ])
         .expect("valid config");
         assert_eq!(config.database_url, DATABASE_URL);
@@ -288,6 +296,10 @@ mod tests {
         assert_eq!(config.role, Role::Worker);
         assert_eq!(config.api_url, "http://api.example.com:8080");
         assert_eq!(config.bootstrap_admin.as_deref(), Some("admin"));
+        assert_eq!(
+            config.cloudflare_api_base.as_deref(),
+            Some("http://127.0.0.1:9/")
+        );
     }
 
     #[test]

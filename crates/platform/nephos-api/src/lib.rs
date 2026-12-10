@@ -12,6 +12,7 @@ pub mod agents;
 pub mod auth;
 pub mod catalog;
 pub mod config;
+mod connections;
 pub mod console;
 pub mod health;
 pub mod images;
@@ -64,6 +65,9 @@ pub struct AppState {
     agent_ca: Option<Arc<dyn agents::AgentCa>>,
     /// The engine's cluster gate (NFR-06). `None` when no Proxmox is wired.
     cluster_gate: Option<nephos_engine::gate::ClusterGate>,
+    /// The Cloudflare API base URL override (`NEPHOS_CLOUDFLARE_API_BASE`).
+    /// `None` uses Cloudflare's real API; tests point it at a fake server.
+    cloudflare_api_base: Option<String>,
 }
 
 impl AppState {
@@ -85,6 +89,10 @@ impl AppState {
                 })
             })
             .unwrap_or_default();
+        // An empty value counts as unset (the repo-wide convention).
+        let cloudflare_api_base = std::env::var("NEPHOS_CLOUDFLARE_API_BASE")
+            .ok()
+            .filter(|value| !value.is_empty());
         Self {
             db,
             events,
@@ -96,6 +104,7 @@ impl AppState {
             console: None,
             agent_ca: None,
             cluster_gate: None,
+            cloudflare_api_base,
         }
     }
 
@@ -167,6 +176,12 @@ impl AppState {
     pub fn secrets(&self) -> Option<&SecretStore> {
         self.secrets.as_ref()
     }
+
+    /// The Cloudflare API base URL override, if configured. `None` uses
+    /// Cloudflare's real API; tests point it at a fake server.
+    pub fn cloudflare_api_base(&self) -> Option<&str> {
+        self.cloudflare_api_base.as_deref()
+    }
 }
 
 /// Builds the API router.
@@ -187,6 +202,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
         .merge(agents::router(state.clone()))
+        .merge(connections::router(state.clone()))
         .merge(console::router(state.clone()))
         .merge(images::router(state.clone()))
         .merge(ip_pools::router(state.clone()))
