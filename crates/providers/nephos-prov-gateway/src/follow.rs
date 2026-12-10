@@ -49,7 +49,7 @@ pub(crate) async fn clear_leftover(
     if !node_is_healthy(&ctx.pool, old_node).await? {
         return Err(old_host_unreachable());
     }
-    remove_found(ctx, status, vmid, deadline).await
+    remove_found(ctx, &mut status.task, vmid, deadline).await
 }
 
 /// Points the container's legs at the VPC's live subnets and bumps the host
@@ -120,7 +120,7 @@ pub(crate) async fn stop_without_subnets(
         .stop_lxc(vmid)
         .await
         .map_err(|error| crate::task::pve_call_failed("stop the gateway container", error))?;
-    crate::task::run_task(ctx.pve.as_ref(), status, upid, deadline).await
+    crate::task::run_task(ctx.pve.as_ref(), &mut status.task, upid, deadline).await
 }
 
 /// Whether to attempt cleanup on `node`. A node without a host row is tried

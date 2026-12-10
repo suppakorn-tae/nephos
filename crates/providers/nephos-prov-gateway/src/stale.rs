@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::provider::{allocate_gateway_vmid, database_error, lock_project_for_vmid};
 use crate::steps::remove_found;
-use crate::task::{pve_call_failed, transient_pve_error};
+use crate::task::{await_task, pve_call_failed, transient_pve_error};
 use crate::{GatewayCtx, GatewayStatus};
 
 /// Records the old placement and allocates a fresh ID in the placement transaction.
@@ -50,6 +50,21 @@ pub(crate) enum CleanupMode {
     Delete,
 }
 
+impl CleanupMode {
+    fn defer(self) -> Result<(), Outcome> {
+        match self {
+            Self::Reconcile => Ok(()),
+            Self::Delete => Err(old_host_unreachable()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub(crate) struct StaleTask {
+    vmid: i32,
+    upid: String,
+}
+
 pub(crate) fn old_host_unreachable() -> Outcome {
     Outcome::Wait(
         "old gateway host unreachable".into(),
@@ -74,10 +89,39 @@ pub(crate) async fn clean_stale(
     .fetch_optional(&ctx.pool)
     .await
     .map_err(|error| Outcome::Failed(database_error(error)))?;
+    let checkpoint = status.stale_task.take();
     let Some((vmid, node)) = stale else {
         return Ok(());
     };
+    let mut checkpoint = checkpoint
+        .filter(|task| task.vmid == vmid)
+        .map(|task| task.upid);
+    let result = finish_cleanup(ctx, id, vmid, &node, &mut checkpoint, deadline, mode).await;
+    status.stale_task = checkpoint.map(|upid| StaleTask { vmid, upid });
+    result
+}
 
+async fn finish_cleanup(
+    ctx: &GatewayCtx,
+    id: Uuid,
+    vmid: i32,
+    node: &str,
+    checkpoint: &mut Option<String>,
+    deadline: Instant,
+    mode: CleanupMode,
+) -> Result<(), Outcome> {
+    let pending = checkpoint.is_some();
+    if pending {
+        if !old_host_is_healthy(&ctx.pool, node)
+            .await
+            .map_err(Outcome::Failed)?
+        {
+            return mode.defer();
+        }
+        if let Some(error) = await_task(ctx.pve.as_ref(), checkpoint, deadline).await? {
+            return Err(Outcome::Failed(error));
+        }
+    }
     let found = match ctx.pve.find_lxc(vmid as u32).await {
         Ok(None) => {
             return release_stale(&ctx.pool, id, vmid)
@@ -89,17 +133,15 @@ pub(crate) async fn clean_stale(
         }
         found => found,
     };
-    if !old_host_is_healthy(&ctx.pool, &node)
-        .await
-        .map_err(Outcome::Failed)?
+    if !pending
+        && !old_host_is_healthy(&ctx.pool, node)
+            .await
+            .map_err(Outcome::Failed)?
     {
-        return match mode {
-            CleanupMode::Reconcile => Ok(()),
-            CleanupMode::Delete => Err(old_host_unreachable()),
-        };
+        return mode.defer();
     }
     found.map_err(|error| pve_call_failed("find the stale gateway container", error))?;
-    remove_found(ctx, status, vmid as u32, deadline).await?;
+    remove_found(ctx, checkpoint, vmid as u32, deadline).await?;
     // A task log that disappears is inconclusive. The guarded lookup must
     // confirm the container is gone before the number can be reused.
     if ctx

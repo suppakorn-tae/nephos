@@ -236,3 +236,135 @@ async fn running_cleanup_twice_releases_once() {
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     f.pve.assert_finished();
 }
+
+#[tokio::test]
+async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
+    let Some((f, _, mut r)) = built([
+        Call::FindVmid(STALE, Some("node-2")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(STALE),
+        Call::Task("vzdestroy", None),
+        // The old host is unavailable. Only the replacement is contacted.
+        Call::FindVmid(ACTIVE, None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+        // The host recovered; the saved stale task can finish.
+        Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(STALE, None),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(false),
+    ])
+    .await
+    else {
+        return;
+    };
+    seed_stale(&f).await;
+    let old_host = f.host("node-2").await;
+
+    assert_eq!(
+        f.reconcile(&mut r).await,
+        Outcome::Wait("gateway container delete".into(), Duration::from_secs(5)),
+    );
+    assert_eq!(r.status.task, None);
+    sqlx::query("update resources set status = $2 where id = $1")
+        .bind(f.id)
+        .bind(Json(&r.status))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    r.status = f.status().await;
+    let checkpoint = r
+        .status
+        .stale_task
+        .clone()
+        .expect("checkpointed stale task");
+    f.put_in_maintenance(old_host).await;
+
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(f.pve.created().last().unwrap().vmid, ACTIVE);
+    assert_eq!(r.status.stale_task, Some(checkpoint));
+    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
+
+    sqlx::query("update hosts set maintenance = false")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(r.status.stale_task, None);
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert_eq!(reserved(&f).await, [ACTIVE as i32]);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn delete_reads_the_new_active_id_after_an_in_flight_move_commits() {
+    let (old_vmid, new_vmid) = (ACTIVE, STALE);
+    let Some((f, _, mut r)) = built([
+        Call::FindVmid(old_vmid, None),
+        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(new_vmid),
+        Call::Task("vzdestroy", Some("OK")),
+    ])
+    .await
+    else {
+        return;
+    };
+    let new_host = f.host("node-2").await;
+    let mut moving = f.pool.begin().await.unwrap();
+    let mover: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *moving)
+        .await
+        .unwrap();
+    sqlx::query("insert into vmids (vmid, purpose) values ($1, 'gateway')")
+        .bind(new_vmid as i32)
+        .execute(&mut *moving)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update vpc_gateways set stale_ct_vmid = ct_vmid, stale_node = 'node-1',
+                ct_vmid = $2, host_id = $3 where id = $1",
+    )
+    .bind(f.id)
+    .bind(new_vmid as i32)
+    .bind(new_host)
+    .execute(&mut *moving)
+    .await
+    .unwrap();
+
+    let ctx = f.ctx();
+    let deleting = tokio::spawn(async move { GatewayProvider.delete(&ctx, &mut r).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let is_waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity
+                 where datname = current_database() and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(mover)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if is_waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("delete waits for the in-flight placement");
+    let marked: bool =
+        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
+            .bind(f.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(marked);
+    moving.commit().await.unwrap();
+
+    assert_eq!(deleting.await.unwrap(), Outcome::Done);
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert!(reserved(&f).await.is_empty());
+    f.pve.assert_finished();
+}

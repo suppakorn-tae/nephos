@@ -90,7 +90,7 @@ pub(crate) async fn provision(
             Ok(upid) => upid,
             Err(error) => return pve_call_failed("create the gateway container", error),
         };
-        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status, upid, deadline).await {
+        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status.task, upid, deadline).await {
             return outcome;
         }
     }
@@ -115,7 +115,7 @@ pub(crate) async fn provision(
             Ok(upid) => upid,
             Err(error) => return pve_call_failed("start the gateway container", error),
         };
-        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status, upid, deadline).await {
+        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status.task, upid, deadline).await {
             return outcome;
         }
     }
@@ -194,7 +194,7 @@ pub(crate) async fn remove_container(
     deadline: Instant,
 ) -> Result<(), Outcome> {
     match ctx.pve.find_lxc(vmid).await {
-        Ok(Some(_)) => remove_found(ctx, status, vmid, deadline).await,
+        Ok(Some(_)) => remove_found(ctx, &mut status.task, vmid, deadline).await,
         Ok(None) => Ok(()),
         Err(error) => Err(pve_call_failed("find the gateway container", error)),
     }
@@ -203,7 +203,7 @@ pub(crate) async fn remove_container(
 /// Stops and deletes container `vmid`, which was just found.
 pub(crate) async fn remove_found(
     ctx: &GatewayCtx,
-    status: &mut GatewayStatus,
+    checkpoint: &mut Option<String>,
     vmid: u32,
     deadline: Instant,
 ) -> Result<(), Outcome> {
@@ -219,14 +219,14 @@ pub(crate) async fn remove_found(
             .stop_lxc(vmid)
             .await
             .map_err(|error| pve_call_failed("stop the gateway container", error))?;
-        run_task(ctx.pve.as_ref(), status, upid, deadline).await?;
+        run_task(ctx.pve.as_ref(), checkpoint, upid, deadline).await?;
     }
     let upid = ctx
         .pve
         .delete_lxc(vmid)
         .await
         .map_err(|error| pve_call_failed("delete the gateway container", error))?;
-    run_task(ctx.pve.as_ref(), status, upid, deadline).await
+    run_task(ctx.pve.as_ref(), checkpoint, upid, deadline).await
 }
 
 /// Whether a reconcile of gateway `id` may still be running in another job.

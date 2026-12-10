@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use nephos_core::provider::{Outcome, UserError};
 use pve_client::{Error as PveError, Upid};
 
-use crate::{GatewayPve, GatewayStatus};
+use crate::GatewayPve;
 
 /// How long one call may block on Proxmox tasks (the job lease is 60 s).
 #[cfg(not(test))]
@@ -77,14 +77,14 @@ impl TaskKind {
 /// cannot be read; the checkpoint stays.
 pub(crate) async fn await_task(
     pve: &dyn GatewayPve,
-    status: &mut GatewayStatus,
+    checkpoint: &mut Option<String>,
     deadline: Instant,
 ) -> Result<Option<UserError>, Outcome> {
-    let Some(task) = status.task.clone() else {
+    let Some(task) = checkpoint.as_deref() else {
         return Ok(None);
     };
-    let kind = TaskKind::of(&task);
-    let upid = Upid::parse(&task).map_err(|error| {
+    let kind = TaskKind::of(task);
+    let upid = Upid::parse(task).map_err(|error| {
         Outcome::Failed(pve_error(
             &format!("invalid gateway {} task", kind.subject()),
             error,
@@ -93,12 +93,12 @@ pub(crate) async fn await_task(
     let timeout = deadline.saturating_duration_since(Instant::now());
     match pve.wait_task(&upid, timeout).await {
         Ok(()) => {
-            status.task = None;
+            *checkpoint = None;
             Ok(None)
         }
         Err(PveError::TaskTimeout { .. }) => Err(task_wait(kind)),
         Err(PveError::TaskFailed { exit_status, .. }) => {
-            status.task = None;
+            *checkpoint = None;
             let exit = if exit_status.is_empty() {
                 "no exit status reported"
             } else {
@@ -115,7 +115,7 @@ pub(crate) async fn await_task(
         }) if message.contains(r#""upid":"no such task""#) => {
             // Proxmox reports a missing task log as an UPID parameter error.
             // The next steps re-check the world before starting anything.
-            status.task = None;
+            *checkpoint = None;
             Ok(None)
         }
         Err(error) if transient_pve_error(&error) => {
@@ -144,15 +144,15 @@ pub(crate) async fn await_task(
 /// becomes the outcome to return.
 pub(crate) async fn run_task(
     pve: &dyn GatewayPve,
-    status: &mut GatewayStatus,
+    checkpoint: &mut Option<String>,
     upid: Option<Upid>,
     deadline: Instant,
 ) -> Result<(), Outcome> {
     let Some(upid) = upid else {
         return Ok(());
     };
-    status.task = Some(upid.to_string());
-    match await_task(pve, status, deadline).await? {
+    *checkpoint = Some(upid.to_string());
+    match await_task(pve, checkpoint, deadline).await? {
         Some(error) => Err(Outcome::Failed(error)),
         None => Ok(()),
     }
