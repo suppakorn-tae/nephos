@@ -4380,8 +4380,9 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64",
+            "maximum": 4094,
+            "minimum": 1
           }
         }
       },

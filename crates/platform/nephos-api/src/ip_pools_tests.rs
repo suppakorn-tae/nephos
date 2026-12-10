@@ -205,6 +205,40 @@ async fn invalid_is_400_with_reason() {
 }
 
 #[tokio::test]
+async fn invalid_vlan_is_400_on_create_and_update() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let created = server
+        .call(Method::POST, POOLS_PATH, definition(), StatusCode::CREATED)
+        .await;
+    let path = format!("{POOLS_PATH}/{}", created["id"].as_str().unwrap());
+    let expected = json!({"error": "IP pool VLAN must be between 1 and 4094"});
+    for vlan_id in [0, 4095, 65536] {
+        let mut invalid = definition();
+        invalid["vlan_id"] = json!(vlan_id);
+        assert_eq!(
+            server
+                .call(
+                    Method::POST,
+                    POOLS_PATH,
+                    invalid.clone(),
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+            expected
+        );
+        invalid["enabled"] = json!(true);
+        assert_eq!(
+            server
+                .call(Method::PUT, &path, invalid, StatusCode::BAD_REQUEST)
+                .await,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn delete_used_pool_is_409() {
     let Some(server) = Server::start(true).await else {
         return;

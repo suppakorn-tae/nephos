@@ -72,7 +72,8 @@ pub(crate) struct CreateIpPoolRequest {
     range_start: String,
     range_end: String,
     gateway: String,
-    vlan_id: Option<u16>,
+    #[schema(minimum = 1, maximum = 4094)]
+    vlan_id: Option<i64>,
     /// IPv4 addresses to exclude from allocation. Defaults to an empty list.
     #[serde(default)]
     exclusions: Vec<String>,
@@ -90,6 +91,15 @@ impl TryFrom<CreateIpPoolRequest> for NewPool {
     type Error = store::Error;
 
     fn try_from(body: CreateIpPoolRequest) -> store::Result<Self> {
+        let vlan_id = match body.vlan_id {
+            Some(vlan_id @ 1..=4094) => Some(vlan_id as u16),
+            Some(_) => {
+                return Err(store::Error::Invalid(
+                    "IP pool VLAN must be between 1 and 4094".into(),
+                ));
+            }
+            None => None,
+        };
         let subnet = body
             .subnet
             .parse()
@@ -100,7 +110,7 @@ impl TryFrom<CreateIpPoolRequest> for NewPool {
             range_start: parse_address(&body.range_start, "range_start")?,
             range_end: parse_address(&body.range_end, "range_end")?,
             gateway: parse_address(&body.gateway, "gateway")?,
-            vlan_id: body.vlan_id,
+            vlan_id,
             exclusions: body
                 .exclusions
                 .iter()

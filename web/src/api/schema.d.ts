@@ -1123,7 +1123,7 @@ export interface components {
             range_start: string;
             /** @description IPv4 subnet in CIDR notation. */
             subnet: string;
-            /** Format: int32 */
+            /** Format: int64 */
             vlan_id?: number | null;
         };
         /** @description Body of `POST /api/projects`. */
