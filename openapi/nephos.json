@@ -3995,6 +3995,170 @@
         }
       }
     },
+    "/api/projects/{id}/vpcs/{vpc_id}/firewall": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Read a VPC's firewall rules. Any member reads; a non-member gets `404` so\nthe project is not revealed (ACC-01).",
+        "operationId": "get_firewall",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vpc_id",
+            "in": "path",
+            "description": "The VPC's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The firewall rules of both directions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VpcFirewallView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or the VPC is not in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Replace both directions of a VPC firewall in one transaction, then bump the\ngeneration and queue the reconcile job so the provider converges (FW-03).",
+        "operationId": "put_firewall",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vpc_id",
+            "in": "path",
+            "description": "The VPC's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceFirewallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The firewall rules after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VpcFirewallView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A rule is invalid; the message names its index",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not write to the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or the VPC is not in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/{kind}": {
       "get": {
         "tags": [
@@ -4696,6 +4860,15 @@
             "description": "The resource the write changed."
           }
         }
+      },
+      "ActionView": {
+        "type": "string",
+        "description": "A rule action, spelled lowercase like the `fw_action` enum it maps to.",
+        "enum": [
+          "accept",
+          "drop",
+          "reject"
+        ]
       },
       "AddSshKeyRequest": {
         "type": "object",
@@ -6051,6 +6224,16 @@
           }
         }
       },
+      "ProtocolView": {
+        "type": "string",
+        "description": "A rule protocol, spelled lowercase like the `ip_protocol` enum.",
+        "enum": [
+          "any",
+          "tcp",
+          "udp",
+          "icmp"
+        ]
+      },
       "ProviderView": {
         "type": "object",
         "description": "A provider as the API returns it. The client secret itself is never\nincluded (NFR-02).",
@@ -6190,6 +6373,24 @@
           "status": {
             "type": "string",
             "description": "`\"ready\"` when every dependency is reachable, otherwise `\"not ready\"`."
+          }
+        }
+      },
+      "ReplaceFirewallRequest": {
+        "type": "object",
+        "description": "The body of `PUT .../firewall`: both directions, replaced together. The\nhandler parses the JSON itself so a bad rule answers `400` naming its index,\nso this type documents the request shape for OpenAPI but is never built.",
+        "properties": {
+          "inbound": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleView"
+            }
+          },
+          "outbound": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleView"
+            }
           }
         }
       },
@@ -6335,6 +6536,40 @@
             "type": "string",
             "format": "date-time",
             "description": "Last change, UTC."
+          }
+        }
+      },
+      "RuleView": {
+        "type": "object",
+        "description": "One firewall rule as the API reads and writes it. `peer` is an IPv4 CIDR\nand `ports` a single port (`\"22\"`) or an inclusive range (`\"8000-8100\"`).",
+        "required": [
+          "action",
+          "protocol"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ActionView"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ports": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/ProtocolView"
           }
         }
       },
@@ -7224,6 +7459,32 @@
             "type": "integer",
             "format": "int64",
             "description": "All live Virtual Machines."
+          }
+        }
+      },
+      "VpcFirewallView": {
+        "type": "object",
+        "description": "Both directions in evaluation order, plus the policy an empty direction\nfalls back to.",
+        "required": [
+          "inbound",
+          "outbound",
+          "defaults"
+        ],
+        "properties": {
+          "defaults": {
+            "type": "string"
+          },
+          "inbound": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleView"
+            }
+          },
+          "outbound": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleView"
+            }
           }
         }
       },
