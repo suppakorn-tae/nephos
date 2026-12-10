@@ -20,7 +20,7 @@
 //! member with write access), so signing out or removing a member ends it.
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{FromRequest, Path, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{FromRequest, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -33,9 +33,9 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Caller, Error, ErrorView, project_member};
+use crate::auth::{Caller, Error, ErrorView, project_member, tokens::browser_session_required};
 
-use access::{still_allowed, vm_row};
+use access::{session_recheck, vm_row};
 
 mod access;
 mod pve;
@@ -60,9 +60,11 @@ pub enum ConsoleKind {
 
 /// Query of `GET /console/{vm}`.
 #[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ConsoleQuery {
     /// `serial` (the default when the Virtual Machine has a serial port) or
     /// `graphical`.
+    #[param(nullable)]
     kind: Option<ConsoleKind>,
 }
 
@@ -120,8 +122,7 @@ pub trait ConsoleBackend: Send + Sync {
     fn open(&self, vmid: u32, kind: ConsoleKind) -> BoxFuture<'_, Result<Upstream, BackendError>>;
 }
 
-/// The console sub-router. `resolve_caller` runs first so the handler sees
-/// the signed-in caller, or answers `401`.
+/// The console sub-router, with caller resolution ahead of the handler.
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(CONSOLE_PATH, get(open_console))
@@ -152,7 +153,7 @@ struct Target {
     responses(
         (status = 101, description = "Switching protocols: the console WebSocket"),
         (status = 401, description = "Not signed in", body = ErrorView),
-        (status = 403, description = "A Viewer, or a cross-origin request", body = ErrorView),
+        (status = 403, description = "A Viewer, cross-origin request, or API token", body = ErrorView),
         (status = 404, description = "No such Virtual Machine in a project you belong to", body = ErrorView),
         (status = 409, description = "The project is being deleted, the Virtual Machine is not running, or it has no serial console", body = ErrorView),
         (status = 502, description = "Proxmox could not open the console", body = ErrorView),
@@ -162,12 +163,16 @@ struct Target {
 pub async fn open_console(
     State(state): State<AppState>,
     caller: Caller,
-    Path(vm): Path<Uuid>,
-    Query(query): Query<ConsoleQuery>,
     request: Request,
 ) -> Response {
-    let headers = request.headers().clone();
-    let target = match authorize(&state, &caller, vm, query.kind, &headers).await {
+    let Some(token_hash) = caller.session_token_hash() else {
+        return browser_session_required();
+    };
+    let (vm, query, request) = match access::parse_console_request(request, &state).await {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let target = match authorize(&state, &caller, vm, query.kind, request.headers()).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -190,14 +195,7 @@ pub async fn open_console(
         }
     };
     tracing::info!(vm = %vm, user = %caller.id(), kind = ?target.kind, "console opened");
-    let recheck: relay::Recheck = {
-        let token_hash = caller.session_token_hash.clone();
-        let (state, project_id) = (state.clone(), target.project_id);
-        Box::new(move || {
-            let (state, token_hash) = (state.clone(), token_hash.clone());
-            Box::pin(async move { still_allowed(&state, &token_hash, project_id).await })
-        })
-    };
+    let recheck = session_recheck(state, token_hash.to_vec(), target.project_id);
     upgrade
         .on_upgrade(move |socket| run(socket, upstream, target.kind, recheck))
         .into_response()

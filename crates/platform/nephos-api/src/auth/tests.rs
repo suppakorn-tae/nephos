@@ -13,12 +13,117 @@ use uuid::Uuid;
 use super::admin::USERS_PATH;
 use super::login::{LOGIN_PATH, LOGOUT_PATH, ME_PATH, PASSWORD_PATH};
 use super::test_support::{
-    TestServer, create_user, get_json, patch_json, post_json, request, set_disabled, sign_in,
+    TestResponse, TestServer, create_user, get_json, patch_json, post_json, request, set_disabled,
+    sign_in,
 };
+use super::tokens::TOKENS_PATH;
 use axum::http::Method as HttpMethod;
 
 /// A password that satisfies the policy.
-const PASSWORD: &str = "correct horse battery";
+pub(super) const PASSWORD: &str = "correct horse battery";
+
+pub(super) async fn create_api_token(server: &TestServer, cookie: &str) -> (Uuid, String) {
+    let response = post_json(
+        server,
+        TOKENS_PATH,
+        json!({"name": "  scripts  ", "expires_in_days": 7}),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED);
+    assert_eq!(
+        response.headers[axum::http::header::CACHE_CONTROL],
+        "no-store"
+    );
+    let body = response.json();
+    (
+        body["id"]
+            .as_str()
+            .expect("token id")
+            .parse()
+            .expect("UUID"),
+        body["token"].as_str().expect("token").to_owned(),
+    )
+}
+
+pub(super) async fn bearer(
+    server: &TestServer,
+    method: HttpMethod,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    token: &str,
+) -> TestResponse {
+    let mut request = request(method, path, body, None);
+    request.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse().expect("a header value"),
+    );
+    server.send(request).await
+}
+
+pub(super) async fn assert_token_unauthorized(server: &TestServer, token: &str) {
+    assert_eq!(
+        bearer(server, HttpMethod::GET, ME_PATH, None, token)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn non_admin_bearer_cannot_list_users() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    create_user(&server.state, "tae", PASSWORD, false).await;
+    let cookie = sign_in(&server, "tae", PASSWORD).await;
+    let (_, token) = create_api_token(&server, &cookie).await;
+    let response = bearer(&server, HttpMethod::GET, USERS_PATH, None, &token).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn bearer_uses_its_owners_project_role() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let owner = create_user(&server.state, "owner", PASSWORD, false).await;
+    let user = create_user(&server.state, "tae", PASSWORD, false).await;
+    let cookie = sign_in(&server, "tae", PASSWORD).await;
+    let (_, token) = create_api_token(&server, &cookie).await;
+    let project =
+        nephos_store::projects::create_project(server.pool(), "test-project", None, owner.id, None)
+            .await
+            .expect("project");
+    let path = format!("/api/projects/{}", project.id);
+    assert_eq!(
+        bearer(&server, HttpMethod::GET, &path, None, &token)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    nephos_store::projects::add_member(server.pool(), project.id, user.id, "viewer", owner.id)
+        .await
+        .expect("viewer");
+    assert_eq!(
+        bearer(&server, HttpMethod::GET, &path, None, &token)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer(
+            &server,
+            HttpMethod::PATCH,
+            &path,
+            Some(&json!({"description": "changed"})),
+            &token
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+}
 
 /// Signs in as a fresh administrator and returns the session token.
 async fn admin(server: &TestServer) -> String {
@@ -182,33 +287,23 @@ async fn signing_in_again_replaces_the_session_it_was_handed() {
 }
 
 #[tokio::test]
-async fn the_session_cookie_is_the_only_way_in() {
+async fn session_tokens_only_work_in_the_session_cookie() {
     let Some(server) = TestServer::start().await else {
         return;
     };
     create_user(&server.state, "tae", PASSWORD, false).await;
     let token = sign_in(&server, "tae", PASSWORD).await;
 
-    // A token in an Authorization header is not a session: the cookie is the
-    // only carrier, and `SameSite=Strict` keeps it off cross-site requests,
-    // which is the CSRF control.
     assert_eq!(
         get_json(&server, ME_PATH, None).await.status,
         StatusCode::UNAUTHORIZED
     );
 
-    let (mut parts, body) = request(HttpMethod::GET, ME_PATH, None, None).into_parts();
-    parts.headers.insert(
-        axum::http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse().expect("a header value"),
-    );
-    let response = server
-        .send(axum::http::Request::from_parts(parts, body))
-        .await;
+    let response = bearer(&server, HttpMethod::GET, ME_PATH, None, &token).await;
     assert_eq!(
         response.status,
         StatusCode::UNAUTHORIZED,
-        "a bearer token is not a session"
+        "a session token is not a bearer credential"
     );
 
     // Nor does a token in a query parameter work.
@@ -354,13 +449,14 @@ async fn a_person_can_change_their_own_password() {
 }
 
 #[tokio::test]
-async fn changing_the_password_ends_the_other_sessions() {
+async fn changing_the_password_ends_other_sessions_and_tokens() {
     let Some(server) = TestServer::start().await else {
         return;
     };
     create_user(&server.state, "tae", PASSWORD, false).await;
     let phone = sign_in(&server, "tae", PASSWORD).await;
     let laptop = sign_in(&server, "tae", PASSWORD).await;
+    let (_, token) = create_api_token(&server, &laptop).await;
 
     let changed = post_json(
         &server,
@@ -370,6 +466,7 @@ async fn changing_the_password_ends_the_other_sessions() {
     )
     .await;
     assert_eq!(changed.status, StatusCode::NO_CONTENT);
+    assert_token_unauthorized(&server, &token).await;
     assert_eq!(
         get_json(&server, ME_PATH, Some(&laptop)).await.status,
         StatusCode::OK
@@ -545,13 +642,14 @@ async fn a_second_admin_allows_the_first_one_to_be_demoted() {
 }
 
 #[tokio::test]
-async fn disabling_a_user_ends_their_sessions() {
+async fn disabling_a_user_ends_their_sessions_and_tokens() {
     let Some(server) = TestServer::start().await else {
         return;
     };
     let token = admin(&server).await;
     let user = create_user(&server.state, "tae", PASSWORD, false).await;
     let user_token = sign_in(&server, "tae", PASSWORD).await;
+    let (id, api_token) = create_api_token(&server, &user_token).await;
     assert_eq!(
         get_json(&server, ME_PATH, Some(&user_token)).await.status,
         StatusCode::OK
@@ -566,6 +664,14 @@ async fn disabling_a_user_ends_their_sessions() {
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
     assert_eq!(response.json()["disabled"], true);
+    assert_token_unauthorized(&server, &api_token).await;
+    let revoked: bool =
+        sqlx::query_scalar("select revoked_at is not null from api_tokens where id = $1")
+            .bind(id)
+            .fetch_one(server.pool())
+            .await
+            .expect("token");
+    assert!(revoked);
     assert_eq!(
         get_json(&server, ME_PATH, Some(&user_token)).await.status,
         StatusCode::UNAUTHORIZED,
@@ -586,13 +692,14 @@ async fn disabling_a_user_ends_their_sessions() {
 }
 
 #[tokio::test]
-async fn an_admin_reset_returns_a_new_password_and_ends_the_sessions() {
+async fn an_admin_reset_returns_a_new_password_and_ends_sessions_and_tokens() {
     let Some(server) = TestServer::start().await else {
         return;
     };
     let token = admin(&server).await;
     let user = create_user(&server.state, "tae", PASSWORD, false).await;
     let user_token = sign_in(&server, "tae", PASSWORD).await;
+    let (_, api_token) = create_api_token(&server, &user_token).await;
 
     let reset = post_json(
         &server,
@@ -602,6 +709,7 @@ async fn an_admin_reset_returns_a_new_password_and_ends_the_sessions() {
     )
     .await;
     assert_eq!(reset.status, StatusCode::OK, "{}", reset.text);
+    assert_token_unauthorized(&server, &api_token).await;
     let new_password = reset.json()["password"]
         .as_str()
         .expect("a new password")

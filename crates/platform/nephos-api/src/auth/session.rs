@@ -19,7 +19,7 @@
 //!   cookie) is the CSRF control: a cross-site request never carries it.
 //!
 //! Sign-in always mints a fresh token and, when the request already carried a
-//! live session, deletes that session first: a token an attacker slipped in
+//! live session, replaces it: a token an attacker slipped in
 //! does not survive the sign-in (session fixation).
 
 use std::net::IpAddr;
@@ -32,8 +32,8 @@ use nephos_store::users::{self, NewSession};
 use sha2::{Digest as _, Sha256};
 use time::{Duration, OffsetDateTime};
 
-use super::Caller;
 use super::error::Error;
+use super::{Caller, Credential, tokens};
 use crate::AppState;
 
 /// The session cookie; the `__Host-` prefix is required by EP-08.
@@ -51,7 +51,7 @@ const MAX_USER_AGENT: usize = 512;
 
 /// The number of random bytes in a token (256 bits, as the architecture
 /// says).
-const TOKEN_BYTES: usize = 32;
+pub(super) const TOKEN_BYTES: usize = 32;
 
 /// A fresh session token: the value for the cookie and its hash for the row.
 fn new_token() -> (String, Vec<u8>) {
@@ -62,7 +62,7 @@ fn new_token() -> (String, Vec<u8>) {
     (token, hash)
 }
 
-/// The SHA-256 of a cookie value: what `sessions.token_hash` holds.
+/// The SHA-256 of a session cookie or a personal API token.
 pub(crate) fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
@@ -129,39 +129,18 @@ fn user_agent(headers: &HeaderMap) -> Option<&str> {
     Some(trim_user_agent(trimmed))
 }
 
-/// Starts a session for `user_id` and returns the cookie to set.
-///
-/// `method` is one of the `login_method` enum values; for `oidc`,
-/// `identity_id` names the linked `user_identities` row. The previous session
-/// of the same request, if the caller passes its token hash, is deleted first
-/// (see the module note on session fixation).
-pub async fn start(
-    state: &AppState,
+fn new_session<'a>(
     user_id: uuid::Uuid,
-    headers: &HeaderMap,
-    replace: Option<&[u8]>,
-    method: &str,
-    identity_id: Option<uuid::Uuid>,
-) -> Result<Cookie<'static>, Error> {
-    if let Some(previous) = replace {
-        users::delete_session(state.db().pool(), previous).await?;
+    headers: &'a HeaderMap,
+    token_hash: &'a [u8],
+) -> NewSession<'a> {
+    NewSession {
+        token_hash,
+        user_id,
+        source_ip: client_ip(headers),
+        user_agent: user_agent(headers),
+        expires_at: OffsetDateTime::now_utc() + SESSION_TTL,
     }
-    let (token, hash) = new_token();
-    let expires_at = OffsetDateTime::now_utc() + SESSION_TTL;
-    users::create_session(
-        state.db().pool(),
-        &NewSession {
-            token_hash: &hash,
-            user_id,
-            source_ip: client_ip(headers),
-            user_agent: user_agent(headers),
-            expires_at,
-        },
-        method,
-        identity_id,
-    )
-    .await?;
-    Ok(cookie(token))
 }
 
 /// Starts an OIDC session for `user_id`, linked to `identity_id`.
@@ -172,7 +151,44 @@ pub async fn start_oidc(
     replace: Option<&[u8]>,
     identity_id: Option<uuid::Uuid>,
 ) -> Result<Cookie<'static>, Error> {
-    start(state, user_id, headers, replace, "oidc", identity_id).await
+    if let Some(previous) = replace {
+        users::delete_session(state.db().pool(), previous).await?;
+    }
+    let (token, hash) = new_token();
+    users::create_session(
+        state.db().pool(),
+        &new_session(user_id, headers, &hash),
+        "oidc",
+        identity_id,
+    )
+    .await?;
+    Ok(cookie(token))
+}
+
+/// Starts a session for the credential that was checked during sign-in.
+pub(super) async fn start_password(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    headers: &HeaderMap,
+    replace: Option<&[u8]>,
+    verified_hash: &str,
+) -> Result<Cookie<'static>, Error> {
+    let (token, hash) = new_token();
+    let created = users::create_password_session(
+        state.db().pool(),
+        &new_session(user_id, headers, &hash),
+        verified_hash,
+        replace,
+    )
+    .await
+    .map_err(|error| match error {
+        users::Error::NotFound(_) => Error::InvalidCredentials,
+        other => other.into(),
+    })?;
+    if !created {
+        return Err(Error::InvalidCredentials);
+    }
+    Ok(cookie(token))
 }
 
 /// Ends the session named by the request's cookie and returns the cookie that
@@ -197,29 +213,32 @@ pub fn cookie_hash(jar: &CookieJar) -> Option<Vec<u8>> {
     Some(token_hash(cookie.value()))
 }
 
-/// The caller behind the request's session cookie, if there is one.
-///
-/// A missing cookie, an unknown token, an expired session or a disabled
-/// account all give `None`; the caller then answers `401` where a caller is
-/// required. A database failure is treated the same way (fail closed) and
-/// logged by the caller's error path.
-pub async fn caller(state: &AppState, headers: &HeaderMap) -> Option<Caller> {
-    let jar = CookieJar::from_headers(headers);
-    let token = jar.get(COOKIE_NAME)?.value().to_owned();
-    let hash = token_hash(&token);
-    let user = users::session_user(state.db().pool(), &hash).await.ok()??;
+/// Resolves a live browser session or falls back to a personal API token.
+/// A failed session lookup leaves the request anonymous.
+pub(super) async fn resolve(state: &AppState, headers: &HeaderMap) -> Option<Caller> {
+    let Some(hash) = cookie_hash(&CookieJar::from_headers(headers)) else {
+        return tokens::bearer_caller(state, headers).await;
+    };
+    let Some(user) = users::session_user(state.db().pool(), &hash).await.ok()? else {
+        return tokens::bearer_caller(state, headers).await;
+    };
     if let Err(error) = users::touch_session(state.db().pool(), &hash).await {
         tracing::debug!(error = %error, "could not touch the session");
     }
     Some(Caller {
         user,
-        session_token_hash: hash,
+        credential: Credential::Session { token_hash: hash },
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::login::ME_PATH;
+    use crate::auth::test_support::{TestServer, create_user, get_json, request, sign_in};
+    use crate::auth::tests::{PASSWORD, assert_token_unauthorized, bearer, create_api_token};
+    use crate::auth::tokens::TOKENS_PATH;
+    use axum::http::{Method, StatusCode, header};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -302,5 +321,63 @@ mod tests {
 
         // Under the cap, nothing is cut.
         assert_eq!(trim_user_agent("short"), "short");
+    }
+
+    #[tokio::test]
+    async fn bearer_expiry_owner_state_transport_and_usage_throttle() {
+        let Some(server) = TestServer::start().await else {
+            return;
+        };
+        create_user(&server.state, "tae", PASSWORD, false).await;
+        let cookie = sign_in(&server, "tae", PASSWORD).await;
+        let (id, token) = create_api_token(&server, &cookie).await;
+        let me = ME_PATH;
+        assert_eq!(
+            get_json(&server, &format!("{me}?token={token}"), None)
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_token_unauthorized(&server, &format!("{token} extra")).await;
+        assert_token_unauthorized(&server, &format!("nph_{}", "A".repeat(43))).await;
+        let mut request = request(Method::GET, TOKENS_PATH, None, Some(&cookie));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        assert_eq!(server.send(request).await.status, StatusCode::OK);
+        let list = || async { get_json(&server, TOKENS_PATH, Some(&cookie)).await.json() };
+        assert!(list().await[0]["last_used_at"].is_null());
+        let authenticate = || bearer(&server, Method::GET, me, None, &token);
+        assert_eq!(authenticate().await.status, StatusCode::OK);
+        let last = list().await[0]["last_used_at"].clone();
+        assert!(last.is_string());
+        assert_eq!(authenticate().await.status, StatusCode::OK);
+        assert_eq!(list().await[0]["last_used_at"], last);
+        sqlx::query(
+            "update api_tokens set last_used_at = now() - interval '1 minute' where id = $1",
+        )
+        .bind(id)
+        .execute(server.pool())
+        .await
+        .expect("backdate");
+        assert_eq!(authenticate().await.status, StatusCode::OK);
+        assert_ne!(list().await[0]["last_used_at"], last);
+        sqlx::query("update api_tokens set expires_at = now() where id = $1")
+            .bind(id)
+            .execute(server.pool())
+            .await
+            .expect("expire");
+        assert_token_unauthorized(&server, &token).await;
+        sqlx::query("update api_tokens set expires_at = now() + interval '1 day' where id = $1")
+            .bind(id)
+            .execute(server.pool())
+            .await
+            .expect("restore expiry");
+        sqlx::query("update users set disabled_at = now() where username = 'tae'")
+            .execute(server.pool())
+            .await
+            .expect("disable owner without revoking tokens");
+        assert_token_unauthorized(&server, &token).await;
     }
 }

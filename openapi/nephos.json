@@ -1876,7 +1876,7 @@
           "admin"
         ],
         "summary": "`PATCH /api/admin/users/{id}` — edit names, the admin flag or the disabled\nflag.",
-        "description": "Disabling a user ends their sessions. Disabling or demoting the last\nenabled admin is refused with `409` (AUTH-04).",
+        "description": "Disabling a user ends their sessions and API tokens. Disabling or demoting the last\nenabled admin is refused with `409` (AUTH-04).",
         "operationId": "update_user",
         "parameters": [
           {
@@ -1970,7 +1970,7 @@
           "admin"
         ],
         "summary": "`POST /api/admin/users/{id}/password` — reset a user's password.",
-        "description": "The server generates a new password and returns it once; every session of\nthe user ends and the account must change the password at the next\nsign-in.",
+        "description": "The server generates a new password and returns it once. Every session\nand API token ends and the account must change the password at the next sign-in.",
         "operationId": "reset_password",
         "parameters": [
           {
@@ -2096,11 +2096,21 @@
           "auth"
         ],
         "summary": "`POST /api/auth/logout` — end the session and clear the cookie.",
-        "description": "Always answers `204`, also when there was no live session: signing out\ntwice is harmless.",
+        "description": "Anonymous requests also receive `204`, so signing out twice is harmless.",
         "operationId": "logout",
         "responses": {
           "204": {
             "description": "Signed out; the answer clears the session cookie"
+          },
+          "403": {
+            "description": "This action needs a browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
           },
           "500": {
             "description": "The database is not reachable",
@@ -2291,7 +2301,7 @@
           "auth"
         ],
         "summary": "`POST /api/auth/password` — change your own password.",
-        "description": "The current password must be given, the new one must satisfy the policy,\nand every other session of the user is ended; the session that makes the\nchange stays signed in. `must_change` is cleared.",
+        "description": "The current password must be given, the new one must satisfy the policy,\nand every other session and API token is ended. The session making the\nchange stays signed in and `must_change` is cleared.",
         "operationId": "change_password",
         "requestBody": {
           "content": {
@@ -2319,6 +2329,16 @@
           },
           "401": {
             "description": "Not signed in, or the current password is wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This action needs a browser session",
             "content": {
               "application/json": {
                 "schema": {
@@ -3477,6 +3497,172 @@
           },
           "404": {
             "description": "No such key, or it belongs to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/tokens": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "list_api_tokens",
+        "responses": {
+          "200": {
+            "description": "The caller's personal API tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ApiTokenView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This action needs a browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "create_api_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; save the token now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid name or expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This action needs a browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is already in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/tokens/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "revoke_api_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The token's ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Token revoked"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This action needs a browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No token with this ID belongs to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -4936,7 +5122,7 @@
             }
           },
           "403": {
-            "description": "A Viewer, or a cross-origin request",
+            "description": "A Viewer, cross-origin request, or API token",
             "content": {
               "application/json": {
                 "schema": {
@@ -5194,6 +5380,49 @@
           "token": {
             "type": "string",
             "description": "The plaintext token: 32 random bytes, base64url without padding (43 chars).\nShow it to the administrator once; `nephos-node join <token>` redeems it."
+          }
+        }
+      },
+      "ApiTokenView": {
+        "type": "object",
+        "description": "A token listed on the owner's profile.",
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "expires_at",
+          "last_used_at",
+          "revoked_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           }
         }
       },
@@ -5679,6 +5908,52 @@
           "tailnet": {
             "type": "string",
             "description": "The tailnet the OAuth client belongs to, e.g. `example.com`."
+          }
+        }
+      },
+      "CreateTokenRequest": {
+        "type": "object",
+        "description": "The name and lifetime of a new personal API token.",
+        "required": [
+          "name",
+          "expires_in_days"
+        ],
+        "properties": {
+          "expires_in_days": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 365,
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "description": "A name unique to the owner, 1–64 characters after trimming and without control characters."
+          }
+        }
+      },
+      "CreateTokenResponse": {
+        "type": "object",
+        "description": "The one-time response that contains the new token.",
+        "required": [
+          "id",
+          "name",
+          "expires_at",
+          "token"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
           }
         }
       },

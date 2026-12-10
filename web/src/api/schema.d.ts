@@ -459,7 +459,7 @@ export interface paths {
         /**
          * `PATCH /api/admin/users/{id}` — edit names, the admin flag or the disabled
          *     flag.
-         * @description Disabling a user ends their sessions. Disabling or demoting the last
+         * @description Disabling a user ends their sessions and API tokens. Disabling or demoting the last
          *     enabled admin is refused with `409` (AUTH-04).
          */
         patch: operations["update_user"];
@@ -476,9 +476,8 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/admin/users/{id}/password` — reset a user's password.
-         * @description The server generates a new password and returns it once; every session of
-         *     the user ends and the account must change the password at the next
-         *     sign-in.
+         * @description The server generates a new password and returns it once. Every session
+         *     and API token ends and the account must change the password at the next sign-in.
          */
         post: operations["reset_password"];
         delete?: never;
@@ -524,8 +523,7 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/auth/logout` — end the session and clear the cookie.
-         * @description Always answers `204`, also when there was no live session: signing out
-         *     twice is harmless.
+         * @description Anonymous requests also receive `204`, so signing out twice is harmless.
          */
         post: operations["logout"];
         delete?: never;
@@ -608,8 +606,8 @@ export interface paths {
         /**
          * `POST /api/auth/password` — change your own password.
          * @description The current password must be given, the new one must satisfy the policy,
-         *     and every other session of the user is ended; the session that makes the
-         *     change stays signed in. `must_change` is cleared.
+         *     and every other session and API token is ended. The session making the
+         *     change stays signed in and `must_change` is cleared.
          */
         post: operations["change_password"];
         delete?: never;
@@ -910,6 +908,38 @@ export interface paths {
          *     never revealed to callers who do not own it.
          */
         delete: operations["remove_ssh_key"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profile/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_api_tokens"];
+        put?: never;
+        post: operations["create_api_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profile/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["revoke_api_token"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1281,6 +1311,20 @@ export interface components {
              */
             token: string;
         };
+        /** @description A token listed on the owner's profile. */
+        ApiTokenView: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            last_used_at: string | null;
+            name: string;
+            /** Format: date-time */
+            revoked_at: string | null;
+        };
         /** @description A tested image build as the API returns it. */
         BuildView: {
             /**
@@ -1517,6 +1561,22 @@ export interface components {
             project_id?: string | null;
             /** @description The tailnet the OAuth client belongs to, e.g. `example.com`. */
             tailnet: string;
+        };
+        /** @description The name and lifetime of a new personal API token. */
+        CreateTokenRequest: {
+            /** Format: int32 */
+            expires_in_days: number;
+            /** @description A name unique to the owner, 1–64 characters after trimming and without control characters. */
+            name: string;
+        };
+        /** @description The one-time response that contains the new token. */
+        CreateTokenResponse: {
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            token: string;
         };
         /** @description Body of `POST /api/admin/users`. */
         CreateUserRequest: {
@@ -4347,6 +4407,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description This action needs a browser session */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
             /** @description The database is not reachable */
             500: {
                 headers: {
@@ -4520,6 +4589,15 @@ export interface operations {
             };
             /** @description Not signed in, or the current password is wrong */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description This action needs a browser session */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5485,6 +5563,152 @@ export interface operations {
                 };
             };
             /** @description No such key, or it belongs to another user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_api_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's personal API tokens */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiTokenView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description This action needs a browser session */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_api_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Created; save the token now */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateTokenResponse"];
+                };
+            };
+            /** @description Invalid name or expiry */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description This action needs a browser session */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name is already in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    revoke_api_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The token's ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Token revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description This action needs a browser session */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No token with this ID belongs to the caller */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -6571,7 +6795,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description A Viewer, or a cross-origin request */
+            /** @description A Viewer, cross-origin request, or API token */
             403: {
                 headers: {
                     [name: string]: unknown;

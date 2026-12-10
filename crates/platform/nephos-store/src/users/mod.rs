@@ -186,11 +186,16 @@ macro_rules! user_fields {
 
 mod preferences;
 mod sessions;
+mod tokens;
 
 pub use preferences::{ThemeMode, UserPreferences, update_preferences};
 pub use sessions::{
     NewSession, TOKEN_HASH_LEN, create_session, delete_expired_sessions, delete_session,
     delete_sessions, session_user, touch_session,
+};
+pub use tokens::{
+    ApiToken, api_token_user, create_api_token, create_password_session, list_api_tokens,
+    revoke_api_token, set_password, set_password_and_end_credentials,
 };
 
 /// One user by id, or `None`.
@@ -285,7 +290,7 @@ pub async fn create(pool: &PgPool, id: Option<Uuid>, new: &NewUser) -> Result<Us
 ///
 /// The check runs inside the transaction behind a transaction-scoped
 /// advisory lock, so two concurrent demotions serialise and the second one
-/// sees the first one's result. Disabling a user also deletes their sessions.
+/// sees the first one's result. Disabling a user also ends their credentials.
 pub async fn update(pool: &PgPool, id: Uuid, change: &UserChange) -> Result<User> {
     let mut tx = pool.begin().await?;
     let current = match by_id(&mut *tx, id).await? {
@@ -315,14 +320,11 @@ pub async fn update(pool: &PgPool, id: Uuid, change: &UserChange) -> Result<User
     }
 
     apply_change(&mut tx, id, change).await?;
+    if change.disabled {
+        tokens::end_credentials(&mut tx, id, None).await?;
+    }
     let user = by_id(&mut *tx, id).await?.ok_or(Error::NotFound(id))?;
     tx.commit().await?;
-
-    if change.disabled {
-        // The rows go too: a disabled user cannot sign in, and their live
-        // sessions must not survive the change.
-        delete_sessions(pool, id, None).await?;
-    }
     Ok(user)
 }
 
@@ -344,23 +346,6 @@ async fn apply_change(
         .bind(change.is_admin)
         .bind(change.disabled)
         .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-/// Replaces a user's password (a reset, or the user changing their own).
-pub async fn set_password(pool: &PgPool, id: Uuid, hash: &str, must_change: bool) -> Result<()> {
-    let sql = "insert into password_credentials (user_id, password_hash, must_change, changed_at) \
-               values ($1, $2, $3, now()) \
-               on conflict (user_id) do update \
-               set password_hash = excluded.password_hash, \
-                   must_change = excluded.must_change, \
-                   changed_at = now()";
-    sqlx::query(sql)
-        .bind(id)
-        .bind(hash)
-        .bind(must_change)
-        .execute(pool)
         .await?;
     Ok(())
 }

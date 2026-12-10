@@ -17,7 +17,7 @@
 //! # The request identity
 //!
 //! One middleware runs in front of every route in [`router`]: when the
-//! request carries a live session cookie it resolves the user and puts a
+//! request carries a live session cookie or personal API token it resolves the user and puts a
 //! [`Caller`] into the request extensions. A route that needs a caller takes
 //! [`Caller`] as an extractor and therefore answers `401` without one;
 //! nothing has to remember to check. The same middleware also inserts
@@ -59,6 +59,7 @@ pub mod shapes;
 mod test_support;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tokens;
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use admin::{__path_create_user, __path_list_users, __path_reset_password, __path_update_user};
@@ -94,7 +95,7 @@ use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use nephos_store::users::User;
 use openidconnect::{Nonce, PkceCodeVerifier};
 use serde::Serialize;
@@ -117,6 +118,11 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(login::ME_PATH, get(login::me))
         .route(login::PASSWORD_PATH, post(login::change_password))
         .route(
+            tokens::TOKENS_PATH,
+            get(tokens::list_tokens).post(tokens::create_token),
+        )
+        .route(tokens::TOKEN_PATH, delete(tokens::revoke_token))
+        .route(
             admin::USERS_PATH,
             get(admin::list_users).post(admin::create_user),
         )
@@ -132,6 +138,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(shapes::SHAPES_DEFAULT_PATH, post(shapes::set_default_shape))
         .merge(oidc::router(state.clone()))
+        .route_layer(middleware::from_fn(tokens::guard_browser_entry))
         .layer(middleware::from_fn_with_state(state, resolve_caller))
 }
 
@@ -143,12 +150,34 @@ pub fn router(state: AppState) -> Router<AppState> {
 pub struct Caller {
     /// The user, with their admin flag and credential state.
     pub user: User,
-    /// The SHA-256 of this request's session token, so a password change or a
-    /// sign-out can leave this session alone and end the others.
-    pub session_token_hash: Vec<u8>,
+    /// The credential that authenticated this request.
+    pub credential: Credential,
+}
+
+/// Ways a caller can authenticate.
+#[derive(Clone, Debug)]
+pub enum Credential {
+    /// A browser session identified by its cookie hash.
+    Session {
+        /// SHA-256 of the cookie value.
+        token_hash: Vec<u8>,
+    },
+    /// A personal API token.
+    ApiToken {
+        /// The token's public metadata ID.
+        id: Uuid,
+    },
 }
 
 impl Caller {
+    /// The cookie hash for browser operations that are bound to the session.
+    pub fn session_token_hash(&self) -> Option<&[u8]> {
+        match &self.credential {
+            Credential::Session { token_hash } => Some(token_hash),
+            Credential::ApiToken { .. } => None,
+        }
+    }
+
     /// The permanent user id (AUTH-07).
     pub fn id(&self) -> Uuid {
         self.user.id
@@ -184,12 +213,7 @@ impl FromRequestParts<AppState> for Caller {
     }
 }
 
-/// Resolves the session cookie, if any, before the route runs.
-///
-/// A request without a cookie (or with one that no longer names a live
-/// session) simply reaches its route anonymously; the route decides whether
-/// that is allowed. Resolving the caller here keeps the database lookup in
-/// one place and lets [`Caller`] be a plain extractor.
+/// Resolves the session cookie first, then falls back to a bearer API token.
 ///
 /// Made [`pub(crate)`] so feature routers (such as [`crate::projects`]) can
 /// resolve the caller for their own routes, the same way [`auth::router`] does.
@@ -198,7 +222,7 @@ pub(crate) async fn resolve_caller(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Some(caller) = session::caller(&state, request.headers()).await {
+    if let Some(caller) = session::resolve(&state, request.headers()).await {
         let visibility = visibility_for(&caller.user);
         let extensions = request.extensions_mut();
         extensions.insert(visibility);
