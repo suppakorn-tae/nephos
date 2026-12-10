@@ -14,7 +14,8 @@ pub const HEALTHY_WITHIN: Duration = Duration::from_secs(300);
 /// Cores of one VPC gateway container; must match nephos-prov-gateway's CORES.
 pub const GATEWAY_VCPU: i64 = 1;
 
-/// Selects an enrolled host with a recent heartbeat, enough free memory, and maintenance disabled.
+/// Selects an enrolled host with a recent heartbeat, enough free memory,
+/// maintenance disabled, and a storage mapped to the default class.
 /// Prefers the fewest gateways, then the first host by name. Returns its ID
 /// and Proxmox node name, or `None` when no host qualifies. Placed Virtual
 /// Machines count their memory plus a per-VM overhead (`overhead_mib`,
@@ -28,6 +29,9 @@ pub async fn pick_host(
         "SELECT h.id, h.pve_node FROM hosts h
          WHERE NOT h.maintenance AND h.agent_cert_fingerprint IS NOT NULL
            AND h.agent_seen_at > now() - make_interval(secs => $1)
+           AND EXISTS (SELECT 1 FROM host_storages hs
+                       JOIN storage_classes sc ON sc.id = hs.storage_class_id
+                       WHERE hs.host_id = h.id AND sc.is_default)
            AND coalesce(h.memory_limit_mib, greatest(h.memory_mib - $3, 0))
                - COALESCE((SELECT sum(memory_mib) FROM virtual_machines WHERE host_id = h.id), 0)
                - COALESCE((SELECT sum(memory_mib) FROM vpc_gateways WHERE host_id = h.id), 0)
@@ -97,155 +101,8 @@ pub async fn bump_for_subnet(db: impl PgExecutor<'_>, subnet_id: Uuid) -> Result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Database, TestDatabase};
-    use sqlx::PgPool;
-
-    pub(super) async fn db() -> Option<(TestDatabase, Database)> {
-        let test = TestDatabase::new()
-            .await
-            .inspect_err(|e| eprintln!("no test Postgres: {e}"))
-            .ok()?;
-        let db = Database::connect(test.url()).await.expect("connect");
-        Some((test, db))
-    }
-
-    pub(super) async fn healthy_host(pool: &PgPool, name: &str, node: &str) -> Uuid {
-        sqlx::query_scalar(
-            "INSERT INTO hosts (name, pve_node, cpu_threads, memory_mib, agent_cert_fingerprint, agent_seen_at)
-             VALUES ($1, $2, 16, 32768, $2, now()) RETURNING id",
-        )
-        .bind(name)
-        .bind(node)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
-    pub(super) async fn subnet_with_gateway(pool: &PgPool, host_id: Uuid) -> Uuid {
-        sqlx::query_scalar(
-            "WITH project AS (INSERT INTO projects (name) VALUES ('test') RETURNING id),
-             vpc_resource AS (
-                 INSERT INTO resources (project_id, kind, name)
-                 SELECT id, 'vpc', 'test-vpc' FROM project RETURNING id, project_id
-             ), vpc AS (
-                 INSERT INTO vpcs (id, vrf_vni, sdn_zone) SELECT id, 6000, 'testvpc' FROM vpc_resource
-             ), children AS (
-                 INSERT INTO resources (project_id, kind, name, parent_id)
-                 SELECT project_id, kind, name, id FROM vpc_resource
-                 CROSS JOIN (VALUES ('gateway', 'test-gateway'), ('subnet', 'test-subnet')) child(kind, name)
-                 RETURNING id, parent_id, kind
-             ), gateway AS (
-                 INSERT INTO vpc_gateways (id, vpc_id, host_id)
-                 SELECT id, parent_id, $1 FROM children WHERE kind = 'gateway'
-             )
-             INSERT INTO subnets (id, vpc_id, cidr, vni, vnet_id)
-             SELECT id, parent_id, '10.10.40.0/24', 6001, 'testnet' FROM children
-             WHERE kind = 'subnet' RETURNING id",
-        )
-        .bind(host_id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn pick_host_skips_maintenance_unseen_and_unenrolled_hosts() {
-        let Some((_test, db)) = db().await else {
-            return;
-        };
-        let pool = db.pool();
-        sqlx::query(
-            "INSERT INTO hosts (name, pve_node, cpu_threads, memory_mib, maintenance,
-                                agent_cert_fingerprint, agent_seen_at)
-             VALUES ('a', 'node-a', 16, 32768, true, 'a', now()),
-                    ('b', 'node-b', 16, 32768, false, 'b', NULL),
-                    ('c', 'node-c', 16, 32768, false, NULL, now())",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-        assert_eq!(pick_host(pool, 128, 0).await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn pick_host_prefers_the_host_with_fewest_gateways() {
-        let Some((_test, db)) = db().await else {
-            return;
-        };
-        let pool = db.pool();
-        let second = healthy_host(pool, "b", "node-1").await;
-        let first = healthy_host(pool, "a", "node-2").await;
-        let picked = pick_host(pool, 128, 0).await.unwrap();
-        assert_eq!(picked, Some((first, String::from("node-2"))));
-        subnet_with_gateway(pool, first).await;
-        assert_eq!(pick_host(pool, 128, 0).await.unwrap().unwrap().0, second);
-    }
-
-    #[tokio::test]
-    async fn host_is_healthy_turns_false_after_five_minutes_unseen() {
-        let Some((_test, db)) = db().await else {
-            return;
-        };
-        let pool = db.pool();
-        let host = healthy_host(pool, "host", "node-1").await;
-        let mut tx = pool.begin().await.unwrap();
-        assert!(host_is_healthy(&mut *tx, host).await.unwrap());
-        sqlx::query("UPDATE hosts SET agent_seen_at = now() - interval '5 minutes' WHERE id = $1")
-            .bind(host)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        assert!(!host_is_healthy(&mut *tx, host).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn default_storage_finds_the_default_class_storage() {
-        let Some((_test, db)) = db().await else {
-            return;
-        };
-        let pool = db.pool();
-        let host = healthy_host(pool, "a", "node-1").await;
-        assert_eq!(default_storage(pool, host).await.unwrap(), None);
-        sqlx::query(
-            "WITH classes AS (INSERT INTO storage_classes (name, is_default)
-                 VALUES ('fast', true), ('bulk', false) RETURNING id, is_default)
-             INSERT INTO host_storages (host_id, pve_storage, storage_class_id)
-             SELECT $1, CASE WHEN is_default THEN 'local-lvm' ELSE 'local' END, id FROM classes",
-        )
-        .bind(host)
-        .execute(pool)
-        .await
-        .unwrap();
-        let storage = default_storage(pool, host).await.unwrap();
-        assert_eq!(storage.as_deref(), Some("local-lvm"));
-    }
-
-    #[tokio::test]
-    async fn bump_for_subnet_bumps_only_the_gateway_host() {
-        let Some((_test, db)) = db().await else {
-            return;
-        };
-        let pool = db.pool();
-        let host = healthy_host(pool, "a", "node-1").await;
-        let other = healthy_host(pool, "b", "node-2").await;
-        let subnet = subnet_with_gateway(pool, host).await;
-        bump_host_config(pool, host).await.unwrap();
-        bump_for_subnet(pool, subnet).await.unwrap();
-        sqlx::query("UPDATE vpc_gateways SET host_id = NULL")
-            .execute(pool)
-            .await
-            .unwrap();
-        bump_for_subnet(pool, subnet).await.unwrap();
-        let versions: Vec<(Uuid, i64)> =
-            sqlx::query_as("SELECT id, config_version FROM hosts ORDER BY name")
-                .fetch_all(pool)
-                .await
-                .unwrap();
-        assert_eq!(versions, [(host, 2), (other, 0)]);
-    }
-}
+#[path = "gateways_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "gateways_capacity_tests.rs"]

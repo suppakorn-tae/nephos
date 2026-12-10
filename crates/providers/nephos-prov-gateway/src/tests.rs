@@ -361,15 +361,29 @@ impl Fixture {
             .unwrap()
     }
 
+    /// A healthy host with a default storage class on `local-lvm`.
     async fn host(&self, node: &str) -> uuid::Uuid {
-        sqlx::query_scalar(
+        let host = sqlx::query_scalar(
             "insert into hosts (name, pve_node, cpu_threads, memory_mib, agent_cert_fingerprint, agent_seen_at)
              values ($1, $1, 16, 32768, $1, now()) returning id",
         )
         .bind(node)
         .fetch_one(&self.pool)
         .await
-        .unwrap()
+        .unwrap();
+        sqlx::query(
+            "with class as (
+                 insert into storage_classes (name, is_default) values ('standard', true)
+                 on conflict (name) do update set is_default = true returning id
+             )
+             insert into host_storages (host_id, pve_storage, storage_class_id)
+             select $1, 'local-lvm', id from class",
+        )
+        .bind(host)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        host
     }
 
     async fn put_in_maintenance(&self, host: uuid::Uuid) {
