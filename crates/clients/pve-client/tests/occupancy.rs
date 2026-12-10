@@ -5,7 +5,7 @@ mod common;
 use axum::http::Method;
 use common::Fake;
 use pve_client::{Error, GuardViolation, VmidOccupancy};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const VMID: u32 = 10_100;
 const STATUS: &str = "/cluster/status";
@@ -70,39 +70,32 @@ async fn occupancy_occupied_when_nextid_says_already_exists() {
 
 #[tokio::test]
 async fn occupancy_errors_on_other_400() {
-    let f = quorate_cluster().await;
-    let c = f.client();
     for field_error in [
         "VMID is outside the configured range".into(),
         format!("VM {} already exists", VMID + 1),
     ] {
-        f.on_status(
-            "GET",
-            NEXTID,
-            400,
+        assert_rejected_bad_request(
             json!({"data": null, "message": "Parameter verification failed.", "errors": {"vmid": field_error}}),
-        );
-        assert!(matches!(
-            c.vmid_occupancy(VMID).await,
-            Err(Error::Api { status: 400, message }) if message == "VMID occupancy request failed"
-        ));
+        ).await;
     }
 }
 
-#[tokio::test]
-async fn occupancy_rejects_conflict_json_embedded_in_a_400_message() {
+async fn assert_rejected_bad_request(body: Value) {
     let f = quorate_cluster().await;
-    let suffix = json!({"vmid": format!("VM {VMID} already exists")});
-    f.on_status(
-        "GET",
-        NEXTID,
-        400,
-        json!({"message": format!("Parameter verification failed. {suffix}"), "data": null}),
-    );
+    f.on_status("GET", NEXTID, 400, body);
     assert!(matches!(
         f.client().vmid_occupancy(VMID).await,
         Err(Error::Api { status: 400, message }) if message == "VMID occupancy request failed"
     ));
+}
+
+#[tokio::test]
+async fn occupancy_rejects_conflict_json_embedded_in_a_400_message() {
+    let suffix = json!({"vmid": format!("VM {VMID} already exists")});
+    assert_rejected_bad_request(
+        json!({"message": format!("Parameter verification failed. {suffix}"), "data": null}),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -118,6 +111,30 @@ async fn occupancy_rejects_matching_data_with_errors() {
         f.client().vmid_occupancy(VMID).await,
         Err(Error::Decode(message)) if message == "invalid VMID occupancy response"
     ));
+}
+
+#[tokio::test]
+async fn occupancy_rejects_array_success_envelope() {
+    let f = quorate_cluster().await;
+    f.on_status("GET", NEXTID, 200, json!([VMID]));
+    assert!(matches!(
+        f.client().vmid_occupancy(VMID).await,
+        Err(Error::Decode(message)) if message == "invalid VMID occupancy response"
+    ));
+}
+
+#[tokio::test]
+async fn occupancy_rejects_array_conflict_envelope() {
+    assert_rejected_bad_request(
+        json!([null, "Parameter verification failed.", {"vmid": format!("VM {VMID} already exists")}]),
+    ).await;
+}
+
+#[tokio::test]
+async fn occupancy_rejects_array_conflict_errors() {
+    assert_rejected_bad_request(
+        json!({"data": null, "message": "Parameter verification failed.", "errors": [format!("VM {VMID} already exists")]}),
+    ).await;
 }
 
 #[tokio::test]

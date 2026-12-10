@@ -36,6 +36,9 @@ impl PveClient {
         match response.status() {
             StatusCode::OK => {
                 let body = response.bytes().await?;
+                if nextid_object(&body).is_none() {
+                    return Err(invalid_response());
+                }
                 let envelope: NextIdSuccess =
                     serde_json::from_slice(&body).map_err(|_| invalid_response())?;
                 if !envelope.errors.is_empty() {
@@ -53,8 +56,10 @@ impl PveClient {
             }
             StatusCode::BAD_REQUEST => {
                 let body = response.bytes().await?;
-                let conflict = serde_json::from_slice::<NextIdConflict>(&body);
-                if conflict.is_ok_and(|envelope| envelope.matches_vmid(vmid)) {
+                if nextid_object(&body).is_some_and(|object| object["errors"].is_object())
+                    && serde_json::from_slice::<NextIdConflict>(&body)
+                        .is_ok_and(|envelope| envelope.matches_vmid(vmid))
+                {
                     return Ok(VmidOccupancy::Occupied);
                 }
                 Err(occupancy_api_error(400))
@@ -107,6 +112,14 @@ impl PveClient {
             .send()
             .await?)
     }
+}
+
+// Check shape before decoding the original bytes so the typed decoder can
+// still reject duplicate fields, which a Value would collapse.
+fn nextid_object(body: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
 }
 
 #[derive(Deserialize)]
