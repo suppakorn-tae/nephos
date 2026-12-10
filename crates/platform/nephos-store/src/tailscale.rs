@@ -281,7 +281,8 @@ mod tests {
             return;
         };
         let pool = db.pool();
-        let (first, second) = tokio::join!(add(pool, "global", None), add(pool, "global", None));
+        let (first, second) =
+            tokio::join!(add(pool, "global-a", None), add(pool, "global-b", None));
         assert_ne!(first.is_ok(), second.is_ok());
         let conflict = "a global Tailscale connection already exists";
         assert!(matches!(first.and(second), Err(Error::Conflict(message)) if message == conflict));
