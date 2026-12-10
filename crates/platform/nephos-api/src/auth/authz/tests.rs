@@ -68,7 +68,9 @@ async fn make_member(db: &Database, project_id: Uuid, user_id: Uuid, role: Proje
 fn caller_for(user: &User) -> Caller {
     Caller {
         user: user.clone(),
-        session_token_hash: vec![42; 32],
+        credential: crate::auth::Credential::Session {
+            token_hash: vec![42; 32],
+        },
     }
 }
 
@@ -89,7 +91,7 @@ fn dummy_caller() -> Caller {
             has_password: false,
             must_change: false,
         },
-        session_token_hash: vec![],
+        credential: crate::auth::Credential::Session { token_hash: vec![] },
     }
 }
 
