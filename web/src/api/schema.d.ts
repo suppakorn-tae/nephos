@@ -140,14 +140,14 @@ export interface paths {
          * `GET /api/admin/connections/tailscale` — every connection (administrators).
          *     The OAuth secret is never part of the answer.
          */
-        get: operations["list_connections"];
+        get: operations["list_tailscale_connections"];
         put?: never;
         /**
          * `POST /api/admin/connections/tailscale` — verify the OAuth client against
          *     Tailscale, then store it encrypted (administrators). Nothing is stored
          *     unless Tailscale accepts the client.
          */
-        post: operations["create_connection"];
+        post: operations["create_tailscale_connection"];
         delete?: never;
         options?: never;
         head?: never;
@@ -169,7 +169,7 @@ export interface paths {
          *     its encrypted secret (administrators). A connection Tailscale nodes still
          *     use is refused with the store's conflict message.
          */
-        delete: operations["delete_connection"];
+        delete: operations["delete_tailscale_connection"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2945,7 +2945,7 @@ export interface operations {
             };
         };
     };
-    list_connections: {
+    list_tailscale_connections: {
         parameters: {
             query?: never;
             header?: never;
@@ -2983,7 +2983,7 @@ export interface operations {
             };
         };
     };
-    create_connection: {
+    create_tailscale_connection: {
         parameters: {
             query?: never;
             header?: never;
@@ -3052,7 +3052,7 @@ export interface operations {
             };
         };
     };
-    delete_connection: {
+    delete_tailscale_connection: {
         parameters: {
             query?: never;
             header?: never;

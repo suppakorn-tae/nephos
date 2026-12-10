@@ -450,7 +450,7 @@
           "connections"
         ],
         "summary": "`GET /api/admin/connections/tailscale` — every connection (administrators).\nThe OAuth secret is never part of the answer.",
-        "operationId": "list_connections",
+        "operationId": "list_tailscale_connections",
         "responses": {
           "200": {
             "description": "The connections",
@@ -492,7 +492,7 @@
           "connections"
         ],
         "summary": "`POST /api/admin/connections/tailscale` — verify the OAuth client against\nTailscale, then store it encrypted (administrators). Nothing is stored\nunless Tailscale accepts the client.",
-        "operationId": "create_connection",
+        "operationId": "create_tailscale_connection",
         "requestBody": {
           "content": {
             "application/json": {
@@ -573,7 +573,7 @@
           "connections"
         ],
         "summary": "`DELETE /api/admin/connections/tailscale/{id}` — remove a connection and\nits encrypted secret (administrators). A connection Tailscale nodes still\nuse is refused with the store's conflict message.",
-        "operationId": "delete_connection",
+        "operationId": "delete_tailscale_connection",
         "parameters": [
           {
             "name": "id",

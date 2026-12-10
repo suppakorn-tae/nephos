@@ -108,6 +108,9 @@ fn ts_client(
     get,
     path = CONNECTIONS_PATH,
     tag = "connections",
+    // Explicit: utoipa derives the operationId from the fn name, which the
+    // Cloudflare handlers already use; the document needs unique ids.
+    operation_id = "list_tailscale_connections",
     responses(
         (status = 200, description = "The connections", body = Vec<TailscaleConnectionView>),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
@@ -135,6 +138,7 @@ pub async fn list_connections(
     post,
     path = CONNECTIONS_PATH,
     tag = "connections",
+    operation_id = "create_tailscale_connection",
     request_body = CreateTailscaleConnectionRequest,
     responses(
         (status = 201, description = "The stored connection", body = TailscaleConnectionView),
@@ -189,6 +193,7 @@ pub async fn create_connection(
     delete,
     path = CONNECTION_PATH,
     tag = "connections",
+    operation_id = "delete_tailscale_connection",
     params(("id" = Uuid, Path, description = "The connection to delete")),
     responses(
         (status = 204, description = "The connection was deleted"),
