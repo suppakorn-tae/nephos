@@ -9,7 +9,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::task::TaskKind;
+use crate::task::{TaskKind, named_wait};
 use crate::teardown::{self, Target};
 use crate::{GatewayCtx, GatewayStatus};
 
@@ -32,16 +32,19 @@ pub(crate) async fn retire_active_vmid(
     .map_err(database_error)
 }
 
-pub(crate) async fn allocate_gateway_vmid(conn: &mut PgConnection) -> Result<i32, UserError> {
-    let min = gateway_vmid_min(&mut *conn).await?;
+pub(crate) async fn allocate_gateway_vmid(
+    conn: &mut PgConnection,
+    candidate: i32,
+) -> Result<i32, UserError> {
+    let min = gateway_vmid_min(&mut *conn).await?.max(candidate);
     allocate_vmid_in(conn, VmidPurpose::Gateway, min)
         .await
         .map_err(database_error)
 }
 
 /// Selects the allocator's lowest free candidate for guarded create preflight.
-pub(crate) async fn candidate_gateway_vmid(pool: &PgPool) -> Result<u32, UserError> {
-    let min = gateway_vmid_min(pool).await?;
+pub(crate) async fn candidate_gateway_vmid(pool: &PgPool, floor: i32) -> Result<u32, UserError> {
+    let min = gateway_vmid_min(pool).await?.max(floor);
     sqlx::query_scalar::<_, i32>(
         "select c from (select $1::int as c union all select vmid + 1 from vmids where vmid >= $1) t
          where not exists (select 1 from vmids where vmid = t.c) order by c limit 1",
@@ -87,10 +90,7 @@ pub(crate) fn transfer_task(status: &mut GatewayStatus, stale: Option<i32>) {
 }
 
 pub(crate) fn old_host_unreachable() -> Outcome {
-    Outcome::Wait(
-        "old gateway host unreachable".into(),
-        Duration::from_secs(30),
-    )
+    named_wait("S4 old gateway host unreachable", Duration::from_secs(30))
 }
 
 pub(crate) async fn watch(ctx: &GatewayCtx, id: Uuid, status: &mut GatewayStatus) {

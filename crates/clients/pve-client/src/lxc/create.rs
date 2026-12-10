@@ -8,8 +8,11 @@ use crate::task::Upid;
 
 use super::LxcCreate;
 
-/// A guarded create POST that is sent only when awaited.
-pub type PreparedLxcCreate<'a> = Pin<Box<dyn Future<Output = Result<Upid>> + Send + 'a>>;
+/// A guarded LXC mutation that is sent only when awaited.
+pub type PreparedLxcTask<'a> = Pin<Box<dyn Future<Output = Result<Upid>> + Send + 'a>>;
+
+/// A guarded LXC create POST that is sent only when awaited.
+pub type PreparedLxcCreate<'a> = PreparedLxcTask<'a>;
 
 impl PveClient {
     /// Create an unprivileged container in the Nephos pool with the Nephos tag.

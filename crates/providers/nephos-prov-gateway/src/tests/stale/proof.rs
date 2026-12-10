@@ -41,9 +41,8 @@ async fn failed_create_with_config_outside_pool_keeps_the_active_vmid() {
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Failed(_)));
 
     let mut deleting = f.resource().await;
-    assert_eq!(
-        GatewayProvider.delete(&f.ctx(), &mut deleting).await,
-        creation::unresolved_create()
+    assert!(
+        matches!(GatewayProvider.delete(&f.ctx(), &mut deleting).await, Outcome::Wait(reason, _) if reason.as_str().starts_with("R4\' settling until"))
     );
     assert_eq!(deleting.status.pending_create_vmids, Some(vec![ACTIVE]));
     assert_eq!(f.placement().await, Some((Some(ACTIVE as i32), Some(host))));

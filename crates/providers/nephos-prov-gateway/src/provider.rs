@@ -120,11 +120,12 @@ impl Provider for GatewayProvider {
         if let Err(error) = mark_deleting(&ctx.pool, id).await {
             return Outcome::Failed(error);
         }
+        creation::forget_candidate(id);
         match steps::reconcile_running(&ctx.pool, id, r.parent_id.map(|p| p.as_uuid())).await {
             Ok(false) => {}
             Ok(true) => {
-                return Outcome::Wait(
-                    "gateway reconcile still running".into(),
+                return crate::task::named_wait(
+                    "R1/R3 gateway reconcile still running",
                     Duration::from_secs(5),
                 );
             }
@@ -156,7 +157,7 @@ impl Provider for GatewayProvider {
         if let Err(outcome) =
             stale::clean_stale(ctx, id, &mut r.status, deadline, CleanupMode::Delete).await
         {
-            return outcome;
+            return container_delete_wait(outcome);
         }
         if let Some(vmid) = active_vmid
             && let Err(outcome) = teardown::remove(
@@ -169,7 +170,7 @@ impl Provider for GatewayProvider {
             )
             .await
         {
-            return outcome;
+            return container_delete_wait(outcome);
         }
         r.status.task = None;
         r.status.template_task = None;
@@ -181,6 +182,19 @@ impl Provider for GatewayProvider {
         }
         Outcome::Done
     }
+}
+
+fn container_delete_wait(outcome: Outcome) -> Outcome {
+    if let Outcome::Wait(reason, delay) = &outcome {
+        let reason = reason.as_str();
+        if !["R3 ", "R4' ", "S2 ", "S4 "]
+            .iter()
+            .any(|prefix| reason.starts_with(prefix))
+        {
+            return crate::task::named_wait(format!("S4 {reason}"), *delay);
+        }
+    }
+    outcome
 }
 
 async fn await_provisioning(

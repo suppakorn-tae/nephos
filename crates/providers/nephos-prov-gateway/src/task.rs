@@ -180,6 +180,12 @@ pub(crate) fn task_wait(kind: TaskKind) -> Outcome {
     Outcome::Wait(format!("gateway {}", kind.label()).into(), TASK_RECHECK)
 }
 
+pub(crate) fn named_wait(reason: impl Into<String>, delay: Duration) -> Outcome {
+    let reason = reason.into();
+    tracing::info!(%reason, "gateway lifecycle wait");
+    Outcome::Wait(reason.into(), delay)
+}
+
 /// A Proxmox call failed: wait out temporary errors, fail on the rest.
 pub(crate) fn pve_call_failed(what: &str, error: PveError) -> Outcome {
     if transient_pve_error(&error) {
@@ -190,6 +196,18 @@ pub(crate) fn pve_call_failed(what: &str, error: PveError) -> Outcome {
         );
     }
     Outcome::Failed(pve_error(&format!("could not {what}"), error))
+}
+
+/// A failed read before a create or destroy can be retried with the guards intact.
+pub(crate) fn preflight_failed(what: &str, error: PveError) -> Outcome {
+    if matches!(error, PveError::Guard(_) | PveError::Config(_)) {
+        return pve_call_failed(what, error);
+    }
+    tracing::warn!(%error, %what, "gateway preflight failed");
+    named_wait(
+        format!("R3 waiting for Proxmox to {what}"),
+        Duration::from_secs(30),
+    )
 }
 
 pub(crate) fn transient_pve_error(error: &PveError) -> bool {

@@ -10,8 +10,10 @@ use uuid::Uuid;
 
 use crate::provider::{database_error, lock_project_for_vmid};
 use crate::stale::{StaleTask, node_is_healthy, old_host_unreachable};
-use crate::task::{Completion, TaskKind, poll_checkpoint, pve_call_failed, task_wait};
-use crate::{GatewayCtx, GatewayStatus, creation, steps};
+use crate::task::{
+    Completion, TaskKind, named_wait, poll_checkpoint, preflight_failed, pve_call_failed,
+};
+use crate::{GatewayCtx, GatewayStatus, creation, quarantine, steps};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +60,16 @@ pub(crate) async fn mark_fallback(
 }
 
 impl Target<'_> {
+    pub(crate) fn clear_slot_sql(self) -> &'static str {
+        match self {
+            Self::Stale(_) => {
+                "update vpc_gateways set stale_ct_vmid = null, stale_node = null
+                 where id = $1 and stale_ct_vmid = $2"
+            }
+            _ => "update vpc_gateways set ct_vmid = null where id = $1 and ct_vmid = $2",
+        }
+    }
+
     async fn check_host(self, ctx: &GatewayCtx, node: &str) -> Result<(), Outcome> {
         let allow_unknown = matches!(self, Self::Fallback(_));
         if matches!(self, Self::Active) || node_is_healthy(&ctx.pool, node, allow_unknown).await? {
@@ -67,7 +79,7 @@ impl Target<'_> {
         }
     }
 
-    fn checkpoint(self, status: &GatewayStatus, vmid: u32) -> Option<String> {
+    pub(crate) fn checkpoint(self, status: &GatewayStatus, vmid: u32) -> Option<String> {
         match self {
             Self::Stale(_) => status
                 .stale_task
@@ -78,7 +90,12 @@ impl Target<'_> {
         }
     }
 
-    fn set_checkpoint(self, status: &mut GatewayStatus, vmid: u32, task: Option<String>) {
+    pub(crate) fn set_checkpoint(
+        self,
+        status: &mut GatewayStatus,
+        vmid: u32,
+        task: Option<String>,
+    ) {
         match self {
             Self::Stale(_) => {
                 status.stale_task = task.map(|upid| StaleTask {
@@ -103,52 +120,62 @@ pub(crate) async fn remove(
         return finish_destroy(ctx, id, status, vmid, target).await;
     }
     let mut checkpoint = target.checkpoint(status, vmid);
-    if let Some(task) = checkpoint.as_deref() {
-        if TaskKind::of(task) == TaskKind::Destroy {
+    let had_create_task = checkpoint.as_deref().is_some_and(creation::is_create_task);
+    if let Some(task) = checkpoint.clone() {
+        if TaskKind::of(&task) == TaskKind::Destroy {
             // A checkpoint from an earlier provider version still belongs to this VMID.
-            save_attempt(
-                ctx,
-                id,
-                status,
-                vmid,
-                Some(DestroyAttempt::Running(task.into())),
-            )
-            .await?;
+            save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Running(task))).await?;
             target.set_checkpoint(status, vmid, None);
             return finish_destroy(ctx, id, status, vmid, target).await;
         }
-        let upid = Upid::parse(task).map_err(|_| awaiting_proof())?;
-        target.check_host(ctx, upid.node()).await?;
-        // A failed power task ends the wait for that task. Inspect the container
-        // before deciding what teardown needs to do.
-        if let Completion::Finished(_) =
-            poll_checkpoint(ctx.pve.as_ref(), &mut checkpoint, deadline).await?
-        {
-            target.set_checkpoint(status, vmid, None);
+        let upid = Upid::parse(&task).map_err(|_| awaiting_proof())?;
+        if let Err(outcome) = target.check_host(ctx, upid.node()).await {
+            return Err(if had_create_task {
+                s2_wait(&upid, outcome)
+            } else {
+                outcome
+            });
+        }
+        // A terminal task lets teardown inspect the container. A lost create
+        // checkpoint reverts to S1 and still retains the reservation.
+        match poll_checkpoint(ctx.pve.as_ref(), &mut checkpoint, deadline).await {
+            Err(outcome) if had_create_task => return Err(s2_wait(&upid, outcome)),
+            Err(outcome) => return Err(outcome),
+            Ok(_) if had_create_task => {
+                creation::forget_create_task(ctx, id, status, vmid, target).await?;
+            }
+            Ok(Completion::Finished(_)) => target.set_checkpoint(status, vmid, None),
+            Ok(Completion::Missing) => {}
         }
     }
 
-    let node = match target {
-        Target::Fallback(node) => node.map(str::to_owned),
+    let mut node = match target {
+        // A lookup before a create task cleared cannot establish S1 absence.
+        Target::Fallback(node) if !had_create_task => node.map(str::to_owned),
         _ => match ctx.pve.find_lxc(vmid).await {
-            Ok(lxc) => lxc.map(|lxc| lxc.node),
-            Err(error)
-                if matches!(target, Target::Active) && !creation::unresolved(status, vmid) =>
-            {
-                return Err(pve_call_failed("find the gateway container", error));
+            Ok(found) => found.map(|lxc| lxc.node),
+            Err(PveError::Guard(_)) => return Err(awaiting_proof()),
+            Err(error) => {
+                return Err(preflight_failed(
+                    "find the gateway container before deletion",
+                    error,
+                ));
             }
-            Err(_) => None,
         },
     };
+    if node.is_none() && creation::pending(status, vmid) {
+        node = quarantine::settle_absent(ctx, id, status, vmid, target)
+            .await?
+            .map(|lxc| lxc.node);
+        if !creation::pending(status, vmid) {
+            return Ok(());
+        }
+    }
     let Some(node) = node else {
         if let Target::Stale(node) = target {
             target.check_host(ctx, node).await?;
         }
-        return Err(if creation::unresolved(status, vmid) {
-            creation::unresolved_create()
-        } else {
-            awaiting_proof()
-        });
+        return Err(awaiting_proof());
     };
     target.check_host(ctx, &node).await?;
     let state = steps::removable_state(ctx, vmid).await?;
@@ -164,29 +191,28 @@ pub(crate) async fn remove(
             match poll_checkpoint(ctx.pve.as_ref(), &mut checkpoint, deadline).await? {
                 Completion::Finished(None) => target.set_checkpoint(status, vmid, None),
                 Completion::Finished(Some(_)) | Completion::Missing => {
-                    return Err(task_wait(TaskKind::Stop));
+                    return Err(named_wait(
+                        "S4 waiting for gateway container stop",
+                        Duration::from_secs(5),
+                    ));
                 }
             }
         }
     }
 
-    // Fence the destroy before sending it. A lost response can leave the worker
-    // running with no task ID, so a retry must retain the reservation.
-    save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Submitting)).await?;
-    target.set_checkpoint(status, vmid, None);
-    let upid = match ctx.pve.delete_lxc(vmid).await {
-        Ok(Some(upid)) => upid,
+    let delete = match ctx.pve.prepare_lxc_delete(vmid).await {
+        Ok(Some(delete)) => delete,
         Ok(None) | Err(PveError::Guard(_)) => {
-            // The client's pool and tag checks returned before submitting DELETE.
-            save_attempt(ctx, id, status, vmid, None).await?;
             return Err(awaiting_proof());
         }
-        Err(PveError::LxcDeletePreflight(error)) => {
-            save_attempt(ctx, id, status, vmid, None).await?;
-            return Err(pve_call_failed("check the gateway before deletion", *error));
-        }
-        Err(error) => return Err(pve_call_failed("delete the gateway container", error)),
+        Err(error) => return Err(preflight_failed("check the gateway before deletion", error)),
     };
+    // The guarded checks completed. An ambiguous DELETE keeps this fence.
+    save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Submitting)).await?;
+    target.set_checkpoint(status, vmid, None);
+    let upid = delete
+        .await
+        .map_err(|error| pve_call_failed("delete the gateway container", error))?;
     save_attempt(
         ctx,
         id,
@@ -213,7 +239,10 @@ async fn finish_destroy(
             awaiting_proof()
         })?;
         if result.status != "stopped" || result.exitstatus.is_none() {
-            return Err(task_wait(TaskKind::Destroy));
+            return Err(named_wait(
+                format!("S4 destroy task {upid}"),
+                Duration::from_secs(5),
+            ));
         }
         if result.exitstatus.as_deref() != Some("OK") {
             save_attempt(ctx, id, status, vmid, None).await?;
@@ -280,14 +309,7 @@ async fn release_if_proven(
     if tracked != Some(true) {
         return Err(awaiting_proof());
     }
-    let query = match target {
-        Target::Stale(_) => {
-            "update vpc_gateways set stale_ct_vmid = null, stale_node = null
-                             where id = $1 and stale_ct_vmid = $2"
-        }
-        _ => "update vpc_gateways set ct_vmid = null where id = $1 and ct_vmid = $2",
-    };
-    let cleared = sqlx::query(query)
+    let cleared = sqlx::query(target.clear_slot_sql())
         .bind(id)
         .bind(vmid as i32)
         .execute(&mut *tx)
@@ -304,7 +326,7 @@ async fn release_if_proven(
                  case when status->'fallback_vmid' = $3 then 'fallback_vmid' end,
                  case when status#>'{stale_task,vmid}' = $3 then 'stale_task' end,
                  case when status->'ct_vmid' = $3 then 'task' end
-             ], null)) #- array['removals', $4],
+             ], null)) #- array['removals', $4] #- array['create_intent_since', $4],
              '{pending_create_vmids}', $2) where id = $1",
     )
     .bind(id)
@@ -319,6 +341,7 @@ async fn release_if_proven(
         .map_err(db_failed)?;
     tx.commit().await.map_err(db_failed)?;
     status.pending_create_vmids = Some(pending);
+    status.create_intent_since.remove(&vmid);
     status.removals.remove(&vmid);
     if status.fallback_vmid == Some(vmid) {
         status.fallback_vmid = None;
@@ -354,9 +377,16 @@ async fn save_attempt(
     Ok(())
 }
 
+fn s2_wait(upid: &Upid, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Wait(_, delay) => named_wait(format!("S2 task {upid}"), delay),
+        outcome => outcome,
+    }
+}
+
 pub(crate) fn awaiting_proof() -> Outcome {
-    Outcome::Wait(
-        "waiting to confirm gateway container removal".into(),
+    named_wait(
+        "S4 waiting to confirm gateway container removal",
         Duration::from_secs(30),
     )
 }

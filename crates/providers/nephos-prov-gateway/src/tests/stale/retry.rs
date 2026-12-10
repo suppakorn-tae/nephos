@@ -100,6 +100,10 @@ async fn delete_ignores_a_previous_create_checkpoint_on_the_same_vmid() {
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(false),
+        Call::FindVmid(ACTIVE, Some("node-1")),
         Call::FindVmid(ACTIVE, None),
         Call::CreateResponseLost,
         Call::FindVmid(ACTIVE, None),
@@ -121,10 +125,10 @@ async fn delete_ignores_a_previous_create_checkpoint_on_the_same_vmid() {
     // Delete can load the previous checkpoint before the rebuild finishes.
     let mut deleting = f.resource().await;
     let mut retry = f.resource().await;
+    assert_eq!(f.reconcile(&mut retry).await, watching());
     assert!(matches!(f.reconcile(&mut retry).await, Outcome::Wait(..)));
-    assert_eq!(
-        GatewayProvider.delete(&f.ctx(), &mut deleting).await,
-        creation::unresolved_create()
+    assert!(
+        matches!(GatewayProvider.delete(&f.ctx(), &mut deleting).await, Outcome::Wait(reason, _) if reason.as_str().starts_with("R4\' settling until"))
     );
     assert_eq!(f.status().await.task, None);
     assert_eq!(f.placement().await, Some((Some(ACTIVE as i32), Some(host))));
@@ -186,16 +190,15 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
     assert!(matches!(f.reconcile(&mut retry).await, Outcome::Wait(..)));
     assert_eq!(stored_pair(&f).await, (None, None));
     let mut deleting = f.resource().await;
-    assert_eq!(deleting.status.ct_vmid, Some(ACTIVE));
+    assert_eq!(deleting.status.ct_vmid, Some(STALE));
     assert_eq!(deleting.status.task, None);
     assert_eq!(
         deleting.status.pending_create_vmids.as_deref(),
         Some(&[STALE][..])
     );
     for _ in 0..2 {
-        assert_eq!(
-            GatewayProvider.delete(&f.ctx(), &mut deleting).await,
-            creation::unresolved_create()
+        assert!(
+            matches!(GatewayProvider.delete(&f.ctx(), &mut deleting).await, Outcome::Wait(reason, _) if reason.as_str().starts_with("R4\' settling until"))
         );
         assert_eq!(reserved(&f).await, [STALE as i32]);
         assert_eq!(

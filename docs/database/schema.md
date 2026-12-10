@@ -429,6 +429,19 @@ Proxmox ID allocator: VMs, gateway containers and templates share one ID space (
 - **PK** `(vmid)`
 - **Check** `vmid between 100 and 999999999`
 
+### `quarantined_vmids`
+
+Retains gateway reservations whose create outcome cannot be proven. The gateway can be deleted while the quarantine record persists.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `vmid` | `integer` |  | PK FK |  | reserved until an administrator clears it |
+| `gateway_id` | `uuid` |  |  |  | original gateway ID |
+| `reason` | `text` |  |  |  | cause of quarantine |
+| `quarantined_at` | `timestamptz` |  |  | `now()` |  |
+
+- **PK** `(vmid)`
+- **FK** `(vmid) -> vmids(vmid)` — on delete restrict
 
 ## Networking
 

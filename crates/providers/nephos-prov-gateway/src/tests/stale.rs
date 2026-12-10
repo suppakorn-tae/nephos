@@ -204,12 +204,12 @@ async fn delete_waits_while_the_stale_host_is_unhealthy() {
     seed_stale(&f).await;
     let old_host = f.host("node-2").await;
     f.put_in_maintenance(old_host).await;
-    for _ in 0..2 {
-        assert_eq!(
-            GatewayProvider.delete(&f.ctx(), &mut r).await,
-            old_host_unreachable()
-        );
-    }
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        old_host_unreachable()
+    );
+    assert!(matches!(GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3 ")));
     assert_eq!(stored_pair(&f).await.0, Some(STALE as i32));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     f.pve.assert_finished();
@@ -437,13 +437,11 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
         Call::State("running", None),
         Call::SetNets(false),
         Call::FindVmid(new_vmid, Some("node-2")),
-        Call::TaskError("vzcreate", 400, r#"{"upid":"no such task"}"#),
         Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
         Call::FindVmid(new_vmid, Some("node-2")),
-        Call::Task("vzcreate", Some("OK")),
         Call::FindVmid(old_vmid, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(old_vmid),
@@ -480,10 +478,9 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
         .execute(&f.pool)
         .await
         .unwrap();
-    let checkpoint = r.status.stale_task.clone();
     for _ in 0..2 {
         assert_eq!(f.reconcile(&mut r).await, watching());
-        assert_eq!(r.status.stale_task, checkpoint);
+        assert_eq!(r.status.stale_task, None);
         assert_eq!(reserved(&f).await, [old_vmid as i32, new_vmid as i32]);
     }
     assert_eq!(f.reconcile(&mut r).await, watching());
@@ -592,7 +589,7 @@ async fn a_move_quarantines_a_create_without_a_durable_upid() {
     // Simulate losing the in-memory status before the engine checkpoints it.
     let mut r = f.resource().await;
     assert_eq!(r.status.task, None);
-    assert_eq!(r.status.ct_vmid, None);
+    assert_eq!(r.status.ct_vmid, Some(ACTIVE));
     f.host_with_storage("node-2").await;
     f.put_in_maintenance(old_host).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
@@ -605,9 +602,8 @@ async fn a_move_quarantines_a_create_without_a_durable_upid() {
         .execute(&f.pool)
         .await
         .unwrap();
-    assert_eq!(
-        GatewayProvider.delete(&f.ctx(), &mut r).await,
-        crate::creation::unresolved_create()
+    assert!(
+        matches!(GatewayProvider.delete(&f.ctx(), &mut r).await, Outcome::Wait(reason, _) if reason.as_str().starts_with("R4\' settling until"))
     );
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
 

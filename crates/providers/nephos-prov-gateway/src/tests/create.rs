@@ -484,7 +484,7 @@ async fn recursive_delete_waits_for_a_running_gateway_reconcile() {
         assert_eq!(
             GatewayProvider.delete(&f.ctx(), &mut r).await,
             Outcome::Wait(
-                "gateway reconcile still running".into(),
+                "R1/R3 gateway reconcile still running".into(),
                 Duration::from_secs(5)
             )
         );

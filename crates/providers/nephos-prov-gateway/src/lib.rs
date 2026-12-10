@@ -11,6 +11,7 @@ mod creation;
 mod follow;
 mod provider;
 mod pve;
+mod quarantine;
 mod stale;
 mod steps;
 mod task;
@@ -49,6 +50,9 @@ pub struct GatewayStatus {
     /// VMIDs with a possibly submitted create. Older status has no tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_create_vmids: Option<Vec<u32>>,
+    /// When each pending create was recorded, including across a move.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) create_intent_since: BTreeMap<u32, quarantine::IntentSince>,
     /// Destroy checkpoints and terminal results stay tied to their VMID across moves.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) removals: BTreeMap<u32, teardown::DestroyAttempt>,
@@ -67,6 +71,18 @@ pub struct GatewayStatus {
 pub struct GatewayCtx {
     pub pool: PgPool,
     pub pve: Arc<dyn GatewayPve>,
+    #[cfg(test)]
+    pub(crate) test_now: Option<time::OffsetDateTime>,
+}
+
+impl GatewayCtx {
+    pub(crate) fn now(&self) -> time::OffsetDateTime {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        time::OffsetDateTime::now_utc()
+    }
 }
 
 pub struct GatewayProvider;

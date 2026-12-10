@@ -311,8 +311,10 @@ async fn delete_distinguishes_a_preflight_503_from_a_delete_503() {
 
     f.lxc(10_100, TAG, false);
     f.on_status("DELETE", "/nodes/node-1/lxc/10100", 503, json!(null));
+    let delete = c.prepare_lxc_delete(10_100).await.unwrap().unwrap();
+    assert!(f.mutations().is_empty());
     assert!(matches!(
-        c.delete_lxc(10_100).await.unwrap_err(),
+        delete.await.unwrap_err(),
         Error::Api { status: 503, .. }
     ));
     assert_eq!(f.mutations().len(), 1);

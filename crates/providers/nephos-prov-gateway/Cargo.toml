@@ -16,13 +16,13 @@ nephos-store = { workspace = true }
 pve-client = { workspace = true }
 serde = { workspace = true }
 sqlx = { workspace = true }
+time = { workspace = true }
 tracing = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
 nephos-engine = { workspace = true }
-time = { workspace = true }
 tokio = { workspace = true }
 
 [lints]

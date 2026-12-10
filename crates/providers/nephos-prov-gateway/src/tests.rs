@@ -23,6 +23,7 @@ use super::*;
 mod create;
 mod deletion;
 mod follow;
+mod lifecycle;
 mod sizing;
 mod stale;
 mod template;
@@ -61,6 +62,7 @@ enum Call {
     CreatePreflightUnavailable,
     CreateAlreadyExists(&'static str),
     CreateResponseLost,
+    CreateCrashBeforePost,
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
     Start(bool),
     Stop(bool),
@@ -291,7 +293,8 @@ impl GatewayPve for FakePve {
     async fn prepare_lxc_create<'a>(
         &'a self,
         req: &'a LxcCreate,
-    ) -> pve_client::Result<Option<pve_client::PreparedLxcCreate<'a>>> {
+        _fresh: bool,
+    ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'a>>> {
         let mut calls = self.calls.lock().unwrap();
         match calls.front() {
             Some(Call::CreateAlreadyExists(node)) => {
@@ -323,6 +326,7 @@ impl GatewayPve for FakePve {
                     self.created.lock().unwrap().push(req.clone());
                     Ok(ct_upid("vzcreate"))
                 }
+                Call::CreateCrashBeforePost => panic!("worker stopped before sending create"),
                 Call::CreateResponseLost => {
                     self.created.lock().unwrap().push(req.clone());
                     Err(pve_client::Error::Api {
@@ -349,34 +353,51 @@ impl GatewayPve for FakePve {
         }
     }
 
-    async fn delete_lxc(&self, vmid: u32) -> pve_client::Result<Option<Upid>> {
-        match self.next_call() {
-            Call::Destroy(task) => Ok(task.then(|| destroy_upid("node-1", vmid))),
-            Call::DestroyVmid(expected) => {
-                assert_eq!(vmid, expected);
-                Ok(Some(destroy_upid("node-1", vmid)))
+    async fn prepare_lxc_delete(
+        &self,
+        vmid: u32,
+    ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'_>>> {
+        let mut calls = self.calls.lock().unwrap();
+        match calls.front() {
+            Some(Call::Destroy(false)) => {
+                calls.pop_front();
+                return Ok(None);
             }
-            Call::DestroyVmidOn(expected, node) => {
-                assert_eq!(vmid, expected);
-                Ok(Some(destroy_upid(node, vmid)))
-            }
-            Call::DestroyError(status, message) => Err(pve_client::Error::Api {
-                status,
-                message: message.into(),
-            }),
-            Call::DestroyPreflightUnavailable => Err(pve_client::Error::LxcDeletePreflight(
-                Box::new(pve_client::Error::Api {
+            Some(Call::DestroyPreflightUnavailable) => {
+                calls.pop_front();
+                return Err(pve_client::Error::Api {
                     status: 503,
                     message: "pool lookup unavailable".into(),
-                }),
-            )),
-            Call::DestroyRefused => Err(pve_client::GuardViolation::MissingTag {
-                vmid,
-                tag: "nephos".into(),
+                });
             }
-            .into()),
-            call => panic!("unexpected delete_lxc, expected {call:?}"),
+            Some(Call::DestroyRefused) => {
+                calls.pop_front();
+                return Err(pve_client::GuardViolation::MissingTag {
+                    vmid,
+                    tag: "nephos".into(),
+                }
+                .into());
+            }
+            _ => {}
         }
+        Ok(Some(Box::pin(async move {
+            match self.next_call() {
+                Call::Destroy(true) => Ok(destroy_upid("node-1", vmid)),
+                Call::DestroyVmid(expected) => {
+                    assert_eq!(vmid, expected);
+                    Ok(destroy_upid("node-1", vmid))
+                }
+                Call::DestroyVmidOn(expected, node) => {
+                    assert_eq!(vmid, expected);
+                    Ok(destroy_upid(node, vmid))
+                }
+                Call::DestroyError(status, message) => Err(pve_client::Error::Api {
+                    status,
+                    message: message.into(),
+                }),
+                call => panic!("unexpected delete_lxc, expected {call:?}"),
+            }
+        })))
     }
 
     async fn set_lxc_nets(&self, _vmid: u32, nets: &[LxcNet]) -> pve_client::Result<bool> {
@@ -472,6 +493,7 @@ impl Fixture {
         GatewayCtx {
             pool: self.pool.clone(),
             pve: self.pve.clone(),
+            test_now: None,
         }
     }
 
@@ -605,8 +627,8 @@ async fn allocates_one_vmid_and_keeps_it_on_retry() {
     let build = |vmid| LxcCreate::new("node-1", vmid, VOLID);
     let deadline = std::time::Instant::now();
     let outcomes = tokio::join!(
-        creation::submit(&ctx, f.id, host, &mut first, build, deadline),
-        creation::submit(&ctx, f.id, host, &mut second, build, deadline),
+        creation::submit(&ctx, f.id, host, &mut first, 512, build, deadline),
+        creation::submit(&ctx, f.id, host, &mut second, 512, build, deadline),
     );
     assert!(matches!(
         outcomes,

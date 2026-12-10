@@ -17,7 +17,7 @@ mod net;
 mod nets;
 mod power;
 
-pub use create::PreparedLxcCreate;
+pub use create::{PreparedLxcCreate, PreparedLxcTask};
 pub use net::LxcNet;
 
 /// A Nephos container that passed the guard.
@@ -259,22 +259,35 @@ impl PveClient {
     /// A running container is refused by Proxmox; stop it first so a delete
     /// never hides a live gateway.
     pub async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        let lxc = self.find_lxc(vmid).await.map_err(|error| match error {
-            Error::Guard(_) => error,
-            _ => Error::LxcDeletePreflight(Box::new(error)),
-        })?;
-        let Some(lxc) = lxc else {
+        let prepared = self
+            .prepare_lxc_delete(vmid)
+            .await
+            .map_err(|error| match error {
+                Error::Guard(_) => error,
+                _ => Error::LxcDeletePreflight(Box::new(error)),
+            })?;
+        match prepared {
+            Some(delete) => delete.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Guard the target before preparing a DELETE. Returns `None` when absent.
+    pub async fn prepare_lxc_delete(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
+        let Some(lxc) = self.find_lxc(vmid).await? else {
             return Ok(None);
         };
-        let upid = self
-            .send(
-                reqwest::Method::DELETE,
-                &["nodes", &lxc.node, "lxc", &vmid.to_string()],
-                &[("purge", "1".into())],
-                &[],
-            )
-            .await?;
-        Ok(Some(upid_from(&upid)?))
+        Ok(Some(Box::pin(async move {
+            let upid = self
+                .send(
+                    reqwest::Method::DELETE,
+                    &["nodes", &lxc.node, "lxc", &vmid.to_string()],
+                    &[("purge", "1".into())],
+                    &[],
+                )
+                .await?;
+            upid_from(&upid)
+        })))
     }
 }
 

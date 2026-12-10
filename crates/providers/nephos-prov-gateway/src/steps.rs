@@ -14,9 +14,9 @@ use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::task::{pve_call_failed, run_task};
+use crate::task::{preflight_failed, pve_call_failed, run_task};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
-use crate::{creation, follow, stale, teardown};
+use crate::{creation, follow, quarantine, stale, teardown};
 
 pub(crate) async fn provision(
     ctx: &GatewayCtx,
@@ -42,12 +42,12 @@ pub(crate) async fn provision(
     }
 
     let existing = match r.status.ct_vmid {
-        Some(vmid) if !teardown::has_destroy(&r.status, vmid) => match ctx.pve.find_lxc(vmid).await
-        {
-            Ok(existing) => existing,
-            Err(_) if teardown::fallback_pending(&r.status) => return teardown::awaiting_proof(),
-            Err(error) => return pve_call_failed("find the gateway container", error),
-        },
+        Some(vmid) if !teardown::has_destroy(&r.status, vmid) => {
+            match quarantine::find_active(ctx, id, &mut r.status, vmid).await {
+                Ok(existing) => existing,
+                Err(outcome) => return outcome,
+            }
+        }
         _ => None,
     };
     let existing_vmid = match (r.status.ct_vmid, existing) {
@@ -67,9 +67,8 @@ pub(crate) async fn provision(
             None
         }
     };
-    let create = existing_vmid.is_none();
-    let vmid = if let Some(vmid) = existing_vmid {
-        vmid
+    let (vmid, create) = if let Some(vmid) = existing_vmid {
+        (vmid, false)
     } else {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
@@ -94,18 +93,27 @@ pub(crate) async fn provision(
             nets.into_iter().fold(req, LxcCreate::net)
         };
         let fresh = r.status.ct_vmid.is_none();
-        let submitted = creation::submit(ctx, id, host_id, &mut r.status, build, deadline).await;
+        let submitted = creation::submit(
+            ctx,
+            id,
+            host_id,
+            &mut r.status,
+            size.memory_mib,
+            build,
+            deadline,
+        )
+        .await;
         if fresh {
             stale::watch(ctx, id, &mut r.status).await;
         }
-        let vmid = match submitted {
-            Ok(vmid) => vmid,
+        let (vmid, create) = match submitted {
+            Ok(submitted) => submitted,
             Err(outcome) => return outcome,
         };
         if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
             return outcome;
         }
-        vmid
+        (vmid, create)
     };
     r.status.created = true;
 
@@ -184,15 +192,9 @@ struct Size {
     swap_mib: u32,
 }
 
-/// Records the memory setting on the gateway row if it has none, then reads
-/// it back, so a retry after the setting changed keeps the stored size.
+/// Use the size recorded with create intent, or the current setting for a new create.
 async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
     let setting = nephos_store::gateway_memory_mib(pool).await?;
-    sqlx::query("update vpc_gateways set memory_mib = $2 where id = $1 and memory_mib is null")
-        .bind(id)
-        .bind(i32::try_from(setting).unwrap_or(i32::MAX))
-        .execute(pool)
-        .await?;
     let stored: Option<i32> =
         sqlx::query_scalar("select memory_mib from vpc_gateways where id = $1")
             .bind(id)
@@ -222,7 +224,14 @@ async fn require_selected_node(ctx: &GatewayCtx, vmid: u32, node: &str) -> Resul
 }
 
 pub(crate) async fn removable_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
-    let state = container_state(ctx, vmid).await?;
+    let state = ctx
+        .pve
+        .lxc_status(vmid)
+        .await
+        .map_err(|error| match error {
+            PveError::Guard(GuardViolation::NotInPool { .. }) => teardown::awaiting_proof(),
+            error => preflight_failed("read the gateway container before deletion", error),
+        })?;
     if let Some(lock) = &state.lock {
         // A create, start or delete is still running, e.g. after a lost
         // checkpoint. Proxmox refuses other changes until it ends.
