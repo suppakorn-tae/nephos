@@ -1,7 +1,32 @@
-// Admin index page: links to users, sign-in providers and image sources.
+// Administration overview and links to platform settings.
 
+import { Suspense } from 'react';
+import { cookies } from 'next/headers';
 import Link from 'next/link';
+import { createNephosClient } from '@/api/client';
+import { SESSION_COOKIE } from '@/components/shell/shell-types';
 import { UsersIcon, GlobeIcon } from '@/components/ui/icons';
+import { SkeletonRows } from '@/components/ui/skeleton';
+import { Overview } from './overview/overview';
+
+export const dynamic = 'force-dynamic';
+
+async function OverviewData() {
+  const session = (await cookies()).get(SESSION_COOKIE);
+  const options = session ? { headers: { Cookie: `${SESSION_COOKIE}=${session.value}` } } : {};
+  const client = createNephosClient();
+  const [overview, projectUsage] = await Promise.allSettled([
+    client.GET('/api/admin/overview', options),
+    client.GET('/api/admin/project-usage', options),
+  ]);
+
+  return (
+    <Overview
+      overview={overview.status === 'fulfilled' ? overview.value.data : undefined}
+      projects={projectUsage.status === 'fulfilled' ? projectUsage.value.data : undefined}
+    />
+  );
+}
 
 /**
  * Package icon for the image-sources card, in the same 16 px line style as
@@ -32,7 +57,10 @@ function PackageIcon({ className }: { className?: string }) {
 export default function AdminPage() {
   return (
     <div className="flex flex-col gap-6">
-      <h1 className="text-2xl font-semibold text-fg">Administration</h1>
+      <h1 className="text-2xl font-semibold text-fg">Overview</h1>
+      <Suspense fallback={<SkeletonRows label="Loading administration overview" />}>
+        <OverviewData />
+      </Suspense>
       <div className="grid gap-4 sm:grid-cols-2">
         <Link
           href="/admin/users"
