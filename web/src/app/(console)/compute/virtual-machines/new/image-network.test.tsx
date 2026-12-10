@@ -164,8 +164,8 @@ describe('ImageSection', () => {
   it('marks past end of life releases while keeping them selectable and updates the summary', async () => {
     const user = userEvent.setup();
     const families = [
-      family('past', 'ubuntu', 'old', 'Past release', { eol_standard: '2000-01-02' }),
-      family('future', 'ubuntu', 'new', 'Future release', { eol_standard: '2999-01-01', is_default: true }),
+      family('past', 'ubuntu', 'old', 'Past release', { eol_standard: '2025-05-31T00:00:00Z' }),
+      family('future', 'ubuntu', 'new', 'Future release', { eol_standard: '2999-01-01T00:00:00Z', is_default: true }),
       family('unknown', 'ubuntu', 'unknown', 'Unknown release'),
     ];
     render(<CreateVmForm api={fakeApi({ families: vi.fn(async () => ({ data: families, error: null })) })} />, { wrapper: Providers });
@@ -178,7 +178,7 @@ describe('ImageSection', () => {
     expect(summary().queryByText(/This release is past its end of life/)).toBeNull();
     await user.click(past.closest('label') ?? past);
     expect(isChecked(past)).toBe(true);
-    expect(summary().getByText('This release is past its end of life (2 Jan 2000). It still works but gets no security updates.')).toBeTruthy();
+    expect(summary().getByText('This release is past its end of life (31 May 2025). It still works but gets no security updates.')).toBeTruthy();
     await user.click(unknown.closest('label') ?? unknown);
     expect(summary().queryByText(/This release is past its end of life/)).toBeNull();
   });

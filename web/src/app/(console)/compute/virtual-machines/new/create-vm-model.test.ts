@@ -4,6 +4,7 @@ import {
   applyShape,
   buildsFor,
   defaultsFrom,
+  eolDateLabel,
   formatMib,
   isBasic,
   isPastEol,
@@ -135,12 +136,19 @@ const DATA: CreateVmData = {
 };
 
 describe('create-vm-model', () => {
-  it('checks end of life against the local calendar date', () => {
-    const today = new Date(2026, 11, 10, 23, 59);
-    expect(isPastEol(null, today)).toBe(false);
-    expect(isPastEol('2026-12-09', today)).toBe(true);
-    expect(isPastEol('2026-12-10', today)).toBe(false);
-    expect(isPastEol('2026-12-11', today)).toBe(false);
+  it('checks the API end-of-life date at the local midnight boundary', () => {
+    const endOfDay = new Date(2025, 4, 31, 23, 59, 59, 999);
+    const nextDay = new Date(2025, 5, 1);
+    expect(isPastEol(null, endOfDay)).toBe(false);
+    expect(isPastEol('2025-05-30T00:00:00Z', endOfDay)).toBe(true);
+    expect(isPastEol('2025-05-31T00:00:00Z', endOfDay)).toBe(false);
+    expect(isPastEol('2025-06-01T00:00:00Z', endOfDay)).toBe(false);
+    expect(isPastEol('2025-05-31T00:00:00Z', nextDay)).toBe(true);
+  });
+
+  it('formats the calendar day from either an API timestamp or a date-only value', () => {
+    expect(eolDateLabel('2025-05-31T00:00:00Z')).toBe('31 May 2025');
+    expect(eolDateLabel('2025-05-31')).toBe('31 May 2025');
   });
 
   it('defaults pick the default shape, default release, latest build and a ready subnet', () => {

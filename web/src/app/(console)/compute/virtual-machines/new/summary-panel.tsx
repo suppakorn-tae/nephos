@@ -6,6 +6,7 @@
 import { Button } from '@/components/ui/button';
 import type { ShapeView } from './create-vm-api';
 import {
+  eolDateLabel,
   formatMib,
   isPastEol,
   type CreateVmData,
@@ -65,9 +66,7 @@ export function SummaryPanel({
   onSubmit: () => void;
 }) {
   const eol = data.families.find((family) => family.id === form.releaseId)?.eol_standard ?? null;
-  const eolDate = eol && isPastEol(eol)
-    ? new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${eol}T00:00:00Z`))
-    : null;
+  const eolDate = eol && isPastEol(eol) ? eolDateLabel(eol) : null;
   return (
     <aside
       aria-label="Summary"
