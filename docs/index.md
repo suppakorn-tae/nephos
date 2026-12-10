@@ -11,7 +11,7 @@ Nephos is a planned cloud control plane on top of Proxmox VE 9. Proxmox runs the
 
 Nephos is intended for people who run Proxmox in a home lab or small team and want to share it with project users. Proxmox provides a cluster administration console; setting up a machine, network, address and access can require several manual steps. Nephos plans to bring those tasks together in a project-based workflow while keeping Proxmox as the underlying platform.
 
-Read the [comparison](user/comparison.md) to see where Nephos and other platforms fit. The [requirements](requirements.md) describe the planned capabilities and delivery phases.
+Read the [comparison](user/comparison.md) to see where Nephos and other platforms fit. The [requirements](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md) describe the planned capabilities and delivery phases.
 
 ## How to use Nephos
 
@@ -26,4 +26,4 @@ The paths below lead to guides and design material you can read today. They do n
 
 1. Read the [installation and administrator setup guide](install/README.md). Expected result: you know the prerequisites, checked-in setup and verification limits.
 2. Read the [operator runbook](operations/runbook.md), [backup and restore guide](operations/backup-restore.md), and [upgrade guide](operations/upgrade.md). Expected result: you can find the documented procedures and their current limits.
-3. Read the [architecture](architecture.md). Expected result: you understand the control plane and its intended boundaries.
+3. Read the [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md). Expected result: you understand the control plane and its intended boundaries.

@@ -1,15 +1,15 @@
 <!-- Self-hosted installation and first sign-in guide. -->
 # Install Nephos
 
-This guide uses the checked-in [Compose example](../../deploy/README.md). Nephos is in early development. A clean installation and the real-hardware checks below have not yet been verified as a complete release workflow. Automated real-host checks are not available yet.
+This guide uses the checked-in [Compose example](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md). Nephos is in early development. A clean installation and the real-hardware checks below have not yet been verified as a complete release workflow. Automated real-host checks are not available yet.
 
 ## Prerequisites
 
-1. Prepare a panel machine with Docker Compose and Proxmox VE 9 hosts. The [system requirements](../../deploy/README.md#system-requirements) give starting sizes: 2 vCPU, 2 GiB memory and 20 GB disk for the panel; 4 threads and 16 GiB memory per host. Use two exit nodes for failover. Expected result: the panel and hosts meet these starting sizes.
+1. Prepare a panel machine with Docker Compose and Proxmox VE 9 hosts. The [system requirements](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md#system-requirements) give starting sizes: 2 vCPU, 2 GiB memory and 20 GB disk for the panel; 4 threads and 16 GiB memory per host. Use two exit nodes for failover. Expected result: the panel and hosts meet these starting sizes.
 
-2. Create a Proxmox pool named `nephos` and reserve guest IDs 10000 and up for Nephos. Its default guard also requires the `nephos-managed` tag. Scope the API token to the pool and the storage it needs, plus SDN access. The [lab provisioning reference](../../ci/pve/provision-remote.sh) lists the pool, storage and SDN privileges and applies them to both user and privilege-separated token. It also grants read-only `Sys.Audit` on `/` for Proxmox VE 9.3. Do not copy its fixture-only firewall role or its test token setup. Nephos guards other guests from reads and changes; a narrowly checked recovery for a newly created untagged guest is described in the [architecture](../architecture.md). Expected result: the token has no guest write access outside the Nephos pool.
+2. Create a Proxmox pool named `nephos` and reserve guest IDs 10000 and up for Nephos. Its default guard also requires the `nephos-managed` tag. Scope the API token to the pool and the storage it needs, plus SDN access. The [lab provisioning reference](https://github.com/suppakorn-tae/nephos/blob/main/ci/pve/provision-remote.sh) lists the pool, storage and SDN privileges and applies them to both user and privilege-separated token. It also grants read-only `Sys.Audit` on `/` for Proxmox VE 9.3. Do not copy its fixture-only firewall role or its test token setup. Nephos guards other guests from reads and changes; a narrowly checked recovery for a newly created untagged guest is described in the [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md). Expected result: the token has no guest write access outside the Nephos pool.
 
-3. Prepare Proxmox SDN EVPN, FRR, host bridges, and storage for guest disks, images and backups. The existing bridges and VLAN interfaces must match your own exit-node configuration on each host. Provide storage with enough free space and the appropriate content types on the hosts that use it. See the [architecture](../architecture.md) and [lab setup](../../ci/pve/README.md) for context. Expected result: both hosts can use the intended SDN and storage.
+3. Prepare Proxmox SDN EVPN, FRR, host bridges, and storage for guest disks, images and backups. The existing bridges and VLAN interfaces must match your own exit-node configuration on each host. Provide storage with enough free space and the appropriate content types on the hosts that use it. See the [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md) and [lab setup](https://github.com/suppakorn-tae/nephos/blob/main/ci/pve/README.md) for context. Expected result: both hosts can use the intended SDN and storage.
 
 4. Check your own network. The commands below are **examples**, not a network configuration. Replace every placeholder with your own values. Check each exit node and consult your switch and router configuration; a host command alone cannot prove a trunk or router policy.
 
@@ -22,11 +22,11 @@ This guide uses the checked-in [Compose example](../../deploy/README.md). Nephos
 
 6. Prepare DNS-01 separately. The checked-in Caddy setup needs a Cloudflare API token with **Zone → DNS → Edit** for the panel domain's zone. DNS-01 proves control of the domain for a certificate; it does not provide private DNS or tailnet routing. Expected result: Caddy can request a certificate without exposing the panel to the internet.
 
-7. Plan for the host agent. `nephos-node` runs on each participating Proxmox host, outside Compose; it handles host-side networking and gateway operations. Its [service definition](../../deploy/nephos-node.service) documents enrolment and the service. The [deployment notes](../../deploy/README.md#update) describe release binary verification. Expected result: hosts intended for Nephos have an enrolled agent; hosts without one are not used for placement.
+7. Plan for the host agent. `nephos-node` runs on each participating Proxmox host, outside Compose; it handles host-side networking and gateway operations. Its [service definition](https://github.com/suppakorn-tae/nephos/blob/main/deploy/nephos-node.service) documents enrolment and the service. The [deployment notes](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md#update) describe release binary verification. Expected result: hosts intended for Nephos have an enrolled agent; hosts without one are not used for placement.
 
 ## Install
 
-Run these steps in the `deploy` directory of a checkout containing the [Compose example](../../deploy/compose.yaml).
+Run these steps in the `deploy` directory of a checkout containing the [Compose example](https://github.com/suppakorn-tae/nephos/blob/main/deploy/compose.yaml).
 
 1. Copy and edit the environment file:
 

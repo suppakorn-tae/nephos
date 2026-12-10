@@ -4,10 +4,10 @@
 
 This guide covers the PostgreSQL database, keyring, and deployment configuration.
 It does not back up Proxmox Virtual Machines. Proxmox backups and workload
-restores follow a separate procedure; see [STO-06](../requirements.md#storage-and-backup).
+restores follow a separate procedure; see [STO-06](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#storage-and-backup).
 
 The objective is a database backup at least hourly
-([NFR-03](../requirements.md#quality-targets)). Backup scheduling,
+([NFR-03](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#quality-targets)). Backup scheduling,
 retention automation, and a bundled backup or restore command are **not available
 yet**. An operator must arrange and monitor them. Use only disposable credentials
 for a rehearsal.
@@ -17,7 +17,7 @@ for a rehearsal.
 1. Before a rehearsal backup, use a disposable installation to create a known
    test record and a disposable encrypted value. Record the record's expected
    contents, the secret's identifier, purpose, and expected plaintext securely.
-   The [secret store](../../crates/platform/nephos-store/README.md#secrets)
+   The [secret store](https://github.com/suppakorn-tae/nephos/blob/main/crates/platform/nephos-store/README.md#secrets)
    describes the library's write and read operations. A standalone operator
    command to create or read a test secret is **not available yet**.
 
@@ -28,7 +28,7 @@ for a rehearsal.
    database. Check that the tool reports success and that the dump is readable.
    Record the completion time and protect the dump from unauthorized access.
    The Compose database and service are defined in
-   [compose.yaml](../../deploy/compose.yaml).
+   [compose.yaml](https://github.com/suppakorn-tae/nephos/blob/main/deploy/compose.yaml).
 
    Expected result: a readable dump and its successful completion time are
    available in protected backup storage.
@@ -45,8 +45,8 @@ for a rehearsal.
    Protect the keyring and configuration as secrets, separately from the dump.
    Keep all keys needed by the saved data, including older keys during rotation;
    preserve the key file's mode `0600`. See the
-   [keyring lifecycle](../../crates/platform/nephos-store/README.md#secrets)
-   and [deployment instructions](../../deploy/README.md#install).
+   [keyring lifecycle](https://github.com/suppakorn-tae/nephos/blob/main/crates/platform/nephos-store/README.md#secrets)
+   and [deployment instructions](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md#install).
 
    Expected result: the dump, configuration, and full matching keyring can be
    recovered independently. Losing the necessary keys makes stored secrets
@@ -86,7 +86,7 @@ for a rehearsal.
 2. With the restored keyring and database, use the secret store's read operation
    for the recorded disposable secret identifier. Compare the decrypted value
    with the recorded expected plaintext without logging either value. The
-   [store example](../../crates/platform/nephos-store/README.md#secrets) shows
+   [store example](https://github.com/suppakorn-tae/nephos/blob/main/crates/platform/nephos-store/README.md#secrets) shows
    the library operation; a standalone verification command is **not available
    yet**. A successful key file load alone does not prove decryption.
 
@@ -95,7 +95,7 @@ for a rehearsal.
 
 3. Check the dump time against the hourly objective and identify changes since
    that point. Review restored state against the actual infrastructure before
-   allowing workers or agents to act. The [recovery design](../architecture.md#deployment)
+   allowing workers or agents to act. The [recovery design](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md#deployment)
    describes possible orphaned resources after database loss.
 
    Expected result: the recovery point and any unresolved differences are known.

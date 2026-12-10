@@ -11,7 +11,7 @@
 Use the panel host for Compose checks. The shipped services are `postgres`,
 `nephos`, `nephos-web`, and `caddy`. The host agent `nephos-node` runs as a
 systemd service on each enrolled Proxmox host, outside Compose. See the
-[deployment guide](../../deploy/README.md) and [agent unit](../../deploy/nephos-node.service).
+[deployment guide](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md) and [agent unit](https://github.com/suppakorn-tae/nephos/blob/main/deploy/nephos-node.service).
 A system administrator needs host access for service and log checks. A project
 member can read that project's operations; only an administrator can read an
 operation with no project. Avoid sharing secrets from logs.

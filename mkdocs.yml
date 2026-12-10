@@ -1,0 +1,35 @@
+# Configure the public documentation site.
+site_name: Nephos
+site_url: https://suppakorn-tae.github.io/nephos/
+repo_url: https://github.com/suppakorn-tae/nephos
+edit_uri: edit/main/docs/
+nav:
+  - Home: index.md
+  - User Guide:
+      - Comparison: user/comparison.md
+      - First Virtual Machine: user/quickstart.md
+  - Concepts:
+      - Provisioning: concepts/provisioning.md
+      - Networking: concepts/networking.md
+  - Install: install/README.md
+  - Operations:
+      - Incident runbook: operations/runbook.md
+      - Backup and restore: operations/backup-restore.md
+      - Upgrade: operations/upgrade.md
+  - Development: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
+exclude_docs: |
+  /README.md
+  /architecture.md
+  /dev-decisions.md
+  /egress-reference.md
+  /requirements.md
+  /database/
+  /ux/
+  /brand/
+validation:
+  nav:
+    omitted_files: info
+  links:
+    not_found: warn
+    unrecognized_links: warn
+    anchors: warn
