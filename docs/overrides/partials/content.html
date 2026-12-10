@@ -1,0 +1,37 @@
+{# Insert document actions immediately after the page title. #}
+{% include "partials/tags.html" %}
+{% set title, end, body = page.content.partition("</h1>") %}
+{% if end %}
+  {{ title }}{{ end }}
+{% else %}
+  <h1>{{ page.title | d(config.site_name, true) }}</h1>
+{% endif %}
+{% if page.file and page.file.src_uri %}
+  {% set raw_url = "https://raw.githubusercontent.com/suppakorn-tae/nephos/main/docs/" ~ (page.file.src_uri | urlencode) %}
+  {% set claude_prompt = "Read " ~ page.canonical_url ~ " and help me with Nephos" %}
+  <div class="page-actions" role="group" aria-label="Page actions">
+    <button type="button" data-copy-page="{{ raw_url | e }}">
+      {% include ".icons/material/content-copy.svg" %}
+      <span>Copy page</span>
+    </button>
+    <a href="{{ raw_url | e }}">
+      {% include ".icons/material/language-markdown-outline.svg" %}
+      View as Markdown
+    </a>
+    <a href="https://claude.ai/new?q={{ claude_prompt | urlencode }}">
+      {% include ".icons/material/creation.svg" %}
+      Open in Claude
+    </a>
+    {% if page.edit_url %}
+      <a href="{{ page.edit_url | e }}">
+        {% include ".icons/material/pencil-outline.svg" %}
+        Edit on GitHub
+      </a>
+    {% endif %}
+  </div>
+  <span class="page-action-status" role="status"></span>
+{% endif %}
+{{ body if end else page.content }}
+{% include "partials/source-file.html" %}
+{% include "partials/feedback.html" %}
+{% include "partials/comments.html" %}

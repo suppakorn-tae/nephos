@@ -1,3 +1,8 @@
+---
+hide:
+  - toc
+---
+
 <!-- Introduces Nephos and directs readers to user and operator guides. -->
 # Nephos documentation
 
@@ -8,47 +13,17 @@ Nephos is a planned cloud control plane on Proxmox VE 9, bringing projects, priv
 
 ## Find your path
 
-<div class="grid cards" markdown>
+<div class="home-cards" markdown>
 
--   :material-rocket-launch-outline: **Create your first Virtual Machine**
+[:material-rocket-launch-outline: **Create your first Virtual Machine** <span>Explore the intended workflow and its current limitations.</span>](user/quickstart.md){ .home-card }
 
-    ---
+[:material-lan: **Understand the concepts** <span>Learn about networking, access paths, and provisioning.</span>](concepts/index.md){ .home-card }
 
-    Explore the intended workflow and its current limitations.
+[:material-download-outline: **Install Nephos** <span>Review prerequisites, setup, and verification limits.</span>](install/README.md){ .home-card }
 
-    [Get started →](user/quickstart.md)
+[:material-lifebuoy: **Operate and recover** <span>Find incident, backup, restore, and upgrade procedures.</span>](operations/index.md){ .home-card }
 
--   :material-lan: **Understand the concepts**
-
-    ---
-
-    Learn about networking, access paths, and provisioning.
-
-    [Explore concepts →](concepts/index.md)
-
--   :material-download-outline: **Install Nephos**
-
-    ---
-
-    Review prerequisites, setup, and verification limits.
-
-    [Installation guide →](install/README.md)
-
--   :material-lifebuoy: **Operate and recover**
-
-    ---
-
-    Find incident, backup, restore, and upgrade procedures.
-
-    [Operator guides →](operations/index.md)
-
--   :material-compare: **Compare with other platforms**
-
-    ---
-
-    See where Nephos and other platforms fit.
-
-    [Compare platforms →](user/comparison.md)
+[:material-compare: **Compare with other platforms** <span>See where Nephos and other platforms fit.</span>](user/comparison.md){ .home-card }
 
 </div>
 

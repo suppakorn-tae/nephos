@@ -2,23 +2,23 @@
 site_name: Nephos
 site_url: https://suppakorn-tae.github.io/nephos/
 repo_url: https://github.com/suppakorn-tae/nephos
+repo_name: suppakorn-tae/nephos
 edit_uri: edit/main/docs/
 theme:
   name: material
+  custom_dir: docs/overrides
   logo: brand/nephos-mark-light.svg
   favicon: brand/nephos-mark-light.svg
   palette:
-    - scheme: default
-      toggle:
-        icon: material/weather-night
-        name: Switch to dark mode
     - scheme: slate
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode
+    - scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
   features:
-    - navigation.tabs
-    - navigation.tabs.sticky
     - navigation.sections
     - navigation.indexes
     - navigation.top
@@ -28,9 +28,10 @@ theme:
     - search.suggest
     - search.highlight
     - content.code.copy
-    - content.action.edit
 extra_css:
   - stylesheets/extra.css
+extra_javascript:
+  - javascripts/page-actions.js
 markdown_extensions:
   - admonition
   - pymdownx.details
@@ -46,19 +47,23 @@ markdown_extensions:
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
 nav:
   - Home: index.md
-  - Get started: user/quickstart.md
+  - Getting Started:
+      - First Virtual Machine: user/quickstart.md
   - Concepts:
       - Overview: concepts/index.md
       - Networking: concepts/networking.md
       - Provisioning: concepts/provisioning.md
-  - Install: install/README.md
-  - Operate:
+  - Installation:
+      - Install Nephos: install/README.md
+  - Operations:
       - Overview: operations/index.md
       - Runbook: operations/runbook.md
       - Backup and restore: operations/backup-restore.md
       - Upgrade: operations/upgrade.md
-  - Compare: user/comparison.md
-  - Development: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
+  - Compare:
+      - Platform comparison: user/comparison.md
+  - Development:
+      - Development guide: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
 exclude_docs: |
   /README.md
   /architecture.md
@@ -67,6 +72,7 @@ exclude_docs: |
   /requirements.md
   /database/
   /ux/
+  /overrides/
 validation:
   nav:
     omitted_files: info
