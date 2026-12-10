@@ -14,6 +14,7 @@ import type { BuildView, FamilyView } from './create-vm-api';
 import {
   buildsFor,
   isBasic,
+  isPastEol,
   resolvedBuild,
   type CreateVmData,
   type CreateVmForm as CreateVmFormState,
@@ -98,6 +99,7 @@ function ReleaseCard({ family }: { family: FamilyView }) {
         <span className="truncate text-sm font-medium text-fg">{family.display_name}</span>
         <span className="text-sm text-fg-secondary">{family.release}</span>
       </span>
+      {isPastEol(family.eol_standard ?? null) ? <Badge tone="warning">End of life</Badge> : null}
       {family.is_default ? <Badge tone="info">Default</Badge> : null}
     </Radio>
   );

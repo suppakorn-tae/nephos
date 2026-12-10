@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import type { ShapeView } from './create-vm-api';
 import {
   formatMib,
+  isPastEol,
   type CreateVmData,
   type CreateVmForm as CreateVmFormState,
 } from './create-vm-model';
@@ -63,6 +64,10 @@ export function SummaryPanel({
   submitting: boolean;
   onSubmit: () => void;
 }) {
+  const eol = data.families.find((family) => family.id === form.releaseId)?.eol_standard ?? null;
+  const eolDate = eol && isPastEol(eol)
+    ? new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${eol}T00:00:00Z`))
+    : null;
   return (
     <aside
       aria-label="Summary"
@@ -77,6 +82,11 @@ export function SummaryPanel({
         <Row label="Image" value={imageLabel(data, form)} />
         <Row label="Subnet" value={subnetLabel(data, form)} />
       </dl>
+      {eolDate ? (
+        <p className="text-sm text-fg-secondary">
+          This release is past its end of life ({eolDate}). It still works but gets no security updates.
+        </p>
+      ) : null}
       {/* The submit, validation and navigation live in use-create-vm (#211). */}
       <Button
         variant="primary"

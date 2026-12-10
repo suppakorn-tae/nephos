@@ -6,6 +6,7 @@ import {
   defaultsFrom,
   formatMib,
   isBasic,
+  isPastEol,
   resolvedBuild,
   toCreateBody,
   type CreateVmData,
@@ -134,6 +135,14 @@ const DATA: CreateVmData = {
 };
 
 describe('create-vm-model', () => {
+  it('checks end of life against the local calendar date', () => {
+    const today = new Date(2026, 11, 10, 23, 59);
+    expect(isPastEol(null, today)).toBe(false);
+    expect(isPastEol('2026-12-09', today)).toBe(true);
+    expect(isPastEol('2026-12-10', today)).toBe(false);
+    expect(isPastEol('2026-12-11', today)).toBe(false);
+  });
+
   it('defaults pick the default shape, default release, latest build and a ready subnet', () => {
     const form = defaultsFrom(DATA);
     expect(form.name).toBe('');

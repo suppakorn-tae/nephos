@@ -42,6 +42,13 @@ export interface CreateVmData {
   subnets: SubnetView[];
 }
 
+/** A date-only end-of-life value is past only after its local calendar day. */
+export function isPastEol(eol: string | null, today: Date = new Date()): boolean {
+  if (!eol) return false;
+  const localDate = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')].join('-');
+  return eol < localDate;
+}
+
 const GIB = 1024;
 /** The boot disk every Create VM starts with (VM-01). */
 const DEFAULT_BOOT_DISK_GIB = 20;
