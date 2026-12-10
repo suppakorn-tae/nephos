@@ -2,6 +2,8 @@
 
 # Control-plane backup and restore
 
+Back up, restore, and validate the Nephos control plane.
+
 This guide covers the PostgreSQL database, keyring, and deployment configuration.
 It does not back up Proxmox Virtual Machines. Proxmox backups and workload
 restores follow a separate procedure; see [STO-06](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#storage-and-backup).
@@ -117,3 +119,7 @@ for a rehearsal.
    Expected result: the recovered production service is available and its
    state has been reviewed. A live rehearsal on a disposable or nested-Proxmox
    installation remains to be performed by Tae.
+
+## Next steps
+
+- [Upgrade and recovery](upgrade.md)

@@ -1,16 +1,20 @@
 <!-- Guide to creating, connecting to, and deleting a first Virtual Machine. -->
 # Your first Virtual Machine
 
-The complete dashboard walkthrough is **not available yet**. The project
-switcher currently shows a placeholder, so it cannot select a real project.
-Creating a project does not make it selectable there yet. The steps below
-describe the shipped controls to use when project selection is available.
+Explore the intended steps for creating and connecting to a Virtual Machine.
 
-Use a nested or disposable environment. Sign in and ask for the Owner or
-Member role in the project; Viewer is read-only and cannot open the console.
-An administrator can also work in any project. To create a project, you also
-need permission to create projects. Ask an administrator if you need access.
-An image and a suitable shape must be available in the installation.
+!!! warning "Availability"
+    The complete dashboard walkthrough is **not available yet**. The project
+    switcher currently shows a placeholder, so it cannot select a real project.
+    Creating a project does not make it selectable there yet. The steps below
+    describe the shipped controls to use when project selection is available.
+
+!!! note "Before you begin"
+    Use a nested or disposable environment. Sign in and ask for the Owner or
+    Member role in the project; Viewer is read-only and cannot open the console.
+    An administrator can also work in any project. To create a project, you also
+    need permission to create projects. Ask an administrator if you need access.
+    An image and a suitable shape must be available in the installation.
 
 1. Open **Projects**. To create a project, choose **New Project**, enter a
    **Name** and optional **Description** in **Create Project**, and choose
@@ -81,3 +85,7 @@ console as the baseline.
    Expected result: Deletion runs, then the detail page reports that the
    Virtual Machine has been deleted. The project and its default network
    remain available.
+
+## Next steps
+
+- [Networking and access paths](../concepts/networking.md)

@@ -1,6 +1,8 @@
 <!-- First response for operators when Nephos or a dependency is unhealthy. -->
 # Operator incident runbook
 
+Identify and respond to common control-plane incidents.
+
 ## Symptoms
 
 - Dashboard or API does not answer: [dashboard or API unavailable](#dashboard-or-api-unavailable).
@@ -8,13 +10,14 @@
 - A change does not finish: [operation stuck or retrying](#operation-stuck-or-retrying).
 - Proxmox is read-only or a host agent is stale: [Proxmox or host agent](#proxmox-or-host-agent).
 
-Use the panel host for Compose checks. The shipped services are `postgres`,
-`nephos`, `nephos-web`, and `caddy`. The host agent `nephos-node` runs as a
-systemd service on each enrolled Proxmox host, outside Compose. See the
-[deployment guide](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md) and [agent unit](https://github.com/suppakorn-tae/nephos/blob/main/deploy/nephos-node.service).
-A system administrator needs host access for service and log checks. A project
-member can read that project's operations; only an administrator can read an
-operation with no project. Avoid sharing secrets from logs.
+!!! note "Before you begin"
+    Use the panel host for Compose checks. The shipped services are `postgres`,
+    `nephos`, `nephos-web`, and `caddy`. The host agent `nephos-node` runs as a
+    systemd service on each enrolled Proxmox host, outside Compose. See the
+    [deployment guide](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md) and [agent unit](https://github.com/suppakorn-tae/nephos/blob/main/deploy/nephos-node.service).
+    A system administrator needs host access for service and log checks. A project
+    member can read that project's operations; only an administrator can read an
+    operation with no project. Avoid sharing secrets from logs.
 
 The internal `GET /healthz` returns HTTP 200 when the server process answers;
 it does not check dependencies. Internal `GET /readyz` checks PostgreSQL:
@@ -113,3 +116,7 @@ for that access is **not available yet**.
    the gate reports `cluster_read_only: false` after a successful quorum poll,
    the agent is running and communicating, and waiting work progresses. If any
    evidence is missing, continue escalation.
+
+## Next steps
+
+- [Backup and restore](backup-restore.md)

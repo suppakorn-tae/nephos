@@ -1,7 +1,10 @@
 <!-- Self-hosted installation and first sign-in guide. -->
 # Install Nephos
 
-This guide uses the checked-in [Compose example](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md). Nephos is in early development. A clean installation and the real-hardware checks below have not yet been verified as a complete release workflow. Automated real-host checks are not available yet.
+Review the prerequisites and steps for the checked-in Compose example.
+
+!!! warning "Early development"
+    This guide uses the checked-in [Compose example](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md). Nephos is in early development. A clean installation and the real-hardware checks below have not yet been verified as a complete release workflow. Automated real-host checks are not available yet.
 
 ## Prerequisites
 
@@ -76,3 +79,7 @@ Run these steps in the `deploy` directory of a checkout containing the [Compose 
 4. During a short continuous ping, stop keepalived on the active exit node in a controlled test, then restore it. Expected result: traffic resumes through the standby and addresses move. Record the interruption and check your router's ARP cache if it persists.
 
 5. Run a short ping while an SDN change is applied. Expected result: record packet loss and the longest interruption; investigate extended loss. Delete the test VPC and its test resources afterward. Expected result: the test resources are removed.
+
+## Next steps
+
+- [Operator incident runbook](../operations/runbook.md)

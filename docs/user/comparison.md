@@ -2,7 +2,10 @@
 
 # How Nephos compares
 
-Sources checked on 2026-12-10. Nephos is in early development and is **not available yet**. Its entries below describe the planned design, not a usable release. The Datacenter Manager description uses its 1.2.1 documentation; the other external links are current documentation rather than pinned releases.
+Compare the planned Nephos workflow with other platforms.
+
+!!! warning "Availability"
+    Sources checked on 2026-12-10. Nephos is in early development and is **not available yet**. Its entries below describe the planned design, not a usable release. The Datacenter Manager description uses its 1.2.1 documentation; the other external links are current documentation rather than pinned releases.
 
 | Platform | Primary purpose | Underlying infrastructure | Resource and network model | Who operates it | Sources |
 | --- | --- | --- | --- | --- | --- |
@@ -31,3 +34,7 @@ Sources checked on 2026-12-10. Nephos is in early development and is **not avail
 [openstack]: https://docs.openstack.org/install-guide/get-started-with-openstack.html
 [openstack-overview]: https://docs.openstack.org/install-guide/overview.html
 [openstack-concept]: https://docs.openstack.org/install-guide/get-started-conceptual-architecture.html
+
+## Next steps
+
+- [Create your first Virtual Machine](quickstart.md)

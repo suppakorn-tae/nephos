@@ -2,12 +2,14 @@
 
 # Upgrade and recovery
 
+Prepare, verify, and recover a control-plane upgrade.
+
 Run Compose commands from the `deploy` directory. Follow the
 [control-plane backup and restore guide](backup-restore.md) for backup, restore,
 validation, and return to service. A live rehearsal remains to be performed by
 Tae on a disposable or nested-Proxmox installation.
 
-## Before
+## Before you begin
 
 1. Read the target release notes and check the upgrade and host agent guidance.
    Record the current and target release image tags. Release tags use `vX.Y.Z`;
@@ -119,3 +121,7 @@ Tae on a disposable or nested-Proxmox installation.
 
    Expected result: the recovered service and host state are reviewed. If any
    validation fails, keep access blocked and correct the problem before retrying.
+
+## Next steps
+
+- [Operator incident runbook](runbook.md)
