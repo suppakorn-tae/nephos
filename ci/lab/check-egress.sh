@@ -182,7 +182,9 @@ log "=== final state ==="
 for n in 1 2; do
   log "node-$n: VIP $(vip_on "$n" && echo held || echo not-held), keepalived $(lab_ssh "$n" 'systemctl is-active keepalived' 2>/dev/null || echo unknown)"
   lab_ssh "$n" 'ip route show vrf '"$VRF"' 2>/dev/null | grep -E "^default" || echo "  no default route in the VRF"' || true
-  lab_ssh "$n" 'ip rule show 2>/dev/null | grep "pref 900" || echo "  no egress policy rule (backup state)"; ip route show table '"$EGRESS_TABLE"' 2>/dev/null' || true
+  # 'ip rule show' prints priorities zero-padded ('0900: ... lookup 98') — there
+  # is no 'pref' token in its output, so match the printed form.
+  lab_ssh "$n" 'ip rule show 2>/dev/null | grep -E "^0*900:" || echo "  no egress policy rule (backup state)"; ip route show table '"$EGRESS_TABLE"' 2>/dev/null' || true
   lab_ssh "$n" 'nft list chain inet nephos guard 2>/dev/null; nft list chain inet nephos post 2>/dev/null' |
     grep -E "counter|drop|snat" || true
   lab_ssh "$n" 'tail -n 6 /var/log/nephos-egress-notify.log 2>/dev/null' || true
