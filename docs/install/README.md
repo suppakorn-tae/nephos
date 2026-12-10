@@ -16,10 +16,10 @@ Review the prerequisites and steps for the checked-in Compose example.
 
 4. Check your own network. The commands below are **examples**, not a network configuration. Replace every placeholder with your own values. Check each exit node and consult your switch and router configuration; a host command alone cannot prove a trunk or router policy.
 
-   - Trunk a pseudo-public VLAN and an egress VLAN to every exit node, e.g. `<pseudo-public VLAN>` and `<egress VLAN>`. Example check on each host: `ip -d link show`. Expected result: the intended VLAN interfaces are present and the switch trunks carry both VLANs.
-   - Carry full-size VXLAN packets on the underlay: guest MTU 1450 plus 50 bytes overhead requires host links with MTU 1500 (AD-12). Example check from `node-1`: `ping -M do -s 1472 <other-host-underlay-ip>`. Expected result: packets reach `node-2` without fragmentation.
-   - Route the pseudo-public range and egress address back to the exit nodes. Example check on the upstream router: `ip route get <pseudo-public-address>` and `ip route get <egress-address>`. Expected result: both routes lead to the intended exit-node network.
-   - Allow gratuitous ARP on switches and routers. Some devices cache ARP entries. Example check on a peer during a controlled failover: `ip neigh show`. Expected result: the address moves to the new exit node's link-layer address promptly.
+    - Trunk a pseudo-public VLAN and an egress VLAN to every exit node, e.g. `<pseudo-public VLAN>` and `<egress VLAN>`. Example check on each host: `ip -d link show`. Expected result: the intended VLAN interfaces are present and the switch trunks carry both VLANs.
+    - Carry full-size VXLAN packets on the underlay: guest MTU 1450 plus 50 bytes overhead requires host links with MTU 1500 (AD-12). Example check from `node-1`: `ping -M do -s 1472 <other-host-underlay-ip>`. Expected result: packets reach `node-2` without fragmentation.
+    - Route the pseudo-public range and egress address back to the exit nodes. Example check on the upstream router: `ip route get <pseudo-public-address>` and `ip route get <egress-address>`. Expected result: both routes lead to the intended exit-node network.
+    - Allow gratuitous ARP on switches and routers. Some devices cache ARP entries. Example check on a peer during a controlled failover: `ip neigh show`. Expected result: the address moves to the new exit node's link-layer address promptly.
 
 5. Arrange private DNS and access to the panel. Resolve the panel name, for example `cloud.example.com`, to its private address on the LAN. Provide remote access through your tailnet, using a subnet router or Tailscale on the panel host. Restrict access to trusted networks: the Compose example publishes ports on the host and does not itself enforce private-only access. Expected result: authorized LAN and tailnet clients can reach the panel, while the public internet cannot.
 
@@ -33,38 +33,38 @@ Run these steps in the `deploy` directory of a checkout containing the [Compose 
 
 1. Copy and edit the environment file:
 
-   ```sh
-   cp .env.example .env
-   $EDITOR .env
-   ```
+    ```sh
+    cp .env.example .env
+    $EDITOR .env
+    ```
 
-   Set `NEPHOS_DOMAIN` to your panel name, `POSTGRES_PASSWORD` to a strong password, `CF_API_TOKEN` to the DNS-01 token, and `NEPHOS_BOOTSTRAP_ADMIN` to the first administrator's username. The example defaults to `admin`. `NEPHOS_VERSION` defaults to `latest`; pin it to a matching available image tag when using a release. Expected result: `.env` contains your settings and secrets.
+    Set `NEPHOS_DOMAIN` to your panel name, `POSTGRES_PASSWORD` to a strong password, `CF_API_TOKEN` to the DNS-01 token, and `NEPHOS_BOOTSTRAP_ADMIN` to the first administrator's username. The example defaults to `admin`. `NEPHOS_VERSION` defaults to `latest`; pin it to a matching available image tag when using a release. Expected result: `.env` contains your settings and secrets.
 
 2. Create the version-1 JSON encryption keyring, as in the environment example:
 
-   ```sh
-   printf '{"version":1,"active_key_id":"k1","keys":{"k1":"%s"}}\n' "$(head -c 32 /dev/urandom | base64)" > master.key && chmod 600 master.key
-   ```
+    ```sh
+    printf '{"version":1,"active_key_id":"k1","keys":{"k1":"%s"}}\n' "$(head -c 32 /dev/urandom | base64)" > master.key && chmod 600 master.key
+    ```
 
-   Expected result: `master.key` exists with restricted permissions. Back it up securely outside the database and its backups; keep it and `.env` out of version control.
+    Expected result: `master.key` exists with restricted permissions. Back it up securely outside the database and its backups; keep it and `.env` out of version control.
 
 3. Start the stack:
 
-   ```sh
-   docker compose up -d
-   ```
+    ```sh
+    docker compose up -d
+    ```
 
-   Expected result: Compose starts PostgreSQL, the server, dashboard and Caddy. Caddy requests the certificate through DNS-01.
+    Expected result: Compose starts PostgreSQL, the server, dashboard and Caddy. Caddy requests the certificate through DNS-01.
 
 ## First sign-in
 
 1. Read the server logs on first start:
 
-   ```sh
-   docker compose logs nephos
-   ```
+    ```sh
+    docker compose logs nephos
+    ```
 
-   Expected result: the one-time password for `NEPHOS_BOOTSTRAP_ADMIN` appears. Save it securely; an existing administrator skips bootstrap.
+    Expected result: the one-time password for `NEPHOS_BOOTSTRAP_ADMIN` appears. Save it securely; an existing administrator skips bootstrap.
 
 2. Open `https://cloud.example.com`, using your own panel name, from an authorized client. Sign in with the bootstrap username and one-time password. Expected result: the dashboard opens over HTTPS. Unset `NEPHOS_BOOTSTRAP_ADMIN` after bootstrap, as instructed by the server log.
 
