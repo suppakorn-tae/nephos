@@ -99,7 +99,11 @@ The zone runs MTU 1450 (AD-12): 50 bytes of room for VXLAN's overhead on the
 
 Run them after `vpc.sh` and the egress step: `ci/lab/mtu.sh && ci/lab/check-mtu.sh`.
 
-Result on the last green lab run: pending the first green run of #355.
+Result on the last green lab run: run 48527751760 (head `3aca9ec`, 2026-12-10) —
+all five assertions passed in 74 s: `veth10100i0` reports `mtu 1450`; 1450-byte
+packets cross between the nodes unfragmented; the 1451-byte packet is refused
+with "Frag needed and DF set (mtu = 1450)"; 50 MiB of bulk TCP moved in 50 s
+(limit 60 s); and a full-size packet reached "the internet" through the egress.
 
 ## Run it locally
 
