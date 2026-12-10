@@ -3,7 +3,7 @@
 use std::{fmt, time::Duration};
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
-use reqwest::{StatusCode, redirect};
+use reqwest::{Method, StatusCode, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use url::Url;
@@ -105,6 +105,16 @@ impl CfClient {
         segments: &[&str],
         query: &[(&str, &str)],
     ) -> Result<(T, Option<Value>)> {
+        self.request(Method::GET, segments, query, None).await
+    }
+
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<(T, Option<Value>)> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| Error::Config("invalid API base path".into()))?
@@ -113,7 +123,11 @@ impl CfClient {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let response = self.http.get(url).send().await.map_err(transport_error)?;
+        let mut request = self.http.request(method, url);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(transport_error)?;
         let status = response.status();
         tracing::debug!(status = status.as_u16(), "Cloudflare response received");
         let body = response.bytes().await.map_err(transport_error)?;
