@@ -247,6 +247,50 @@
         }
       }
     },
+    "/api/admin/project-usage": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/project-usage` returns usage and quotas by project name.",
+        "operationId": "admin_project_usage",
+        "responses": {
+          "200": {
+            "description": "Live usage and quota for each active project, ordered by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectUsageView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read project usage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [
@@ -4833,6 +4877,73 @@
           }
         }
       },
+      "ProjectUsageView": {
+        "type": "object",
+        "description": "One project's live resource usage and configured quota.",
+        "required": [
+          "id",
+          "name",
+          "vms",
+          "vcpu",
+          "memory_mib",
+          "disk_gib",
+          "vpcs",
+          "subnets",
+          "quota"
+        ],
+        "properties": {
+          "disk_gib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Boot disk capacity allocated to live Virtual Machines, in GiB."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project ID."
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory allocated to live Virtual Machines, in MiB."
+          },
+          "name": {
+            "type": "string",
+            "description": "Project name."
+          },
+          "quota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QuotaView",
+                "description": "Null when the project has no quota row."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subnets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live subnets."
+          },
+          "vcpu": {
+            "type": "integer",
+            "format": "int64",
+            "description": "vCPUs allocated to live Virtual Machines."
+          },
+          "vms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live Virtual Machines."
+          },
+          "vpcs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live VPCs."
+          }
+        }
+      },
       "ProjectView": {
         "type": "object",
         "description": "A project as the API returns it.",
@@ -4939,6 +5050,62 @@
           "scopes": {
             "type": "string",
             "description": "Scopes to request."
+          }
+        }
+      },
+      "QuotaView": {
+        "type": "object",
+        "description": "Configured project caps. A null limit means unlimited.",
+        "required": [
+          "max_vcpu",
+          "max_memory_mib",
+          "max_disk_gib",
+          "max_vpcs",
+          "max_subnets_per_vpc",
+          "max_pseudo_public_ips"
+        ],
+        "properties": {
+          "max_disk_gib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max_pseudo_public_ips": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_subnets_per_vpc": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_vcpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "max_vpcs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

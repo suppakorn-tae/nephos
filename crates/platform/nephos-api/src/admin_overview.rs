@@ -1,4 +1,4 @@
-//! Admin overview endpoint: `GET /api/admin/overview` (CAP-05, ACC-02, NET-02).
+//! Admin overview and per-project usage endpoints (CAP-05, ACC-02, ACC-04).
 //!
 //! One call with the size of the platform: live counts, free /24s and how full
 //! each host is. Host numbers come from `nephos_store::hosts::candidates`, the
@@ -9,7 +9,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::middleware;
 use axum::routing::get;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -18,6 +18,9 @@ use crate::auth::{Caller, Error};
 
 /// Path of `GET /api/admin/overview`.
 pub const OVERVIEW_PATH: &str = "/api/admin/overview";
+
+/// Path of `GET /api/admin/project-usage`.
+pub const PROJECT_USAGE_PATH: &str = "/api/admin/project-usage";
 
 /// Live Virtual Machines by power state.
 #[derive(Debug, Serialize, ToSchema)]
@@ -81,6 +84,48 @@ pub struct OverviewView {
     pub subnet_slots: SubnetSlots,
     /// Every host, by name.
     pub hosts: Vec<HostCapacityView>,
+}
+
+/// One project's live resource usage and configured quota.
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+pub struct ProjectUsageView {
+    /// Project ID.
+    pub id: Uuid,
+    /// Project name.
+    pub name: String,
+    /// Live Virtual Machines.
+    pub vms: i64,
+    /// vCPUs allocated to live Virtual Machines.
+    pub vcpu: i64,
+    /// Memory allocated to live Virtual Machines, in MiB.
+    pub memory_mib: i64,
+    /// Boot disk capacity allocated to live Virtual Machines, in GiB.
+    pub disk_gib: i64,
+    /// Live VPCs.
+    pub vpcs: i64,
+    /// Live subnets.
+    pub subnets: i64,
+    /// Null when the project has no quota row.
+    #[schema(required = true)]
+    #[sqlx(json(nullable))]
+    pub quota: Option<QuotaView>,
+}
+
+/// Configured project caps. A null limit means unlimited.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct QuotaView {
+    #[schema(required = true)]
+    pub max_vcpu: Option<i32>,
+    #[schema(required = true)]
+    pub max_memory_mib: Option<i64>,
+    #[schema(required = true)]
+    pub max_disk_gib: Option<i32>,
+    #[schema(required = true)]
+    pub max_vpcs: Option<i32>,
+    #[schema(required = true)]
+    pub max_subnets_per_vpc: Option<i32>,
+    #[schema(required = true)]
+    pub max_pseudo_public_ips: Option<i32>,
 }
 
 fn internal(e: impl ToString) -> Error {
@@ -183,10 +228,66 @@ pub async fn admin_overview(
     }))
 }
 
-/// Builds the overview sub-router; the route needs a signed-in caller.
+/// `GET /api/admin/project-usage` returns usage and quotas by project name.
+#[utoipa::path(
+    get,
+    path = "/api/admin/project-usage",
+    tag = "admin",
+    operation_id = "admin_project_usage",
+    responses(
+        (status = 200, description = "Live usage and quota for each active project, ordered by name", body = Vec<ProjectUsageView>),
+        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
+        (status = 403, description = "Only administrators may read project usage", body = crate::auth::ErrorView),
+    )
+)]
+pub async fn admin_project_usage(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<Vec<ProjectUsageView>>, Error> {
+    caller.require_admin()?;
+    let usage = sqlx::query_as(
+        "with vm_usage as (
+             select r.project_id, count(*) as vms, sum(v.vcpu::bigint)::bigint as vcpu,
+                    sum(v.memory_mib::bigint)::bigint as memory_mib,
+                    sum(v.boot_disk_gib::bigint)::bigint as disk_gib
+             from resources r join virtual_machines v on v.id = r.id
+             where r.kind = 'vm' and r.deleting_at is null
+             group by r.project_id
+         ), network_usage as (
+             select project_id, count(*) filter (where kind = 'vpc') as vpcs,
+                    count(*) filter (where kind = 'subnet') as subnets
+             from resources
+             where kind in ('vpc', 'subnet') and deleting_at is null
+             group by project_id
+         )
+         select p.id, p.name,
+                coalesce(v.vms, 0) as vms, coalesce(v.vcpu, 0) as vcpu,
+                coalesce(v.memory_mib, 0) as memory_mib, coalesce(v.disk_gib, 0) as disk_gib,
+                coalesce(n.vpcs, 0) as vpcs, coalesce(n.subnets, 0) as subnets,
+                case when q.project_id is not null then json_build_object(
+                    'max_vcpu', q.max_vcpu, 'max_memory_mib', q.max_memory_mib,
+                    'max_disk_gib', q.max_disk_gib, 'max_vpcs', q.max_vpcs,
+                    'max_subnets_per_vpc', q.max_subnets_per_vpc,
+                    'max_pseudo_public_ips', q.max_pseudo_public_ips
+                ) end as quota
+         from projects p
+         left join vm_usage v on v.project_id = p.id
+         left join network_usage n on n.project_id = p.id
+         left join project_quotas q on q.project_id = p.id
+         where p.deleting_at is null
+         order by p.name",
+    )
+    .fetch_all(state.db().pool())
+    .await
+    .map_err(internal)?;
+    Ok(Json(usage))
+}
+
+/// Builds the admin overview and usage sub-router for signed-in callers.
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(OVERVIEW_PATH, get(admin_overview))
+        .route(PROJECT_USAGE_PATH, get(admin_project_usage))
         .layer(middleware::from_fn_with_state(
             state,
             crate::auth::resolve_caller,

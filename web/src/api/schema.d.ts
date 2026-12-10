@@ -97,6 +97,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/project-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/project-usage` returns usage and quotas by project name. */
+        get: operations["admin_project_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/shapes": {
         parameters: {
             query?: never;
@@ -1474,6 +1491,47 @@ export interface components {
             /** @description Unique, lower-case username. */
             username: string;
         };
+        /** @description One project's live resource usage and configured quota. */
+        ProjectUsageView: {
+            /**
+             * Format: int64
+             * @description Boot disk capacity allocated to live Virtual Machines, in GiB.
+             */
+            disk_gib: number;
+            /**
+             * Format: uuid
+             * @description Project ID.
+             */
+            id: string;
+            /**
+             * Format: int64
+             * @description Memory allocated to live Virtual Machines, in MiB.
+             */
+            memory_mib: number;
+            /** @description Project name. */
+            name: string;
+            quota: components["schemas"]["QuotaView"] | null;
+            /**
+             * Format: int64
+             * @description Live subnets.
+             */
+            subnets: number;
+            /**
+             * Format: int64
+             * @description vCPUs allocated to live Virtual Machines.
+             */
+            vcpu: number;
+            /**
+             * Format: int64
+             * @description Live Virtual Machines.
+             */
+            vms: number;
+            /**
+             * Format: int64
+             * @description Live VPCs.
+             */
+            vpcs: number;
+        };
         /** @description A project as the API returns it. */
         ProjectView: {
             /**
@@ -1536,6 +1594,21 @@ export interface components {
             name: string;
             /** @description Scopes to request. */
             scopes: string;
+        };
+        /** @description Configured project caps. A null limit means unlimited. */
+        QuotaView: {
+            /** Format: int32 */
+            max_disk_gib: number | null;
+            /** Format: int64 */
+            max_memory_mib: number | null;
+            /** Format: int32 */
+            max_pseudo_public_ips: number | null;
+            /** Format: int32 */
+            max_subnets_per_vpc: number | null;
+            /** Format: int32 */
+            max_vcpu: number | null;
+            /** Format: int32 */
+            max_vpcs: number | null;
         };
         /** @description Body of `GET /readyz`. */
         Ready: {
@@ -2208,6 +2281,44 @@ export interface operations {
                 };
             };
             /** @description Only administrators may read the overview */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_project_usage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live usage and quota for each active project, ordered by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectUsageView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may read project usage */
             403: {
                 headers: {
                     [name: string]: unknown;
