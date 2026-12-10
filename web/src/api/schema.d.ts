@@ -365,7 +365,7 @@ export interface paths {
             cookie?: never;
         };
         /** `GET /api/admin/shapes` — every series and its shapes, ordered. */
-        get: operations["list_shapes"];
+        get: operations["admin_list_shapes"];
         put?: never;
         /**
          * `POST /api/admin/shapes` — create a series or a shape.
@@ -3730,7 +3730,7 @@ export interface operations {
             };
         };
     };
-    list_shapes: {
+    admin_list_shapes: {
         parameters: {
             query?: never;
             header?: never;

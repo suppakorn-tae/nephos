@@ -90,6 +90,9 @@ pub fn router(state: AppState) -> Router<AppState> {
     get,
     path = "/api/shapes",
     tag = "compute",
+    // Explicit: utoipa derives the operationId from the fn name, which the
+    // admin handler in auth/shapes also uses; the document needs unique ids.
+    operation_id = "list_shapes",
     responses(
         (status = 200, description = "All series and shapes", body = Vec<ShapeSeriesView>),
         (status = 401, description = "Not signed in", body = ErrorView),

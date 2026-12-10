@@ -36,6 +36,7 @@ jobs:
               - 'migrations/**'
               - 'openapi/**'
               - '.github/workflows/ci.yml'
+              - 'ci/check-openapi-operation-ids.py'
             db:
               - 'migrations/**'
               - '.github/workflows/ci.yml'
@@ -73,6 +74,8 @@ jobs:
         run: |
           cargo run --locked -q -p nephos -- openapi > /tmp/nephos.json
           diff -u openapi/nephos.json /tmp/nephos.json
+      - name: OpenAPI operationIds are unique
+        run: python3 ci/check-openapi-operation-ids.py openapi/nephos.json
 
   migrations:
     needs: changes
