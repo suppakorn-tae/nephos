@@ -39,6 +39,9 @@ mod cloudflare_tests;
 pub mod tailscale;
 
 #[cfg(test)]
+mod tailscale_error_tests;
+
+#[cfg(test)]
 mod tailscale_fake;
 
 #[cfg(test)]
@@ -130,6 +133,12 @@ pub(crate) enum ConnectionError {
          the client needs the devices and auth_keys scopes"
     )]
     ClientRejected,
+    /// Tailscale did not give a usable answer: an upstream 5xx, a transport
+    /// failure or an undecodable body (#564). Not a verdict on the OAuth
+    /// client, so an outage never blames it; the detail is logged, never
+    /// returned.
+    #[error("Tailscale upstream unavailable; try again later")]
+    TailscaleUnavailable,
     /// The token works, but the account has no zones for it.
     #[error("the token sees no zones in this account")]
     NoZones,
@@ -179,6 +188,34 @@ impl From<cf_client::Error> for ConnectionError {
             cf_client::Error::Api { .. }
             | cf_client::Error::Transport(_)
             | cf_client::Error::Decode(_) => Self::CloudflareUnavailable,
+        }
+    }
+}
+
+/// Maps a Tailscale client failure to the route error (#564), mirroring the
+/// Cloudflare mapping above: only Tailscale's own 401/403 is a genuine
+/// rejection of the OAuth client. Everything else the client reports — an
+/// upstream 5xx, a transport failure, an undecodable body — is
+/// `TailscaleUnavailable` (503, retryable), so an outage or a network failure
+/// never blames the caller's client. Decode is treated as upstream-unavailable
+/// rather than a second variant: an unusable answer is as good as none, and
+/// retryable. `Config` is a Nephos-side setup failure: the request never
+/// reached a Tailscale verdict, so it stays a client error (400) with the
+/// detail logged at the call site. The production-reachable cases come from
+/// the caller (an empty or `.`/`..` tailnet in the request body); a
+/// misconfigured `NEPHOS_TAILSCALE_API_BASE` (test/deploy-only; production
+/// uses the built-in default) also answers 400 rather than 503, since
+/// retrying will not fix it — the same tradeoff as #562 for Cloudflare.
+impl From<ts_client::Error> for ConnectionError {
+    fn from(error: ts_client::Error) -> Self {
+        match error {
+            ts_client::Error::Api {
+                status: 401 | 403, ..
+            }
+            | ts_client::Error::Config(_) => Self::ClientRejected,
+            ts_client::Error::Api { .. }
+            | ts_client::Error::Transport(_)
+            | ts_client::Error::Decode(_) => Self::TailscaleUnavailable,
         }
     }
 }
@@ -241,7 +278,7 @@ impl IntoResponse for ConnectionError {
                 }),
             )
                 .into_response(),
-            Self::NoSecrets | Self::CloudflareUnavailable => (
+            Self::NoSecrets | Self::CloudflareUnavailable | Self::TailscaleUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorView {
                     error: self.to_string(),

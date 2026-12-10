@@ -98,7 +98,7 @@ fn ts_client(
     };
     client.map_err(|error: ts_client::Error| {
         tracing::warn!(error = %error, "could not set up the Tailscale client");
-        ConnectionError::ClientRejected
+        ConnectionError::from(error)
     })
 }
 
@@ -165,8 +165,11 @@ pub async fn create_connection(
         &request.oauth_client_secret,
     )?;
     client.check().await.map_err(|error| {
-        tracing::warn!(error = %error, "Tailscale rejected the connection's OAuth client");
-        ConnectionError::ClientRejected
+        tracing::warn!(
+            error = %error,
+            "Tailscale could not verify the connection's OAuth client"
+        );
+        ConnectionError::from(error)
     })?;
     let connection = store::create_connection(
         state.db().pool(),
