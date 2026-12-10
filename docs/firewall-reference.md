@@ -9,14 +9,16 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (attempt #2):** attempt #1 (run 48563542849, and its rerun) died in
-> `ci/lab/firewall.sh` before reaching the assertions — a bug in the lab script,
-> not in the configuration or in Proxmox (see "what the first run taught" below).
-> Fixed; the configuration below is what `ci/lab/firewall.sh` applies, and the six
-> assertions are judged by `ci/lab/check-firewall.sh`. Sections marked *observed*
-> are confirmed by a lab run; everything else is the design intent the first green
-> run will confirm or correct. The "what the first run taught" section at the
-> bottom grows with every CI round.
+> **Status (attempt #3):** run 48571306524 (attempt #2) confirmed the node-name
+> fix — every guest-firewall call succeeded and the readback shows
+> `enable=1, policy_in=DROP` on all three containers — but assertions 4/5
+> proved the live-applied guest firewall does not ENFORCE within the assertion
+> window, and assertion 6 hit a second lab-script bug (both below). Fixed; the
+> configuration below is what `ci/lab/firewall.sh` applies, and the six
+> assertions are judged by `ci/lab/check-firewall.sh`. Sections marked
+> *observed* are confirmed by a lab run; everything else is the design intent
+> the first green run will confirm or correct. The "what the first run taught"
+> section at the bottom grows with every CI round.
 
 ## Lab topology (the values used)
 
@@ -163,7 +165,7 @@ second layer. Lab assertion 3 proves both directions fail.
 |---|---|---|
 | 1 | `10100` ↔ `10101` ping (inside one VPC, both directions) | pass — inside rules + established |
 | 2 | `10100` → `203.0.113.1` (outbound through the egress of #270) | pass — forward-out rule + established replies |
-| 3 | `10100` → `172.16.5.10` and `10102` → `172.16.4.10` | fail (that is the assertion) — no route between the VRFs |
+| 3 | `10100` → `172.16.5.10` and `10102` → `172.16.4.10` | fail (that is the assertion) — observed: PVE blackholes the other VPC's subnet in each VRF |
 | 4 | router netns pings `172.16.4.10` via the exit node | fail (that is the assertion) — guest `policy_in=DROP` |
 | 5 | explicit tcp/22 accept from `198.51.100.1`; only that works | tcp/22 through (fast refusal = past the firewall), ping and tcp/23 still dropped |
 | 6 | rule change takes effect within 10 s (FW-03) | measured in both directions (block and allow) |
@@ -191,9 +193,42 @@ and the call list above is corrected to match the observed behaviour)*
   layer applies through the same SSH transport without incident (options +
   four forward rules) — the failure was specific to the guest-level call and
   its bad node parameter.
-- Lab behaviour change (hypothesis, not yet a finding): `ci/lab/firewall.sh`
-  now tries the guest-firewall change on the **running** container first (the
-  ordinary PVE operation, and what the product will do) and falls back to
-  stop → set → start if any call fails, so a pathology in the live-apply path
-  of this nested build cannot block the run. The run log shows which path was
-  taken; the reference will record it as observed either way.
+- Run 48571306524 (attempt #2) **confirmed the node-name fix**: every
+  guest-firewall call succeeded, the readback shows `enable=1, policy_in=DROP`
+  on all three containers, and assertion 3 failed as asserted — with the
+  mechanism now observed: PVE installs a `blackhole` route for the other
+  VPC's subnet in each VRF (`blackhole 172.16.5.0/24` in `vrf_labz`, and the
+  mirror in `vrf_labz2`), so the between-VPC isolation is a routing-level
+  guarantee that Proxmox provides by itself.
+- But assertions 4/5 then failed the other way: the router's ping to
+  `172.16.4.10` **succeeded** and tcp/23 was OPEN — the guest firewall config
+  was written but **not enforced**. The live-apply attempt had succeeded (the
+  stop → set → start fallback never fired), so in this nested build a
+  **live-applied guest firewall does not enforce delivered traffic within the
+  assertion window**. Assertions 1/2 "passing" in that run is consistent with
+  a fully inactive firewall (nothing filtered = trivially passes). Two
+  candidate mechanisms, to be settled by the always-on enforcement
+  diagnostics now logged after every `set_guest_fw` (node firewall options,
+  `pve-firewall` unit state, the guest's rules file on the node, the
+  `pve-firewall` journal): (a) the lab's node firewall being off gates
+  pve-firewall's compilation entirely; (b) only boot-time application
+  (stop → set → start) enforces.
+- Lab behaviour (updated after run 48571306524): `ci/lab/firewall.sh` now
+  applies the guest firewall with stop → set → start **always** — boot-time
+  application is the reliable path in this nested build — and logs the
+  enforcement diagnostics after each container, so the next run's log
+  answers (a) vs (b).
+- The same run exposed a second lab-script bug (not Proxmox): `rule_pos` in
+  `ci/lab/check-firewall.sh` passed the rule marker as a trailing perl
+  argument, so perl treated it as an input FILENAME, never parsed the rules
+  JSON from STDIN, and assertion 6's rule lookup always came up empty
+  (`Can't open nephos-lab:fw03-ssh22: No such file or directory.` was perl's
+  error). Fixed by passing the marker via an environment variable. Same
+  family as the node-number mistake: a value meant as data landed where the
+  tool read a path.
+- Assertion 6 is deliberately **not** weakened: it measures live rule-change
+  enforcement (delete the tcp/22 rule, measure the block; re-add, measure the
+  allow; both ≤ 10 s). If live changes also do not enforce after boot-time
+  setup, assertion 6 will fail with measured data — that failure is a finding
+  (FW-03 live enforcement in this nested build), recorded here and possibly a
+  decision for Tae, not something to paper over.
