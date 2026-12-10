@@ -135,6 +135,38 @@ async fn candidates_feed_placement_and_the_covering_index_serves_the_sums() {
 }
 
 #[tokio::test]
+async fn lock_candidate_matches_candidates() {
+    let Some((_t, db)) = db().await else { return };
+    let pool = db.pool();
+    let first = upsert_host(pool, &inv("node-1", 16)).await.unwrap();
+    let second = upsert_host(pool, &inv("node-2", 8)).await.unwrap();
+    set_memory_limit_mib(pool, first, Some(8192)).await.unwrap();
+    set_maintenance(pool, second, true).await.unwrap();
+    let now = OffsetDateTime::now_utc();
+    upsert_storage(pool, first, &st("local-lvm", 100), now)
+        .await
+        .unwrap();
+    upsert_storage(pool, second, &st("local-lvm", 200), now)
+        .await
+        .unwrap();
+
+    let expected = candidates(pool, 64).await.unwrap();
+    assert_eq!(expected.len(), 2);
+    let mut tx = pool.begin().await.unwrap();
+    for candidate in expected {
+        assert_eq!(
+            lock_candidate(&mut tx, candidate.id, 64).await.unwrap(),
+            Some(candidate)
+        );
+    }
+    assert_eq!(
+        lock_candidate(&mut tx, Uuid::nil(), 64).await.unwrap(),
+        None
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
 async fn candidates_default_to_memory_minus_4_gib_and_all_threads() {
     let Some((_t, db)) = db().await else { return };
     let pool = db.pool();

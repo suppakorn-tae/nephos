@@ -2,6 +2,27 @@
 
 use super::*;
 
+impl VmSpec {
+    pub(crate) fn placement_request(&self) -> Result<nephos_sched::Request> {
+        Ok(nephos_sched::Request {
+            vcpu: self.vcpu,
+            memory_mib: i64::try_from(self.memory_mib).map_err(|_| Error::BadRowValue {
+                column: "memory_mib",
+                value: "out of range".into(),
+            })?,
+            disk_bytes: i64::try_from(self.boot_disk_gib)
+                .ok()
+                .and_then(|gib| gib.checked_mul(GIB))
+                .ok_or_else(|| Error::BadRowValue {
+                    column: "boot_disk_gib",
+                    value: "out of range".into(),
+                })?,
+            storage_class: self.boot_storage_class_id,
+            pinned_host: self.pinned_host_id,
+        })
+    }
+}
+
 impl VmProvider {
     // ---- step 1: place -----------------------------------------------------
 
@@ -15,63 +36,40 @@ impl VmProvider {
         now: OffsetDateTime,
     ) -> Result<Outcome> {
         let overhead_mib = nephos_store::vm_memory_overhead_mib(&ctx.pool).await?;
-        let candidates = nephos_store::hosts::candidates(&ctx.pool, overhead_mib).await?;
-        let req = nephos_sched::Request {
-            vcpu: row.spec.vcpu,
-            memory_mib: i64::try_from(row.spec.memory_mib).map_err(|_| Error::BadRowValue {
-                column: "memory_mib",
-                value: "out of range".into(),
-            })?,
-            disk_bytes: i64::try_from(row.spec.boot_disk_gib).map_err(|_| Error::BadRowValue {
-                column: "boot_disk_gib",
-                value: "out of range".into(),
-            })? * GIB,
-            storage_class: row.spec.boot_storage_class_id,
-            pinned_host: row.spec.pinned_host_id,
-        };
-        let placement =
-            nephos_sched::place(&candidates, &req, nephos_sched::Thresholds::default())?;
-
-        let mac = crate::mac::MacAddress::from_uuid(r.id.as_uuid());
-        let marked = row::set_placement(
-            &ctx.pool,
-            r.id.as_uuid(),
-            placement.host_id,
-            placement.storage_id,
-            &mac,
-        )
-        .await?;
-        if !marked {
-            // The placement landed between our reads (one worker per
-            // resource makes this a crash echo, not a conflict): re-read.
-            let Some(fresh) = row::load(&ctx.pool, r.id.as_uuid()).await? else {
-                return Err(Error::RowMissing(r.id.as_uuid()));
-            };
-            *row = fresh;
-            r.status = row.status.clone();
+        let id = r.id.as_uuid();
+        let mac = crate::mac::MacAddress::from_uuid(id);
+        let mut can_retry = true;
+        loop {
+            let request = row.spec.placement_request()?;
+            let candidates = nephos_store::hosts::candidates(&ctx.pool, overhead_mib).await?;
+            let placement =
+                nephos_sched::place(&candidates, &request, nephos_sched::Thresholds::default())?;
+            match row::set_placement(&ctx.pool, row, &placement, overhead_mib, &mac).await? {
+                row::Placed::Recorded | row::Placed::AlreadyPlaced => break,
+                row::Placed::HostNoLongerFits(_) if can_retry => can_retry = false,
+                row::Placed::HostNoLongerFits(reason) => return Err(reason.into()),
+            }
         }
+        r.spec = row.spec.clone();
         // The address is the gateway host's dnsmasq reservation: bump its
         // config version when this call allocated a new one (AD-06). A retry
         // keeps the held address (the row's), which changes nothing.
         let had_address = row.status.private_ip.is_some();
-        let ip = nephos_ipam::allocate_vm_address(&ctx.pool, r.id.as_uuid()).await?;
+        let ip = nephos_ipam::allocate_vm_address(&ctx.pool, id).await?;
         if !had_address {
             crate::gateway_bump::bump_gateway(&ctx.pool, row.spec.subnet_id).await;
         }
-        row.status.host_id = Some(placement.host_id);
-        row.status.boot_storage_id = Some(placement.storage_id);
-        row.status.mac_address = mac.to_string();
         row.status.private_ip = Some(ip.to_string());
         r.status = row.status.clone();
         ensure_true(
             r,
             ConditionType::Placed,
-            Some(format!("host={}", placement.host_id)),
+            row.status.host_id.map(|h| format!("host={h}")),
             now,
         );
         debug!(
-            host = %placement.host_id,
-            storage = %placement.storage_id,
+            host = ?row.status.host_id,
+            storage = ?row.status.boot_storage_id,
             %ip,
             "placed the VM"
         );
