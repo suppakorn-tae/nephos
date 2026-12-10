@@ -3,10 +3,15 @@
 //! --config-test`, moved into place and reloaded; the `notify` commands write
 //! each instance's VRRP state to files the report reads and — per #486 —
 //! install or tear down the egress policy route, so egress follows the VIP.
+//! Per #496 the notify commands are real script files, not inline `sh -c`
+//! commands: keepalived 2.3.3 under `enable_script_security` inhibits the
+//! inline form, so the plane writes each script as a root:root 0755 file
+//! under [`notify::SCRIPT_DIR`] and the conf references it by full path.
 
 #[cfg(test)]
 mod tests;
 
+mod notify;
 mod policy;
 mod render;
 pub mod state;
@@ -41,17 +46,24 @@ pub struct KeepalivedPlane<D, H = RealHost> {
     /// these paths — so a test that points this at a temp dir still asserts
     /// the real path in the golden text.
     state_dir: PathBuf,
+    /// Where the notify scripts themselves are written; [`notify::SCRIPT_DIR`]
+    /// on a real host (#496). Like [`state_dir`](Self::state_dir): created on
+    /// apply, named by the conf's full paths, and pointed at a temp dir by
+    /// tests.
+    script_dir: PathBuf,
 }
 
 impl<D> KeepalivedPlane<D, RealHost> {
-    /// Wraps `inner`, writing [`CONF_PATH`] and keeping state under
-    /// [`STATE_DIR`] on the real machine.
+    /// Wraps `inner`, writing [`CONF_PATH`] and the notify scripts under
+    /// [`notify::SCRIPT_DIR`], and keeping state under [`STATE_DIR`] on the
+    /// real machine.
     pub fn new(inner: D) -> Self {
         Self {
             inner,
             host: RealHost,
             conf_path: PathBuf::from(CONF_PATH),
             state_dir: PathBuf::from(STATE_DIR),
+            script_dir: PathBuf::from(notify::SCRIPT_DIR),
         }
     }
 }
@@ -59,18 +71,20 @@ impl<D> KeepalivedPlane<D, RealHost> {
 #[cfg(test)]
 impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
     /// Wraps `inner` with a chosen host runner and paths, so tests can fake
-    /// the host commands and point both paths at a temp dir.
+    /// the host commands and point all three paths at a temp dir.
     pub fn with_host(
         inner: D,
         host: H,
         conf_path: impl Into<PathBuf>,
         state_dir: impl Into<PathBuf>,
+        script_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
             inner,
             host,
             conf_path: conf_path.into(),
             state_dir: state_dir.into(),
+            script_dir: script_dir.into(),
         }
     }
 
@@ -81,12 +95,14 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
 }
 
 impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
-    /// The stored text, but `None` when the conf at [`CONF_PATH`] differs from
-    /// `render_conf(stored, policy derived from config)` (or is missing): the
-    /// machine is not in the state the section asks for, so the cycle applies
-    /// again. The policy comes from the config, not from the stored text
-    /// (#486): a change in the egress sections re-renders the conf even when
-    /// the instances themselves are unchanged.
+    /// The stored text, but `None` when the machine is not in the state the
+    /// section asks for: the conf at [`CONF_PATH`] differing from
+    /// `render_conf(instances)` (or missing), or any notify script the
+    /// instances' events need differing from what [`notify::render_scripts`]
+    /// renders (or missing). The scripts are part of the section's state
+    /// (#496), and the policy comes from the config, not from the stored text
+    /// (#486): a change in the egress sections re-renders the scripts even
+    /// when the instances themselves — and so the conf text — are unchanged.
     fn current(
         &self,
         section: ConfigSection,
@@ -99,10 +115,18 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
         let Some(text) = stored else {
             return Ok(None);
         };
-        let wanted = render_conf(&parse(&text)?, &policy::derive(config));
-        Ok(match fs::read_to_string(&self.conf_path) {
-            Ok(live) if live == wanted => Some(text),
-            _ => None,
+        let instances = parse(&text)?;
+        let conf_in_place =
+            fs::read_to_string(&self.conf_path).is_ok_and(|live| live == render_conf(&instances));
+        let scripts_in_place = notify::render_scripts(&instances, &policy::derive(config))
+            .iter()
+            .all(|script| {
+                fs::read_to_string(self.script_dir.join(&script.file_name))
+                    .is_ok_and(|live| live == script.content)
+            });
+        Ok(match conf_in_place && scripts_in_place {
+            true => Some(text),
+            false => None,
         })
     }
 
@@ -114,10 +138,13 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
     ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::Keepalived {
             let instances = parse(rendered)?;
-            self.apply_conf(
-                &render_conf(&instances, &policy::derive(config)),
-                instances.is_empty(),
-            )?;
+            // The scripts land before the conf: a conf never references a
+            // script that is not on disk yet (#496). A conf `--config-test`
+            // then rejects leaves them behind, but they match the config that
+            // was asked for, and the next apply reconciles whatever it
+            // changes.
+            self.write_scripts(&notify::render_scripts(&instances, &policy::derive(config)))?;
+            self.apply_conf(&render_conf(&instances), instances.is_empty())?;
         }
         self.inner.apply(section, rendered, config)
     }
@@ -154,6 +181,32 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
             self.reload_or_start()?;
         }
         info!(conf = %self.conf_path.display(), "keepalived config updated");
+        Ok(())
+    }
+
+    /// Writes each notify script as a root:root 0755 regular file with a
+    /// `#!/bin/sh` shebang, comparing content first so an unchanged script is
+    /// never rewritten (#496). The write is the same atomic write the conf
+    /// uses, so a crash never leaves a half script behind; the script
+    /// directory is created here, so keepalived never finds a conf referencing
+    /// a missing script.
+    fn write_scripts(&self, scripts: &[notify::NotifyScript]) -> Result<(), DataPlaneError> {
+        if scripts.is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.script_dir).map_err(|source| StateError::Io {
+            path: self.script_dir.clone(),
+            source,
+        })?;
+        for script in scripts {
+            let path = self.script_dir.join(&script.file_name);
+            let changed = fs::read_to_string(&path)
+                .map(|live| live != script.content)
+                .unwrap_or(true);
+            if changed {
+                write_atomic(&path, script.content.as_bytes(), 0o755)?;
+            }
+        }
         Ok(())
     }
 
