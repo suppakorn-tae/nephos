@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use nephos_core::provider::Outcome;
 use nephos_ipam::release_vmid_in;
-use pve_client::{Upid, VmidOccupancy};
+use pve_client::{Error as PveError, Upid, VmidOccupancy};
 use sqlx::types::Json;
 use uuid::Uuid;
 
@@ -174,12 +174,15 @@ pub(crate) async fn remove(
     // running with no task ID, so a retry must retain the reservation.
     save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Submitting)).await?;
     target.set_checkpoint(status, vmid, None);
-    let upid = ctx
-        .pve
-        .delete_lxc(vmid)
-        .await
-        .map_err(|error| pve_call_failed("delete the gateway container", error))?
-        .ok_or_else(awaiting_proof)?;
+    let upid = match ctx.pve.delete_lxc(vmid).await {
+        Ok(Some(upid)) => upid,
+        Ok(None) | Err(PveError::Guard(_)) => {
+            // The client's pool and tag checks returned before submitting DELETE.
+            save_attempt(ctx, id, status, vmid, None).await?;
+            return Err(awaiting_proof());
+        }
+        Err(error) => return Err(pve_call_failed("delete the gateway container", error)),
+    };
     save_attempt(
         ctx,
         id,

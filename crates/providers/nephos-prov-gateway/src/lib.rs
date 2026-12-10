@@ -37,7 +37,10 @@ pub struct GatewayStatus {
     /// The appliance's volume ID on this node.
     #[serde(default)]
     pub template: Option<String>,
-    /// The UPID of the task being waited on.
+    /// The selected node's template download UPID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) template_task: Option<String>,
+    /// The active container's task UPID.
     #[serde(default)]
     pub task: Option<String>,
     /// An unfinished Proxmox task tied to the separately reserved stale VMID.

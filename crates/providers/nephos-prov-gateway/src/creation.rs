@@ -3,13 +3,68 @@
 use std::time::{Duration, Instant};
 
 use nephos_core::provider::{Outcome, UserError};
+use nephos_store::gateways;
 use pve_client::{Error as PveError, LxcCreate};
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
-use crate::provider::database_error;
+use crate::provider::{database_error, lock_project_for_vmid};
 use crate::task::{Completion, TaskKind, poll_checkpoint, pve_call_failed};
-use crate::{GatewayCtx, GatewayStatus};
+use crate::{GatewayCtx, GatewayStatus, stale, steps};
+
+/// Reserves the first VMID after provisioning has a host, template and subnet.
+pub(crate) async fn reserve_initial_vmid(
+    pool: &PgPool,
+    id: Uuid,
+    host_id: Uuid,
+) -> Result<u32, Outcome> {
+    let failed = |error| Outcome::Failed(database_error(error));
+    let mut tx = pool.begin().await.map_err(failed)?;
+    if lock_project_for_vmid(&mut tx, id)
+        .await
+        .map_err(Outcome::Failed)?
+    {
+        return Err(steps::deletion_in_progress());
+    }
+    let vmid: Option<Option<i32>> = sqlx::query_scalar(
+        "select ct_vmid from vpc_gateways where id = $1 and host_id = $2 for update",
+    )
+    .bind(id)
+    .bind(host_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    steps::ensure_wanted(&mut *tx, id).await?;
+    let Some(vmid) = vmid else {
+        return Err(placement_changed());
+    };
+    if !gateways::host_is_healthy(&mut *tx, host_id)
+        .await
+        .map_err(|error| Outcome::Failed(database_error(error)))?
+    {
+        return Err(placement_changed());
+    }
+    let vmid = if let Some(vmid) = vmid {
+        vmid
+    } else {
+        let vmid = stale::allocate_gateway_vmid(&mut tx)
+            .await
+            .map_err(Outcome::Failed)?;
+        sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1")
+            .bind(id)
+            .bind(vmid)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        vmid
+    };
+    tx.commit().await.map_err(failed)?;
+    Ok(vmid as u32)
+}
+
+fn placement_changed() -> Outcome {
+    Outcome::Wait("gateway placement changed".into(), Duration::from_secs(5))
+}
 
 pub(crate) fn unresolved_create() -> Outcome {
     Outcome::Wait(

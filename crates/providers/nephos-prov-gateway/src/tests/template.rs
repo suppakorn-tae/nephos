@@ -15,14 +15,14 @@ async fn retries_temporary_appliance_errors() {
     f.host("node-1").await;
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     let first = f.status().await;
-    assert!(first.ct_vmid.is_some());
-    assert_eq!(first.task, None);
+    assert_eq!(first.ct_vmid, None);
+    assert_eq!(first.template_task, None);
     assert_eq!(first.template, None);
 
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     let second = f.status().await;
     assert_eq!(second.ct_vmid, first.ct_vmid);
-    assert_eq!(second.task, None);
+    assert_eq!(second.template_task, None);
     assert_eq!(second.template.as_deref(), Some(VOLID));
     f.pve.assert_finished();
 }
@@ -44,13 +44,13 @@ async fn downloads_the_template_once_and_waits_for_the_task() {
     for _ in 0..3 {
         assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
         let status = f.status().await;
-        assert_eq!(status.task, Some(upid("node-1").to_string()));
+        assert_eq!(status.template_task, Some(upid("node-1").to_string()));
         assert_eq!(status.template, None);
     }
     for _ in 0..2 {
         assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
         let status = f.status().await;
-        assert_eq!(status.task, None);
+        assert_eq!(status.template_task, None);
         assert_eq!(status.template.as_deref(), Some(VOLID));
     }
     f.pve.assert_finished();
@@ -73,7 +73,7 @@ async fn downloads_the_template_once_and_waits_for_the_task() {
         }
     );
     let status = failed.status().await;
-    assert_eq!(status.task, None);
+    assert_eq!(status.template_task, None);
     assert_eq!(status.template, None);
     failed.pve.assert_finished();
 }
@@ -92,10 +92,23 @@ async fn missing_template_task_checks_storage_before_downloading() {
     };
     f.host("node-1").await;
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    assert_eq!(f.status().await.task, Some(upid("node-1").to_string()));
+    assert_eq!(
+        f.status().await.template_task,
+        Some(upid("node-1").to_string())
+    );
+    // A worker running the previous version saved the download in task.
+    sqlx::query(
+        "update resources set status = jsonb_set(status, '{task}', status->'template_task')
+         - 'template_task' where id = $1",
+    )
+    .bind(f.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
 
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     let status = f.status().await;
+    assert_eq!(status.template_task, None);
     assert_eq!(status.task, None);
     assert_eq!(status.template.as_deref(), Some(VOLID));
     f.pve.assert_finished();
@@ -137,7 +150,7 @@ async fn permanent_task_poll_errors_surface_without_restarting_the_download() {
             }
         );
         let status = f.status().await;
-        assert_eq!(status.task, Some(upid("node-1").to_string()));
+        assert_eq!(status.template_task, Some(upid("node-1").to_string()));
         assert_eq!(status.template, None);
         f.pve.assert_finished();
     }

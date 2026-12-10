@@ -11,7 +11,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::stale::{self, CleanupMode};
-use crate::task::{TASK_BUDGET, TaskKind, pve_error, task_wait, transient_pve_error};
+use crate::task::{TASK_BUDGET, TaskKind, await_task, pve_error, task_wait, transient_pve_error};
 use crate::teardown::{self, Target};
 use crate::{
     GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE,
@@ -40,7 +40,7 @@ impl Provider for GatewayProvider {
         r: &mut Resource<GatewaySpec, GatewayStatus>,
     ) -> Outcome {
         let deadline = Instant::now() + TASK_BUDGET;
-        let placement = match allocate_and_place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
+        let placement = match place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
             Ok(placement) => placement,
             Err(error) => return Outcome::Failed(error),
         };
@@ -62,6 +62,10 @@ impl Provider for GatewayProvider {
             }
         };
 
+        // Older snapshots saved downloads in the active container's task slot.
+        if r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download) {
+            r.status.template_task = r.status.task.take();
+        }
         if !teardown::fallback_pending(&r.status)
             && let Err(outcome) = await_provisioning(ctx, r, deadline).await
         {
@@ -69,13 +73,18 @@ impl Provider for GatewayProvider {
         }
 
         if r.status.template.is_none() {
+            match await_task(ctx.pve.as_ref(), &mut r.status.template_task, deadline).await {
+                Ok(None) => {}
+                Ok(Some(error)) => return Outcome::Failed(error),
+                Err(outcome) => return outcome,
+            }
             match ctx
                 .pve
                 .ensure_appliance(&node, TEMPLATE_STORAGE, TEMPLATE_PREFIX)
                 .await
             {
                 Ok((_, Some(upid))) => {
-                    r.status.task = Some(upid.to_string());
+                    r.status.template_task = Some(upid.to_string());
                     return task_wait(TaskKind::Download);
                 }
                 Ok((volid, None)) => r.status.template = Some(volid),
@@ -173,6 +182,7 @@ impl Provider for GatewayProvider {
             return outcome;
         }
         r.status.task = None;
+        r.status.template_task = None;
         r.status.ct_vmid = None;
         if let Some((_, Some(host_id), _)) = placed
             && let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await
@@ -202,7 +212,7 @@ enum Placement {
 
 type PlacementRow = (Option<i32>, Option<Uuid>, Option<i32>);
 
-async fn allocate_and_place(
+async fn place(
     pool: &PgPool,
     id: Uuid,
     status: &mut GatewayStatus,
@@ -221,7 +231,7 @@ async fn allocate_and_place(
 
     // Serialize allocation and placement for this gateway. Do not hold this
     // lock while calling Proxmox.
-    let (ct_vmid, host_id, mut stale_vmid): PlacementRow = sqlx::query_as(
+    let (mut vmid, host_id, mut stale_vmid): PlacementRow = sqlx::query_as(
         "select ct_vmid, host_id, stale_ct_vmid from vpc_gateways where id = $1 for update",
     )
     .bind(id)
@@ -241,19 +251,6 @@ async fn allocate_and_place(
         tx.commit().await.map_err(database_error)?;
         return Ok(Placement::Deleting);
     }
-
-    let mut vmid = if let Some(vmid) = ct_vmid {
-        vmid
-    } else {
-        let vmid = stale::allocate_gateway_vmid(&mut tx).await?;
-        sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1 and ct_vmid is null")
-            .bind(id)
-            .bind(vmid)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        vmid
-    };
 
     let (placed, reassigned) = if let Some(host_id) = host_id
         && gateways::host_is_healthy(&mut *tx, host_id)
@@ -281,16 +278,18 @@ async fn allocate_and_place(
         .map_err(database_error)?;
         let reassigned = change.rows_affected() > 0;
         if let Some(old_host) = host_id
+            && let Some(old_vmid) = vmid
             && reassigned
         {
-            let (active, outgoing) = stale::reserve_move_vmid(&mut tx, id, old_host, vmid).await?;
+            let (active, outgoing) =
+                stale::reserve_move_vmid(&mut tx, id, old_host, old_vmid).await?;
             if outgoing.is_none() {
-                teardown::mark_fallback(&mut *tx, id, vmid as u32)
+                teardown::mark_fallback(&mut *tx, id, old_vmid as u32)
                     .await
                     .map_err(database_error)?;
-                status.fallback_vmid = Some(vmid as u32);
+                status.fallback_vmid = Some(old_vmid as u32);
             }
-            (vmid, stale_vmid) = (active, outgoing.or(stale_vmid));
+            (vmid, stale_vmid) = (Some(active), outgoing.or(stale_vmid));
         }
         (Some((node, picked_host)), reassigned)
     } else {
@@ -298,17 +297,16 @@ async fn allocate_and_place(
     };
 
     tx.commit().await.map_err(database_error)?;
-    if host_id.is_none() && stale_vmid.is_none() {
-        status.pending_create_vmids.get_or_insert_with(Vec::new);
-    }
     stale::transfer_task(status, stale_vmid);
-    let previous_vmid = status.ct_vmid.replace(vmid as u32);
+    let previous_vmid = status.ct_vmid;
+    status.ct_vmid = vmid.map(|vmid| vmid as u32);
     if let Some((node, _)) = &placed
         && (reassigned || status.node.as_ref() != Some(node) || previous_vmid != status.ct_vmid)
     {
         // Reset the node-local state even when replaying a committed move.
         status.node = Some(node.clone());
         status.template = None;
+        status.template_task = None;
         if previous_vmid != status.ct_vmid
             || status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download)
         {

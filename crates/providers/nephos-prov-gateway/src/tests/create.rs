@@ -78,11 +78,11 @@ async fn create_with_two_subnets() -> Option<LxcCreate> {
 }
 
 #[tokio::test]
-async fn waits_for_the_first_subnet() {
+async fn deletes_a_gateway_waiting_for_its_first_subnet() {
     let Some(f) = Fixture::new([Call::Ensure("node-1", false)]).await else {
         return;
     };
-    f.host_with_storage("node-1").await;
+    let host = f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", true).await;
     let mut r = f.resource().await;
     for _ in 0..2 {
@@ -95,6 +95,12 @@ async fn waits_for_the_first_subnet() {
         );
     }
     assert_eq!(r.status.template.as_deref(), Some(VOLID));
+    assert_eq!(r.status.ct_vmid, None);
+    assert_eq!(f.placement().await, Some((None, Some(host))));
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
     f.pve.assert_finished();
 }
 
@@ -282,7 +288,7 @@ async fn a_leftover_on_another_node_is_removed_before_create() {
 
 #[tokio::test]
 async fn no_default_storage_fails_with_a_hint() {
-    let Some(f) = Fixture::new([Call::Ensure("node-1", false), Call::Find(None)]).await else {
+    let Some(f) = Fixture::new([Call::Ensure("node-1", false)]).await else {
         return;
     };
     let host = f.host("node-1").await;
@@ -307,6 +313,7 @@ async fn no_default_storage_fails_with_a_hint() {
             Some("set a default storage class".into()),
         ))
     );
+    assert_eq!(f.placement().await, Some((None, Some(host))));
     f.pve.assert_finished();
 }
 

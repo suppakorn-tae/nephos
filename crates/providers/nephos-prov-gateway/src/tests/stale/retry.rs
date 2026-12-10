@@ -3,6 +3,57 @@
 use super::*;
 
 #[tokio::test]
+async fn fallback_retries_the_selected_nodes_download_without_losing_the_stop_task() {
+    let Some((f, old_host, mut r)) = built([
+        Call::Ensure("node-3", true),
+        Call::Poll("node-3", None),
+        Call::Poll("node-3", Some("OK")),
+        Call::Ensure("node-3", false),
+        Call::FindVmid(STALE, None),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::Task("vzstop", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    seed_stale(&f).await;
+    let new_host = f.host_with_storage("node-3").await;
+    f.put_in_maintenance(old_host).await;
+    let stop = Some(ct_upid("vzstop").to_string());
+    r.status.task = stop.clone();
+    sqlx::query("update resources set status = $2 where id = $1")
+        .bind(f.id)
+        .bind(Json(&r.status))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+        let status = f.status().await;
+        assert_eq!(status.fallback_vmid, Some(ACTIVE));
+        assert_eq!(status.template_task, Some(upid("node-3").to_string()));
+        assert_eq!(status.task, stop);
+    }
+    sqlx::query("update hosts set maintenance = false where id = $1")
+        .bind(old_host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+    let status = f.status().await;
+    assert_eq!(status.template_task, None);
+    assert_eq!(status.template.as_deref(), Some(VOLID));
+    assert_eq!(status.task, stop);
+    assert_eq!(
+        f.placement().await,
+        Some((Some(ACTIVE as i32), Some(new_host)))
+    );
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
 async fn delete_ignores_a_previous_create_checkpoint_on_the_same_vmid() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),

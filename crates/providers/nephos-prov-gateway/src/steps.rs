@@ -18,7 +18,6 @@ use crate::task::{pve_call_failed, run_task};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
 use crate::{creation, follow, teardown};
 
-/// Steps 4-7: legs, create, start and host config.
 pub(crate) async fn provision(
     ctx: &GatewayCtx,
     r: &mut Resource<GatewaySpec, GatewayStatus>,
@@ -27,7 +26,7 @@ pub(crate) async fn provision(
     deadline: Instant,
 ) -> Outcome {
     let id = r.id.as_uuid();
-    let (Some(vmid), Some(template)) = (r.status.ct_vmid, r.status.template.clone()) else {
+    let Some(template) = r.status.template.clone() else {
         return Outcome::Failed(UserError::new(
             "gateway allocation is incomplete",
             Some("retry the gateway".into()),
@@ -38,9 +37,26 @@ pub(crate) async fn provision(
         Err(error) => return Outcome::Failed(error),
     };
     let has_subnets = !subnets.is_empty();
-    if !has_subnets && !r.status.created {
+    if !has_subnets && (!r.status.created || r.status.ct_vmid.is_none()) {
         return waiting_for_subnet();
     }
+
+    let mut initial_storage = None;
+    let vmid = if let Some(vmid) = r.status.ct_vmid {
+        vmid
+    } else {
+        match default_storage(&ctx.pool, host_id).await {
+            Ok(storage) => initial_storage = Some(storage),
+            Err(outcome) => return outcome,
+        }
+        match creation::reserve_initial_vmid(&ctx.pool, id, host_id).await {
+            Ok(vmid) => {
+                r.status.ct_vmid = Some(vmid);
+                vmid
+            }
+            Err(outcome) => return outcome,
+        }
+    };
 
     let destroying = teardown::has_destroy(&r.status, vmid);
     let existing = if destroying {
@@ -73,10 +89,12 @@ pub(crate) async fn provision(
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
         }
-        let storage = match gateways::default_storage(&ctx.pool, host_id).await {
-            Ok(Some(storage)) => storage,
-            Ok(None) => return no_default_storage(&ctx.pool, host_id).await,
-            Err(error) => return Outcome::Failed(database_error(error)),
+        let storage = match initial_storage {
+            Some(storage) => storage,
+            None => match default_storage(&ctx.pool, host_id).await {
+                Ok(storage) => storage,
+                Err(outcome) => return outcome,
+            },
         };
         let size = match container_size(&ctx.pool, id).await {
             Ok(size) => size,
@@ -318,36 +336,45 @@ async fn load_subnets(
 
 /// Re-reads the deletion marker just before a create or start, so a
 /// reconcile that raced a delete does not bring the container back.
-async fn ensure_wanted(pool: &PgPool, id: Uuid) -> Result<(), Outcome> {
+pub(crate) async fn ensure_wanted(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> Result<(), Outcome> {
     let live: Option<bool> =
         sqlx::query_scalar("select deleting_at is null from resources where id = $1")
             .bind(id)
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await
             .map_err(|error| Outcome::Failed(database_error(error)))?;
     if live == Some(true) {
         Ok(())
     } else {
-        Err(Outcome::Wait(
-            "gateway deletion is in progress".into(),
-            Duration::from_secs(5),
-        ))
+        Err(deletion_in_progress())
     }
 }
 
-async fn no_default_storage(pool: &PgPool, host_id: Uuid) -> Outcome {
+pub(crate) fn deletion_in_progress() -> Outcome {
+    Outcome::Wait(
+        "gateway deletion is in progress".into(),
+        Duration::from_secs(5),
+    )
+}
+
+async fn default_storage(pool: &PgPool, host_id: Uuid) -> Result<String, Outcome> {
+    match gateways::default_storage(pool, host_id).await {
+        Ok(Some(storage)) => return Ok(storage),
+        Ok(None) => {}
+        Err(error) => return Err(Outcome::Failed(database_error(error))),
+    }
     let name: String = match sqlx::query_scalar("select name from hosts where id = $1")
         .bind(host_id)
         .fetch_one(pool)
         .await
     {
         Ok(name) => name,
-        Err(error) => return Outcome::Failed(database_error(error)),
+        Err(error) => return Err(Outcome::Failed(database_error(error))),
     };
-    Outcome::Failed(UserError::new(
+    Err(Outcome::Failed(UserError::new(
         format!("no default storage class on host {name}"),
         Some("set a default storage class".into()),
-    ))
+    )))
 }
 
 /// The container's status. It was just found, so a guard refusal means it

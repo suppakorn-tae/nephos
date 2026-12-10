@@ -66,6 +66,7 @@ enum Call {
     DestroyVmid(u32),
     DestroyVmidOn(u32, &'static str),
     DestroyError(u16, &'static str),
+    DestroyRefused,
     /// A container task wait: task type and exit status (`None`: running).
     Task(&'static str, Option<&'static str>),
     TaskOn(&'static str, &'static str, Option<&'static str>),
@@ -332,6 +333,11 @@ impl GatewayPve for FakePve {
                 status,
                 message: message.into(),
             }),
+            Call::DestroyRefused => Err(pve_client::GuardViolation::MissingTag {
+                vmid,
+                tag: "nephos".into(),
+            }
+            .into()),
             call => panic!("unexpected delete_lxc, expected {call:?}"),
         }
     }
@@ -464,6 +470,20 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn seed_active_vmid(&self) {
+        sqlx::query(
+            "with reservation as (
+                insert into vmids (vmid, purpose) values ($1, 'gateway') returning vmid
+             )
+             update vpc_gateways set ct_vmid = (select vmid from reservation) where id = $2",
+        )
+        .bind(DEFAULT_VMID_MIN)
+        .bind(self.id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     /// A healthy host with a default storage class on `local-lvm`.
     async fn host(&self, node: &str) -> uuid::Uuid {
         let host = sqlx::query_scalar(
@@ -521,7 +541,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn allocates_one_vmid_and_keeps_it_on_retry() {
-    let Some(f) = Fixture::new([]).await else {
+    let Some(f) = Fixture::new(create::create_and_start("node-1")).await else {
         return;
     };
     sqlx::query(
@@ -535,26 +555,33 @@ async fn allocates_one_vmid_and_keeps_it_on_retry() {
     .execute(&f.pool)
     .await
     .unwrap();
-    let (mut first, mut second, ctx) = (f.resource().await, f.resource().await, f.ctx());
-    let (first_outcome, second_outcome) = tokio::join!(
-        GatewayProvider.reconcile(&ctx, &mut first),
-        GatewayProvider.reconcile(&ctx, &mut second),
+    let host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    sqlx::query("update vpc_gateways set host_id = $1 where id = $2")
+        .bind(host)
+        .bind(f.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        creation::reserve_initial_vmid(&f.pool, f.id, host),
+        creation::reserve_initial_vmid(&f.pool, f.id, host),
     );
-    assert_eq!(first_outcome, second_outcome);
-    assert_eq!(first.status.ct_vmid, Some(20_000));
-    assert_eq!(second.status.ct_vmid, Some(20_000));
+    assert_eq!(first.unwrap(), 20_000);
+    assert_eq!(second.unwrap(), 20_000);
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     assert_eq!(f.status().await.ct_vmid, Some(20_000));
-    assert_eq!(f.placement().await, Some((Some(20_000), None)));
+    assert_eq!(f.placement().await, Some((Some(20_000), Some(host))));
     let vmids: Vec<(i32, String)> = sqlx::query_as("select vmid, purpose::text from vmids")
         .fetch_all(&f.pool)
         .await
         .unwrap();
     assert_eq!(vmids, [(20_000, "gateway".into())]);
+    f.pve.assert_finished();
 }
 
 #[tokio::test]
-async fn waits_when_no_host_is_healthy() {
+async fn deletes_a_gateway_waiting_for_a_healthy_host() {
     let Some(f) = Fixture::new([]).await else {
         return;
     };
@@ -568,8 +595,14 @@ async fn waits_when_no_host_is_healthy() {
             Duration::from_secs(30)
         )
     );
-    assert_eq!(f.placement().await, Some((Some(DEFAULT_VMID_MIN), None)));
+    assert_eq!(f.placement().await, Some((None, None)));
     assert_eq!(resource.status.node, None);
+    assert_eq!(resource.status.ct_vmid, None);
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut resource).await,
+        Outcome::Done
+    );
+    f.pve.assert_finished();
 }
 
 #[tokio::test]
@@ -577,9 +610,7 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", true),
         Call::Ensure("node-2", false),
-        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
         Call::Ensure("node-1", false),
-        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
     ])
     .await
     else {
@@ -590,17 +621,15 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     let initial = f.status().await;
     assert_eq!(initial.node.as_deref(), Some("node-1"));
-    assert_eq!(initial.task, Some(upid("node-1").to_string()));
+    assert_eq!(initial.template_task, Some(upid("node-1").to_string()));
     f.put_in_maintenance(host1).await;
 
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    assert_eq!(
-        f.placement().await,
-        Some((Some(DEFAULT_VMID_MIN + 1), Some(host2)))
-    );
+    assert_eq!(f.placement().await, Some((None, Some(host2))));
     let moved = f.status().await;
     assert_eq!(moved.node.as_deref(), Some("node-2"));
-    assert_eq!(moved.task, None);
+    assert_eq!(moved.template_task, None);
+    assert_eq!(stale::stored_pair(&f).await, (None, None));
     assert_eq!(moved.template.as_deref(), Some(VOLID));
 
     // A worker committed a move but stopped before writing the typed status.
@@ -617,13 +646,13 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
 }
 
 #[tokio::test]
-async fn delete_keeps_a_vmid_without_a_destroy_result_reserved() {
+async fn delete_keeps_a_legacy_allocated_but_unsubmitted_vmid_reserved() {
     let vmid = DEFAULT_VMID_MIN as u32;
     let Some(f) = Fixture::new([Call::FindVmid(vmid, None), Call::FindVmid(vmid, None)]).await
     else {
         return;
     };
-    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+    f.seed_active_vmid().await;
     let mut resource = f.resource().await;
     for _ in 0..2 {
         assert_eq!(

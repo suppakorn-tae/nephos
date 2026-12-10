@@ -110,6 +110,7 @@ async fn a_move_before_any_placement_keeps_the_vmid() {
     let Some(f) = Fixture::new([Call::Ensure("node-1", false)]).await else {
         return;
     };
+    f.seed_active_vmid().await;
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     let host = f.host("node-1").await;

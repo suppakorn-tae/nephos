@@ -400,6 +400,70 @@ async fn active_delete_requires_exact_ok_for_the_matching_destroy() {
 }
 
 #[tokio::test]
+async fn delete_rechecks_guards_after_a_preflight_refusal() {
+    for refusal in [Call::DestroyRefused, Call::Destroy(false)] {
+        let Some((f, _, mut r)) = built([
+            Call::FindVmid(ACTIVE, Some("node-1")),
+            Call::State("stopped", None),
+            refusal,
+            // After the tag or pool membership is restored, recheck the guest.
+            Call::FindVmid(ACTIVE, Some("node-1")),
+            Call::State("stopped", None),
+            Call::DestroyVmid(ACTIVE),
+            Call::Task("vzdestroy", Some("OK")),
+            Call::Occupancy(ACTIVE, VmidOccupancy::Free),
+            Call::FindVmid(ACTIVE, None),
+        ])
+        .await
+        else {
+            return;
+        };
+        assert_eq!(
+            GatewayProvider.delete(&f.ctx(), &mut r).await,
+            awaiting_proof()
+        );
+        assert!(!f.status().await.removals.contains_key(&ACTIVE));
+        assert_eq!(reserved(&f).await, [ACTIVE as i32]);
+
+        let mut retry = f.resource().await;
+        assert_eq!(
+            GatewayProvider.delete(&f.ctx(), &mut retry).await,
+            Outcome::Done
+        );
+        assert!(reserved(&f).await.is_empty());
+        f.pve.assert_finished();
+    }
+}
+
+#[tokio::test]
+async fn delete_retains_its_fence_on_an_ambiguous_response() {
+    let Some((f, _, mut r)) = built([
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyError(503, "delete response unavailable"),
+    ])
+    .await
+    else {
+        return;
+    };
+    assert!(matches!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Wait(..)
+    ));
+    assert_eq!(
+        f.status().await.removals.get(&ACTIVE),
+        Some(&DestroyAttempt::Submitting)
+    );
+    let mut retry = f.resource().await;
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut retry).await,
+        awaiting_proof()
+    );
+    assert_eq!(reserved(&f).await, [ACTIVE as i32]);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
 async fn a_node_change_after_status_read_blocks_start_and_ready() {
     let Some((f, _, mut r)) = built([
         Call::FindVmid(ACTIVE, Some("node-1")),
