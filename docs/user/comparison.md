@@ -20,9 +20,9 @@ Sources checked on 2026-12-10. Nephos is in early development and is **not avail
 - **Incus** is a separate instance manager for system containers and Virtual Machines, with projects and managed networks. [Incus documentation][incus], [projects][incus-projects], [networking][incus-net]
 - **OpenStack** combines services into an IaaS cloud. Operators select services for their deployment; users consume resources through those services. [Get started][openstack], [conceptual architecture][openstack-concept]
 
-[readme]: ../../README.md
-[req]: ../requirements.md
-[arch]: ../architecture.md
+[readme]: https://github.com/suppakorn-tae/nephos/blob/main/README.md
+[req]: https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md
+[arch]: https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md
 [pve]: https://www.proxmox.com/en/products/proxmox-virtual-environment/overview
 [pdm]: https://pdm.proxmox.com/docs/introduction.html
 [incus]: https://linuxcontainers.org/incus/docs/main/
