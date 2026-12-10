@@ -62,6 +62,7 @@ use utoipa::OpenApi;
         crate::address_map::address_map,
         crate::admin_overview::admin_overview,
         crate::admin_overview::admin_project_usage,
+        crate::admin_overview::admin_set_project_quota,
         crate::auth::shapes::list_shapes,
         crate::auth::shapes::create_shape_or_series,
         crate::auth::shapes::update_shape_or_series,

@@ -150,6 +150,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/projects/{id}/quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replaces a project's quota. Omitted or null caps are unlimited.
+         *     An empty quota clears all caps. Limits may be lower than current usage.
+         */
+        put: operations["admin_set_project_quota"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/shapes": {
         parameters: {
             query?: never;
@@ -1676,17 +1696,17 @@ export interface components {
         /** @description Configured project caps. A null limit means unlimited. */
         QuotaView: {
             /** Format: int32 */
-            max_disk_gib: number | null;
+            max_disk_gib?: number | null;
             /** Format: int64 */
-            max_memory_mib: number | null;
+            max_memory_mib?: number | null;
             /** Format: int32 */
-            max_pseudo_public_ips: number | null;
+            max_pseudo_public_ips?: number | null;
             /** Format: int32 */
-            max_subnets_per_vpc: number | null;
+            max_subnets_per_vpc?: number | null;
             /** Format: int32 */
-            max_vcpu: number | null;
+            max_vcpu?: number | null;
             /** Format: int32 */
-            max_vpcs: number | null;
+            max_vpcs?: number | null;
         };
         /** @description Body of `GET /readyz`. */
         Ready: {
@@ -2629,6 +2649,69 @@ export interface operations {
             };
             /** @description Only administrators may read project usage */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_set_project_quota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaView"];
+            };
+        };
+        responses: {
+            /** @description Live usage and the updated quota */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectUsageView"];
+                };
+            };
+            /** @description A quota limit is negative */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may change quotas */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The project does not exist or is being deleted */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

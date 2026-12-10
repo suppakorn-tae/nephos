@@ -561,6 +561,89 @@
         }
       }
     },
+    "/api/admin/projects/{id}/quota": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Replaces a project's quota. Omitted or null caps are unlimited.\nAn empty quota clears all caps. Limits may be lower than current usage.",
+        "operationId": "admin_set_project_quota",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Live usage and the updated quota",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectUsageView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A quota limit is negative",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may change quotas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The project does not exist or is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [
@@ -5446,14 +5529,6 @@
       "QuotaView": {
         "type": "object",
         "description": "Configured project caps. A null limit means unlimited.",
-        "required": [
-          "max_vcpu",
-          "max_memory_mib",
-          "max_disk_gib",
-          "max_vpcs",
-          "max_subnets_per_vpc",
-          "max_pseudo_public_ips"
-        ],
         "properties": {
           "max_disk_gib": {
             "type": [
