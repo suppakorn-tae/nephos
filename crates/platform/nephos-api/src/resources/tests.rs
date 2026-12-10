@@ -23,6 +23,7 @@ use crate::auth::{LOGIN_PATH, hash};
 mod subnet;
 mod vm;
 mod vpc;
+mod vpc_firewall;
 
 /// A running API router with its own fresh, migrated database.
 pub(super) struct TestServer {
@@ -133,6 +134,17 @@ pub(super) async fn patch_json(
 ) -> TestResponse {
     server
         .send(request(Method::PATCH, path, Some(&body), token))
+        .await
+}
+
+pub(super) async fn put_json(
+    server: &TestServer,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+) -> TestResponse {
+    server
+        .send(request(Method::PUT, path, Some(&body), token))
         .await
 }
 
