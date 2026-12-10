@@ -4461,6 +4461,13 @@
             "format": "date-time",
             "description": "When the agent last contacted the panel (UTC), if ever."
           },
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent version the host last reported, if any."
+          },
           "applied_version": {
             "type": "integer",
             "format": "int64",

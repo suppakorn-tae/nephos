@@ -49,6 +49,8 @@ pub struct HostAgentView {
     /// When the agent last contacted the panel (UTC), if ever.
     #[serde(with = "time::serde::rfc3339::option")]
     pub agent_seen_at: Option<OffsetDateTime>,
+    /// The agent version the host last reported, if any.
+    pub agent_version: Option<String>,
 }
 
 /// The plaintext enrolment token and when it expires.
@@ -85,7 +87,7 @@ pub async fn list_hosts(
     let pool = state.db().pool();
     let rows: Vec<HostAgentView> = sqlx::query_as(
         "select id, name, pve_node, agent_cert_fingerprint is not null as enrolled, \
-         config_version, applied_version, vrrp_state, agent_seen_at \
+         config_version, applied_version, vrrp_state, agent_seen_at, agent_version \
          from hosts \
          order by name",
     )
