@@ -123,8 +123,9 @@ log "checking the VPC firewall on the lab (containers $CT_A_ID and $CT_B_ID in t
 # pve-firewall unit forces it via update-alternatives), so iptables-save is the only
 # view that sees it: `nft list ruleset` shows just the SDN's nft table, and
 # PVE-FORWARD is a chain pve-firewall has never created. Real names: the PVEFW host
-# chain family (PVEFW-INPUT/OUTPUT/FORWARD/PREROUTING), PVEFW-FWBR-IN/OUT, and the
-# per-interface chains veth<vmid>i0-IN/OUT.
+# chain family (PVEFW-INPUT/OUTPUT/FORWARD — PVEFW-PREROUTING exists only when
+# protection_synflood is enabled or nf_conntrack_helpers is set, both default off),
+# PVEFW-FWBR-IN/OUT, and the per-interface chains veth<vmid>i0-IN/OUT.
 # fw_state <node> <vmid> — print one summary line of the compiled state and return 0
 # only when the guest is fully compiled: host family + FWBR chains declared, both
 # guest chains declared AND jumped to, and the fwbr<vmid> topology present.
@@ -137,7 +138,10 @@ fw_state() {
     # view is the fallback (#563 V1)
     save="$(lab_ssh "$node" iptables-legacy-save 2>/dev/null)" || save=""
   fi
-  for chain in PVEFW-INPUT PVEFW-OUTPUT PVEFW-FORWARD PVEFW-PREROUTING \
+  # pve-firewall 6.0.9 creates PVEFW-PREROUTING only when protection_synflood != 0
+  # or nf_conntrack_helpers is set (both default off), so it is informational, not
+  # required; the five chains below are unconditional with the firewall enabled.
+  for chain in PVEFW-INPUT PVEFW-OUTPUT PVEFW-FORWARD \
     PVEFW-FWBR-IN PVEFW-FWBR-OUT; do
     if printf '%s\n' "$save" | grep -qE "^:${chain} "; then
       s+=" ${chain#PVEFW-}:ok"
@@ -145,6 +149,11 @@ fw_state() {
       s+=" ${chain#PVEFW-}:MISSING"; rc=1
     fi
   done
+  if printf '%s\n' "$save" | grep -qE '^:PVEFW-PREROUTING '; then
+    s+=" PREROUTING:ok"
+  else
+    s+=" PREROUTING:absent"
+  fi
   for chain in "veth${vmid}i0-IN" "veth${vmid}i0-OUT"; do
     if printf '%s\n' "$save" | grep -qE "^:${chain} " &&
       printf '%s\n' "$save" | grep -qE "^-A .*-j ${chain}( |\$)"; then

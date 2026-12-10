@@ -26,8 +26,10 @@ agent** — the lab exists so this document is written from evidence, not guesse
 > either way. **#566** sets `firewall=1` on every asserted net0 (read back after the
 > write), restarts the CTs so pve-container rebuilds the topology, and
 > `check-firewall.sh` verifies enforcement with `iptables-save` and the real chain
-> names — `PVEFW-INPUT/OUTPUT/FORWARD/PREROUTING`, `PVEFW-FWBR-IN/OUT`,
-> `veth<vmid>i0-IN/OUT` hooked, `fwbr<vmid>i0` present.
+> names — `PVEFW-INPUT/OUTPUT/FORWARD`, `PVEFW-FWBR-IN/OUT`, `veth<vmid>i0-IN/OUT`
+> hooked, `fwbr<vmid>i0` present (`PVEFW-PREROUTING` is **not** required: it exists
+> only when `protection_synflood` is enabled or `nf_conntrack_helpers` is set — both
+> default off; its absence is informational, not a failure).
 >
 > **Decision (Tae, 2026-12-11, #373 — unchanged):** the CI firewall step stays
 > **non-blocking** (`continue-on-error` in `pve-lab.yml`) until a green CI run proves
