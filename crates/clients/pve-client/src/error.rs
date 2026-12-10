@@ -86,6 +86,16 @@ pub enum Error {
     /// The isolation guard refused the call; nothing was sent.
     #[error("refused by isolation guard: {0}")]
     Guard(#[from] GuardViolation),
+    /// The guarded container is on a different node than the caller expected.
+    #[error("container {vmid} is on node `{found}`, expected `{expected}`")]
+    WrongNode {
+        /// The container ID.
+        vmid: u32,
+        /// The node the caller expected.
+        expected: String,
+        /// The node returned by the guarded lookup.
+        found: String,
+    },
     /// The VM is locked (a task such as its create is still running on it).
     /// Nothing was changed; try again later.
     #[error("VM {vmid} is locked (`{lock}`); try again later")]

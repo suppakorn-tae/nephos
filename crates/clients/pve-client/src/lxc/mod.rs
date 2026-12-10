@@ -14,6 +14,7 @@ use crate::types::{PowerState, VmStatus};
 
 mod net;
 mod nets;
+mod power;
 
 pub use net::LxcNet;
 

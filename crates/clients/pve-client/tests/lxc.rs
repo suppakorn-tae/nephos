@@ -108,6 +108,131 @@ async fn power_is_a_noop_when_already_there() {
 }
 
 #[tokio::test]
+async fn start_on_sends_post_to_expected_node() {
+    let f = Fake::start().await;
+    let upid = "UPID:node-2:0003A2F1:00F4B5C2:6750A1B3:vzstart:10100:nephos@pve!panel:";
+    let path = "/nodes/node-2/lxc/10100/status/start";
+    f.on(
+        "GET",
+        "/pools/nephos",
+        json!({"members": [{"type": "lxc", "vmid": 10_100, "node": "node-2"}]}),
+    )
+    .on(
+        "GET",
+        "/nodes/node-2/lxc/10100/config",
+        json!({"tags": TAG}),
+    )
+    .on_seq(
+        "GET",
+        "/nodes/node-2/lxc/10100/status/current",
+        vec![json!({"status": "stopped"}), json!({"status": "running"})],
+    )
+    .on("POST", path, json!(upid));
+    let c = f.client();
+
+    let task = c.start_lxc_on(10_100, "node-2").await.unwrap().unwrap();
+    assert_eq!(task.as_str(), upid);
+    assert_eq!(c.start_lxc_on(10_100, "node-2").await.unwrap(), None);
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(mutations[0].method, "POST");
+    assert_eq!(mutations[0].path, path);
+}
+
+#[tokio::test]
+async fn start_on_refuses_when_container_is_on_another_node() {
+    let f = Fake::start().await;
+    f.lxc(10_100, TAG, false).pool_of("lxc", &[10_100]);
+
+    let err = f.client().start_lxc_on(10_100, "node-2").await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::WrongNode { vmid: 10_100, ref expected, ref found }
+            if expected == "node-2" && found == "node-1"
+    ));
+    assert_eq!(
+        err.to_string(),
+        "container 10100 is on node `node-1`, expected `node-2`"
+    );
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn start_on_returns_none_when_already_running() {
+    let f = Fake::start().await;
+    f.lxc(10_100, TAG, true).pool_of("lxc", &[10_100]);
+
+    assert_eq!(
+        f.client().start_lxc_on(10_100, "node-1").await.unwrap(),
+        None
+    );
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn start_on_keeps_guard_refusal_for_untagged_container() {
+    let f = Fake::start().await;
+    f.lxc(10_100, None, false).pool_of("lxc", &[10_100]);
+
+    let err = f.client().start_lxc_on(10_100, "node-2").await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Guard(GuardViolation::MissingTag { vmid: 10_100, .. })
+    ));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn stop_on_refuses_when_container_is_on_another_node() {
+    let f = Fake::start().await;
+    f.lxc(10_100, TAG, true).pool_of("lxc", &[10_100]);
+
+    let err = f.client().stop_lxc_on(10_100, "node-2").await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::WrongNode { vmid: 10_100, expected, found }
+            if expected == "node-2" && found == "node-1"
+    ));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn stop_on_keeps_guard_refusal_for_untagged_container() {
+    let f = Fake::start().await;
+    f.lxc(10_100, None, true).pool_of("lxc", &[10_100]);
+
+    let err = f.client().stop_lxc_on(10_100, "node-1").await.unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Guard(GuardViolation::MissingTag { vmid: 10_100, .. })
+    ));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_on_sends_post_once() {
+    let f = Fake::start().await;
+    let path = "/nodes/node-1/lxc/10100/status/shutdown";
+    f.lxc(10_100, TAG, true)
+        .pool_of("lxc", &[10_100])
+        .on_seq(
+            "GET",
+            "/nodes/node-1/lxc/10100/status/current",
+            vec![json!({"status": "running"}), json!({"status": "stopped"})],
+        )
+        .on("POST", path, json!(UPID));
+    let c = f.client();
+
+    let task = c.shutdown_lxc_on(10_100, "node-1").await.unwrap().unwrap();
+    assert_eq!(task.as_str(), UPID);
+    assert_eq!(c.shutdown_lxc_on(10_100, "node-1").await.unwrap(), None);
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(mutations[0].method, "POST");
+    assert_eq!(mutations[0].path, path);
+}
+
+#[tokio::test]
 async fn a_container_without_the_tag_is_refused() {
     let f = Fake::start().await;
     f.lxc(10_101, Some("web"), true).pool_of("lxc", &[10_101]);
