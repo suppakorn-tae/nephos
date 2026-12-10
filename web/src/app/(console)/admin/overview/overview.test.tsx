@@ -1,0 +1,115 @@
+// @vitest-environment jsdom
+// Verifies the overview counts, project quotas, and host capacity warnings.
+
+import { render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import type { components } from '@/api/schema';
+import { expectNoA11yViolations } from '@/components/ui/test-utils';
+import { Overview } from './overview';
+
+const overview: components['schemas']['OverviewView'] = {
+  projects: 2,
+  vms: { total: 23, running: 18, stopped: 4, other: 1 },
+  vpcs: 7,
+  subnets: 44,
+  subnet_slots: { used: 44, total: 256, free: 212, range: '172.16.0.0/16' },
+  gateways: 5,
+  hosts: [
+    {
+      id: 'node-1',
+      name: 'node-1',
+      maintenance: false,
+      vcpu_used: 84,
+      vcpu_capacity: 100,
+      memory_used_mib: 85 * 1024,
+      memory_capacity_mib: 100 * 1024,
+    },
+    {
+      id: 'node-2',
+      name: 'node-2',
+      maintenance: true,
+      vcpu_used: 105,
+      vcpu_capacity: 100,
+      memory_used_mib: 0,
+      memory_capacity_mib: 0,
+    },
+  ],
+};
+
+const project: components['schemas']['ProjectUsageView'] = {
+  id: 'lab',
+  name: 'Lab',
+  vms: 4,
+  vcpu: 6,
+  memory_mib: 1536,
+  disk_gib: 80,
+  vpcs: 1,
+  subnets: 2,
+  quota: {
+    max_vcpu: 12,
+    max_memory_mib: 4096,
+    max_disk_gib: null,
+    max_vpcs: 0,
+    max_pseudo_public_ips: null,
+    max_subnets_per_vpc: null,
+  },
+};
+
+function tile(label: string) {
+  return within(screen.getByText(label, { selector: 'dt' }).closest('div')!);
+}
+
+describe('Administration overview', () => {
+  it('renders the summary and platform counts', async () => {
+    render(<Overview overview={overview} projects={[project]} />);
+
+    expect(screen.getByText('2 hosts · 2 projects · 23 Virtual Machines')).toBeTruthy();
+    expect(tile('Projects').getByText('2')).toBeTruthy();
+    expect(tile('Virtual Machines').getByText('23')).toBeTruthy();
+    expect(tile('Virtual Machines').getByText('18 running · 4 stopped · 1 other')).toBeTruthy();
+    expect(tile('VPCs').getByText('7')).toBeTruthy();
+    expect(tile('Subnets').getByText('44 of 256')).toBeTruthy();
+    expect(tile('Subnets').getByText('212 /24s left')).toBeTruthy();
+    expect(tile('Gateways').getByText('5')).toBeTruthy();
+    await expectNoA11yViolations();
+  });
+
+  it('shows a maximum only for fields with a quota, including zero', () => {
+    render(<Overview overview={overview} projects={[
+      project,
+      { ...project, id: 'web', name: 'Web', quota: null },
+    ]} />);
+
+    const table = within(screen.getByRole('grid', { name: 'Projects' }));
+    const lab = within(table.getByRole('row', { name: /^Lab/ }));
+    const web = within(table.getByRole('row', { name: /^Web/ }));
+    expect(lab.getAllByRole('gridcell').map((cell) => cell.textContent)).toEqual([
+      '4', '6 / 12', '1.5 GiB / 4 GiB', '80 GiB', '1 / 0',
+    ]);
+    expect(web.getAllByRole('gridcell').map((cell) => cell.textContent)).toEqual([
+      '4', '6', '1.5 GiB', '80 GiB', '1',
+    ]);
+  });
+
+  it('warns at 85 percent and caps the fill when usage exceeds capacity', () => {
+    render(<Overview overview={overview} projects={[]} />);
+
+    const table = within(screen.getByRole('grid', { name: 'Hosts' }));
+    const firstHost = within(table.getByRole('row', { name: /^node-1/ }));
+    const secondHost = within(table.getByRole('row', { name: /^node-2/ }));
+    expect(firstHost.getByText('Accepting')).toBeTruthy();
+    expect(secondHost.getByText('Maintenance')).toBeTruthy();
+
+    const cpu = firstHost.getByRole('progressbar', { name: 'vCPU' });
+    const memory = firstHost.getByRole('progressbar', { name: 'Memory' });
+    expect(cpu.getAttribute('aria-valuetext')).toBe('84 of 100');
+    expect(cpu.querySelector('[style]')?.classList.contains('bg-(--ui-btn)')).toBe(true);
+    expect(memory.getAttribute('aria-valuetext')).toBe('85 of 100 GiB, high usage');
+    expect(memory.querySelector('[style]')?.classList.contains('bg-(--ui-warning)')).toBe(true);
+
+    const overCapacity = secondHost.getByRole('progressbar', { name: 'vCPU' });
+    expect(overCapacity.getAttribute('aria-valuenow')).toBe('100');
+    expect(overCapacity.getAttribute('aria-valuetext')).toBe('105 of 100, high usage');
+    expect(secondHost.getByRole('progressbar', { name: 'Memory' }).getAttribute('aria-valuenow')).toBe('0');
+  });
+});
