@@ -161,6 +161,28 @@ async function openSelect(user: ReturnType<typeof userEvent.setup>, label: RegEx
 }
 
 describe('ImageSection', () => {
+  it('marks past end of life releases while keeping them selectable and updates the summary', async () => {
+    const user = userEvent.setup();
+    const families = [
+      family('past', 'ubuntu', 'old', 'Past release', { eol_standard: '2025-05-31T00:00:00Z' }),
+      family('future', 'ubuntu', 'new', 'Future release', { eol_standard: '2999-01-01T00:00:00Z', is_default: true }),
+      family('unknown', 'ubuntu', 'unknown', 'Unknown release'),
+    ];
+    render(<CreateVmForm api={fakeApi({ families: vi.fn(async () => ({ data: families, error: null })) })} />, { wrapper: Providers });
+    const past = await screen.findByRole('radio', { name: /Past release/ });
+    const future = screen.getByRole('radio', { name: /Future release/ });
+    const unknown = screen.getByRole('radio', { name: /Unknown release/ });
+    expect(past.closest('label')?.textContent).toContain('End of life');
+    expect(future.closest('label')?.textContent).not.toContain('End of life');
+    expect(unknown.closest('label')?.textContent).not.toContain('End of life');
+    expect(summary().queryByText(/This release is past its end of life/)).toBeNull();
+    await user.click(past.closest('label') ?? past);
+    expect(isChecked(past)).toBe(true);
+    expect(summary().getByText('This release is past its end of life (31 May 2025). It still works but gets no security updates.')).toBeTruthy();
+    await user.click(unknown.closest('label') ?? unknown);
+    expect(summary().queryByText(/This release is past its end of life/)).toBeNull();
+  });
+
   it('default release and latest build are selected', async () => {
     render(<CreateVmForm api={fakeApi()} />, { wrapper: Providers });
 

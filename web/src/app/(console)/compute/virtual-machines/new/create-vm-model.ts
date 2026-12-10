@@ -42,6 +42,28 @@ export interface CreateVmData {
   subnets: SubnetView[];
 }
 
+/** Compare the UTC calendar date sent by the API with the user's local day. */
+export function isPastEol(eol: string | null, today: Date = new Date()): boolean {
+  if (!eol) return false;
+  const localDate = [
+    today.getFullYear(),
+    String(today.getMonth() + 1).padStart(2, '0'),
+    String(today.getDate()).padStart(2, '0'),
+  ].join('-');
+  return eol.slice(0, 10) < localDate;
+}
+
+/** Display the stored calendar date without shifting it into the user's zone. */
+export function eolDateLabel(eol: string): string {
+  const date = new Date(eol.slice(0, 10));
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(date);
+}
+
 const GIB = 1024;
 /** The boot disk every Create VM starts with (VM-01). */
 const DEFAULT_BOOT_DISK_GIB = 20;
