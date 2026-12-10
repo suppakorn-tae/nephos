@@ -19,7 +19,7 @@
       "vpc_id": "01936f8a-0000-7000-8000-000000000001",
       "vrf_id": 1001,
       "default_via": "198.51.100.1",
-      "source_address": "198.51.100.10",
+      "source_address": "198.51.100.12",
       "egress_interface": "vmbr1.98",
       "mtu": 1450
     }
