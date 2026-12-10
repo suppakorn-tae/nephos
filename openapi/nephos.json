@@ -654,6 +654,125 @@
         }
       }
     },
+    "/api/admin/settings": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/settings` — current overrides and defaults for editable settings.",
+        "operationId": "list_settings",
+        "responses": {
+          "200": {
+            "description": "Editable platform settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SettingView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/settings/{key}": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`PUT /api/admin/settings/{key}` — replace or reset an editable setting.",
+        "operationId": "put_setting",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "An editable setting key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Setting updated or reset"
+          },
+          "400": {
+            "description": "Missing or invalid setting value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may change settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The setting key is not editable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/shapes": {
       "get": {
         "tags": [
@@ -5822,6 +5941,44 @@
           }
         },
         "additionalProperties": false
+      },
+      "SettingRequest": {
+        "type": "object",
+        "description": "The replacement value for a setting.",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "value": {
+            "description": "Set to null to restore the default."
+          }
+        }
+      },
+      "SettingView": {
+        "type": "object",
+        "description": "One editable setting and its current override and default.",
+        "required": [
+          "key",
+          "value",
+          "default",
+          "description"
+        ],
+        "properties": {
+          "default": {
+            "description": "Value used when the override is unset."
+          },
+          "description": {
+            "type": "string",
+            "description": "What the setting controls."
+          },
+          "key": {
+            "type": "string",
+            "description": "The setting key."
+          },
+          "value": {
+            "description": "Stored override, or null when unset."
+          }
+        }
       },
       "ShapeSeriesView": {
         "type": "object",

@@ -5,7 +5,9 @@
 
 use std::ops::RangeInclusive;
 
+use serde_json::Value;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::Result;
 
@@ -20,6 +22,9 @@ pub const DEFAULT_PROJECT_QUOTA_KEY: &str = "quota.default";
 
 /// Setting key for the most live projects one user may have created.
 pub const MAX_PROJECTS_PER_USER_KEY: &str = "projects.max_per_user";
+
+/// Setting key for who may create projects (ACC-05).
+pub const PROJECTS_CREATION_KEY: &str = "projects.creation";
 
 /// The default quota for new projects. A field set to `None` is unlimited.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -74,6 +79,116 @@ pub const DEFAULT_VM_MEMORY_OVERHEAD_MIB: u32 = 64;
 /// Setting key for the per-VM memory overhead counted in host capacity.
 pub const VM_MEMORY_OVERHEAD_MIB_KEY: &str = "capacity.vm_memory_overhead_mib";
 
+// Share integer bounds with the runtime readers below.
+const GATEWAY_MEMORY_RANGE: RangeInclusive<u32> = 64..=65536;
+const GATEWAY_CPUUNITS_RANGE: RangeInclusive<u32> = 1..=10000;
+const GATEWAY_SWAP_RANGE: RangeInclusive<u32> = 0..=65536;
+const VM_MEMORY_OVERHEAD_RANGE: RangeInclusive<u32> = 0..=1024;
+const PROJECT_LIMIT_RANGE: RangeInclusive<u32> = 1..=u32::MAX;
+
+const QUOTA_FIELDS: [&str; 6] = [
+    "max_vcpu",
+    "max_memory_mib",
+    "max_disk_gib",
+    "max_pseudo_public_ips",
+    "max_vpcs",
+    "max_subnets_per_vpc",
+];
+
+/// Validates an allow-listed setting value; JSON null is handled by the setter.
+pub fn validate_admin_setting(key: &str, value: &Value) -> std::result::Result<(), &'static str> {
+    let (range, rule) = match key {
+        DEFAULT_CPU_TYPE_KEY => return cpu_type(value).map(|_| ()),
+        DEFAULT_PROJECT_QUOTA_KEY => {
+            return value
+                .as_object()
+                .filter(|fields| {
+                    fields.iter().all(|(key, value)| {
+                        QUOTA_FIELDS.contains(&key.as_str()) && value.as_u64().is_some()
+                    })
+                })
+                .and_then(|_| serde_json::from_value::<DefaultQuota>(value.clone()).ok())
+                .map(|_| ())
+                .ok_or("quota must contain only known fields with nonnegative integers within their storage ranges");
+        }
+        PROJECTS_CREATION_KEY => {
+            return match value.as_object() {
+                Some(fields)
+                    if fields.len() == 1
+                        && matches!(
+                            fields.get("mode").and_then(Value::as_str),
+                            Some("open" | "admins_only")
+                        ) =>
+                {
+                    Ok(())
+                }
+                _ => Err("project creation mode must be open or admins_only"),
+            };
+        }
+        GATEWAY_MEMORY_MIB_KEY => (
+            GATEWAY_MEMORY_RANGE,
+            "gateway memory must be an integer from 64 through 65536",
+        ),
+        GATEWAY_CPUUNITS_KEY => (
+            GATEWAY_CPUUNITS_RANGE,
+            "gateway CPU weight must be an integer from 1 through 10000",
+        ),
+        GATEWAY_SWAP_MIB_KEY => (
+            GATEWAY_SWAP_RANGE,
+            "gateway swap must be an integer from 0 through 65536",
+        ),
+        MAX_PROJECTS_PER_USER_KEY => (
+            PROJECT_LIMIT_RANGE,
+            "project limit must be an integer from 1 through 4294967295",
+        ),
+        VM_MEMORY_OVERHEAD_MIB_KEY => (
+            VM_MEMORY_OVERHEAD_RANGE,
+            "Virtual Machine memory overhead must be an integer from 0 through 1024",
+        ),
+        _ => return Err("setting is not editable"),
+    };
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| range.contains(value))
+        .map(|_| ())
+        .ok_or(rule)
+}
+
+fn cpu_type(value: &Value) -> std::result::Result<&str, &'static str> {
+    value
+        .as_str()
+        .filter(|cpu| matches!(*cpu, DEFAULT_CPU_TYPE | "host"))
+        .ok_or("CPU type must be x86-64-v3 or host")
+}
+
+/// Stores a validated admin setting, or deletes the row to restore its default.
+pub async fn set_admin_setting(
+    pool: &PgPool,
+    key: &str,
+    value: &Value,
+    updated_by: Uuid,
+) -> Result<()> {
+    if value.is_null() {
+        sqlx::query("DELETE FROM settings WHERE key = $1")
+            .bind(key)
+            .execute(pool)
+            .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_by) VALUES ($1, $2, $3) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
+             updated_by = EXCLUDED.updated_by, updated_at = now()",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(updated_by)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Reads a setting's JSON value as text.
 ///
 /// Returns `None` when the key is absent.
@@ -101,12 +216,21 @@ pub async fn set_setting(pool: &PgPool, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// The default CPU type for new VMs: the admin's setting when present,
-/// otherwise `x86-64-v3`.
+/// The default CPU type for new VMs, falling back to `x86-64-v3`.
 pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
-    Ok(get_setting(pool, DEFAULT_CPU_TYPE_KEY)
-        .await?
-        .unwrap_or_else(|| DEFAULT_CPU_TYPE.to_owned()))
+    let Some(value) = get_setting(pool, DEFAULT_CPU_TYPE_KEY).await? else {
+        return Ok(DEFAULT_CPU_TYPE.to_owned());
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(&value)
+        && let Ok(cpu) = cpu_type(&value)
+    {
+        return Ok(cpu.to_owned());
+    }
+    tracing::warn!(
+        key = DEFAULT_CPU_TYPE_KEY,
+        "invalid admin setting, using default"
+    );
+    Ok(DEFAULT_CPU_TYPE.to_owned())
 }
 
 /// The most live projects one user may have created. `None` (unlimited) when
@@ -116,7 +240,7 @@ pub async fn max_projects_per_user(pool: &PgPool) -> Result<Option<u32>> {
         return Ok(None);
     };
     match serde_json::from_str::<u32>(&value) {
-        Ok(limit) if limit >= 1 => Ok(Some(limit)),
+        Ok(limit) if PROJECT_LIMIT_RANGE.contains(&limit) => Ok(Some(limit)),
         _ => {
             tracing::warn!(
                 key = MAX_PROJECTS_PER_USER_KEY,
@@ -155,7 +279,7 @@ pub async fn gateway_memory_mib(pool: &PgPool) -> Result<u32> {
     integer_setting(
         pool,
         GATEWAY_MEMORY_MIB_KEY,
-        64..=65536,
+        GATEWAY_MEMORY_RANGE,
         DEFAULT_GATEWAY_MEMORY_MIB,
     )
     .await
@@ -167,7 +291,7 @@ pub async fn gateway_cpuunits(pool: &PgPool) -> Result<u32> {
     integer_setting(
         pool,
         GATEWAY_CPUUNITS_KEY,
-        1..=10000,
+        GATEWAY_CPUUNITS_RANGE,
         DEFAULT_GATEWAY_CPUUNITS,
     )
     .await
@@ -179,7 +303,7 @@ pub async fn gateway_swap_mib(pool: &PgPool) -> Result<u32> {
     integer_setting(
         pool,
         GATEWAY_SWAP_MIB_KEY,
-        0..=65536,
+        GATEWAY_SWAP_RANGE,
         DEFAULT_GATEWAY_SWAP_MIB,
     )
     .await
@@ -190,7 +314,7 @@ pub async fn vm_memory_overhead_mib(pool: &PgPool) -> Result<u32> {
     integer_setting(
         pool,
         VM_MEMORY_OVERHEAD_MIB_KEY,
-        0..=1024,
+        VM_MEMORY_OVERHEAD_RANGE,
         DEFAULT_VM_MEMORY_OVERHEAD_MIB,
     )
     .await
