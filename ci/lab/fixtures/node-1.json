@@ -1,0 +1,38 @@
+{
+  "protocol_version": { "major": 1, "minor": 0 },
+  "host_id": "01936f8a-0000-7000-8000-0000000000a1",
+  "version": 1,
+  "nat_rules": [
+    {
+      "type": "egress_snat",
+      "vpc_id": "01936f8a-0000-7000-8000-000000000001",
+      "subnet_id": "01936f8a-0000-7000-8000-000000000002",
+      "subnet": "172.16.4.0",
+      "vrf_id": 1001,
+      "vrf_device": "vrf_labz",
+      "source_address": "198.51.100.10",
+      "egress_interface": "vmbr1.98"
+    }
+  ],
+  "vrf_routes": [
+    {
+      "vpc_id": "01936f8a-0000-7000-8000-000000000001",
+      "vrf_id": 1001,
+      "default_via": "198.51.100.1",
+      "source_address": "198.51.100.11",
+      "egress_interface": "vmbr1.98",
+      "mtu": 1450
+    }
+  ],
+  "keepalived_instances": [
+    {
+      "name": "nephos_egress",
+      "virtual_router_id": 98,
+      "priority": 150,
+      "interface": "vmbr1.98",
+      "virtual_addresses": ["198.51.100.10"]
+    }
+  ],
+  "gateways": [],
+  "arp_probes": []
+}
