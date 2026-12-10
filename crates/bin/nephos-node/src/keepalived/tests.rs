@@ -77,6 +77,36 @@ fn config_test_call(dir: &Path) -> HostCall {
     )
 }
 
+/// The user check the plane runs before `--config-test` (#484).
+fn getent_call() -> HostCall {
+    call("getent", &["passwd", "keepalived_script"])
+}
+
+/// The creation the plane runs when the check says the user is missing.
+fn useradd_call() -> HostCall {
+    call(
+        "useradd",
+        &["--system", "--no-create-home", "keepalived_script"],
+    )
+}
+
+/// The host response for a `keepalived_script` user that already exists.
+fn user_exists() -> Result<Output, HostError> {
+    Ok(ok(
+        "keepalived_script:x:112:119::/nonexistent:/usr/sbin/nologin\n",
+    ))
+}
+
+/// The host response for a missing user: `getent` exits 2 when it finds no
+/// line.
+fn user_missing() -> Result<Output, HostError> {
+    Err(HostError::Failed {
+        program: "getent".to_owned(),
+        code: 2,
+        stderr: String::new(),
+    })
+}
+
 /// The reference's conf for node-1: priority 150, `state BACKUP`, VRID 98, the
 /// shared address on the egress VLAN, `advert_int 1`, and `notify` writing
 /// MASTER/BACKUP/FAULT into the state dir — plus the `global_defs` block that
@@ -141,11 +171,15 @@ fn a_bad_conf_is_not_moved_into_place() {
     let rendered = stored(&[instance("nephos-egress", 150)]);
     let (plane, dir) = ka_plane(
         &rendered,
-        [Err(HostError::Failed {
-            program: "keepalived".to_owned(),
-            code: 1,
-            stderr: "Configuration file : Unknown keyword\n".to_owned(),
-        })],
+        [
+            // The script user exists: no `useradd` runs (#484).
+            user_exists(),
+            Err(HostError::Failed {
+                program: "keepalived".to_owned(),
+                code: 1,
+                stderr: "Configuration file : Unknown keyword\n".to_owned(),
+            }),
+        ],
     );
     let error = plane
         .apply(ConfigSection::Keepalived, &rendered)
@@ -162,11 +196,12 @@ fn a_bad_conf_is_not_moved_into_place() {
         !tmp_path(dir.path()).exists(),
         "the rejected temp file must be removed"
     );
-    // The only host command was the check itself: no reload, no stop, no start.
+    // The only host commands were the user check and the check itself: no
+    // reload, no stop, no start.
     assert_eq!(
         plane.host().calls(),
-        [config_test_call(dir.path())],
-        "only `keepalived --config-test` may run for a rejected conf"
+        [getent_call(), config_test_call(dir.path())],
+        "only the user check and `keepalived --config-test` may run for a rejected conf"
     );
 }
 
@@ -179,6 +214,8 @@ fn inactive_service_is_started() {
     let (plane, dir) = ka_plane(
         &rendered,
         [
+            // The script user exists: no `useradd` runs (#484).
+            user_exists(),
             // The conf checks.
             Ok(ok("")),
             // `systemctl reload keepalived` fails: the unit is not running.
@@ -215,6 +252,7 @@ fn inactive_service_is_started() {
     assert_eq!(
         plane.host().calls(),
         [
+            getent_call(),
             config_test_call(dir.path()),
             call("systemctl", &["reload", "keepalived"]),
             call("systemctl", &["is-active", "--quiet", "keepalived"]),
@@ -228,6 +266,9 @@ fn inactive_service_is_started() {
     let (plane, dir) = ka_plane(
         &rendered,
         [
+            // The script user exists: no `useradd` runs (#484).
+            user_exists(),
+            // The conf checks.
             Ok(ok("")),
             Err(HostError::Failed {
                 program: "systemctl".to_owned(),
@@ -253,6 +294,7 @@ fn inactive_service_is_started() {
     assert_eq!(
         plane.host().calls(),
         [
+            getent_call(),
             config_test_call(dir.path()),
             call("systemctl", &["reload", "keepalived"]),
             call("systemctl", &["is-active", "--quiet", "keepalived"]),
@@ -270,6 +312,8 @@ fn empty_instances_stop_keepalived() {
     let (plane, dir) = ka_plane(
         &rendered,
         [
+            // The script user exists: no `useradd` runs (#484).
+            user_exists(),
             // The empty conf checks.
             Ok(ok("")),
             // keepalived is stopped, not reloaded.
@@ -288,9 +332,81 @@ fn empty_instances_stop_keepalived() {
     assert_eq!(
         plane.host().calls(),
         [
+            getent_call(),
             config_test_call(dir.path()),
             call("systemctl", &["stop", "keepalived"]),
         ],
         "an empty section stops keepalived and reloads nothing"
+    );
+}
+
+/// #484: with `enable_script_security` in every rendered conf, keepalived
+/// refuses the conf when the `keepalived_script` user does not exist. The
+/// plane must create it before `--config-test` — the exact command sequence
+/// on a host where the user is missing.
+#[test]
+fn missing_script_user_is_created_before_the_check() {
+    let rendered = stored(&[instance("nephos-egress", 150)]);
+    let (plane, dir) = ka_plane(
+        &rendered,
+        [
+            // `getent passwd keepalived_script` finds no user.
+            user_missing(),
+            // The user is created, then the conf checks and reloads.
+            Ok(ok("")),
+            Ok(ok("")),
+            Ok(ok("")),
+        ],
+    );
+    plane.apply(ConfigSection::Keepalived, &rendered).unwrap();
+    assert_eq!(
+        plane.host().calls(),
+        [
+            getent_call(),
+            useradd_call(),
+            config_test_call(dir.path()),
+            call("systemctl", &["reload", "keepalived"]),
+        ],
+        "the user must exist before `--config-test` runs"
+    );
+    // And the conf still lands exactly as rendered.
+    assert_eq!(
+        fs::read_to_string(dir.path().join("keepalived.conf")).unwrap(),
+        render_conf(&[instance("nephos-egress", 150)])
+    );
+}
+
+/// #484, the idempotency half: when the user already exists, no `useradd`
+/// runs, and the cycle sees the section in place — the second `apply-file`
+/// plans nothing and prints `nothing to change`.
+#[test]
+fn existing_script_user_is_a_noop_and_the_cycle_is_settled() {
+    let rendered = stored(&[instance("nephos-egress", 150)]);
+    let (plane, dir) = ka_plane(
+        &rendered,
+        [
+            // The user exists: `getent` succeeds, nothing else about the
+            // user runs.
+            user_exists(),
+            Ok(ok("")),
+            Ok(ok("")),
+        ],
+    );
+    plane.apply(ConfigSection::Keepalived, &rendered).unwrap();
+    assert_eq!(
+        plane.host().calls(),
+        [
+            getent_call(),
+            config_test_call(dir.path()),
+            call("systemctl", &["reload", "keepalived"]),
+        ],
+        "no `useradd` may run when the user already exists"
+    );
+    // The conf is in place and `current` reports it, so a second cycle plans
+    // no section — `apply-file` prints exactly `nothing to change`, and the
+    // user check never runs again.
+    assert_eq!(
+        plane.current(ConfigSection::Keepalived).unwrap().as_deref(),
+        Some(rendered.as_str())
     );
 }

@@ -16,10 +16,16 @@ use nephos_proto::{ConfigSection, KeepalivedInstance};
 use tracing::info;
 
 use crate::dataplane::{DataPlane, DataPlaneError};
-use crate::host::{Host, RealHost, run_ok};
+use crate::host::{Host, HostError, RealHost, run_ok};
 use crate::state::{StateError, write_atomic};
 
 pub use render::{CONF_PATH, STATE_DIR, render_conf};
+
+/// The user keepalived runs its notify scripts as once
+/// `enable_script_security` is on (#484): keepalived refuses the whole conf
+/// when the user is missing, and the Debian 13 `keepalived` package creates
+/// no user, so the agent ensures one exists before `--config-test`.
+const SCRIPT_USER: &str = "keepalived_script";
 
 pub struct KeepalivedPlane<D, H = RealHost> {
     inner: D,
@@ -105,6 +111,7 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
     /// `keepalived --config-test` before it moves into place, then reloads
     /// keepalived — or stops it, when no instances remain.
     fn apply_conf(&self, conf: &str, empty: bool) -> Result<(), DataPlaneError> {
+        self.ensure_script_user()?;
         fs::create_dir_all(&self.state_dir).map_err(|source| StateError::Io {
             path: self.state_dir.clone(),
             source,
@@ -165,6 +172,27 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
             None,
         )
         .is_ok()
+    }
+
+    /// Idempotently ensures [`SCRIPT_USER`] exists before `--config-test`:
+    /// with `enable_script_security`, keepalived rejects any conf when the
+    /// script user is missing (#484). `getent passwd` exits non-zero when
+    /// the user is absent; a spawn failure means the command itself could
+    /// not run and propagates. When the user already exists, no `useradd`
+    /// runs, so the second apply changes nothing.
+    fn ensure_script_user(&self) -> Result<(), DataPlaneError> {
+        match run_ok(&self.host, "getent", &["passwd", SCRIPT_USER], None) {
+            Ok(_) => return Ok(()),
+            Err(HostError::Failed { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        run_ok(
+            &self.host,
+            "useradd",
+            &["--system", "--no-create-home", SCRIPT_USER],
+            None,
+        )?;
+        Ok(())
     }
 
     /// The temp file for the write-check-move sequence: the conf's name with a
