@@ -78,6 +78,33 @@ lab_ssh 1 ip vrf show           # lists vrf_labz and its table
 lab_ssh 1 ip vrf show vrf_labz  # "<name> <table>"
 ```
 
+## MTU
+
+The zone runs MTU 1450 (AD-12): 50 bytes of room for VXLAN's overhead on the
+1500-byte underlay, with no change to switches or host MTU (R-04, spike #3).
+`ci/lab/mtu.sh` (idempotent) adds a second unprivileged container `10101`
+(`172.16.4.11/24`, MTU 1450) on **node-1**, next to `10100` on node-2, and
+`ci/lab/check-mtu.sh` proves the path end to end with five numbered assertions:
+
+1. the host-side veth of `10100` (`veth10100i0` on node-2) reports `mtu 1450`
+   — PVE's `net0 mtu=` sets the veth; the container's `eth0` keeps the distro
+   default 1500;
+2. `ping -M do -s 1422` (1422 + 28 = 1450) passes between `10100` and `10101`
+   across the two nodes — no fragmentation;
+3. one byte more (`-s 1423`) is refused with "Frag needed and DF set
+   (mtu = 1450)" — the 1450 limit is really applied;
+4. 50 MiB of bulk TCP (`nc`) from `10101` to `10100` completes within 60 s with
+   the right byte count;
+5. `ping -M do -s 1422 203.0.113.1` passes through the egress from #270.
+
+Run them after `vpc.sh` and the egress step: `ci/lab/mtu.sh && ci/lab/check-mtu.sh`.
+
+Result on the last green lab run: run 48527751760 (head `3aca9ec`, 2026-12-10) —
+all five assertions passed in 74 s: `veth10100i0` reports `mtu 1450`; 1450-byte
+packets cross between the nodes unfragmented; the 1451-byte packet is refused
+with "Frag needed and DF set (mtu = 1450)"; 50 MiB of bulk TCP moved in 50 s
+(limit 60 s); and a full-size packet reached "the internet" through the egress.
+
 ## Run it locally
 
 Needs Linux with `/dev/kvm`, `qemu-system-x86`, `qemu-utils`, `sshpass`, `iproute2` and sudo —
