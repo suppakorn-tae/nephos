@@ -2,21 +2,69 @@
 site_name: Nephos
 site_url: https://suppakorn-tae.github.io/nephos/
 repo_url: https://github.com/suppakorn-tae/nephos
+repo_name: suppakorn-tae/nephos
 edit_uri: edit/main/docs/
+theme:
+  name: material
+  font: false
+  custom_dir: docs/overrides
+  logo: brand/nephos-mark-light.svg
+  favicon: brand/nephos-mark-light.svg
+  palette:
+    - scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - navigation.path
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+extra_css:
+  - stylesheets/extra.css
+extra_javascript:
+  - javascripts/page-actions.js
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
 nav:
   - Home: index.md
-  - User Guide:
-      - Comparison: user/comparison.md
+  - Getting Started:
       - First Virtual Machine: user/quickstart.md
   - Concepts:
-      - Provisioning: concepts/provisioning.md
+      - Overview: concepts/index.md
       - Networking: concepts/networking.md
-  - Install: install/README.md
+      - Provisioning: concepts/provisioning.md
+  - Installation:
+      - Install Nephos: install/README.md
   - Operations:
-      - Incident runbook: operations/runbook.md
+      - Overview: operations/index.md
+      - Runbook: operations/runbook.md
       - Backup and restore: operations/backup-restore.md
       - Upgrade: operations/upgrade.md
-  - Development: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
+  - Compare:
+      - Platform comparison: user/comparison.md
+  - Development:
+      - Development guide: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
 exclude_docs: |
   /README.md
   /architecture.md
@@ -25,7 +73,7 @@ exclude_docs: |
   /requirements.md
   /database/
   /ux/
-  /brand/
+  /overrides/
 validation:
   nav:
     omitted_files: info

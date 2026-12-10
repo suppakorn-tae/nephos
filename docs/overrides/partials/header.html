@@ -1,0 +1,29 @@
+{# Lay out Material's search, repository, and palette controls in one bar. #}
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid docs-header" aria-label="{{ lang.t('header') }}">
+    <div class="docs-header-brand">
+      <label class="md-header__button md-icon" for="__drawer">
+        {% include ".icons/material/menu.svg" %}
+      </label>
+      <a href="{{ nav.homepage.url | url }}" class="docs-brand-link">
+        <img src="{{ config.theme.logo | url }}" alt="" width="32" height="24">
+        {{ config.site_name }}
+      </a>
+    </div>
+    {% if "material/search" in config.plugins and config.plugins["material/search"].config.enabled %}
+      <label class="md-header__button md-icon" for="__search">
+        {% include ".icons/material/magnify.svg" %}
+      </label>
+      {% include "partials/search.html" %}
+    {% endif %}
+    <div class="docs-header-tools">
+      {% if config.repo_url %}
+        <div class="md-header__source">
+          {% include "partials/source.html" %}
+        </div>
+      {% endif %}
+      {% include "partials/palette.html" %}
+      {% include "partials/javascripts/palette.html" %}
+    </div>
+  </nav>
+</header>

@@ -2,7 +2,10 @@
 
 # How Nephos compares
 
-Sources checked on 2026-12-10. Nephos is in early development and is **not available yet**. Its entries below describe the planned design, not a usable release. The Datacenter Manager description uses its 1.2.1 documentation; the other external links are current documentation rather than pinned releases.
+Compare the planned Nephos workflow with other platforms.
+
+!!! warning "Availability"
+    Sources checked on 2026-12-10. Nephos is in early development and is **not available yet**. Its entries below describe the planned design, not a usable release. The Datacenter Manager description uses its 1.2.1 documentation; the other external links are current documentation rather than pinned releases.
 
 | Platform | Primary purpose | Underlying infrastructure | Resource and network model | Who operates it | Sources |
 | --- | --- | --- | --- | --- | --- |
@@ -14,7 +17,10 @@ Sources checked on 2026-12-10. Nephos is in early development and is **not avail
 
 ## Where each fits
 
-- **Nephos** is planned for people who already run Proxmox VE and want a project-based cloud workflow. Its planned architecture stores desired state in PostgreSQL and applies changes through jobs; its isolation design limits managed Virtual Machines by tag, pool and ID range. These capabilities are not available yet. [Requirements][req], [architecture][arch]
+- **Nephos** is planned for people who already run Proxmox VE and want a project-based cloud workflow. Its planned architecture stores desired state in PostgreSQL and applies changes through jobs; its isolation design limits managed Virtual Machines by tag, pool and ID range. [Requirements][req], [architecture][arch]
+
+    !!! warning
+        These capabilities are not available yet.
 - **Proxmox VE** is the native place to administer virtualization on a host or cluster, including guests, storage and networking. [Overview][pve]
 - **Proxmox Datacenter Manager** provides a central view and operations across multiple remotes, while detailed configuration remains with each remote. [Introduction][pdm]
 - **Incus** is a separate instance manager for system containers and Virtual Machines, with projects and managed networks. [Incus documentation][incus], [projects][incus-projects], [networking][incus-net]
@@ -31,3 +37,7 @@ Sources checked on 2026-12-10. Nephos is in early development and is **not avail
 [openstack]: https://docs.openstack.org/install-guide/get-started-with-openstack.html
 [openstack-overview]: https://docs.openstack.org/install-guide/overview.html
 [openstack-concept]: https://docs.openstack.org/install-guide/get-started-conceptual-architecture.html
+
+## Next steps
+
+- [Create your first Virtual Machine](quickstart.md)

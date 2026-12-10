@@ -1,0 +1,45 @@
+{# Keep each section visible and let readers collapse groups with several pages. #}
+{% import "partials/nav-item.html" as item with context %}
+{% macro children(section, path) %}
+  <ul class="md-nav__list">
+    {% for child in section.children %}
+      {{ item.render(child, path ~ "_" ~ loop.index, 2, section) }}
+    {% endfor %}
+  </ul>
+{% endmacro %}
+<nav class="md-nav md-nav--primary docs-navigation" aria-label="{{ lang.t('nav') }}" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="{{ nav.homepage.url | url }}" class="md-nav__button md-logo" aria-label="{{ config.site_name }}">
+      {% include "partials/logo.html" %}
+    </a>
+    {{ config.site_name }}
+  </label>
+  {% if config.repo_url %}
+    <div class="md-nav__source">
+      {% include "partials/source.html" %}
+    </div>
+  {% endif %}
+  <ul class="md-nav__list docs-nav-tree" data-md-scrollfix>
+    {% for entry in nav.items %}
+      {% set path = "__nav_" ~ loop.index %}
+      {% if entry.children %}
+        <li class="docs-nav-section">
+          {% if entry.children | length > 1 %}
+            <details open>
+              <summary class="docs-nav-heading">
+                {{ entry.title }}
+                {% include ".icons/material/chevron-down.svg" %}
+              </summary>
+              {{ children(entry, path) }}
+            </details>
+          {% else %}
+            <span class="docs-nav-heading">{{ entry.title }}</span>
+            {{ children(entry, path) }}
+          {% endif %}
+        </li>
+      {% else %}
+        {{ item.render(entry, path, 1) }}
+      {% endif %}
+    {% endfor %}
+  </ul>
+</nav>

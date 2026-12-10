@@ -1,7 +1,10 @@
 <!-- Explains the planned network isolation and access paths. -->
 # Networking and access paths
 
-Nephos is in **early development**. The end-to-end paths below are planned and are not available yet, even where parts have been implemented or tested in a nested lab. The diagrams show the intended design, not a deployment configuration.
+Explore the planned VPC isolation and access paths.
+
+!!! warning "Early development"
+    Nephos is in **early development**. The end-to-end paths below are planned and are not available yet, even where parts have been implemented or tested in a nested lab. The diagrams show the intended design, not a deployment configuration.
 
 ## VPC isolation and placement
 
@@ -19,7 +22,8 @@ Proxmox applies SDN changes cluster-wide. The planned batched applier serializes
 
 ![Planned access paths: LAN through exit node NAT, tailnet directly to a machine or through a VPC gateway, internet HTTP through Cloudflare and a gateway, and LAN or tailnet through private DNS to the dashboard.](access-paths.drawio.svg)
 
-All four paths below are planned and not available yet as complete Nephos workflows. Network access and firewall permission are both required; adding a route does not by itself grant access.
+!!! warning
+    All four paths below are planned and not available yet as complete Nephos workflows. Network access and firewall permission are both required; adding a route does not by itself grant access.
 
 ### LAN pseudo-public address
 
@@ -39,4 +43,11 @@ All four paths below are planned and not available yet as complete Nephos workfl
 ### Private dashboard
 
 1. Provide private DNS and network access from the LAN or tailnet to the dashboard. For remote access, the design uses a tailnet subnet router or Tailscale on the Nephos host. **Expected result:** `cloud.example.com` resolves to the private dashboard address; a Nephos user account alone does not provide network access.
-2. Obtain the trusted HTTPS certificate using ACME DNS-01. **Expected result:** HTTPS can use a trusted certificate without exposing the dashboard publicly. An optional public dashboard mode is a separate, planned feature with its own tunnel, WAF, sign-in rate limits and required TOTP; it is not available yet ([EP-01–EP-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#reaching-the-panel-private-by-default)).
+2. Obtain the trusted HTTPS certificate using ACME DNS-01. **Expected result:** HTTPS can use a trusted certificate without exposing the dashboard publicly.
+
+    !!! warning
+        An optional public dashboard mode is a separate, planned feature with its own tunnel, WAF, sign-in rate limits and required TOTP; it is not available yet ([EP-01–EP-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#reaching-the-panel-private-by-default)).
+
+## Next steps
+
+- [Provisioning and reconciliation](provisioning.md)
