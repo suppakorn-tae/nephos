@@ -87,6 +87,12 @@ use utoipa::OpenApi;
         crate::ip_pools::create_pool,
         crate::ip_pools::update_pool,
         crate::ip_pools::delete_pool,
+        crate::connections::list_connections,
+        crate::connections::create_connection,
+        crate::connections::delete_connection,
+        crate::connections::sync_connection,
+        crate::connections::set_default_zone,
+        crate::connections::set_project_zones,
     ),
     components(schemas(
         crate::health::Ready,
@@ -140,6 +146,10 @@ use utoipa::OpenApi;
         crate::ip_pools::IpPoolView,
         crate::ip_pools::CreateIpPoolRequest,
         crate::ip_pools::UpdateIpPoolRequest,
+        crate::connections::ConnectionView,
+        crate::connections::ZoneView,
+        crate::connections::CreateCloudflareConnectionRequest,
+        crate::connections::SetProjectCloudflareZonesRequest,
     ))
 )]
 pub struct ApiDoc;

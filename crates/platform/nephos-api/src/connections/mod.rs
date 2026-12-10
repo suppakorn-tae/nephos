@@ -1,0 +1,168 @@
+//! Admin Cloudflare connection routes (CF-01, ACC-02).
+//!
+//! An administrator connects a Cloudflare account: the API token is checked
+//! against Cloudflare before anything is stored, then stored encrypted
+//! (NFR-02) and the account's zones are fetched. The routes list and delete
+//! connections, re-read a connection's zones, pick the global default zone and
+//! limit a project's zones.
+//!
+//! - `GET|POST /api/admin/connections/cloudflare` lists and creates;
+//! - `DELETE /api/admin/connections/cloudflare/{id}` removes one (409 while a
+//!   published route still uses one of its zones);
+//! - `POST /api/admin/connections/cloudflare/{id}/sync` re-reads the zones;
+//! - `PUT /api/admin/cloudflare-zones/{id}/default` picks the default zone;
+//! - `PUT /api/admin/projects/{id}/cloudflare-zones` limits a project.
+//!
+//! The token appears in no response and no log line.
+
+mod cloudflare;
+
+#[cfg(test)]
+mod cloudflare_fake;
+
+#[cfg(test)]
+mod cloudflare_tests;
+
+pub use cloudflare::{
+    __path_create_connection, __path_delete_connection, __path_list_connections,
+    __path_set_default_zone, __path_set_project_zones, __path_sync_connection,
+};
+pub use cloudflare::{
+    ConnectionView, CreateCloudflareConnectionRequest, SetProjectCloudflareZonesRequest, ZoneView,
+};
+#[allow(unused_imports)] // the handlers are registered in `crate::openapi`
+pub use cloudflare::{
+    create_connection, delete_connection, list_connections, set_default_zone, set_project_zones,
+    sync_connection,
+};
+
+use axum::Json;
+use axum::Router;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use thiserror::Error;
+
+use crate::AppState;
+use crate::auth::ErrorView;
+
+/// Builds the connections sub-router.
+///
+/// `resolve_caller` runs outermost so every route sees the signed-in caller;
+/// each handler then requires the admin flag itself (`caller.require_admin()?`).
+pub fn router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route(
+            cloudflare::CONNECTIONS_PATH,
+            get(cloudflare::list_connections).post(cloudflare::create_connection),
+        )
+        .route(
+            cloudflare::CONNECTION_PATH,
+            delete(cloudflare::delete_connection),
+        )
+        .route(cloudflare::SYNC_PATH, post(cloudflare::sync_connection))
+        .route(
+            cloudflare::ZONE_DEFAULT_PATH,
+            put(cloudflare::set_default_zone),
+        )
+        .route(
+            cloudflare::PROJECT_ZONES_PATH,
+            put(cloudflare::set_project_zones),
+        )
+        .layer(middleware::from_fn_with_state(
+            state,
+            crate::auth::resolve_caller,
+        ))
+}
+
+/// The generic internal-error body, as [`crate::auth::ErrorView`] carries it.
+const INTERNAL: &str = "an internal error stopped the request; the server log has the detail";
+
+/// What a connection route answers when it refuses.
+#[derive(Debug, Error)]
+pub(crate) enum ConnectionError {
+    /// Cloudflare would not accept the token. The Cloudflare detail is
+    /// logged, never returned (and the token is redacted from it anyway).
+    #[error(
+        "Cloudflare rejected the token; \
+         use a token scoped to Cloudflare Tunnel and DNS edit"
+    )]
+    TokenRejected,
+    /// The token works, but the account has no zones for it.
+    #[error("the token sees no zones in this account")]
+    NoZones,
+    /// No connection with this id.
+    #[error("no connection has this id")]
+    ConnectionNotFound,
+    /// No zone with this id.
+    #[error("no zone has this id")]
+    ZoneNotFound,
+    /// No project that is not being deleted with this id.
+    #[error("no active project has this id")]
+    ProjectNotFound,
+    /// No master key file, so tokens cannot be encrypted (NFR-02).
+    #[error("the secrets store is not configured; set NEPHOS_MASTER_KEY_FILE")]
+    NoSecrets,
+    /// Sign-in or role refusal, answered exactly as the auth routes answer it.
+    #[error(transparent)]
+    Auth(#[from] crate::auth::Error),
+    /// The store refused; only a conflict message is safe to return as-is.
+    #[error(transparent)]
+    Store(#[from] nephos_store::Error),
+    /// A query failed; the detail is logged, never returned.
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+}
+
+impl IntoResponse for ConnectionError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Auth(error) => error.into_response(),
+            Self::Store(nephos_store::Error::Conflict(message)) => {
+                (StatusCode::CONFLICT, Json(ErrorView { error: message })).into_response()
+            }
+            Self::Store(error) => {
+                tracing::error!(detail = %error, "cloudflare connection request failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorView {
+                        error: INTERNAL.to_owned(),
+                    }),
+                )
+                    .into_response()
+            }
+            Self::Sql(error) => {
+                tracing::error!(detail = %error, "cloudflare connection request failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorView {
+                        error: INTERNAL.to_owned(),
+                    }),
+                )
+                    .into_response()
+            }
+            Self::TokenRejected | Self::NoZones => (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorView {
+                    error: self.to_string(),
+                }),
+            )
+                .into_response(),
+            Self::ConnectionNotFound | Self::ZoneNotFound | Self::ProjectNotFound => (
+                StatusCode::NOT_FOUND,
+                Json(ErrorView {
+                    error: self.to_string(),
+                }),
+            )
+                .into_response(),
+            Self::NoSecrets => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorView {
+                    error: self.to_string(),
+                }),
+            )
+                .into_response(),
+        }
+    }
+}

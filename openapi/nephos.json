@@ -106,6 +106,344 @@
         }
       }
     },
+    "/api/admin/cloudflare-zones/{id}/default": {
+      "put": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`PUT /api/admin/cloudflare-zones/{id}/default` — pick the global default\nzone (administrators). The previous default loses the flag.",
+        "operationId": "set_default_zone",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The zone to make default",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The zone is now the default"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may set the default zone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No zone with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/connections/cloudflare": {
+      "get": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`GET /api/admin/connections/cloudflare` — every connection with its zones\n(administrators). The token is never part of the answer.",
+        "operationId": "list_connections",
+        "responses": {
+          "200": {
+            "description": "The connections with their zones",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ConnectionView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may list connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`POST /api/admin/connections/cloudflare` — verify the token against\nCloudflare, store it encrypted and fetch the zones (administrators).\nNothing is stored unless Cloudflare accepts the token and sees zones.",
+        "operationId": "create_connection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCloudflareConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The stored connection with its zones",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Cloudflare rejected the token or it sees no zones",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may create connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The connection name is already taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The secrets store is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/connections/cloudflare/{id}": {
+      "delete": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`DELETE /api/admin/connections/cloudflare/{id}` — remove a connection,\nits zones, the project limits that pointed at them and the encrypted\ntoken (administrators). A connection with published routes is refused\nwith the store's conflict message.",
+        "operationId": "delete_connection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The connection to delete",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The connection was deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may delete connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No connection with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The connection has published routes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The secrets store is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/connections/cloudflare/{id}/sync": {
+      "post": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`POST /api/admin/connections/cloudflare/{id}/sync` — re-read the zones\nthe connection's token sees (administrators). Zones that disappeared are\npruned unless a published route still uses them.",
+        "operationId": "sync_connection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The connection to sync",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connection with its re-read zones",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Cloudflare rejected the token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may sync connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No connection with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The secrets store is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/hosts": {
       "get": {
         "tags": [
@@ -550,6 +888,72 @@
           },
           "403": {
             "description": "Only administrators may read project usage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/projects/{id}/cloudflare-zones": {
+      "put": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`PUT /api/admin/projects/{id}/cloudflare-zones` — replace the zones a\nproject may use (administrators). An empty list falls back to the global\ndefault zone. Unknown projects and zones are refused before the store's\nforeign keys would turn them into a server error.",
+        "operationId": "set_project_zones",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project whose zones to limit",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProjectCloudflareZonesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The project's zone limits were replaced"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may change zone limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active project or zone with this id",
             "content": {
               "application/json": {
                 "schema": {
@@ -4426,6 +4830,38 @@
           }
         }
       },
+      "ConnectionView": {
+        "type": "object",
+        "description": "A Cloudflare connection as the API returns it: metadata and zones,\nnever the token.",
+        "required": [
+          "id",
+          "name",
+          "account_id",
+          "zones"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The Cloudflare account id the token belongs to."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name the administrator gave the connection."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ZoneView"
+            },
+            "description": "The connection's zones, in name order."
+          }
+        }
+      },
       "ConsoleKind": {
         "type": "string",
         "description": "Which console to open.",
@@ -4433,6 +4869,29 @@
           "serial",
           "graphical"
         ]
+      },
+      "CreateCloudflareConnectionRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/connections/cloudflare`.",
+        "required": [
+          "name",
+          "account_id",
+          "api_token"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The Cloudflare account id the token belongs to."
+          },
+          "api_token": {
+            "type": "string",
+            "description": "A Cloudflare API token scoped to Cloudflare Tunnel and DNS edit.\nIt is stored encrypted and never returned again."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name for the connection, unique across connections."
+          }
+        }
       },
       "CreateIpPoolRequest": {
         "type": "object",
@@ -5774,6 +6233,23 @@
           }
         }
       },
+      "SetProjectCloudflareZonesRequest": {
+        "type": "object",
+        "description": "Body of `PUT /api/admin/projects/{id}/cloudflare-zones`.",
+        "required": [
+          "zone_ids"
+        ],
+        "properties": {
+          "zone_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The zones the project may use. An empty list falls back to the\nglobal default zone."
+          }
+        }
+      },
       "SetProjectQuotaRequest": {
         "type": "object",
         "description": "Replacement quota caps. Omitted and null limits are unlimited.",
@@ -6615,6 +7091,30 @@
           },
           "spec": {
             "description": "The kind-specific spec. Required on create; on update a change bumps\nthe generation and starts an operation."
+          }
+        }
+      },
+      "ZoneView": {
+        "type": "object",
+        "description": "A Cloudflare zone as the API returns it.",
+        "required": [
+          "id",
+          "name",
+          "is_default"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09); the other zone routes take this id."
+          },
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether this is the global default zone."
+          },
+          "name": {
+            "type": "string",
+            "description": "The zone name, e.g. `example.com`."
           }
         }
       }
