@@ -111,7 +111,7 @@ fn cf_client(state: &AppState, token: &str) -> Result<CfClient, ConnectionError>
     };
     client.map_err(|error: CfError| {
         tracing::warn!(error = %error, "could not set up the Cloudflare client");
-        ConnectionError::TokenRejected
+        ConnectionError::from(error)
     })
 }
 
@@ -179,12 +179,12 @@ pub async fn create_connection(
     };
     let client = cf_client(&state, &request.api_token)?;
     client.verify_token().await.map_err(|error| {
-        tracing::warn!(error = %error, "Cloudflare rejected the connection token");
-        ConnectionError::TokenRejected
+        tracing::warn!(error = %error, "Cloudflare could not verify the connection token");
+        ConnectionError::from(error)
     })?;
     let cf_zones = client.list_zones(&request.account_id).await.map_err(|error| {
         tracing::warn!(error = %error, "Cloudflare could not list zones for the new connection");
-        ConnectionError::TokenRejected
+        ConnectionError::from(error)
     })?;
     if cf_zones.is_empty() {
         return Err(ConnectionError::NoZones);
@@ -282,7 +282,7 @@ pub async fn sync_connection(
         .await
         .map_err(|error| {
             tracing::warn!(error = %error, "Cloudflare could not list zones during sync");
-            ConnectionError::TokenRejected
+            ConnectionError::from(error)
         })?;
     store::sync_zones(pool, id, &zone_pairs(&cf_zones)).await?;
     let zones = store::list_zones(pool).await?;
