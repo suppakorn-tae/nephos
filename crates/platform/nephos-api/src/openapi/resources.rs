@@ -1,0 +1,36 @@
+//! OpenAPI paths and schemas for resources, VPC firewalls, and consoles.
+
+use utoipa::OpenApi;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::resources::list_kinds,
+        crate::resources::list_resources,
+        crate::resources::create_resource,
+        crate::resources::get_resource,
+        crate::resources::update_resource,
+        crate::resources::delete_resource,
+        crate::resources::get_operation,
+        crate::resources::vpc_firewall::get_firewall,
+        crate::resources::vpc_firewall::put_firewall,
+        crate::console::open_console,
+    ),
+    components(schemas(
+        crate::resources::KindView,
+        crate::resources::ResourceView,
+        crate::resources::ResourceDetail,
+        crate::resources::ConditionView,
+        crate::resources::WriteResourceRequest,
+        crate::resources::Accepted,
+        crate::resources::OperationView,
+        crate::resources::StepView,
+        crate::resources::vpc_firewall::VpcFirewallView,
+        crate::resources::vpc_firewall::RuleView,
+        crate::resources::vpc_firewall::ReplaceFirewallRequest,
+        crate::resources::vpc_firewall::ActionView,
+        crate::resources::vpc_firewall::ProtocolView,
+        crate::console::ConsoleKind,
+    ))
+)]
+pub(super) struct ResourcesApi;

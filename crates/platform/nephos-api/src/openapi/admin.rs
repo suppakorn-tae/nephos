@@ -1,0 +1,90 @@
+//! OpenAPI paths and schemas for administration.
+
+use utoipa::OpenApi;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::admin_overview::admin_overview,
+        crate::admin_overview::admin_project_usage,
+        crate::admin_overview::admin_set_project_quota,
+        crate::admin_settings::list_settings,
+        crate::admin_settings::put_setting,
+        crate::auth::shapes::list_shapes,
+        crate::auth::shapes::create_shape_or_series,
+        crate::auth::shapes::update_shape_or_series,
+        crate::auth::shapes::delete_shape_or_series,
+        crate::auth::shapes::set_default_shape,
+        crate::agents::list_hosts,
+        crate::agents::create_token,
+        crate::agents::reset_host,
+        crate::ip_pools::list_pools,
+        crate::ip_pools::create_pool,
+        crate::ip_pools::update_pool,
+        crate::ip_pools::delete_pool,
+    ),
+    components(schemas(
+        crate::admin_overview::OverviewView,
+        crate::admin_settings::SettingView,
+        crate::admin_settings::SettingRequest,
+        crate::admin_overview::VmCounts,
+        crate::admin_overview::SubnetSlots,
+        crate::admin_overview::HostCapacityView,
+        crate::admin_overview::ProjectUsageView,
+        crate::admin_overview::QuotaView,
+        crate::admin_overview::SetProjectQuotaRequest,
+        crate::auth::shapes::ShapeSeriesView,
+        crate::auth::shapes::ShapeView,
+        crate::auth::shapes::CreateSeriesRequest,
+        crate::auth::shapes::UpdateSeriesRequest,
+        crate::auth::shapes::CreateShapeRequest,
+        crate::auth::shapes::UpdateShapeRequest,
+        crate::auth::shapes::SetDefaultShapeRequest,
+        crate::agents::HostAgentView,
+        crate::agents::AgentTokenView,
+        crate::ip_pools::IpPoolView,
+        crate::ip_pools::CreateIpPoolRequest,
+        crate::ip_pools::UpdateIpPoolRequest,
+    ))
+)]
+pub(super) struct AdminApi;
+
+#[cfg(test)]
+use super::openapi;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn project_quota_request_fields_are_optional_and_response_fields_are_required() {
+        let document = serde_json::to_value(super::openapi()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        let request = &schemas["SetProjectQuotaRequest"];
+        let response = &schemas["QuotaView"];
+        assert_eq!(
+            document["paths"]["/api/admin/projects/{id}/quota"]["put"]["requestBody"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/SetProjectQuotaRequest"
+        );
+        assert_eq!(
+            schemas["ProjectUsageView"]["properties"]["quota"]["oneOf"][0]["$ref"],
+            "#/components/schemas/QuotaView"
+        );
+        let fields = response["properties"].as_object().unwrap();
+        let required = response["required"].as_array().unwrap();
+        assert_eq!(fields.len(), 6);
+        assert_eq!(required.len(), fields.len());
+        for (name, schema) in fields {
+            assert!(required.iter().any(|field| field == name.as_str()));
+            assert!(
+                schema["type"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == "null")
+            );
+        }
+        assert_eq!(request["properties"], response["properties"]);
+        assert!(request.get("required").is_none());
+        assert_eq!(request["additionalProperties"], false);
+    }
+}
