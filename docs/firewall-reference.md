@@ -9,11 +9,14 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (attempt #1):** the configuration below is what `ci/lab/firewall.sh`
-> applies; the six assertions are judged by `ci/lab/check-firewall.sh`. Sections
-> marked *observed* are confirmed by a lab run; everything else is the design intent
-> the first run will confirm or correct. The "what the first run taught" section at
-> the bottom grows with every CI round.
+> **Status (attempt #2):** attempt #1 (run 48563542849, and its rerun) died in
+> `ci/lab/firewall.sh` before reaching the assertions — a bug in the lab script,
+> not in the configuration or in Proxmox (see "what the first run taught" below).
+> Fixed; the configuration below is what `ci/lab/firewall.sh` applies, and the six
+> assertions are judged by `ci/lab/check-firewall.sh`. Sections marked *observed*
+> are confirmed by a lab run; everything else is the design intent the first green
+> run will confirm or correct. The "what the first run taught" section at the
+> bottom grows with every CI round.
 
 ## Lab topology (the values used)
 
@@ -170,4 +173,27 @@ second layer. Lab assertion 3 proves both directions fail.
 *(grows with every CI round — each failed run records what Proxmox actually does,
 and the call list above is corrected to match the observed behaviour)*
 
-- attempt #1: pending the first `pve-lab` run.
+- attempt #1 (run 48563542849, original and rerun — identical both times, ~75 s
+  each): the run died in the guest-firewall section with
+  `proxy handler failed: ssh: connect to host 0.0.0.2 port 22: Connection
+  refused`, no trace in either node's journal, and the diagnostics' own SSH
+  calls succeeding milliseconds later. The cause was in the lab script, not in
+  Proxmox: it built the pvesh path with the lab's node **number**
+  (`/nodes/2/lxc/10100/firewall/options`) instead of the node **name**
+  (`/nodes/node-2/...`); PVE resolved `2` as the IP `0.0.0.2` (the classic
+  `inet_aton` short form) and tried to ssh there — an immediate refusal, hence
+  an RST, not a firewall drop. **Lesson for the provider:** the `{node}` in
+  every `/nodes/{node}/...` call must be the node's actual name as PVE knows
+  it; a numeric or unknown value is not rejected cleanly — it turns into an
+  ssh attempt against a garbage address.
+- The same run did confirm, before dying: the second VPC builds cleanly
+  (zone `labz2`, vnet `labv2`, ct 10102, `vrf_labz2` listed), and the VNet
+  layer applies through the same SSH transport without incident (options +
+  four forward rules) — the failure was specific to the guest-level call and
+  its bad node parameter.
+- Lab behaviour change (hypothesis, not yet a finding): `ci/lab/firewall.sh`
+  now tries the guest-firewall change on the **running** container first (the
+  ordinary PVE operation, and what the product will do) and falls back to
+  stop → set → start if any call fails, so a pathology in the live-apply path
+  of this nested build cannot block the run. The run log shows which path was
+  taken; the reference will record it as observed either way.
