@@ -122,6 +122,15 @@ export default function AdminPage() {
             Edit update rules, tracks and the default release of each source.
           </p>
         </Link>
+        <Link
+          href="/admin/provisioning"
+          className="group flex flex-col gap-3 rounded-sm border border-border bg-layer p-6 hover:border-accent-text transition-colors"
+        >
+          <div>
+            <h2 className="font-semibold text-fg group-hover:text-accent-text transition-colors">Provisioning statistics</h2>
+            <p className="text-sm text-fg-muted">Review Virtual Machine provisioning times</p>
+          </div>
+        </Link>
       </div>
     </div>
   );

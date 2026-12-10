@@ -8,6 +8,8 @@ use utoipa::OpenApi;
         crate::admin_overview::admin_overview,
         crate::admin_overview::admin_project_usage,
         crate::admin_overview::admin_set_project_quota,
+        crate::stats::provisioning_stats,
+        crate::stats::provisioning_stats_csv,
         crate::admin_settings::list_settings,
         crate::admin_settings::put_setting,
         crate::auth::shapes::list_shapes,
@@ -25,6 +27,7 @@ use utoipa::OpenApi;
     ),
     components(schemas(
         crate::admin_overview::OverviewView,
+        crate::stats::ProvisioningStat,
         crate::admin_settings::SettingView,
         crate::admin_settings::SettingRequest,
         crate::admin_overview::VmCounts,

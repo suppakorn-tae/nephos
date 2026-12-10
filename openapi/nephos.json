@@ -1257,6 +1257,146 @@
         }
       }
     },
+    "/api/admin/provisioning/stats": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "provisioning_stats",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Rolling window in days.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 30,
+              "maximum": 30,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provisioning timings by image build, host and step",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProvisioningStat"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid days",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrators only",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/provisioning/stats.csv": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "provisioning_stats_csv",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Rolling window in days.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 30,
+              "maximum": 30,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provisioning timings as a downloadable CSV",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid days",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrators only",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/settings": {
       "get": {
         "tags": [
@@ -6493,6 +6633,14 @@
             ],
             "format": "int64",
             "description": "The generation the operation applies."
+          },
+          "typical_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Typical provisioning time in seconds, when enough similar creates have finished."
           }
         }
       },
@@ -6811,6 +6959,58 @@
           "scopes": {
             "type": "string",
             "description": "Scopes to request."
+          }
+        }
+      },
+      "ProvisioningStat": {
+        "type": "object",
+        "required": [
+          "step",
+          "runs",
+          "median_seconds",
+          "p95_seconds"
+        ],
+        "properties": {
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_build_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "median_seconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "p95_seconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "step": {
+            "type": "string"
           }
         }
       },

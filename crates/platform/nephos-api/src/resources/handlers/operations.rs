@@ -39,6 +39,16 @@ pub async fn get_operation(
         None if caller.is_admin() => {}
         None => return Err(Error::NotFound.into()),
     }
+    let typical_seconds = match op.resource_id {
+        Some(vm_id)
+            if op.resource_kind == "vm"
+                && op.action == "create"
+                && matches!(op.status.as_str(), "queued" | "running" | "waiting") =>
+        {
+            crate::stats::typical_seconds(pool, vm_id).await?
+        }
+        _ => None,
+    };
     let steps = sqlx::query_as(
         "select seq, name, started_at, finished_at, outcome::text as outcome \
          from operation_steps where operation_id = $1 order by seq",
@@ -59,6 +69,7 @@ pub async fn get_operation(
         error_hint: op.error_hint,
         created_at: op.created_at,
         finished_at: op.finished_at,
+        typical_seconds,
         steps,
     }))
 }

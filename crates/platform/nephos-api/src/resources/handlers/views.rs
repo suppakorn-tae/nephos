@@ -159,6 +159,8 @@ pub struct OperationView {
     /// Finished at, UTC.
     #[serde(with = "time::serde::rfc3339::option")]
     pub finished_at: Option<OffsetDateTime>,
+    /// Typical provisioning time in seconds, when enough similar creates have finished.
+    pub typical_seconds: Option<f64>,
     /// The steps recorded so far, in order.
     pub steps: Vec<StepView>,
 }

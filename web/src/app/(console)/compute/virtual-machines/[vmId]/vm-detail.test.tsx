@@ -46,7 +46,7 @@ describe('VmDetail', () => {
   it('shows live steps with elapsed time and advances them over SSE', async () => {
     const op = vi
       .fn()
-      .mockResolvedValueOnce({ data: operation(), error: null })
+      .mockResolvedValueOnce({ data: operation({ typical_seconds: 90 }), error: null })
       .mockResolvedValue({
         data: operation({
           status: 'succeeded',
@@ -64,7 +64,7 @@ describe('VmDetail', () => {
     });
     render(<VmDetail api={api} />, { wrapper: Providers });
     expect(await screen.findByText('Clone')).toBeTruthy();
-    expect(screen.getByText(/Elapsed/)).toBeTruthy();
+    expect(screen.getByText(/Elapsed .*Usually about 1 min 30 s/)).toBeTruthy();
     expect(screen.getByText('1 of 2')).toBeTruthy();
     act(() => {
       FakeEventSource.last.open();
