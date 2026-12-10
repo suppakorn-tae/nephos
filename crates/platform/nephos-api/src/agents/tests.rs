@@ -198,17 +198,33 @@ async fn report_stores_the_agent_version() {
 
 #[tokio::test]
 async fn report_refuses_an_agent_version_over_64_chars() {
+    assert_report_version_rejected(
+        &"v".repeat(65),
+        "agent_version is longer than 64 characters",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn report_refuses_an_agent_version_with_a_nul_character() {
+    assert_report_version_rejected("0.3.\0.2", "agent_version contains a NUL character").await;
+}
+
+async fn assert_report_version_rejected(agent_version: &str, detail: &str) {
     let Some(server) = Server::start(true, None).await else {
         return;
     };
     let host = add_version_reporter(&server).await;
-    sqlx::query("update hosts set agent_version = '0.3.1' where id = $1")
-        .bind(host)
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update hosts set agent_version = '0.3.1', agent_seen_at = '2000-01-01 00:00:00+00'
+         where id = $1",
+    )
+    .bind(host)
+    .execute(&server.pool)
+    .await
+    .unwrap();
     let mut report = report_body(host, 4, Some("MASTER"));
-    report["agent_version"] = json!("v".repeat(65));
+    report["agent_version"] = json!(agent_version);
     let (status, body) = server
         .call(
             Method::POST,
@@ -217,21 +233,18 @@ async fn report_refuses_an_agent_version_over_64_chars() {
             Some(report),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["detail"], "agent_version is longer than 64 characters");
-    let stored: (
-        Option<String>,
-        i64,
-        Option<String>,
-        Option<time::OffsetDateTime>,
-    ) = sqlx::query_as(
-        "select agent_version, applied_version, vrrp_state, agent_seen_at from hosts where id = $1",
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["detail"], detail);
+    let stored: (Option<String>, i64, Option<String>, bool) = sqlx::query_as(
+        "select agent_version, applied_version, vrrp_state,
+                agent_seen_at = '2000-01-01 00:00:00+00'::timestamptz
+         from hosts where id = $1",
     )
     .bind(host)
     .fetch_one(&server.pool)
     .await
     .unwrap();
-    assert_eq!(stored, (Some("0.3.1".into()), 0, None, None));
+    assert_eq!(stored, (Some("0.3.1".into()), 0, None, true));
 }
 
 #[tokio::test]

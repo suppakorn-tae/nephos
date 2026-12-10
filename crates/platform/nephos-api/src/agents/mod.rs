@@ -308,6 +308,12 @@ async fn report(
             "agent_version is longer than 64 characters".into(),
         ));
     }
+    // PostgreSQL text cannot store a NUL character.
+    if agent_version.contains('\0') {
+        return Err(AgentError::BadRequest(
+            "agent_version contains a NUL character".into(),
+        ));
+    }
     let applied = i64::try_from(report.applied_version)
         .map_err(|_| AgentError::BadRequest("applied_version is out of range".into()))?;
     let vrrp = summarise_vrrp(&report);
