@@ -144,8 +144,12 @@ The throwaway VNet is deleted and applied again at the end, and the script
 starts by cleaning up a leftover `labtmp`, so re-running it (or a workflow
 re-run) gives the same result.
 
-Result on the last green lab run: pending — the first `pve-lab` run of this PR
-fills this in.
+Result on the last green lab run: run 48544717598 (head `d090172`, 2026-12-10) —
+passed: six applies (3 rounds × create+delete), each 7 s after the create and
+8 s after the delete; the cross-host leg lost nothing (580/580 received,
+longest gap 1.08 s) and the egress leg received 576/589 — 13 lost, distributed
+4+5+4 across the rounds with no gap over 1.06 s; worst gap 1.08 s against the
+5 s limit (total 126 s).
 
 ## Run it locally
 
