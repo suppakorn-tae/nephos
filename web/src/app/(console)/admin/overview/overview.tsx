@@ -2,6 +2,9 @@
 
 'use client';
 
+import { useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { QuotaDialog } from './quota-dialog';
 import { ProgressBar } from 'react-aria-components';
 import type { components } from '@/api/schema';
 import { Badge } from '@/components/ui/badge';
@@ -187,8 +190,16 @@ export function Overview({
   overview: OverviewView | undefined;
   projects: ProjectUsage[] | undefined;
 }) {
+  const [selected, setSelected] = useState<ProjectUsage | null>(null);
+  const [updates, setUpdates] = useState<Record<string, ProjectUsage>>({});
+  const columns: DataTableColumn<ProjectUsage>[] = [...projectColumns, {
+    id: 'actions', header: 'Actions', cell: (row) => (
+      <Button variant="secondary" onPress={() => setSelected(row)} aria-label={`Edit quota for ${row.name}`}>Edit quota</Button>
+    ),
+  }];
   return (
     <>
+      {selected && <QuotaDialog project={selected} onClose={() => setSelected(null)} onSaved={(updated) => setUpdates((previous) => ({ ...previous, [updated.id]: updated }))} />}
       {overview ? (
         <CountsAndHosts overview={overview} />
       ) : (
@@ -199,8 +210,8 @@ export function Overview({
         {projects ? (
           <DataTable
             aria-label="Projects"
-            columns={projectColumns}
-            rows={projects}
+            columns={columns}
+            rows={projects.map((project) => updates[project.id] ?? project)}
             emptyState={{ title: 'No projects' }}
           />
         ) : (
