@@ -1,14 +1,16 @@
-//! Golden tests for the egress planes: the VRF route plane (exact batch text
-//! and `ip` commands, against a fake host — no route is touched) and the
-//! nftables renderer (the reference fixture, byte for byte).
+//! Golden tests for the egress planes: the VRF route plane (the #486
+//! migration — a stale default the older agent installed is removed exactly
+//! once, the SDN's BGP steering default is never touched) and the nftables
+//! renderer (the reference fixture, byte for byte), against a fake host: no
+//! route or rule on the machine is touched.
 
 use nephos_core::ResourceId;
 use nephos_proto::{ConfigSection, EgressSnat, NatRule, OneToOneNat, VPC_MTU, VrfEgressRoute};
 
 use super::nft::{GUARDED, render_nft};
 use super::plane::EgressPlane;
-use super::routes::{RoutePlane, route_batch};
-use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane};
+use super::routes::{RoutePlane, del_from_line, is_agent_owned};
+use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, HostCall, HostError, Output};
 
 /// The reference's proven values (docs/egress-reference.md): the egress
@@ -62,7 +64,9 @@ fn route_plane(
 ) -> (RoutePlane<FileDataPlane, FakeHost>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let inner = FileDataPlane::new(dir.path().to_owned());
-    inner.apply(ConfigSection::VrfRoutes, stored).unwrap();
+    inner
+        .apply(ConfigSection::VrfRoutes, stored, &empty_config())
+        .unwrap();
     (RoutePlane::with_host(inner, FakeHost::new(responses)), dir)
 }
 
@@ -77,57 +81,101 @@ fn show_call(table: &str) -> HostCall {
     }
 }
 
-/// The reference proves one default route per VRF out of the egress device;
-/// this is the batch line it becomes.
+/// The exact `route del` that removes a default the older agent installed
+/// (#486's migration): the selector carries the live line's own `via`, `dev`,
+/// `src` and `mtu`, so only that route matches — and a line that is not in
+/// the agent's shape yields no del at all.
 #[test]
-fn one_route_matches_the_reference() {
+fn the_agent_old_default_is_recognised_and_removed_exactly() {
+    let line = "default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 proto boot";
+    assert!(is_agent_owned(line));
     assert_eq!(
-        route_batch(&[], &[route(1001)]),
-        "route replace default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 table 1001\n"
+        del_from_line(line, 1001).as_deref(),
+        Some(
+            "route del default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 table 1001\n"
+        )
+    );
+    assert_eq!(
+        del_from_line(
+            "default via 198.51.100.1 dev vrfbr1001 proto bgp metric 20 onlink",
+            1001
+        ),
+        None
     );
 }
 
-/// A VPC that left the config gets its `route del` — after the plane checked
-/// the table still holds the route, so the del cannot fail the batch.
+/// The fingerprint that separates the agent's old default from every other
+/// default in the table: the `default` prefix plus the exact `via`/`dev`/`src`/
+/// `mtu` shape the old `route replace` wrote — and never `proto bgp`, the
+/// SDN's steering default that the BACKUP rides (#486).
 #[test]
-fn removed_vpc_gets_deleted() {
-    let kept = route(1001);
-    let removed = route(1002);
+fn the_agent_owned_fingerprint_is_exact() {
+    // The older agent's default: `default` + via/dev/src/mtu, any protocol.
+    assert!(is_agent_owned(
+        "default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 proto boot"
+    ));
+    // The SDN's steering default: `proto bgp` disqualifies it — this is the
+    // BACKUP's egress path and must survive every reconciliation (#486).
+    assert!(!is_agent_owned(
+        "default via 198.51.100.1 dev vrfbr1001 proto bgp metric 20 onlink"
+    ));
+    // A default missing any of the agent's tokens is not the agent's.
+    assert!(!is_agent_owned(
+        "default via 198.51.100.1 dev vmbr1.98 proto static"
+    ));
+    assert!(!is_agent_owned(
+        "default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10"
+    ));
+    // A non-default route never matches.
+    assert!(!is_agent_owned(
+        "198.51.100.0/24 dev vmbr1.98 proto kernel scope link src 198.51.100.11"
+    ));
+    // Pair matching, not substring: even behind the agent's full shape,
+    // `proto bgp` disqualifies.
+    assert!(!is_agent_owned(
+        "default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 proto bgp"
+    ));
+}
 
-    // The pure contract: a previous route whose vrf_id is not wanted renders
-    // its `route del` before the replacements.
-    let batch = "route del default table 1002\nroute replace default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 table 1001\n";
-    assert_eq!(
-        route_batch(
-            &[kept.clone(), removed.clone()],
-            std::slice::from_ref(&kept),
-        ),
-        batch
-    );
-
-    // Through the plane: the table still holds the removed route, so the del
-    // is kept, and the batch is the golden text above.
-    let both = stored(&[kept.clone(), removed]);
-    let one = stored(&[kept]);
+/// #486's migration: a table that still holds a default the older agent
+/// installed gets exactly one `route del` — built from the live line's own
+/// tokens, the tables checked in `vrf_id` order — and nothing else. The
+/// stored text advances to the new config.
+#[test]
+fn a_stale_agent_default_is_removed_once() {
+    let rendered = stored(&[route(1001), route(1002)]);
     let (plane, dir) = route_plane(
-        &both,
+        &rendered,
         [
-            // `ip route show table 1002 default`: the route is still there.
-            Ok(ok("default via 198.51.100.1 dev vmbr1.98 proto static\n")),
+            // `ip route show table 1001 default`: clean — only the SDN's
+            // steering default is there.
+            Ok(ok(
+                "default via 198.51.100.1 dev vrfbr1001 proto bgp metric 20 onlink\n",
+            )),
+            // `ip route show table 1002 default`: the older agent's default.
+            Ok(ok(
+                "default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 proto boot\n",
+            )),
             // The batch itself.
             Ok(ok("")),
         ],
     );
-    plane.apply(ConfigSection::VrfRoutes, &one).unwrap();
+    plane
+        .apply(ConfigSection::VrfRoutes, &rendered, &empty_config())
+        .unwrap();
 
     assert_eq!(
         plane.host().calls(),
         [
+            show_call("1001"),
             show_call("1002"),
             HostCall {
                 program: "ip".to_owned(),
                 args: vec!["-force".to_owned(), "-batch".to_owned(), "-".to_owned()],
-                stdin: Some(batch.as_bytes().to_vec()),
+                stdin: Some(
+                    b"route del default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 table 1002\n"
+                        .to_vec()
+                ),
             },
         ]
     );
@@ -136,72 +184,115 @@ fn removed_vpc_gets_deleted() {
     let observer = FileDataPlane::new(dir.path().to_owned());
     assert_eq!(
         observer
-            .current(ConfigSection::VrfRoutes)
+            .current(ConfigSection::VrfRoutes, &empty_config())
             .unwrap()
             .as_deref(),
-        Some(one.as_str())
+        Some(rendered.as_str())
     );
 }
 
-/// Unchanged routes render `replace` only — never a `del` — and the batch is
-/// sorted by vrf_id whatever order the lists came in.
+/// The agent installs no default route in the VRF table any more (#486): the
+/// MASTER's egress follows the VIP through the keepalived policy route, the
+/// BACKUP rides the BGP steering — so a clean config runs only the read-only
+/// checks and never a mutating `ip` command.
 #[test]
-fn unchanged_routes_render_replace_only() {
-    let a = route(1001);
-    let b = route(1002);
-
-    // The pure contract: same lists in, same batch out, sorted by vrf_id,
-    // with no `del` at all.
-    let expected = "route replace default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 table 1001\nroute replace default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 table 1002\n";
-    assert_eq!(
-        route_batch(&[a.clone(), b.clone()], &[a.clone(), b.clone()]),
-        expected
-    );
-    assert_eq!(route_batch(&[b.clone(), a.clone()], &[b, a]), expected);
-
-    // Through the plane: an unchanged config runs exactly one batch — the
-    // replaces — with no liveness checks and no dels.
+fn a_clean_config_runs_no_mutating_command() {
     let rendered = stored(&[route(1001), route(1002)]);
-    let (plane, _dir) = route_plane(&rendered, [Ok(ok(""))]);
-    plane.apply(ConfigSection::VrfRoutes, &rendered).unwrap();
+    let (plane, _dir) = route_plane(&rendered, [Ok(ok("")), Ok(ok(""))]);
+    plane
+        .apply(ConfigSection::VrfRoutes, &rendered, &empty_config())
+        .unwrap();
     assert_eq!(
         plane.host().calls(),
-        [HostCall {
-            program: "ip".to_owned(),
-            args: vec!["-force".to_owned(), "-batch".to_owned(), "-".to_owned()],
-            stdin: Some(expected.as_bytes().to_vec()),
-        }]
+        [show_call("1001"), show_call("1002")],
+        "only the read-only checks may run: the agent installs no default route any more"
     );
 }
 
-/// `current` returns the stored text only while the host shows the wanted
-/// default route; a missing route — or a table the kernel no longer knows —
-/// counts as not in place, so the cycle applies again.
+/// `current` returns the stored text while no table holds a default the agent
+/// installed: an empty table, the SDN's BGP steering default, or a table the
+/// kernel no longer knows all count as in place — only a stale agent default
+/// means the section is not yet applied (#486).
 #[test]
-fn missing_route_counts_as_not_in_place() {
+fn only_a_stale_agent_default_counts_as_not_in_place() {
     let rendered = stored(&[route(1001)]);
 
-    // The table shows the route: the stored text stands.
+    // The table holds the SDN's steering default: in place.
     let (plane, _dir) = route_plane(
         &rendered,
         [Ok(ok(
-            "default via 198.51.100.1 dev vmbr1.98 proto static src 198.51.100.10 mtu 1450\n",
+            "default via 198.51.100.1 dev vrfbr1001 proto bgp metric 20 onlink\n",
         ))],
     );
     assert_eq!(
-        plane.current(ConfigSection::VrfRoutes).unwrap().as_deref(),
+        plane
+            .current(ConfigSection::VrfRoutes, &empty_config())
+            .unwrap()
+            .as_deref(),
+        Some(rendered.as_str())
+    );
+    assert_eq!(plane.host().calls(), [show_call("1001")]);
+
+    // The table holds the older agent's default: not in place, so the cycle
+    // applies again and removes it.
+    let (plane, _dir) = route_plane(
+        &rendered,
+        [Ok(ok(
+            "default via 198.51.100.1 dev vmbr1.98 src 198.51.100.10 mtu 1450 proto boot\n",
+        ))],
+    );
+    assert_eq!(
+        plane
+            .current(ConfigSection::VrfRoutes, &empty_config())
+            .unwrap(),
+        None
+    );
+
+    // An empty table: in place — nothing for the agent to remove.
+    let (plane, _dir) = route_plane(&rendered, [Ok(ok(""))]);
+    assert_eq!(
+        plane
+            .current(ConfigSection::VrfRoutes, &empty_config())
+            .unwrap()
+            .as_deref(),
         Some(rendered.as_str())
     );
 
-    // The table shows no default: missing, not in place.
-    let (plane, _dir) = route_plane(&rendered, [Ok(ok(""))]);
-    assert_eq!(plane.current(ConfigSection::VrfRoutes).unwrap(), None);
-    assert_eq!(plane.host().calls(), [show_call("1001")]);
-
     // The kernel no longer knows the table — the VRF is gone and `ip` exits
-    // 2: also missing, not an error.
+    // 2: in place, not an error.
     let (plane, _dir) = route_plane(&rendered, [table_gone()]);
-    assert_eq!(plane.current(ConfigSection::VrfRoutes).unwrap(), None);
+    assert_eq!(
+        plane
+            .current(ConfigSection::VrfRoutes, &empty_config())
+            .unwrap()
+            .as_deref(),
+        Some(rendered.as_str())
+    );
+}
+
+/// #486's core promise: the SDN's BGP steering default — the BACKUP's egress
+/// path — survives every reconciliation. `current` counts it as in place, and
+/// `apply` neither deletes nor even plans over it: the only `ip` writes the
+/// plane can ever issue are dels of the agent's own old default.
+#[test]
+fn the_bgp_steering_default_is_never_deleted() {
+    let rendered = stored(&[route(1001)]);
+    let bgp = "default via 198.51.100.1 dev vrfbr1001 proto bgp metric 20 onlink\n";
+    let (plane, _dir) = route_plane(&rendered, [Ok(ok(bgp)), Ok(ok(bgp))]);
+    // `current`: the steering default is in place — the stored text stands.
+    assert_eq!(
+        plane
+            .current(ConfigSection::VrfRoutes, &empty_config())
+            .unwrap()
+            .as_deref(),
+        Some(rendered.as_str())
+    );
+    // `apply`: the table is checked, found free of agent routes, and nothing
+    // is written — no batch, no del.
+    plane
+        .apply(ConfigSection::VrfRoutes, &rendered, &empty_config())
+        .unwrap();
+    assert_eq!(plane.host().calls(), [show_call("1001"), show_call("1001")]);
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +435,9 @@ fn nat_plane(
     let dir = tempfile::tempdir().unwrap();
     let inner = FileDataPlane::new(dir.path().to_owned());
     if let Some(text) = stored {
-        inner.apply(ConfigSection::NatRules, text).unwrap();
+        inner
+            .apply(ConfigSection::NatRules, text, &empty_config())
+            .unwrap();
     }
     (EgressPlane::with_host(inner, FakeHost::new(responses)), dir)
 }
@@ -388,7 +481,9 @@ fn apply_checks_then_loads_then_stores() {
     let text = render_nft(&rules);
     let rendered = serde_json::to_string_pretty(&rules).unwrap();
     let (plane, dir) = nat_plane(None, [forwarding_on(), Ok(ok("")), Ok(ok(""))]);
-    plane.apply(ConfigSection::NatRules, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::NatRules, &rendered, &empty_config())
+        .unwrap();
 
     assert_eq!(
         plane.host().calls(),
@@ -402,7 +497,7 @@ fn apply_checks_then_loads_then_stores() {
     let observer = FileDataPlane::new(dir.path().to_owned());
     assert_eq!(
         observer
-            .current(ConfigSection::NatRules)
+            .current(ConfigSection::NatRules, &empty_config())
             .unwrap()
             .as_deref(),
         Some(rendered.as_str())
@@ -423,14 +518,21 @@ fn a_failing_forwarding_step_loads_nothing() {
         stderr: "sysctl: cannot stat /proc/sys/net/ipv4/ip_forward: Permission denied\n".to_owned(),
     });
     let (plane, dir) = nat_plane(None, [failed]);
-    let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
+    let error = plane
+        .apply(ConfigSection::NatRules, &rendered, &empty_config())
+        .unwrap_err();
     assert!(matches!(
         error,
         DataPlaneError::Host(HostError::Failed { .. })
     ));
     assert_eq!(plane.host().calls(), [forwarding_call()]);
     let observer = FileDataPlane::new(dir.path().to_owned());
-    assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(
+        observer
+            .current(ConfigSection::NatRules, &empty_config())
+            .unwrap(),
+        None
+    );
 }
 
 /// No rules: no egress to forward for, so no `sysctl` runs — the empty table
@@ -439,7 +541,9 @@ fn a_failing_forwarding_step_loads_nothing() {
 fn empty_rules_do_not_touch_forwarding() {
     let empty = render_nft(&[]);
     let (plane, _dir) = nat_plane(None, [Ok(ok("")), Ok(ok(""))]);
-    plane.apply(ConfigSection::NatRules, "[]").unwrap();
+    plane
+        .apply(ConfigSection::NatRules, "[]", &empty_config())
+        .unwrap();
     assert_eq!(
         plane.host().calls(),
         [
@@ -468,7 +572,9 @@ fn a_failing_check_loads_nothing_and_stores_nothing() {
 
     // The check fails: no load ran, nothing was stored.
     let (plane, dir) = nat_plane(None, [forwarding_on(), failed()]);
-    let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
+    let error = plane
+        .apply(ConfigSection::NatRules, &rendered, &empty_config())
+        .unwrap_err();
     assert!(matches!(
         error,
         DataPlaneError::Host(HostError::Failed { .. })
@@ -478,11 +584,18 @@ fn a_failing_check_loads_nothing_and_stores_nothing() {
         [forwarding_call(), nft_call(&["-c", "-f", "-"], Some(&text))]
     );
     let observer = FileDataPlane::new(dir.path().to_owned());
-    assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(
+        observer
+            .current(ConfigSection::NatRules, &empty_config())
+            .unwrap(),
+        None
+    );
 
     // The check passes but the load fails: same promise — nothing stored.
     let (plane, dir) = nat_plane(None, [forwarding_on(), Ok(ok("")), failed()]);
-    let error = plane.apply(ConfigSection::NatRules, &rendered).unwrap_err();
+    let error = plane
+        .apply(ConfigSection::NatRules, &rendered, &empty_config())
+        .unwrap_err();
     assert!(matches!(
         error,
         DataPlaneError::Host(HostError::Failed { .. })
@@ -496,7 +609,12 @@ fn a_failing_check_loads_nothing_and_stores_nothing() {
         ]
     );
     let observer = FileDataPlane::new(dir.path().to_owned());
-    assert_eq!(observer.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(
+        observer
+            .current(ConfigSection::NatRules, &empty_config())
+            .unwrap(),
+        None
+    );
 }
 
 /// `current` returns the stored text only while `nft list table inet nephos`
@@ -511,7 +629,10 @@ fn missing_table_counts_as_not_in_place() {
     // The table is there: the stored text stands, after the liveness check.
     let (plane, _dir) = nat_plane(Some(&rendered), [Ok(ok("table inet nephos {\n}\n"))]);
     assert_eq!(
-        plane.current(ConfigSection::NatRules).unwrap().as_deref(),
+        plane
+            .current(ConfigSection::NatRules, &empty_config())
+            .unwrap()
+            .as_deref(),
         Some(rendered.as_str())
     );
     assert_eq!(plane.host().calls(), [list_table_call()]);
@@ -523,12 +644,22 @@ fn missing_table_counts_as_not_in_place() {
         stderr: "Could not open file ...: No such file or directory\n".to_owned(),
     });
     let (plane, _dir) = nat_plane(Some(&rendered), [gone]);
-    assert_eq!(plane.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(
+        plane
+            .current(ConfigSection::NatRules, &empty_config())
+            .unwrap(),
+        None
+    );
     assert_eq!(plane.host().calls(), [list_table_call()]);
 
     // Nothing stored: no host command runs.
     let (plane, _dir) = nat_plane(None, []);
-    assert_eq!(plane.current(ConfigSection::NatRules).unwrap(), None);
+    assert_eq!(
+        plane
+            .current(ConfigSection::NatRules, &empty_config())
+            .unwrap(),
+        None
+    );
     assert_eq!(plane.host().calls(), []);
 }
 
@@ -538,17 +669,22 @@ fn missing_table_counts_as_not_in_place() {
 fn other_sections_pass_through() {
     let (plane, dir) = nat_plane(None, []);
     let routes = stored(&[route(1001)]);
-    plane.apply(ConfigSection::VrfRoutes, &routes).unwrap();
+    plane
+        .apply(ConfigSection::VrfRoutes, &routes, &empty_config())
+        .unwrap();
     assert_eq!(plane.host().calls(), []);
     assert_eq!(
-        plane.current(ConfigSection::VrfRoutes).unwrap().as_deref(),
+        plane
+            .current(ConfigSection::VrfRoutes, &empty_config())
+            .unwrap()
+            .as_deref(),
         Some(routes.as_str())
     );
     // The store went to `inner`, not to the plane.
     let observer = FileDataPlane::new(dir.path().to_owned());
     assert_eq!(
         observer
-            .current(ConfigSection::VrfRoutes)
+            .current(ConfigSection::VrfRoutes, &empty_config())
             .unwrap()
             .as_deref(),
         Some(routes.as_str())

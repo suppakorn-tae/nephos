@@ -8,7 +8,7 @@ use nephos_proto::{ApplyOutcome, ConfigSection, Severity};
 
 use super::*;
 use crate::cycle::{Agent, CycleOutcome};
-use crate::dataplane::FileDataPlane;
+use crate::dataplane::{FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, Host, HostCall, HostError};
 use crate::state::StateDir;
 use crate::tests::{FakePanel, HOST};
@@ -332,26 +332,27 @@ fn the_write_argv_is_fixed_and_the_config_text_only_travels_on_stdin() {
 fn plane_applies_then_reports_nothing_to_do_and_heals_a_rebuilt_container() {
     let dir = tempfile::tempdir().unwrap();
     let plane = plane(FakePct::with_managed(&[10_500]), &dir);
+    let config = empty_config();
     let rendered = serde_json::to_string_pretty(&vec![gateway()]).unwrap();
     let s = ConfigSection::Gateways;
 
-    assert_eq!(plane.current(s).unwrap(), None);
-    plane.apply(s, &rendered).unwrap();
+    assert_eq!(plane.current(s, &config).unwrap(), None);
+    plane.apply(s, &rendered, &config).unwrap();
     assert_eq!(
-        plane.current(s).unwrap().as_deref(),
+        plane.current(s, &config).unwrap().as_deref(),
         Some(rendered.as_str())
     );
     let writes = plane.pct.mutating().len();
-    plane.apply(s, &rendered).unwrap();
+    plane.apply(s, &rendered, &config).unwrap();
     assert_eq!(plane.pct.mutating().len(), writes);
 
     // The container is rebuilt empty: the stored config brings it back.
     plane.pct.files.lock().unwrap().clear();
     plane.pct.active.lock().unwrap().clear();
-    assert_eq!(plane.current(s).unwrap(), None);
-    plane.apply(s, &rendered).unwrap();
+    assert_eq!(plane.current(s, &config).unwrap(), None);
+    plane.apply(s, &rendered, &config).unwrap();
     assert_eq!(
-        plane.current(s).unwrap().as_deref(),
+        plane.current(s, &config).unwrap().as_deref(),
         Some(rendered.as_str())
     );
 }
@@ -360,14 +361,19 @@ fn plane_applies_then_reports_nothing_to_do_and_heals_a_rebuilt_container() {
 fn zero_reservations_is_dns_only_and_stable() {
     let dir = tempfile::tempdir().unwrap();
     let plane = plane(FakePct::with_managed(&[10_500]), &dir);
+    let config = empty_config();
     let mut g = gateway();
     g.reservations.clear();
     let rendered = serde_json::to_string_pretty(&vec![g]).unwrap();
-    plane.apply(ConfigSection::Gateways, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::Gateways, &rendered, &config)
+        .unwrap();
     let text = plane.pct.files.lock().unwrap()[&10_500].clone();
     assert!(text.contains("domain=app.internal") && !text.contains("dhcp-range"));
     let writes = plane.pct.mutating().len();
-    plane.apply(ConfigSection::Gateways, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::Gateways, &rendered, &config)
+        .unwrap();
     assert_eq!(plane.pct.mutating().len(), writes);
 }
 
@@ -375,14 +381,18 @@ fn zero_reservations_is_dns_only_and_stable() {
 fn dry_run_through_the_plane_makes_no_mutating_call() {
     let dir = tempfile::tempdir().unwrap();
     let plane = plane(FakePct::with_managed(&[10_500]), &dir);
+    let config = empty_config();
     let rendered = serde_json::to_string_pretty(&vec![gateway()]).unwrap();
-    plane.apply(ConfigSection::NatRules, "[]").unwrap();
+    plane.apply(ConfigSection::NatRules, "[]", &config).unwrap();
     plane
         .inner
-        .apply(ConfigSection::Gateways, &rendered)
+        .apply(ConfigSection::Gateways, &rendered, &config)
         .unwrap(); // stored, container empty
     let before = plane.pct.mutating().len();
-    assert_eq!(plane.current(ConfigSection::Gateways).unwrap(), None);
+    assert_eq!(
+        plane.current(ConfigSection::Gateways, &config).unwrap(),
+        None
+    );
     assert_eq!(plane.pct.mutating().len(), before);
 }
 
@@ -390,7 +400,8 @@ fn dry_run_through_the_plane_makes_no_mutating_call() {
 fn other_sections_never_reach_pct() {
     let dir = tempfile::tempdir().unwrap();
     let plane = plane(FakePct::default(), &dir);
-    plane.apply(ConfigSection::NatRules, "[]").unwrap();
+    let config = empty_config();
+    plane.apply(ConfigSection::NatRules, "[]", &config).unwrap();
     assert!(plane.pct.calls.lock().unwrap().is_empty());
 }
 
@@ -400,9 +411,12 @@ fn a_missing_container_is_reported_and_the_others_are_still_configured() {
     let pct = FakePct::with_managed(&[10_500, 10_501]);
     pct.missing.lock().unwrap().insert(10_500);
     let plane = plane(pct, &dir);
+    let config = empty_config();
     let rendered =
         serde_json::to_string_pretty(&vec![gateway(), gateway_with(10_501, "b.internal")]).unwrap();
-    let error = plane.apply(ConfigSection::Gateways, &rendered).unwrap_err();
+    let error = plane
+        .apply(ConfigSection::Gateways, &rendered, &config)
+        .unwrap_err();
     assert!(error.to_string().contains("10500"), "{error}");
     assert!(plane.pct.files.lock().unwrap().contains_key(&10_501));
 }
@@ -614,5 +628,9 @@ fn the_guard_runs_before_any_install() {
         state.path(),
     );
     let rendered = serde_json::to_string(&vec![gateway()]).unwrap();
-    assert!(plane.apply(ConfigSection::Gateways, &rendered).is_err());
+    assert!(
+        plane
+            .apply(ConfigSection::Gateways, &rendered, &empty_config())
+            .is_err()
+    );
 }

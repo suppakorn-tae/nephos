@@ -125,7 +125,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
         let mut plan = Vec::new();
         for section in SECTIONS {
             let wanted = render(&config, section)?;
-            if self.dataplane.current(section)?.as_deref() != Some(wanted.as_str()) {
+            if self.dataplane.current(section, &config)?.as_deref() != Some(wanted.as_str()) {
                 plan.push(PlannedChange { section });
             }
         }
@@ -137,7 +137,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
         let mut messages = Vec::new();
         for change in &plan {
             let result = render(&config, change.section)
-                .and_then(|wanted| self.dataplane.apply(change.section, &wanted));
+                .and_then(|wanted| self.dataplane.apply(change.section, &wanted, &config));
             match result {
                 Ok(()) => changed.push(change.section),
                 Err(error) => messages.push(ApplyMessage {

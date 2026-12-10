@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use nephos_proto::{AgentReport, ApplyOutcome, ConfigSection};
+use nephos_proto::{AgentReport, ApplyOutcome, ConfigSection, DesiredHostConfig};
 
 use crate::cycle::{Agent, CycleOutcome};
 use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane};
@@ -72,11 +72,20 @@ impl CountingPlane {
 }
 
 impl DataPlane for &CountingPlane {
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
+    fn current(
+        &self,
+        section: ConfigSection,
+        _config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError> {
         let name = crate::dataplane::section_name(section);
         Ok(self.sections.lock().unwrap().get(name).cloned())
     }
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        _config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError> {
         *self.writes.lock().unwrap() += 1;
         self.sections
             .lock()

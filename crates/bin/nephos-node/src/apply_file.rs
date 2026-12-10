@@ -52,7 +52,7 @@ pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileO
     let mut plan = Vec::new();
     for section in SECTIONS {
         let wanted = render(&config, section)?;
-        if dataplane.current(section)?.as_deref() != Some(wanted.as_str()) {
+        if dataplane.current(section, &config)?.as_deref() != Some(wanted.as_str()) {
             plan.push(section);
         }
     }
@@ -60,7 +60,8 @@ pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileO
     let mut changed = Vec::new();
     let mut errors = Vec::new();
     for section in plan {
-        let result = render(&config, section).and_then(|wanted| dataplane.apply(section, &wanted));
+        let result =
+            render(&config, section).and_then(|wanted| dataplane.apply(section, &wanted, &config));
         match result {
             Ok(()) => changed.push(section),
             Err(error) => errors.push((section, error)),
@@ -74,7 +75,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use nephos_proto::{ConfigSection, ProtocolError};
+    use nephos_proto::{ConfigSection, DesiredHostConfig, ProtocolError};
 
     use super::run;
     use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, SECTIONS, section_name};
@@ -93,7 +94,7 @@ mod tests {
         "nat_rules": [{"type": "egress_snat",
             "vpc_id": "01936f8a-0000-7000-8000-000000000001",
             "subnet_id": "01936f8a-0000-7000-8000-000000000002",
-            "subnet": "172.16.7.0", "vrf_id": 40,
+            "subnet": "172.16.7.0", "vrf_device": "vrf_test", "vrf_id": 40,
             "source_address": "10.10.40.2", "egress_interface": "vmbr0.98"}],
         "vrf_routes": [{"vpc_id": "01936f8a-0000-7000-8000-000000000001",
             "vrf_id": 40, "default_via": "10.10.40.1",
@@ -128,12 +129,21 @@ mod tests {
     }
 
     impl DataPlane for Arc<Recording> {
-        fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
-            self.inner.current(section)
+        fn current(
+            &self,
+            section: ConfigSection,
+            config: &DesiredHostConfig,
+        ) -> Result<Option<String>, DataPlaneError> {
+            self.inner.current(section, config)
         }
-        fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+        fn apply(
+            &self,
+            section: ConfigSection,
+            rendered: &str,
+            config: &DesiredHostConfig,
+        ) -> Result<(), DataPlaneError> {
             self.applied.lock().unwrap().push(section);
-            self.inner.apply(section, rendered)
+            self.inner.apply(section, rendered, config)
         }
     }
 
@@ -188,14 +198,15 @@ mod tests {
         let recorder = Arc::new(Recording::new(rendered.clone()));
         // The commands the chain runs for CONFIG on a fresh state dir, in
         // order: the IPv4 forwarding prerequisite (the config has nat_rules),
-        // nft check + load, the VRF route batch, the keepalived script-user
-        // check + conf test + reload (#484). No gateways, so no `pct` command
+        // nft check + load, the keepalived script-user check + conf test +
+        // reload (#484). The route plane installs nothing (#486), so no `ip`
+        // command runs in the first pass. No gateways, so no `pct` command
         // runs at all. The last two responses are the second run's read-only
-        // existence checks: the nephos table still exists and the VRF's
-        // default route still points via the gateway.
+        // checks: the nephos table still exists, and the VRF table holds only
+        // the SDN's BGP steering default — which the route plane must not
+        // delete or even plan a change over.
         let host = Arc::new(FakeHost::new([
             forwarding_on(),
-            ok(),
             ok(),
             ok(),
             // `getent passwd keepalived_script` finds no user on a fresh
@@ -210,10 +221,11 @@ mod tests {
             ok(),
             // `nft list table inet nephos`: the table is in place.
             ok(),
-            // `ip route show table 40 default`: the route is in place.
+            // `ip route show table 40 default`: only the BGP steering default.
             Ok(Output {
                 success: true,
-                stdout: "default via 10.10.40.1 dev vmbr0.98 proto static\n".to_owned(),
+                stdout: "default via 10.10.40.1 dev vmbr0.98 proto bgp metric 20 onlink\n"
+                    .to_owned(),
                 stderr: String::new(),
             }),
         ]));
@@ -252,18 +264,21 @@ mod tests {
                 "sysctl",
                 "nft",
                 "nft",
-                "ip",
                 "getent",
                 "useradd",
                 "keepalived",
                 "systemctl"
-            ]
+            ],
+            "the route plane installs no default route any more (#486)"
         );
         assert_eq!(calls[0].args, ["-w", "net.ipv4.ip_forward=1"]);
         assert_eq!(calls[1].args, ["-c", "-f", "-"]);
-        assert_eq!(calls[3].args, ["-force", "-batch", "-"]);
         assert_eq!(
-            calls[4..6]
+            calls[1].stdin, calls[2].stdin,
+            "nft check and load read the same ruleset"
+        );
+        assert_eq!(
+            calls[3..5]
                 .iter()
                 .map(|c| (c.program.as_str(), c.args.clone()))
                 .collect::<Vec<_>>(),
