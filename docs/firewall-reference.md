@@ -9,13 +9,17 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (attempt #4):** run 48575748774 (attempt #3) proved boot-time
-> application alone does not enforce either: `pve-firewall` was active yet
-> completely silent (no journal entries), the node firewall unconfigured, and
-> nothing was filtered. The surviving hypothesis — an unconfigured node firewall
-> gates pve-firewall's compilation — is now tested directly: the lab enables the
-> node firewall **permissively** on both nodes and restarts `pve-firewall` to
-> force a recompile. The configuration below is what `ci/lab/firewall.sh`
+> **Status (attempt #5 pending):** run 48579082918 (attempt #4) died at the
+> node-firewall enable — pvesh rejected the `--policy_*` flags on the *node*
+> endpoint (`Unknown option`, exit 255) before the restart and the assertions, so
+> both enforcement hypotheses were still untested; egress, MTU and sdn-apply all
+> passed in the new step order. A source review (pve-firewall 6.0.9 / PVE 9.3.1)
+> then found the real gate: the **cluster** firewall enable — while it is off,
+> `compile()` returns empty rulesets and the daemon removes every chain, so no
+> guest/VNet rule is ever enforced. The IN/OUT policies are cluster options (the
+> node endpoint declares none), and `policy_in` defaults to DROP. The lab now
+> enables the cluster firewall **permissively** (the gate) and each node firewall
+> with `--enable 1` alone. The configuration below is what `ci/lab/firewall.sh`
 > applies, and the six assertions are judged by `ci/lab/check-firewall.sh`.
 > Sections marked *observed* are confirmed by a lab run; everything else is the
 > design intent the first green run will confirm or correct. The "what the first
@@ -155,6 +159,18 @@ VPC without variation:
   installer's one-time decision, dev-decisions 2026-12-05), no `policy_out`, no
   established rule (Proxmox's statefulness covers it), no apply call.
 
+  **One prerequisite the provider does not copy per VPC, on which all of it
+  depends:** PVE enforces no firewall rules at all until the **cluster** firewall
+  is switched on once — with it off, `compile()` returns empty rulesets and the
+  calls above are inert (what runs #2–#4 were seeing). Switching it on is the
+  installer's one-time decision (#24: `enable_cluster_firewall` "also turns on
+  every node's host firewall"). When it is on, the cluster's `policy_in`
+  (default DROP) becomes every node's inbound policy, so the cluster must carry
+  permissive policies (`policy_in/out/forward = ACCEPT`) or the nodes' own VXLAN /
+  management traffic is dropped; the per-VPC `policy_forward=DROP` /
+  `policy_in=DROP` above are the actual FW-01 filtering. The lab switches the
+  cluster on permissively as a setup step (see "what the first run taught").
+
 Between VPCs there is **no call and no rule**: the second VPC simply never appears
 in the first VPC's subnets. Isolation is structural — separate zones, separate VRFs,
 no route between them (NET-05's first layer) — and the firewalls above are the
@@ -250,3 +266,32 @@ and the call list above is corrected to match the observed behaviour)*
   decision for Tae, not something to paper over. Run 48575748774 exercised
   exactly that path and the measurement is recorded above; it will be
   re-measured once enforcement works.
+- Run 48579082918 (attempt #4) **died before it could test anything**: the
+  firewall step's node-firewall enable called
+  `pvesh set /nodes/node-N/firewall/options --enable 1 --policy_in ACCEPT ...` and
+  pvesh's Getopt rejected the three policy flags (`Unknown option: policy_in`,
+  `400 unable to parse option`, exit 255). The step died at the enable — before the
+  pve-firewall restart and before the assertions — so both enforcement hypotheses
+  (node-firewall-gates, restart-forces-recompile) stayed untested. Everything ahead
+  of it worked: egress 4/4, MTU 5/5, and — in the new step order — sdn-apply passed
+  with a worst apply gap of 1.10 s, reproducing the #521 citation.
+- The fix was verified against the **source** (pve-firewall 6.0.9 / PVE 9.3.1,
+  `PVE/Firewall.pm`), not guessed. Three facts. (1) The **cluster** firewall's
+  `enable` is the master compile gate: `compile()` starts with
+  `return ({}, {}, {}, {}) if !$cluster_conf->{options}->{enable}`, and the daemon's
+  `update()` then calls `remove_pvefw_chains()` — that is run 48575748774's silence,
+  and the reason no guest/VNet rule was ever enforced. (2) `policy_in`,
+  `policy_out` and `policy_forward` are **cluster** options: the node endpoint's
+  option schema (`$host_option_properties`) declares only `enable`, log levels and
+  the conntrack/synflood/nftables toggles, so pvesh's "Unknown option" was correct —
+  the node firewall reads its IN/OUT policy from the cluster config. (3) `policy_in`
+  **defaults to DROP** (`$cluster_options->{policy_in} || 'DROP'`) while `policy_out`
+  defaults to ACCEPT, so enabling the cluster firewall without permissive policies
+  would drop the nodes' own inbound VXLAN (4789) / BGP (179) / management traffic.
+- Lab fix (this round): `firewall.sh` enables the **cluster** firewall with
+  `--enable 1 --policy_in ACCEPT --policy_out ACCEPT --policy_forward ACCEPT` (the
+  gate, opened permissively so node traffic is never filtered), then each node
+  firewall with `--enable 1` alone (valid — the policies come from the cluster), then
+  restarts pve-firewall on both nodes as before. A `pvesh get
+  /cluster/firewall/options` dump joins the evidence section so the next run's log
+  shows the effective policies next to the compiled chains.
