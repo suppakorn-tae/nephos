@@ -45,6 +45,10 @@ impl TaskKind {
         matches!(self, Self::Create | Self::Other)
     }
 
+    pub(crate) fn is_removal(self) -> bool {
+        matches!(self, Self::Stop | Self::Destroy)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Download => "template download",
@@ -84,26 +88,27 @@ pub(crate) async fn await_task(
     checkpoint: &mut Option<String>,
     deadline: Instant,
 ) -> Result<Option<UserError>, Outcome> {
-    await_checkpoint(pve, checkpoint, deadline, false).await
+    match poll_checkpoint(pve, checkpoint, deadline).await? {
+        Completion::Finished(error) => Ok(error),
+        Completion::Missing => {
+            *checkpoint = None;
+            Ok(None)
+        }
+    }
 }
 
-/// Keep an unresolved create checkpoint even when Proxmox lost its task log.
-pub(crate) async fn await_stale_task(
+pub(crate) enum Completion {
+    Finished(Option<UserError>),
+    Missing,
+}
+
+pub(crate) async fn poll_checkpoint(
     pve: &dyn GatewayPve,
     checkpoint: &mut Option<String>,
     deadline: Instant,
-) -> Result<Option<UserError>, Outcome> {
-    await_checkpoint(pve, checkpoint, deadline, true).await
-}
-
-async fn await_checkpoint(
-    pve: &dyn GatewayPve,
-    checkpoint: &mut Option<String>,
-    deadline: Instant,
-    stale: bool,
-) -> Result<Option<UserError>, Outcome> {
+) -> Result<Completion, Outcome> {
     let Some(task) = checkpoint.as_deref() else {
-        return Ok(None);
+        return Ok(Completion::Finished(None));
     };
     let kind = TaskKind::of(task);
     let upid = Upid::parse(task).map_err(|error| {
@@ -116,7 +121,7 @@ async fn await_checkpoint(
     match pve.wait_task(&upid, timeout).await {
         Ok(()) => {
             *checkpoint = None;
-            Ok(None)
+            Ok(Completion::Finished(None))
         }
         Err(PveError::TaskTimeout { .. }) => Err(task_wait(kind)),
         Err(PveError::TaskFailed { exit_status, .. }) => {
@@ -126,23 +131,15 @@ async fn await_checkpoint(
             } else {
                 &exit_status
             };
-            Ok(Some(UserError::new(
+            Ok(Completion::Finished(Some(UserError::new(
                 format!("gateway {} failed: {exit}", kind.label()),
                 Some(kind.hint().into()),
-            )))
+            ))))
         }
         Err(PveError::Api {
             status: 400,
             message,
-        }) if message.contains(r#""upid":"no such task""#) => {
-            if stale && kind.can_create_container() {
-                return Err(task_wait(kind));
-            }
-            // Proxmox reports a missing task log as an UPID parameter error.
-            // The next steps re-check the world before starting anything.
-            *checkpoint = None;
-            Ok(None)
-        }
+        }) if message.contains(r#""upid":"no such task""#) => Ok(Completion::Missing),
         Err(error) if transient_pve_error(&error) => {
             tracing::warn!(%error, %upid, "could not check gateway task");
             Err(task_wait(kind))

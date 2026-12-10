@@ -1,5 +1,4 @@
-//! Gateway reconciliation: allocate, place, prepare the node-local template,
-//! then run the container steps; delete removes the container first.
+//! Gateway lifecycle, placement and VMID allocation.
 
 use std::fmt::Display;
 use std::time::{Duration, Instant};
@@ -13,11 +12,11 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::stale::{self, CleanupMode};
-use crate::steps;
-use crate::task::{TASK_BUDGET, TaskKind, await_task, pve_error, task_wait, transient_pve_error};
+use crate::task::{TASK_BUDGET, TaskKind, pve_error, task_wait, transient_pve_error};
 use crate::{
     GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE,
 };
+use crate::{creation, steps};
 
 #[async_trait]
 impl Provider for GatewayProvider {
@@ -63,7 +62,7 @@ impl Provider for GatewayProvider {
             }
         };
 
-        match await_task(ctx.pve.as_ref(), &mut r.status.task, deadline).await {
+        match creation::await_active(ctx, r.id.as_uuid(), &mut r.status, deadline).await {
             Ok(None) => {}
             Ok(Some(error)) => return Outcome::Failed(error),
             Err(outcome) => return outcome,
@@ -144,17 +143,24 @@ impl Provider for GatewayProvider {
             Ok(placed) => placed,
             Err(error) => return Outcome::Failed(database_error(error)),
         };
+        if let Err(outcome) = creation::reload(&ctx.pool, id, &mut r.status).await {
+            return outcome;
+        }
         // A template download needs no waiting once the gateway goes.
         if r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download) {
             r.status.task = None;
         }
-        // Only a placed gateway can have a container. Use the stored VMID,
-        // never the status copy: a released number may belong to another.
+        // Use the stored VMID of the placed gateway, as the status may predate a move.
         stale::transfer_task(&mut r.status, placed.and_then(|(_, _, stale)| stale));
         let active_vmid = placed.and_then(|(vmid, host, _)| host.and(vmid));
-        if active_vmid.is_some() {
-            let removal = r.status.task.as_deref().is_some_and(steps::is_removal);
-            match await_task(ctx.pve.as_ref(), &mut r.status.task, deadline).await {
+        if let Some(vmid) = active_vmid {
+            r.status.ct_vmid = Some(vmid as u32);
+            let removal = r
+                .status
+                .task
+                .as_deref()
+                .is_some_and(|task| TaskKind::of(task).is_removal());
+            match creation::await_active(ctx, id, &mut r.status, deadline).await {
                 Ok(Some(error)) if removal => return Outcome::Failed(error),
                 // A failed create or start leaves nothing to wait for.
                 Ok(_) => {}
@@ -168,7 +174,7 @@ impl Provider for GatewayProvider {
         }
         if let Some(vmid) = active_vmid
             && let Err(outcome) =
-                steps::remove_container(ctx, &mut r.status, vmid as u32, deadline).await
+                steps::remove_container(ctx, id, &mut r.status, vmid as u32, deadline).await
         {
             return outcome;
         }
@@ -284,14 +290,15 @@ async fn allocate_and_place(
     };
 
     tx.commit().await.map_err(database_error)?;
+    if host_id.is_none() && stale_vmid.is_none() {
+        status.pending_create_vmids.get_or_insert_with(Vec::new);
+    }
     stale::transfer_task(status, stale_vmid);
     let previous_vmid = status.ct_vmid.replace(vmid as u32);
     if let Some((node, _)) = &placed
         && (reassigned || status.node.as_ref() != Some(node) || previous_vmid != status.ct_vmid)
     {
-        // The database may already record a move whose status has not yet
-        // been checkpointed. The old node's template is unusable,
-        // and the new host's agent has yet to hear about the gateway.
+        // Reset the node-local state even when replaying a committed move.
         status.node = Some(node.clone());
         status.template = None;
         if previous_vmid != status.ct_vmid

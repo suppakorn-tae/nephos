@@ -10,9 +10,9 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::provider::{database_error, lock_project_for_vmid};
-use crate::steps::remove_found;
-use crate::task::{TaskKind, await_stale_task, pve_call_failed, transient_pve_error};
-use crate::{GatewayCtx, GatewayStatus};
+use crate::steps::{removable_state, remove_unlocked};
+use crate::task::{Completion, TaskKind, poll_checkpoint, pve_call_failed, transient_pve_error};
+use crate::{GatewayCtx, GatewayStatus, creation};
 
 /// Records the old placement and allocates a fresh ID in the placement transaction.
 /// With an occupied stale slot, the move continues to use the current ID.
@@ -73,6 +73,13 @@ impl CleanupMode {
             Self::Delete => Err(old_host_unreachable()),
         }
     }
+
+    fn defer_create(self) -> Result<(), Outcome> {
+        match self {
+            Self::Reconcile => Ok(()),
+            Self::Delete => Err(creation::unresolved_create()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
@@ -118,13 +125,18 @@ pub(crate) async fn clean_stale(
     .await
     .map_err(|error| Outcome::Failed(database_error(error)))?;
     let checkpoint = status.stale_task.take();
-    let Some((vmid, node)) = stale else {
+    let Some(stale) = stale else {
         return Ok(());
     };
+    let vmid = stale.0;
     let mut checkpoint = checkpoint
         .filter(|task| task.vmid == vmid)
         .map(|task| task.upid);
-    let result = finish_cleanup(ctx, id, vmid, &node, &mut checkpoint, deadline, mode).await;
+    // A placement from before intent tracking can have lost a create response.
+    if checkpoint.is_none() && status.pending_create_vmids.is_none() {
+        status.pending_create_vmids = Some(vec![vmid as u32]);
+    }
+    let result = finish_cleanup(ctx, id, status, stale, &mut checkpoint, deadline, mode).await;
     status.stale_task = checkpoint.map(|upid| StaleTask { vmid, upid });
     result
 }
@@ -132,13 +144,14 @@ pub(crate) async fn clean_stale(
 async fn finish_cleanup(
     ctx: &GatewayCtx,
     id: Uuid,
-    vmid: i32,
-    node: &str,
+    status: &mut GatewayStatus,
+    (vmid, node): (i32, String),
     checkpoint: &mut Option<String>,
     deadline: Instant,
     mode: CleanupMode,
 ) -> Result<(), Outcome> {
-    let mut found = match ctx.pve.find_lxc(vmid as u32).await {
+    let ct = vmid as u32;
+    let mut found = match ctx.pve.find_lxc(ct).await {
         Err(error) if !transient_pve_error(&error) => {
             return Err(pve_call_failed("find the stale gateway container", error));
         }
@@ -147,23 +160,45 @@ async fn finish_cleanup(
     if let Some(task) = checkpoint.as_deref()
         && (TaskKind::of(task).can_create_container() || !matches!(&found, Ok(None)))
     {
-        let upid = Upid::parse(task)
-            .map_err(|error| pve_call_failed("parse the stale gateway task", error))?;
+        let kind = TaskKind::of(task);
+        let creation = kind.can_create_container();
+        let upid = match Upid::parse(task) {
+            Ok(upid) => upid,
+            Err(_) if creation => return mode.defer_create(),
+            Err(error) => return Err(pve_call_failed("parse the stale gateway task", error)),
+        };
         if !old_host_is_healthy(&ctx.pool, upid.node())
             .await
             .map_err(Outcome::Failed)?
         {
             return mode.defer();
         }
-        let creation = TaskKind::of(task).can_create_container();
-        if let Some(error) = await_stale_task(ctx.pve.as_ref(), checkpoint, deadline).await?
-            && !creation
-        {
-            return Err(Outcome::Failed(error));
+        match poll_checkpoint(ctx.pve.as_ref(), checkpoint, deadline).await {
+            Err(_) if creation => return mode.defer_create(),
+            Err(outcome) => return Err(outcome),
+            Ok(Completion::Finished(Some(error))) if kind.is_removal() => {
+                return Err(Outcome::Failed(error));
+            }
+            Ok(Completion::Finished(_)) => {
+                if creation {
+                    creation::confirm(&ctx.pool, id, status, ct).await?;
+                }
+                found = ctx.pve.find_lxc(ct).await;
+            }
+            Ok(Completion::Missing) if creation => {
+                // A guarded, unlocked container can still prove the create ended.
+                if !matches!(found, Ok(Some(_))) {
+                    return mode.defer_create();
+                }
+            }
+            Ok(Completion::Missing) => {
+                *checkpoint = None;
+                found = ctx.pve.find_lxc(ct).await;
+            }
         }
-        found = ctx.pve.find_lxc(vmid as u32).await;
     }
     let lxc = match found {
+        Ok(None) if creation::unresolved(status, ct) => return mode.defer_create(),
         Ok(None) => {
             release_stale(&ctx.pool, id, vmid)
                 .await
@@ -174,7 +209,7 @@ async fn finish_cleanup(
         Ok(Some(lxc)) => lxc,
         Err(error) => {
             if transient_pve_error(&error)
-                && !old_host_is_healthy(&ctx.pool, node)
+                && !old_host_is_healthy(&ctx.pool, &node)
                     .await
                     .map_err(Outcome::Failed)?
             {
@@ -189,12 +224,21 @@ async fn finish_cleanup(
     {
         return mode.defer();
     }
-    remove_found(ctx, checkpoint, vmid as u32, deadline).await?;
+    let state = match removable_state(ctx, ct).await {
+        Ok(state) => state,
+        Err(Outcome::Wait(..)) if creation::unresolved(status, ct) || checkpoint.is_some() => {
+            return mode.defer_create();
+        }
+        Err(outcome) => return Err(outcome),
+    };
+    creation::confirm(&ctx.pool, id, status, ct).await?;
+    *checkpoint = None;
+    remove_unlocked(ctx, checkpoint, ct, &state, deadline).await?;
     // A task log that disappears is inconclusive. The guarded lookup must
     // confirm the container is gone before the number can be reused.
     if ctx
         .pve
-        .find_lxc(vmid as u32)
+        .find_lxc(ct)
         .await
         .map_err(|error| pve_call_failed("confirm stale gateway removal", error))?
         .is_some()

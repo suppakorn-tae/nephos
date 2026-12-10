@@ -13,10 +13,10 @@ use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
-use crate::follow;
 use crate::provider::database_error;
-use crate::task::{TaskKind, pve_call_failed, run_task};
+use crate::task::{pve_call_failed, run_task};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
+use crate::{creation, follow};
 
 /// Steps 4-7: legs, create, start and host config.
 pub(crate) async fn provision(
@@ -52,7 +52,7 @@ pub(crate) async fn provision(
         Some(lxc) => {
             // A leftover from an earlier host. Remove it before creating here.
             if let Err(outcome) =
-                follow::clear_leftover(ctx, &mut r.status, vmid, &lxc.node, deadline).await
+                follow::clear_leftover(ctx, id, &mut r.status, vmid, &lxc.node, deadline).await
             {
                 return outcome;
             }
@@ -86,11 +86,7 @@ pub(crate) async fn provision(
         for net in legs(&subnets) {
             req = req.net(net);
         }
-        let upid = match ctx.pve.create_lxc(&req).await {
-            Ok(upid) => upid,
-            Err(error) => return pve_call_failed("create the gateway container", error),
-        };
-        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status.task, upid, deadline).await {
+        if let Err(outcome) = creation::submit(ctx, id, &mut r.status, &req, deadline).await {
             return outcome;
         }
     }
@@ -106,6 +102,9 @@ pub(crate) async fn provision(
         } else {
             waiting_for_subnet()
         };
+    }
+    if let Err(outcome) = creation::confirm(&ctx.pool, id, &mut r.status, vmid).await {
+        return outcome;
     }
     if has_subnets && state.power() != PowerState::Running {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
@@ -189,30 +188,40 @@ async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
 /// is already gone.
 pub(crate) async fn remove_container(
     ctx: &GatewayCtx,
+    id: Uuid,
     status: &mut GatewayStatus,
     vmid: u32,
     deadline: Instant,
 ) -> Result<(), Outcome> {
     match ctx.pve.find_lxc(vmid).await {
-        Ok(Some(_)) => remove_found(ctx, &mut status.task, vmid, deadline).await,
+        Ok(Some(_)) => {
+            let state = removable_state(ctx, vmid).await?;
+            creation::confirm(&ctx.pool, id, status, vmid).await?;
+            remove_unlocked(ctx, &mut status.task, vmid, &state, deadline).await
+        }
+        Ok(None) if creation::unresolved(status, vmid) => Err(creation::unresolved_create()),
         Ok(None) => Ok(()),
         Err(error) => Err(pve_call_failed("find the gateway container", error)),
     }
 }
 
-/// Stops and deletes container `vmid`, which was just found.
-pub(crate) async fn remove_found(
+pub(crate) async fn removable_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
+    let state = container_state(ctx, vmid).await?;
+    if let Some(lock) = &state.lock {
+        // A create, start or delete is still running, e.g. after a lost
+        // checkpoint. Proxmox refuses other changes until it ends.
+        return Err(locked(lock));
+    }
+    Ok(state)
+}
+
+pub(crate) async fn remove_unlocked(
     ctx: &GatewayCtx,
     checkpoint: &mut Option<String>,
     vmid: u32,
+    state: &VmStatus,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let state = container_state(ctx, vmid).await?;
-    if let Some(lock) = state.lock {
-        // A create, start or delete is still running, e.g. after a lost
-        // checkpoint. Proxmox refuses other changes until it ends.
-        return Err(locked(&lock));
-    }
     if state.power() != PowerState::Stopped {
         let upid = ctx
             .pve
@@ -270,11 +279,6 @@ pub(crate) async fn reconcile_running(
     .fetch_one(pool)
     .await
     .map_err(database_error)
-}
-
-/// Whether a failed task belongs to container removal, which delete reports.
-pub(crate) fn is_removal(task: &str) -> bool {
-    matches!(TaskKind::of(task), TaskKind::Stop | TaskKind::Destroy)
 }
 
 /// One leg per subnet at `.2`; only the first leg has a default gateway.

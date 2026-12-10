@@ -282,14 +282,19 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
         .stale_task
         .clone()
         .expect("checkpointed stale task");
-    f.put_in_maintenance(old_host).await;
+    sqlx::query("update hosts set agent_seen_at = null where id = $1")
+        .bind(old_host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
 
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.pve.created().last().unwrap().vmid, ACTIVE);
     assert_eq!(r.status.stale_task, Some(checkpoint));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
 
-    sqlx::query("update hosts set maintenance = false")
+    sqlx::query("update hosts set agent_seen_at = now() where id = $1")
+        .bind(old_host)
         .execute(&f.pool)
         .await
         .unwrap();
@@ -394,6 +399,14 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
         // A task without a log remains inconclusive even after the host recovers.
         Call::FindVmid(old_vmid, None),
         Call::TaskError("vzcreate", 400, r#"{"upid":"no such task"}"#),
+        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::State("running", None),
+        Call::SetNets(false),
+        Call::FindVmid(old_vmid, None),
+        Call::TaskError("vzcreate", 400, r#"{"upid":"no such task"}"#),
+        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::State("running", None),
+        Call::SetNets(false),
         Call::FindVmid(old_vmid, None),
         Call::Task("vzcreate", Some("OK")),
         Call::FindVmid(old_vmid, Some("node-1")),
@@ -430,11 +443,172 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
         .execute(&f.pool)
         .await
         .unwrap();
-    assert_eq!(f.reconcile(&mut r).await, creating);
-    assert_eq!(reserved(&f).await, [old_vmid as i32, new_vmid as i32]);
+    let checkpoint = r.status.stale_task.clone();
+    for _ in 0..2 {
+        assert_eq!(f.reconcile(&mut r).await, watching());
+        assert_eq!(r.status.stale_task, checkpoint);
+        assert_eq!(reserved(&f).await, [old_vmid as i32, new_vmid as i32]);
+    }
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(stored_pair(&f).await, (None, None));
     assert_eq!(reserved(&f).await, [new_vmid as i32]);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_failed_outgoing_start_still_allows_stale_removal() {
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::FindVmid(ACTIVE, None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("stopped", None),
+        Call::Start(true),
+        Call::Task("vzstart", None),
+        Call::Ensure("node-2", false),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::FindVmid(STALE, None),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::Task("vzstart", Some("start failed")),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(ACTIVE),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(STALE, Some("node-2")),
+        Call::State("running", None),
+        Call::SetNets(false),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old_host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert_eq!(
+        f.reconcile(&mut r).await,
+        Outcome::Wait("gateway container start".into(), Duration::from_secs(5))
+    );
+    let new_host = f.host_with_storage("node-2").await;
+    f.put_in_maintenance(old_host).await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert!(r.status.stale_task.is_some());
+    assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
+
+    sqlx::query("update hosts set maintenance = false where id = $1")
+        .bind(old_host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(
+        f.placement().await,
+        Some((Some(STALE as i32), Some(new_host)))
+    );
+    assert_eq!(r.status.stale_task, None);
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert_eq!(reserved(&f).await, [STALE as i32]);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_move_quarantines_a_create_without_a_durable_upid() {
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::FindVmid(ACTIVE, None),
+        Call::CreateResponseLost,
+        Call::Ensure("node-2", false),
+        Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(STALE, None),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+        Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(ACTIVE),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(STALE, Some("node-2")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(STALE),
+        Call::Task("vzdestroy", Some("OK")),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old_host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
+
+    // Simulate losing the in-memory status before the engine checkpoints it.
+    let mut r = f.resource().await;
+    assert_eq!(r.status.task, None);
+    assert_eq!(r.status.ct_vmid, None);
+    f.host_with_storage("node-2").await;
+    f.put_in_maintenance(old_host).await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(r.status.ct_vmid, Some(STALE));
+    assert_eq!(r.status.stale_task, None);
+    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
+
+    sqlx::query("update hosts set maintenance = false where id = $1")
+        .bind(old_host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        crate::creation::unresolved_create()
+    );
+    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
+
+    // The old create eventually becomes visible, unlocked and removable.
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert!(reserved(&f).await.is_empty());
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_move_quarantines_an_absent_vmid_from_before_create_tracking() {
+    let Some((f, old_host, mut r)) = built([
+        Call::Ensure("node-2", false),
+        Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(STALE, None),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    // The older status cannot establish whether a rebuild request was lost.
+    r.status.pending_create_vmids = None;
+    sqlx::query("update resources set status = $2 where id = $1")
+        .bind(f.id)
+        .bind(Json(&r.status))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    r.status = f.status().await;
+
+    f.host_with_storage("node-2").await;
+    f.put_in_maintenance(old_host).await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(r.status.ct_vmid, Some(STALE));
+    assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
+    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     f.pve.assert_finished();
 }
 
@@ -457,7 +631,11 @@ async fn delete_releases_an_absent_stale_container_after_its_destroy_timeout() {
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     assert!(r.status.stale_task.is_some());
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
-    f.put_in_maintenance(old_host).await;
+    sqlx::query("delete from hosts where id = $1")
+        .bind(old_host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
 
     assert_eq!(
         GatewayProvider.delete(&f.ctx(), &mut r).await,

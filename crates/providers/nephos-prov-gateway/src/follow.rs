@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::provider::database_error;
 use crate::stale::old_host_unreachable;
-use crate::steps::remove_found;
+use crate::steps::{removable_state, remove_unlocked};
 use crate::{GatewayCtx, GatewaySpec, GatewayStatus};
 
 /// How often a ready gateway checks its container and legs. The engine has no
@@ -41,6 +41,7 @@ pub(crate) fn note_missing(status: &mut GatewayStatus) {
 /// on its new host. Wait for an unhealthy node that still holds the active ID.
 pub(crate) async fn clear_leftover(
     ctx: &GatewayCtx,
+    id: Uuid,
     status: &mut GatewayStatus,
     vmid: u32,
     old_node: &str,
@@ -49,7 +50,9 @@ pub(crate) async fn clear_leftover(
     if !node_is_healthy(&ctx.pool, old_node).await? {
         return Err(old_host_unreachable());
     }
-    remove_found(ctx, &mut status.task, vmid, deadline).await
+    let state = removable_state(ctx, vmid).await?;
+    crate::creation::confirm(&ctx.pool, id, status, vmid).await?;
+    remove_unlocked(ctx, &mut status.task, vmid, &state, deadline).await
 }
 
 /// Points the container's legs at the VPC's live subnets and bumps the host

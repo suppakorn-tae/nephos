@@ -53,6 +53,7 @@ enum Call {
     State(&'static str, Option<&'static str>),
     /// `create_lxc` on this node; starts a `vzcreate` task.
     Create(&'static str),
+    CreateResponseLost,
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
     Start(bool),
     Stop(bool),
@@ -232,6 +233,13 @@ impl GatewayPve for FakePve {
                 assert_eq!(req.node, node);
                 self.created.lock().unwrap().push(req.clone());
                 Ok(Some(ct_upid("vzcreate")))
+            }
+            Call::CreateResponseLost => {
+                self.created.lock().unwrap().push(req.clone());
+                Err(pve_client::Error::Api {
+                    status: 504,
+                    message: "create response timed out".into(),
+                })
             }
             call => panic!("unexpected create_lxc, expected {call:?}"),
         }
