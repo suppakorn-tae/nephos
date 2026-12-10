@@ -83,6 +83,12 @@ jobs:
       - name: Create the second container and prove the five MTU assertions
         run: ci/lab/mtu.sh && ci/lab/check-mtu.sh
 
+      # Spike #2 (R-02, AD-05, #356): what a cluster-wide SDN apply does to
+      # running traffic — six timed applies while pings run, fails only on a
+      # gap over 5 s between replies.
+      - name: Measure the SDN apply impact on running traffic
+        run: ci/lab/sdn-apply.sh
+
       - name: Show the cluster status
         run: |
           . ci/lab/lib.sh
