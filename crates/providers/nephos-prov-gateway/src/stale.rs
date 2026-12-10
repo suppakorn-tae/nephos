@@ -33,18 +33,33 @@ pub(crate) async fn retire_active_vmid(
 }
 
 pub(crate) async fn allocate_gateway_vmid(conn: &mut PgConnection) -> Result<i32, UserError> {
+    let min = gateway_vmid_min(&mut *conn).await?;
+    allocate_vmid_in(conn, VmidPurpose::Gateway, min)
+        .await
+        .map_err(database_error)
+}
+
+/// Selects the allocator's lowest free candidate for guarded create preflight.
+pub(crate) async fn candidate_gateway_vmid(pool: &PgPool) -> Result<u32, UserError> {
+    let min = gateway_vmid_min(pool).await?;
+    sqlx::query_scalar::<_, i32>(
+        "select c from (select $1::int as c union all select vmid + 1 from vmids where vmid >= $1) t
+         where not exists (select 1 from vmids where vmid = t.c) order by c limit 1",
+    )
+    .bind(min)
+    .fetch_one(pool)
+    .await
+    .map(|vmid| vmid as u32)
+    .map_err(database_error)
+}
+
+async fn gateway_vmid_min(db: impl sqlx::PgExecutor<'_>) -> Result<i32, UserError> {
     let min: Option<i32> =
         sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
-            .fetch_optional(&mut *conn)
+            .fetch_optional(db)
             .await
             .map_err(database_error)?;
-    allocate_vmid_in(
-        conn,
-        VmidPurpose::Gateway,
-        min.unwrap_or(DEFAULT_VMID_MIN).max(DEFAULT_VMID_MIN),
-    )
-    .await
-    .map_err(database_error)
+    Ok(min.unwrap_or(DEFAULT_VMID_MIN).max(DEFAULT_VMID_MIN))
 }
 
 #[derive(Clone, Copy)]

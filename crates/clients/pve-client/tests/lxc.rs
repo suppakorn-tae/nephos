@@ -56,6 +56,26 @@ async fn create_sends_the_guard_pool_and_tag_and_is_retry_safe() {
 }
 
 #[tokio::test]
+async fn create_prepares_the_guarded_post_only_after_a_successful_pool_lookup() {
+    let f = Fake::start().await;
+    let c = f.client();
+    let req = create();
+    f.on_status("GET", "/pools/nephos", 503, json!(null));
+    assert!(matches!(
+        c.prepare_lxc_create(&req).await,
+        Err(Error::Api { status: 503, .. })
+    ));
+    assert!(f.mutations().is_empty());
+
+    f.pool_of("lxc", &[]);
+    f.on_status("POST", "/nodes/node-1/lxc", 503, json!(null));
+    let post = c.prepare_lxc_create(&req).await.unwrap().unwrap();
+    assert!(f.mutations().is_empty());
+    assert!(matches!(post.await, Err(Error::Api { status: 503, .. })));
+    assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
 async fn create_sends_cpuunits() {
     let f = Fake::start().await;
     f.pool_of("lxc", &[]);

@@ -58,6 +58,7 @@ enum Call {
     /// `create_lxc` on this node; starts a `vzcreate` task.
     Create(&'static str),
     CreateRefused,
+    CreatePreflightUnavailable,
     CreateAlreadyExists(&'static str),
     CreateResponseLost,
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
@@ -287,31 +288,51 @@ impl GatewayPve for FakePve {
         }
     }
 
-    async fn create_lxc(&self, req: &LxcCreate) -> pve_client::Result<Option<Upid>> {
-        match self.next_call() {
-            Call::Create(node) => {
-                assert_eq!(req.node, node);
-                self.created.lock().unwrap().push(req.clone());
-                Ok(Some(ct_upid("vzcreate")))
+    async fn prepare_lxc_create<'a>(
+        &'a self,
+        req: &'a LxcCreate,
+    ) -> pve_client::Result<Option<pve_client::PreparedLxcCreate<'a>>> {
+        let mut calls = self.calls.lock().unwrap();
+        match calls.front() {
+            Some(Call::CreateAlreadyExists(node)) => {
+                assert_eq!(req.node, *node);
+                calls.pop_front();
+                return Ok(None);
             }
-            Call::CreateAlreadyExists(node) => {
-                assert_eq!(req.node, node);
-                Ok(None)
+            Some(Call::CreateRefused) => {
+                calls.pop_front();
+                return Err(pve_client::GuardViolation::MissingTag {
+                    vmid: req.vmid,
+                    tag: "nephos".into(),
+                }
+                .into());
             }
-            Call::CreateRefused => Err(pve_client::GuardViolation::MissingTag {
-                vmid: req.vmid,
-                tag: "nephos".into(),
+            Some(Call::CreatePreflightUnavailable) => {
+                calls.pop_front();
+                return Err(pve_client::Error::Api {
+                    status: 503,
+                    message: "pool lookup unavailable".into(),
+                });
             }
-            .into()),
-            Call::CreateResponseLost => {
-                self.created.lock().unwrap().push(req.clone());
-                Err(pve_client::Error::Api {
-                    status: 504,
-                    message: "create response timed out".into(),
-                })
-            }
-            call => panic!("unexpected create_lxc, expected {call:?}"),
+            _ => {}
         }
+        Ok(Some(Box::pin(async move {
+            match self.next_call() {
+                Call::Create(node) => {
+                    assert_eq!(req.node, node);
+                    self.created.lock().unwrap().push(req.clone());
+                    Ok(ct_upid("vzcreate"))
+                }
+                Call::CreateResponseLost => {
+                    self.created.lock().unwrap().push(req.clone());
+                    Err(pve_client::Error::Api {
+                        status: 504,
+                        message: "create response timed out".into(),
+                    })
+                }
+                call => panic!("unexpected create POST, expected {call:?}"),
+            }
+        })))
     }
 
     async fn start_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {

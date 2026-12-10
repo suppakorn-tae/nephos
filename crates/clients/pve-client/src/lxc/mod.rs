@@ -12,10 +12,12 @@ use crate::storage::valid_volume_id;
 use crate::task::Upid;
 use crate::types::{PowerState, VmStatus};
 
+mod create;
 mod net;
 mod nets;
 mod power;
 
+pub use create::PreparedLxcCreate;
 pub use net::LxcNet;
 
 /// A Nephos container that passed the guard.
@@ -34,7 +36,7 @@ pub struct Lxc {
 pub struct LxcCreate {
     /// Node to create it on.
     pub node: String,
-    /// Container ID, allocated by the database before this call (ARC-03).
+    /// Container ID, allocated by the database before submission (ARC-03).
     pub vmid: u32,
     /// Template volume, e.g. `local:vztmpl/debian-13-standard_amd64.tar.zst`.
     pub ostemplate: String,
@@ -203,55 +205,6 @@ impl PveClient {
     pub async fn lxc_status(&self, vmid: u32) -> Result<VmStatus> {
         let lxc = self.require_lxc(vmid).await?;
         self.guest_status(GuestKind::Lxc, &lxc.node, vmid).await
-    }
-
-    /// Create an unprivileged container in the Nephos pool with the Nephos tag.
-    ///
-    /// Retry-safe: `None` when the container already exists. The container is
-    /// not started; call [`Self::start_lxc`] afterwards, which is also safe to
-    /// retry.
-    pub async fn create_lxc(&self, req: &LxcCreate) -> Result<Option<Upid>> {
-        self.guard().check_vmid(req.vmid)?;
-        req.validate()?;
-        if self.find_lxc(req.vmid).await?.is_some() {
-            return Ok(None);
-        }
-        let mut tags = vec![self.guard().tag().to_owned()];
-        for tag in &req.tags {
-            if tag != self.guard().tag() && !tags.contains(tag) {
-                tags.push(tag.clone());
-            }
-        }
-        let mut form: Vec<(String, String)> = vec![
-            ("vmid".into(), req.vmid.to_string()),
-            ("ostemplate".into(), req.ostemplate.clone()),
-            ("pool".into(), self.guard().pool().to_owned()),
-            ("tags".into(), tags.join(";")),
-            // NET-11 requires an unprivileged container.
-            ("unprivileged".into(), "1".into()),
-        ];
-        for (key, value) in [
-            ("hostname", req.hostname.clone()),
-            ("cores", req.cores.map(|v| v.to_string())),
-            ("cpuunits", req.cpuunits.map(|v| v.to_string())),
-            ("memory", req.memory_mib.map(|v| v.to_string())),
-            ("swap", req.swap_mib.map(|v| v.to_string())),
-            ("storage", req.storage.clone()),
-        ] {
-            if let Some(value) = value {
-                form.push((key.to_owned(), value));
-            }
-        }
-        if let (Some(storage), Some(gib)) = (&req.storage, req.rootfs_gib) {
-            form.push(("rootfs".into(), format!("{storage}:{gib}")));
-        }
-        for (i, net) in req.nets.iter().enumerate() {
-            form.push((format!("net{i}"), net.config(i)?));
-        }
-        let upid = self
-            .send_owned(reqwest::Method::POST, &["nodes", &req.node, "lxc"], &form)
-            .await?;
-        Ok(Some(upid_from(&upid)?))
     }
 
     /// Start a Nephos container. `None` when it is already running.

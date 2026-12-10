@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pve_client::{
-    Lxc, LxcCreate, LxcNet, PveClient, Result, TaskStatus, Upid, VmStatus, VmidOccupancy,
+    Lxc, LxcCreate, LxcNet, PreparedLxcCreate, PveClient, Result, TaskStatus, Upid, VmStatus,
+    VmidOccupancy,
 };
 
 #[async_trait]
@@ -27,7 +28,10 @@ pub trait GatewayPve: Send + Sync {
 
     async fn lxc_status(&self, vmid: u32) -> Result<VmStatus>;
 
-    async fn create_lxc(&self, req: &LxcCreate) -> Result<Option<Upid>>;
+    async fn prepare_lxc_create<'a>(
+        &'a self,
+        req: &'a LxcCreate,
+    ) -> Result<Option<PreparedLxcCreate<'a>>>;
 
     async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
 
@@ -70,8 +74,11 @@ impl GatewayPve for PveClient {
         PveClient::lxc_status(self, vmid).await
     }
 
-    async fn create_lxc(&self, req: &LxcCreate) -> Result<Option<Upid>> {
-        PveClient::create_lxc(self, req).await
+    async fn prepare_lxc_create<'a>(
+        &'a self,
+        req: &'a LxcCreate,
+    ) -> Result<Option<PreparedLxcCreate<'a>>> {
+        PveClient::prepare_lxc_create(self, req).await
     }
 
     async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>> {

@@ -569,9 +569,62 @@ async fn a_container_gone_after_find_waits() {
 }
 
 #[tokio::test]
+async fn fresh_create_retries_after_a_pool_lookup_503() {
+    let Some(f) = create_preflight_failure().await else {
+        return;
+    };
+    f.pve.push([Call::Ensure("node-1", false)]);
+    if f.placement().await.unwrap().0.is_some() {
+        f.pve.push([Call::Find(None)]);
+    }
+    f.pve.push(create_and_start("node-1").into_iter().skip(1));
+    let mut retry = f.resource().await;
+    assert_eq!(f.reconcile(&mut retry).await, watching());
+    assert_eq!(f.pve.created().len(), 1);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn delete_after_a_fresh_create_pool_lookup_503_completes_without_a_reservation() {
+    let Some(f) = create_preflight_failure().await else {
+        return;
+    };
+    if f.placement().await.unwrap().0.is_some() {
+        f.pve.push([Call::Find(None)]);
+    }
+    let mut deleting = f.resource().await;
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut deleting).await,
+        Outcome::Done
+    );
+    assert_eq!(f.status().await.pending_create_vmids, None);
+    let reservations: i64 = sqlx::query_scalar("select count(*) from vmids")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(reservations, 0);
+    f.pve.assert_finished();
+}
+
+async fn create_preflight_failure() -> Option<Fixture> {
+    let f = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::CreatePreflightUnavailable,
+    ])
+    .await?;
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
+    assert!(f.pve.created().is_empty());
+    Some(f)
+}
+
+#[tokio::test]
 async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
+        Call::Find(None),
         Call::CreateRefused,
         Call::Ensure("node-1", false),
         Call::Find(None),
@@ -587,12 +640,13 @@ async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
     };
     f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.seed_active_vmid().await;
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Failed(_)));
     assert!(f.pve.created().is_empty());
     let original_vmid = r.status.ct_vmid.unwrap();
 
-    // The guard now passes. The retry loads the intent written before the refusal.
+    // The guard now passes for the existing reservation.
     let mut retry = f.resource().await;
     assert_eq!(f.reconcile(&mut retry).await, watching());
     assert_eq!(f.pve.created().last().unwrap().vmid, original_vmid);

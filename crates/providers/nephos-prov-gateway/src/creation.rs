@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use nephos_core::provider::{Outcome, UserError};
 use nephos_store::gateways;
-use pve_client::{Error as PveError, LxcCreate};
+use pve_client::LxcCreate;
 use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 
@@ -74,7 +74,7 @@ pub(crate) fn unresolved(status: &GatewayStatus, vmid: u32) -> bool {
         || (status.ct_vmid == Some(vmid) && create_task(status))
 }
 
-/// Record intent before the request. The worker may lose the response or
+/// Record intent after guarded preflight and before the POST. The worker may lose the response or
 /// stop before the engine can persist the returned task.
 pub(crate) async fn submit(
     ctx: &GatewayCtx,
@@ -84,16 +84,29 @@ pub(crate) async fn submit(
     build: impl FnOnce(u32) -> LxcCreate + Send,
     deadline: Instant,
 ) -> Result<u32, Outcome> {
-    let failed = |error| Outcome::Failed(database_error(error));
-    let mut tx = ctx.pool.begin().await.map_err(failed)?;
     let vmid = match status.ct_vmid {
         Some(vmid) => vmid,
-        None => reserve_vmid(&mut tx, id, host_id).await?,
+        None => stale::candidate_gateway_vmid(&ctx.pool)
+            .await
+            .map_err(Outcome::Failed)?,
     };
     if unresolved(status, vmid) {
         return Err(unresolved_create());
     }
     let request = build(vmid);
+    let post = ctx
+        .pve
+        .prepare_lxc_create(&request)
+        .await
+        .map_err(|error| pve_call_failed("create the gateway container", error))?;
+    let failed = |error| Outcome::Failed(database_error(error));
+    let mut tx = ctx.pool.begin().await.map_err(failed)?;
+    if status.ct_vmid.is_none() && reserve_vmid(&mut tx, id, host_id).await? != vmid {
+        return Err(Outcome::Wait(
+            "gateway VMID changed during create preflight".into(),
+            Duration::from_secs(5),
+        ));
+    }
     let mut pending = status.pending_create_vmids.clone().unwrap_or_default();
     pending.push(vmid);
     // A checkpoint for an earlier create of this VMID cannot resolve this one.
@@ -128,16 +141,14 @@ pub(crate) async fn submit(
     if status.fallback_vmid == Some(vmid) {
         status.fallback_vmid = None;
     }
-    match ctx.pve.create_lxc(&request).await {
-        Ok(upid) => status.task = upid.map(|upid| upid.to_string()),
-        Err(error) => {
-            // The client only returns these errors before submitting the POST.
-            if matches!(error, PveError::Guard(_) | PveError::Config(_)) {
-                confirm(&ctx.pool, id, status, vmid).await?;
-            }
-            return Err(pve_call_failed("create the gateway container", error));
-        }
-    }
+    status.task = match post {
+        Some(post) => Some(
+            post.await
+                .map_err(|error| pve_call_failed("create the gateway container", error))?
+                .to_string(),
+        ),
+        None => None,
+    };
     match await_active(ctx, id, status, deadline).await? {
         Some(error) => Err(Outcome::Failed(error)),
         None => Ok(vmid),
