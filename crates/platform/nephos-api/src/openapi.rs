@@ -97,6 +97,9 @@ use utoipa::OpenApi;
         crate::connections::sync_connection,
         crate::connections::set_default_zone,
         crate::connections::set_project_zones,
+        crate::connections::tailscale::list_connections,
+        crate::connections::tailscale::create_connection,
+        crate::connections::tailscale::delete_connection,
     ),
     components(schemas(
         crate::health::Ready,
@@ -161,6 +164,8 @@ use utoipa::OpenApi;
         crate::connections::ZoneView,
         crate::connections::CreateCloudflareConnectionRequest,
         crate::connections::SetProjectCloudflareZonesRequest,
+        crate::connections::tailscale::TailscaleConnectionView,
+        crate::connections::tailscale::CreateTailscaleConnectionRequest,
     ))
 )]
 pub struct ApiDoc;

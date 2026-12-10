@@ -1,4 +1,4 @@
-//! Admin Cloudflare connection routes (CF-01, ACC-02).
+//! Admin Cloudflare and Tailscale connection routes (CF-01, TS-01, ACC-02).
 //!
 //! An administrator connects a Cloudflare account: the API token is checked
 //! against Cloudflare before anything is stored, then stored encrypted
@@ -13,7 +13,14 @@
 //! - `PUT /api/admin/cloudflare-zones/{id}/default` picks the default zone;
 //! - `PUT /api/admin/projects/{id}/cloudflare-zones` limits a project.
 //!
-//! The token appears in no response and no log line.
+//! The Tailscale routes follow the same shape:
+//!
+//! - `GET|POST /api/admin/connections/tailscale` lists and creates; the
+//!   OAuth client is checked against Tailscale before anything is stored;
+//! - `DELETE /api/admin/connections/tailscale/{id}` removes one (409 while a
+//!   Tailscale node still uses it).
+//!
+//! The token and the OAuth secret appear in no response and no log line.
 
 mod cloudflare;
 
@@ -22,6 +29,17 @@ mod cloudflare_fake;
 
 #[cfg(test)]
 mod cloudflare_tests;
+
+// `pub` so `crate::openapi` can reach the handlers by full path; the plain
+// `ConnectionView` and `__path_*` names are already taken by the Cloudflare
+// handlers re-exported above.
+pub mod tailscale;
+
+#[cfg(test)]
+mod tailscale_fake;
+
+#[cfg(test)]
+mod tailscale_tests;
 
 pub use cloudflare::{
     __path_create_connection, __path_delete_connection, __path_list_connections,
@@ -70,6 +88,14 @@ pub fn router(state: AppState) -> Router<AppState> {
             cloudflare::PROJECT_ZONES_PATH,
             put(cloudflare::set_project_zones),
         )
+        .route(
+            tailscale::CONNECTIONS_PATH,
+            get(tailscale::list_connections).post(tailscale::create_connection),
+        )
+        .route(
+            tailscale::CONNECTION_PATH,
+            delete(tailscale::delete_connection),
+        )
         .layer(middleware::from_fn_with_state(
             state,
             crate::auth::resolve_caller,
@@ -89,6 +115,13 @@ pub(crate) enum ConnectionError {
          use a token scoped to Cloudflare Tunnel and DNS edit"
     )]
     TokenRejected,
+    /// Tailscale would not accept the OAuth client. The Tailscale detail is
+    /// logged, never returned (and the secret is redacted from it anyway).
+    #[error(
+        "Tailscale rejected the OAuth client; \
+         the client needs the devices and auth_keys scopes"
+    )]
+    ClientRejected,
     /// The token works, but the account has no zones for it.
     #[error("the token sees no zones in this account")]
     NoZones,
@@ -110,6 +143,10 @@ pub(crate) enum ConnectionError {
     /// The store refused; only a conflict message is safe to return as-is.
     #[error(transparent)]
     Store(#[from] nephos_store::Error),
+    /// The Tailscale store refused; only a conflict message is safe to
+    /// return as-is.
+    #[error(transparent)]
+    TailscaleStore(#[from] nephos_store::tailscale::Error),
     /// A query failed; the detail is logged, never returned.
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
@@ -132,6 +169,23 @@ impl IntoResponse for ConnectionError {
                 )
                     .into_response()
             }
+            Self::TailscaleStore(nephos_store::tailscale::Error::Conflict(message)) => (
+                StatusCode::CONFLICT,
+                Json(ErrorView {
+                    error: message.to_owned(),
+                }),
+            )
+                .into_response(),
+            Self::TailscaleStore(error) => {
+                tracing::error!(detail = %error, "tailscale connection request failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorView {
+                        error: INTERNAL.to_owned(),
+                    }),
+                )
+                    .into_response()
+            }
             Self::Sql(error) => {
                 tracing::error!(detail = %error, "cloudflare connection request failed");
                 (
@@ -142,7 +196,7 @@ impl IntoResponse for ConnectionError {
                 )
                     .into_response()
             }
-            Self::TokenRejected | Self::NoZones => (
+            Self::TokenRejected | Self::NoZones | Self::ClientRejected => (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorView {
                     error: self.to_string(),

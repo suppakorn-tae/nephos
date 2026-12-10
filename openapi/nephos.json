@@ -444,6 +444,205 @@
         }
       }
     },
+    "/api/admin/connections/tailscale": {
+      "get": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`GET /api/admin/connections/tailscale` — every connection (administrators).\nThe OAuth secret is never part of the answer.",
+        "operationId": "list_connections",
+        "responses": {
+          "200": {
+            "description": "The connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TailscaleConnectionView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may list connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`POST /api/admin/connections/tailscale` — verify the OAuth client against\nTailscale, then store it encrypted (administrators). Nothing is stored\nunless Tailscale accepts the client.",
+        "operationId": "create_connection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTailscaleConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The stored connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TailscaleConnectionView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Tailscale rejected the OAuth client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may create connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name, project or global slot is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The secrets store is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/connections/tailscale/{id}": {
+      "delete": {
+        "tags": [
+          "connections"
+        ],
+        "summary": "`DELETE /api/admin/connections/tailscale/{id}` — remove a connection and\nits encrypted secret (administrators). A connection Tailscale nodes still\nuse is refused with the store's conflict message.",
+        "operationId": "delete_connection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The connection to delete",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The connection was deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may delete connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No connection with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The connection has Tailscale nodes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The secrets store is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/hosts": {
       "get": {
         "tags": [
@@ -5440,6 +5639,49 @@
           }
         }
       },
+      "CreateTailscaleConnectionRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/connections/tailscale`.",
+        "required": [
+          "name",
+          "tailnet",
+          "oauth_client_id",
+          "oauth_client_secret"
+        ],
+        "properties": {
+          "device_tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device tag the tailnet provisions nodes with; defaults to\n`tag:nephos`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name for the connection, unique across connections."
+          },
+          "oauth_client_id": {
+            "type": "string",
+            "description": "The Tailscale OAuth client id."
+          },
+          "oauth_client_secret": {
+            "type": "string",
+            "description": "The Tailscale OAuth client secret, scoped to the `devices` and\n`auth_keys` scopes. It is stored encrypted and never returned again."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project this connection serves; unset means the one global\nconnection every project without its own falls back to."
+          },
+          "tailnet": {
+            "type": "string",
+            "description": "The tailnet the OAuth client belongs to, e.g. `example.com`."
+          }
+        }
+      },
       "CreateUserRequest": {
         "type": "object",
         "description": "Body of `POST /api/admin/users`.",
@@ -7034,6 +7276,54 @@
           "vpc_name": {
             "type": "string",
             "description": "The VPC's name."
+          }
+        }
+      },
+      "TailscaleConnectionView": {
+        "type": "object",
+        "description": "A Tailscale connection as the API returns it: metadata, never the secret.\n\nNamed `TailscaleConnectionView` rather than `ConnectionView` because the\nOpenAPI component names are shared and the Cloudflare connection already\nowns the plain `ConnectionView` name.",
+        "required": [
+          "id",
+          "name",
+          "tailnet",
+          "oauth_client_id",
+          "device_tag",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the connection was created (UTC, AD-11)."
+          },
+          "device_tag": {
+            "type": "string",
+            "description": "The device tag nodes are provisioned with, e.g. `tag:nephos`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Permanent id (UUIDv7, AD-09); the delete route takes this id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name the administrator gave the connection."
+          },
+          "oauth_client_id": {
+            "type": "string",
+            "description": "The Tailscale OAuth client id."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project this connection serves; null is the global connection."
+          },
+          "tailnet": {
+            "type": "string",
+            "description": "The tailnet the OAuth client belongs to."
           }
         }
       },

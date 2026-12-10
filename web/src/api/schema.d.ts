@@ -129,6 +129,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/connections/tailscale": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/admin/connections/tailscale` — every connection (administrators).
+         *     The OAuth secret is never part of the answer.
+         */
+        get: operations["list_connections"];
+        put?: never;
+        /**
+         * `POST /api/admin/connections/tailscale` — verify the OAuth client against
+         *     Tailscale, then store it encrypted (administrators). Nothing is stored
+         *     unless Tailscale accepts the client.
+         */
+        post: operations["create_connection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/connections/tailscale/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/admin/connections/tailscale/{id}` — remove a connection and
+         *     its encrypted secret (administrators). A connection Tailscale nodes still
+         *     use is refused with the store's conflict message.
+         */
+        delete: operations["delete_connection"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/hosts": {
         parameters: {
             query?: never;
@@ -1447,6 +1493,31 @@ export interface components {
             /** @description Whether security updates are pulled automatically. */
             update_rule?: string | null;
         };
+        /** @description Body of `POST /api/admin/connections/tailscale`. */
+        CreateTailscaleConnectionRequest: {
+            /**
+             * @description The device tag the tailnet provisions nodes with; defaults to
+             *     `tag:nephos`.
+             */
+            device_tag?: string | null;
+            /** @description Name for the connection, unique across connections. */
+            name: string;
+            /** @description The Tailscale OAuth client id. */
+            oauth_client_id: string;
+            /**
+             * @description The Tailscale OAuth client secret, scoped to the `devices` and
+             *     `auth_keys` scopes. It is stored encrypted and never returned again.
+             */
+            oauth_client_secret: string;
+            /**
+             * Format: uuid
+             * @description The project this connection serves; unset means the one global
+             *     connection every project without its own falls back to.
+             */
+            project_id?: string | null;
+            /** @description The tailnet the OAuth client belongs to, e.g. `example.com`. */
+            tailnet: string;
+        };
         /** @description Body of `POST /api/admin/users`. */
         CreateUserRequest: {
             /** @description Contact address; optional, never used to link a login. */
@@ -2252,6 +2323,38 @@ export interface components {
             vpc_name: string;
         };
         /**
+         * @description A Tailscale connection as the API returns it: metadata, never the secret.
+         *
+         *     Named `TailscaleConnectionView` rather than `ConnectionView` because the
+         *     OpenAPI component names are shared and the Cloudflare connection already
+         *     owns the plain `ConnectionView` name.
+         */
+        TailscaleConnectionView: {
+            /**
+             * Format: date-time
+             * @description When the connection was created (UTC, AD-11).
+             */
+            created_at: string;
+            /** @description The device tag nodes are provisioned with, e.g. `tag:nephos`. */
+            device_tag: string;
+            /**
+             * Format: uuid
+             * @description Permanent id (UUIDv7, AD-09); the delete route takes this id.
+             */
+            id: string;
+            /** @description The name the administrator gave the connection. */
+            name: string;
+            /** @description The Tailscale OAuth client id. */
+            oauth_client_id: string;
+            /**
+             * Format: uuid
+             * @description The project this connection serves; null is the global connection.
+             */
+            project_id?: string | null;
+            /** @description The tailnet the OAuth client belongs to. */
+            tailnet: string;
+        };
+        /**
          * @description Theme preference. Mirrors the `theme_mode` enum.
          * @enum {string}
          */
@@ -2824,6 +2927,179 @@ export interface operations {
             };
             /** @description No connection with this id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The secrets store is not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_connections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connections */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TailscaleConnectionView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may list connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTailscaleConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description The stored connection */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TailscaleConnectionView"];
+                };
+            };
+            /** @description Tailscale rejected the OAuth client */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may create connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name, project or global slot is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The secrets store is not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The connection to delete */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connection was deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may delete connections */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No connection with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The connection has Tailscale nodes */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
