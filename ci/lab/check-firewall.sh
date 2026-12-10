@@ -5,9 +5,12 @@
 # both directions, (4) inbound from outside the VPC — the router netns pinging
 # 172.16.4.10 via the exit node — fails, (5) an explicit inbound accept rule (tcp 22
 # from the router's address) makes only that work, (6) a rule change takes effect
-# within 10 s (FW-03), measured and printed. Each assertion is numbered with a clear
-# failure message; never touches a real host. Exits non-zero when any assertion
-# fails.
+# within 10 s (FW-03), measured and printed. #566: before judging, the script
+# verifies each guest's compiled enforcement state with iptables-save — the
+# legacy-backend view the stock pve-firewall uses (`nft list ruleset` is blind to
+# it) — and assertion 4 passes only when the inbound block coincides with compiled,
+# hooked guest chains. Each assertion is numbered with a clear failure message;
+# never touches a real host. Exits non-zero when any assertion fails.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -112,6 +115,69 @@ wait_for "container $CT_C_ID running on node-1" 120 ct_running "$CT_C_NODE" "$CT
 
 log "checking the VPC firewall on the lab (containers $CT_A_ID and $CT_B_ID in the first VPC, $CT_C_ID in the second)"
 
+# --- the enforcement state (#566 / spike #563): what "enforcing" looks like ------
+# Guest filtering is compiled only for interfaces carrying firewall=1: pve-firewall's
+# compile loop does `next if !$net->{firewall}` per interface, and pve-container
+# builds the fwbr/fwln/fwpr firewall-bridge topology — the only path into the guest
+# chains — only for such interfaces. The stock backend is iptables-legacy (the
+# pve-firewall unit forces it via update-alternatives), so iptables-save is the only
+# view that sees it: `nft list ruleset` shows just the SDN's nft table, and
+# PVE-FORWARD is a chain pve-firewall has never created. Real names: the PVEFW host
+# chain family (PVEFW-INPUT/OUTPUT/FORWARD/PREROUTING), PVEFW-FWBR-IN/OUT, and the
+# per-interface chains veth<vmid>i0-IN/OUT.
+# fw_state <node> <vmid> — print one summary line of the compiled state and return 0
+# only when the guest is fully compiled: host family + FWBR chains declared, both
+# guest chains declared AND jumped to, and the fwbr<vmid> topology present.
+fw_state() {
+  local node=$1 vmid=$2
+  local save chain s="node-$node ct $vmid:" rc=0
+  save="$(lab_ssh "$node" iptables-save 2>/dev/null)" || save=""
+  if ! printf '%s\n' "$save" | grep -q '^:PVEFW-INPUT '; then
+    # the unit forces iptables-legacy; if that ever drifts, the explicit legacy
+    # view is the fallback (#563 V1)
+    save="$(lab_ssh "$node" iptables-legacy-save 2>/dev/null)" || save=""
+  fi
+  for chain in PVEFW-INPUT PVEFW-OUTPUT PVEFW-FORWARD PVEFW-PREROUTING \
+    PVEFW-FWBR-IN PVEFW-FWBR-OUT; do
+    if printf '%s\n' "$save" | grep -qE "^:${chain} "; then
+      s+=" ${chain#PVEFW-}:ok"
+    else
+      s+=" ${chain#PVEFW-}:MISSING"; rc=1
+    fi
+  done
+  for chain in "veth${vmid}i0-IN" "veth${vmid}i0-OUT"; do
+    if printf '%s\n' "$save" | grep -qE "^:${chain} " &&
+      printf '%s\n' "$save" | grep -qE "^-A .*-j ${chain}( |\$)"; then
+      s+=" ${chain}:hooked"
+    else
+      s+=" ${chain}:MISSING"; rc=1
+    fi
+  done
+  if lab_ssh "$node" ip link 2>/dev/null | grep -q "fwbr${vmid}"; then
+    s+=" fwbr-topology:yes"
+  else
+    s+=" fwbr-topology:MISSING"; rc=1
+  fi
+  printf '%s\n' "$s"
+  return "$rc"
+}
+
+# fw_preflight <node> <vmid> — log the net0 readback (the flag itself) and the
+# compiled state; the daemon compiles every 10 s (and on restart), so give the
+# chains a bounded wait before judging them missing.
+fw_preflight() {
+  local node=$1 vmid=$2
+  log "--- ct $vmid (node-$node): net0 (the per-interface firewall flag, #566) ---"
+  lab_ssh "$node" pct config "$vmid" 2>/dev/null | grep '^net0:' ||
+    log "  (no net0 found)"
+  wait_for "ct $vmid guest firewall chains on node-$node" 60 fw_state "$node" "$vmid" ||
+    log "WARN: ct $vmid's guest firewall chains are not fully compiled after 60 s — the assertions below report the state"
+  log "ct $vmid (node-$node) compiled state: $(fw_state "$node" "$vmid" 2>&1 || true)"
+}
+fw_preflight "$CT_A_NODE" "$CT_A_ID"
+fw_preflight "$CT_B_NODE" "$CT_B_ID"
+fw_preflight "$CT_C_NODE" "$CT_C_ID"
+
 # --- assertion 1: inside one VPC, 10100 <-> 10101 ping works (FW-01 "allow inside") ---
 # Both directions: the request crosses as a NEW connection (covered by the guest's
 # in rule for the VPC range, if the guest firewall sees it at all), the reply is
@@ -166,16 +232,28 @@ fi
 # --- assertion 4: inbound from outside the VPC fails (FW-01 "deny inbound") ------
 # The router netns pings 172.16.4.10 via the exit node (firewall.sh's route: the
 # packet arrives at node-1, rides the VXLAN to node-2 and is delivered to the
-# container). Only the guest firewall's policy_in=DROP can stop it — the host
-# firewall is off in this lab and the egress guard accepts traffic destined for the
-# VPC. The route line is logged so a pass can never hide behind "no route": the ping
-# must really travel the path and be dropped.
+# container). Only the guest firewall's policy_in=DROP can stop it (the host
+# firewall is permissive in this lab and the egress guard accepts VPC-destined
+# traffic). A pass must prove enforcement, not the absence of filtering (#566):
+# the guest's chains must be compiled AND hooked for the block to be the guest
+# firewall's doing — a ping that fails while the guest firewall was never compiled
+# proves nothing and must not pass. The route line is logged so a pass can never
+# hide behind "no route": the ping must really travel the path and be dropped.
 route_get="$(sudo ip netns exec router ip route get "$CT_A_IP" 2>&1 | head -n 1)" || true
 log "ASSERTION 4: the router's route into the VPC: $route_get"
+state_a="$(fw_state "$CT_A_NODE" "$CT_A_ID")" && a_ok=1 || a_ok=0
 if sudo ip netns exec router ping -c2 -W2 "$CT_A_IP" >/dev/null 2>&1; then
-  note_fail 4 "the router's ping to $CT_A_IP SUCCEEDED — inbound from outside the VPC is not denied (policy_in=DROP is not filtering the delivered traffic)"
+  note_fail 4 "the router's ping to $CT_A_IP SUCCEEDED — inbound from outside the VPC is not denied (policy_in=DROP is not filtering the delivered traffic); compiled state: $state_a"
+elif [ "$a_ok" != 1 ]; then
+  note_fail 4 "the router's ping to $CT_A_IP fails, but $CT_A_ID's guest firewall is not fully compiled ($state_a) — the block cannot be credited to the guest firewall (a pass must not hide behind a firewall that was never compiled)"
 else
-  log "ASSERTION 4 OK: the router's ping to $CT_A_IP via the exit node fails — inbound from outside the VPC is denied"
+  log "ASSERTION 4 OK: the router's ping to $CT_A_IP via the exit node fails and $CT_A_ID's guest chains are compiled and hooked — inbound from outside the VPC is denied by the guest firewall"
+fi
+# state_note: appended to the 5/6 failure messages when the guest firewall is not
+# compiled — then their failures carry the context, and their passes stay honest.
+state_note=""
+if [ "$a_ok" != 1 ]; then
+  state_note=" (note: $CT_A_ID's guest firewall is not fully compiled — $state_a)"
 fi
 
 # --- assertion 5: an explicit inbound accept rule makes ONLY that work -----------
@@ -192,14 +270,14 @@ for _ in $(seq 1 15); do
   sleep 1
 done
 if [ -z "$ok5_22" ]; then
-  note_fail 5 "tcp/22 from the router to $CT_A_IP never got through after adding the accept rule — the inbound rule does not work (or the firewall reload is slower than 15 s)"
+  note_fail 5 "tcp/22 from the router to $CT_A_IP never got through after adding the accept rule — the inbound rule does not work (or the firewall reload is slower than 15 s)${state_note}"
 else
   ping_ok=0
   sudo ip netns exec router ping -c2 -W2 "$CT_A_IP" >/dev/null 2>&1 && ping_ok=1
   other_open=0
   tcp_open "$CT_A_IP" 23 3 && other_open=1
   if [ "$ping_ok" = 1 ] || [ "$other_open" = 1 ]; then
-    note_fail 5 "the rule lets through more than tcp/22: ping $([ "$ping_ok" = 1 ] && echo SUCCEEDED || echo failed), tcp/23 $([ "$other_open" = 1 ] && echo OPEN || echo closed)"
+    note_fail 5 "the rule lets through more than tcp/22: ping $([ "$ping_ok" = 1 ] && echo SUCCEEDED || echo failed), tcp/23 $([ "$other_open" = 1 ] && echo OPEN || echo closed)${state_note}"
   else
     log "ASSERTION 5 OK: tcp/22 from the router reaches $CT_A_ID (refused fast — past the firewall), while ping and tcp/23 stay dropped — only that works"
   fi
@@ -237,13 +315,13 @@ else
   done
   log "ASSERTION 6 (FW-03): measured — the block took ${blocked_s:-never}s, the allow took ${open_s:-never}s (limit ${FW03_LIMIT_S}s)"
   if [ -z "$blocked_s" ]; then
-    note_fail 6 "tcp/22 kept getting through 30 s after deleting the rule — the rule change did not take effect"
+    note_fail 6 "tcp/22 kept getting through 30 s after deleting the rule — the rule change did not take effect${state_note}"
   elif [ "$blocked_s" -gt "$FW03_LIMIT_S" ]; then
-    note_fail 6 "the block took ${blocked_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)"
+    note_fail 6 "the block took ${blocked_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)${state_note}"
   elif [ -z "$open_s" ]; then
-    note_fail 6 "tcp/22 did not get through again within 30 s of re-adding the rule"
+    note_fail 6 "tcp/22 did not get through again within 30 s of re-adding the rule${state_note}"
   elif [ "$open_s" -gt "$FW03_LIMIT_S" ]; then
-    note_fail 6 "the allow took ${open_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)"
+    note_fail 6 "the allow took ${open_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)${state_note}"
   else
     log "ASSERTION 6 OK: the rule change took effect in both directions within ${FW03_LIMIT_S}s (block ${blocked_s}s, allow ${open_s}s)"
   fi
