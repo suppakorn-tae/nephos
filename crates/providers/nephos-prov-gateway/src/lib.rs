@@ -10,6 +10,7 @@ use utoipa::ToSchema;
 mod follow;
 mod provider;
 mod pve;
+mod stale;
 mod steps;
 mod task;
 

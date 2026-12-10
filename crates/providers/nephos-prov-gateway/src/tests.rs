@@ -24,6 +24,7 @@ mod create;
 mod deletion;
 mod follow;
 mod sizing;
+mod stale;
 mod template;
 
 const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
@@ -42,6 +43,8 @@ enum Call {
     PollError(&'static str, u16, &'static str),
     /// `find_lxc`: the node the container is on.
     Find(Option<&'static str>),
+    FindVmid(u32, Option<&'static str>),
+    FindVmidError(u32, u16),
     /// `find_lxc` while a delete commits the gateway's marker.
     FindDuringDelete(PgPool, uuid::Uuid, Option<&'static str>),
     /// `lxc_status` after the container went away: the guard refuses it.
@@ -54,6 +57,7 @@ enum Call {
     Start(bool),
     Stop(bool),
     Destroy(bool),
+    DestroyVmid(u32),
     DestroyError(u16, &'static str),
     /// A container task wait: task type and exit status (`None`: running).
     Task(&'static str, Option<&'static str>),
@@ -169,6 +173,17 @@ impl GatewayPve for FakePve {
     async fn find_lxc(&self, vmid: u32) -> pve_client::Result<Option<Lxc>> {
         let node = match self.next_call() {
             Call::Find(node) => node,
+            Call::FindVmid(expected, node) => {
+                assert_eq!(vmid, expected);
+                node
+            }
+            Call::FindVmidError(expected, status) => {
+                assert_eq!(vmid, expected);
+                return Err(pve_client::Error::Api {
+                    status,
+                    message: "node unavailable".into(),
+                });
+            }
             Call::FindDuringDelete(pool, id, node) => {
                 sqlx::query("update resources set deleting_at = now() where id = $1")
                     .bind(id)
@@ -230,9 +245,13 @@ impl GatewayPve for FakePve {
         }
     }
 
-    async fn delete_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
+    async fn delete_lxc(&self, vmid: u32) -> pve_client::Result<Option<Upid>> {
         match self.next_call() {
             Call::Destroy(task) => Ok(task.then(|| ct_upid("vzdestroy"))),
+            Call::DestroyVmid(expected) => {
+                assert_eq!(vmid, expected);
+                Ok(Some(ct_upid("vzdestroy")))
+            }
             Call::DestroyError(status, message) => Err(pve_client::Error::Api {
                 status,
                 message: message.into(),
@@ -474,6 +493,7 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", true),
         Call::Ensure("node-2", false),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
         Call::Ensure("node-1", false),
     ])
     .await
@@ -491,7 +511,7 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     assert_eq!(
         f.placement().await,
-        Some((initial.ct_vmid.map(|vmid| vmid as i32), Some(host2)))
+        Some((Some(DEFAULT_VMID_MIN + 1), Some(host2)))
     );
     let moved = f.status().await;
     assert_eq!(moved.node.as_deref(), Some("node-2"));

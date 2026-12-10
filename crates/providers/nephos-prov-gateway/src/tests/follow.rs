@@ -13,7 +13,7 @@ fn running(sync: bool) -> Vec<Call> {
 }
 
 /// A gateway built on node-1 with one subnet, `vneta`.
-async fn built(
+pub(super) async fn built(
     more: impl IntoIterator<Item = Call>,
 ) -> Option<(Fixture, uuid::Uuid, Resource<GatewaySpec, GatewayStatus>)> {
     let mut calls = create_and_start("node-1");
@@ -242,7 +242,8 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     let Some((f, host1, mut r)) = built([
         Call::Ensure("node-2", false),
         // Left on the old node: no stop, no delete.
-        Call::Find(Some("node-1")),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, Some("node-1")),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32 + 1, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
         Call::State("running", None),
@@ -255,10 +256,15 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     f.put_in_maintenance(host1).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.node.as_deref(), Some("node-2"));
+    assert_eq!(r.status.ct_vmid, Some(DEFAULT_VMID_MIN as u32 + 1));
     assert_eq!(f.pve.created().len(), 2);
     assert_eq!(f.placement().await.map(|p| p.1), Some(Some(host2)));
     assert_eq!(f.config_version(host2).await, 1);
     assert_eq!(f.config_version(host1).await, 1);
+    assert_eq!(
+        super::stale::stored_pair(&f).await,
+        (Some(DEFAULT_VMID_MIN), Some("node-1".into()))
+    );
     f.pve.assert_finished();
 }
 

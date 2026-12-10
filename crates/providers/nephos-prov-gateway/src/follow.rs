@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::provider::database_error;
+use crate::stale::old_host_unreachable;
 use crate::steps::remove_found;
 use crate::{GatewayCtx, GatewaySpec, GatewayStatus};
 
@@ -37,8 +38,7 @@ pub(crate) fn note_missing(status: &mut GatewayStatus) {
 }
 
 /// Removes a leftover container on `old_node` before the gateway is created
-/// on its new host. When the old host is unhealthy, its node is not touched:
-/// the leftover is removed by a later reconcile once the host is back.
+/// on its new host. Wait for an unhealthy node that still holds the active ID.
 pub(crate) async fn clear_leftover(
     ctx: &GatewayCtx,
     status: &mut GatewayStatus,
@@ -47,8 +47,7 @@ pub(crate) async fn clear_leftover(
     deadline: Instant,
 ) -> Result<(), Outcome> {
     if !node_is_healthy(&ctx.pool, old_node).await? {
-        tracing::warn!(%old_node, vmid, "old gateway host unhealthy, leaving its container");
-        return Ok(());
+        return Err(old_host_unreachable());
     }
     remove_found(ctx, status, vmid, deadline).await
 }

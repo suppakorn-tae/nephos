@@ -12,6 +12,7 @@ use nephos_store::gateways;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::stale::{self, CleanupMode};
 use crate::steps;
 use crate::task::{TASK_BUDGET, TaskKind, await_task, pve_error, task_wait, transient_pve_error};
 use crate::{
@@ -41,12 +42,6 @@ impl Provider for GatewayProvider {
     ) -> Outcome {
         let deadline = Instant::now() + TASK_BUDGET;
         let placement = match allocate_and_place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
-            Ok(Placement::Deleting) => {
-                return Outcome::Wait(
-                    "gateway deletion is in progress".into(),
-                    Duration::from_secs(5),
-                );
-            }
             Ok(placement) => placement,
             Err(error) => return Outcome::Failed(error),
         };
@@ -101,6 +96,17 @@ impl Provider for GatewayProvider {
             }
         }
 
+        if let Err(outcome) = stale::clean_stale(
+            ctx,
+            r.id.as_uuid(),
+            &mut r.status,
+            deadline,
+            CleanupMode::Reconcile,
+        )
+        .await
+        {
+            return outcome;
+        }
         steps::provision(ctx, r, &node, host_id, deadline).await
     }
 
@@ -133,7 +139,8 @@ impl Provider for GatewayProvider {
         }
         // Only a placed gateway can have a container. Use the stored VMID,
         // never the status copy: a released number may belong to another.
-        if let Some((Some(vmid), Some(_))) = placed {
+        let active_vmid = placed.and_then(|(vmid, host)| host.and(vmid));
+        if active_vmid.is_some() {
             let removal = r.status.task.as_deref().is_some_and(steps::is_removal);
             match await_task(ctx.pve.as_ref(), &mut r.status, deadline).await {
                 Ok(Some(error)) if removal => return Outcome::Failed(error),
@@ -141,11 +148,17 @@ impl Provider for GatewayProvider {
                 Ok(_) => {}
                 Err(outcome) => return outcome,
             }
-            if let Err(outcome) =
+        }
+        if let Err(outcome) =
+            stale::clean_stale(ctx, id, &mut r.status, deadline, CleanupMode::Delete).await
+        {
+            return outcome;
+        }
+        if let Some(vmid) = active_vmid
+            && let Err(outcome) =
                 steps::remove_container(ctx, &mut r.status, vmid as u32, deadline).await
-            {
-                return outcome;
-            }
+        {
+            return outcome;
         }
         r.status.task = None;
         if let Err(error) = mark_deleting_and_release_vmid(&ctx.pool, id).await {
@@ -206,21 +219,10 @@ async fn allocate_and_place(
         return Ok(Placement::Deleting);
     }
 
-    let vmid = if let Some(vmid) = ct_vmid {
+    let mut vmid = if let Some(vmid) = ct_vmid {
         vmid
     } else {
-        let min: Option<i32> =
-            sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(database_error)?;
-        let vmid = allocate_vmid_in(
-            &mut tx,
-            VmidPurpose::Gateway,
-            min.unwrap_or(DEFAULT_VMID_MIN).max(DEFAULT_VMID_MIN),
-        )
-        .await
-        .map_err(database_error)?;
+        let vmid = allocate_gateway_vmid(&mut tx).await?;
         sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1 and ct_vmid is null")
             .bind(id)
             .bind(vmid)
@@ -254,15 +256,21 @@ async fn allocate_and_place(
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
-        (Some((node, picked_host)), change.rows_affected() > 0)
+        let reassigned = change.rows_affected() > 0;
+        if let Some(old_host) = host_id
+            && reassigned
+        {
+            vmid = stale::reserve_move_vmid(&mut tx, id, old_host, vmid).await?;
+        }
+        (Some((node, picked_host)), reassigned)
     } else {
         (None, false)
     };
 
     tx.commit().await.map_err(database_error)?;
-    status.ct_vmid = Some(vmid as u32);
+    let previous_vmid = status.ct_vmid.replace(vmid as u32);
     if let Some((node, _)) = &placed
-        && (reassigned || status.node.as_ref() != Some(node))
+        && (reassigned || status.node.as_ref() != Some(node) || previous_vmid != status.ct_vmid)
     {
         // The database may already record a move whose status has not yet
         // been checkpointed. The old node's template and task are unusable,
@@ -271,11 +279,27 @@ async fn allocate_and_place(
         status.template = None;
         status.task = None;
         status.config_bumped_generation = None;
+        status.created = false;
     }
     Ok(placed.map_or(
         Placement::NoHealthyHost(need_memory_mib),
         |(node, host_id)| Placement::Placed(node, host_id),
     ))
+}
+
+pub(crate) async fn allocate_gateway_vmid(conn: &mut PgConnection) -> Result<i32, UserError> {
+    let min: Option<i32> =
+        sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(database_error)?;
+    allocate_vmid_in(
+        conn,
+        VmidPurpose::Gateway,
+        min.unwrap_or(DEFAULT_VMID_MIN).max(DEFAULT_VMID_MIN),
+    )
+    .await
+    .map_err(database_error)
 }
 
 /// Persists the deletion marker and returns the stored VMID and host, or
@@ -341,7 +365,10 @@ async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<(), U
     Ok(())
 }
 
-async fn lock_project_for_vmid(conn: &mut PgConnection, id: Uuid) -> Result<bool, UserError> {
+pub(crate) async fn lock_project_for_vmid(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<bool, UserError> {
     // A shared lock on the project row: the cascade locks it for update
     // before it collects VMIDs, so a reservation or release commits before
     // the cascade looks, or after it. Says whether the project is deleting:
