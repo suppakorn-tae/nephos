@@ -12,6 +12,7 @@ GATEWAY=172.16.4.1
 CT_ID=10101
 CT_IP=172.16.4.11
 CT_MTU=1450
+CT_PEER=10100  # the first test container, on node-2 (created by vpc.sh, #269)
 TEMPLATE_MATCH=debian-13-standard
 
 SECONDS=0
@@ -67,6 +68,24 @@ if ! ct_running; then
   lab_ssh 1 pct start "$CT_ID"
 fi
 wait_for "container $CT_ID" 120 ct_running
+
+# --- 1b. PVE's net0 'mtu=1450' sets the host-side veth but NOT the container's
+# eth0, which keeps the distro default 1500. The zone ceiling would then bite at
+# the veth — a downstream "frag needed and DF set" — instead of at the container
+# (a local EMSGSIZE), and assertion 1 (eth0 carries the zone MTU) could never
+# pass. Put the zone MTU on eth0 inside BOTH test containers (10101 above, 10100
+# from vpc.sh) and read it back from the kernel so a silent no-op fails here. ---
+set_ct_mtu() { # set_ct_mtu <node> <ct> — force eth0 to the zone MTU inside the CT
+  local n=$1 ct=$2 got
+  lab_ssh "$n" pct exec "$ct" -- ip link set dev eth0 mtu "$CT_MTU" >/dev/null 2>&1 ||
+    fail "could not set eth0 mtu $CT_MTU in container $ct on node-$n"
+  got="$(lab_ssh "$n" pct exec "$ct" -- cat /sys/class/net/eth0/mtu 2>/dev/null || echo '?')"
+  [ "$got" = "$CT_MTU" ] ||
+    fail "container $ct on node-$n reports eth0 mtu '$got', expected $CT_MTU"
+  log "container $ct on node-$n: eth0 mtu is $CT_MTU"
+}
+set_ct_mtu 1 "$CT_ID"   # 10101 on node-1, created above
+set_ct_mtu 2 "$CT_PEER" # 10100 on node-2, from vpc.sh (#269)
 
 # --- 2. The container resolves the subnet gateway's ARP (the same signal
 # vpc.sh and egress.sh use: the SDN steering needs a moment to settle). The
