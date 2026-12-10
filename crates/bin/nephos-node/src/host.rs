@@ -41,7 +41,15 @@ impl Host for RealHost {
         };
         if !matches!(
             program,
-            "nft" | "ip" | "keepalived" | "systemctl" | "sysctl" | "apt-get" | "lxc-info"
+            "nft"
+                | "ip"
+                | "keepalived"
+                | "systemctl"
+                | "sysctl"
+                | "apt-get"
+                | "lxc-info"
+                | "getent"
+                | "useradd"
         ) {
             return Err(spawn(io::Error::new(
                 io::ErrorKind::InvalidInput,

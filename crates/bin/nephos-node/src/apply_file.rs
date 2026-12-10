@@ -188,15 +188,34 @@ mod tests {
         let recorder = Arc::new(Recording::new(rendered.clone()));
         // The commands the chain runs for CONFIG on a fresh state dir, in
         // order: the IPv4 forwarding prerequisite (the config has nat_rules),
-        // nft check + load, the VRF route batch, the keepalived conf test +
-        // reload. No gateways, so no `pct` command runs at all.
+        // nft check + load, the VRF route batch, the keepalived script-user
+        // check + conf test + reload (#484). No gateways, so no `pct` command
+        // runs at all. The last two responses are the second run's read-only
+        // existence checks: the nephos table still exists and the VRF's
+        // default route still points via the gateway.
         let host = Arc::new(FakeHost::new([
             forwarding_on(),
             ok(),
             ok(),
             ok(),
+            // `getent passwd keepalived_script` finds no user on a fresh
+            // host, so the plane creates it before `--config-test`.
+            Err(HostError::Failed {
+                program: "getent".to_owned(),
+                code: 2,
+                stderr: String::new(),
+            }),
             ok(),
             ok(),
+            ok(),
+            // `nft list table inet nephos`: the table is in place.
+            ok(),
+            // `ip route show table 40 default`: the route is in place.
+            Ok(Output {
+                success: true,
+                stdout: "default via 10.10.40.1 dev vmbr0.98 proto static\n".to_owned(),
+                stderr: String::new(),
+            }),
         ]));
 
         let plane = GatewayPlane::with_host(
@@ -229,11 +248,41 @@ mod tests {
         let calls = host.calls();
         assert_eq!(
             calls.iter().map(|c| c.program.as_str()).collect::<Vec<_>>(),
-            ["sysctl", "nft", "nft", "ip", "keepalived", "systemctl"]
+            [
+                "sysctl",
+                "nft",
+                "nft",
+                "ip",
+                "getent",
+                "useradd",
+                "keepalived",
+                "systemctl"
+            ]
         );
         assert_eq!(calls[0].args, ["-w", "net.ipv4.ip_forward=1"]);
         assert_eq!(calls[1].args, ["-c", "-f", "-"]);
         assert_eq!(calls[3].args, ["-force", "-batch", "-"]);
+        assert_eq!(
+            calls[4..6]
+                .iter()
+                .map(|c| (c.program.as_str(), c.args.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "getent",
+                    vec!["passwd".to_owned(), "keepalived_script".to_owned()]
+                ),
+                (
+                    "useradd",
+                    vec![
+                        "--system".to_owned(),
+                        "--no-create-home".to_owned(),
+                        "keepalived_script".to_owned()
+                    ]
+                ),
+            ],
+            "the keepalived_script user must be ensured before the conf test (#484)"
+        );
         // And the innermost plane wrote every section's file.
         for section in SECTIONS {
             assert!(
@@ -242,6 +291,29 @@ mod tests {
                     .is_file()
             );
         }
+
+        // The idempotency contract (#484): a second run plans nothing — every
+        // section is in place, the script user already exists — so it changes
+        // nothing and `apply-file` prints exactly `nothing to change`. The
+        // only host commands it runs are the read-only existence checks the
+        // egress and route planes make in `current`; no keepalived or user
+        // command runs again.
+        let calls_after_first = host.calls().len();
+        let again = run(&config, &plane).unwrap();
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert!(
+            again.changed.is_empty(),
+            "the second run changed {:?}",
+            again.changed
+        );
+        let second_run = &host.calls()[calls_after_first..];
+        assert!(
+            second_run
+                .iter()
+                .all(|call| matches!(call.program.as_str(), "nft" | "ip")),
+            "the second run ran only read-only checks, got {:?}",
+            second_run.iter().map(|c| &c.program).collect::<Vec<_>>()
+        );
     }
 
     #[test]
