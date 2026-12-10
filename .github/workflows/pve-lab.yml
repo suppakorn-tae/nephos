@@ -95,13 +95,15 @@ jobs:
       # every VPC its FW-01 defaults; check-firewall.sh judges the six assertions.
       # docs/firewall-reference.md is written from these runs.
       #
-      # NON-BLOCKING (Tae's call, 2026-12-11, #373): on this nested-PVE build
-      # pve-firewall compiles and applies nothing, so the enforcement assertions
-      # (4/5/6) cannot pass here — run 48588615468 showed nft holding only the SDN
-      # table, no PVEFW/guest chains, and an empty pve-firewall journal. That is a
-      # build anomaly, not a script bug. The step stays wired so the diagnostics keep
-      # running and the anomaly stays visible, but it must not fail the job. See
-      # #563 to investigate the anomaly and validate enforcement on real hardware.
+      # NON-BLOCKING (Tae's call, 2026-12-11, #373): this step used to cite a
+      # "nested-PVE build anomaly" — wrong (#563): guest enforcement needs a
+      # per-interface firewall=1 flag, which the lab never set, so pve-firewall
+      # silently skipped the guest chains (standard PVE behavior since 7.x); the
+      # old evidence (`nft list ruleset`, PVE-FORWARD) was blind to the
+      # iptables-legacy backend the stock pve-firewall uses. #566 sets the flag,
+      # restarts the CTs and verifies via iptables-save. The step stays wired but
+      # non-blocking until a green run proves enforcement; the lead/Tae then decide
+      # the flip. See #563 and #566.
       - name: Build the second VPC, set the firewall and prove the six assertions
         continue-on-error: true
         run: ci/lab/firewall.sh && ci/lab/check-firewall.sh

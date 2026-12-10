@@ -1,23 +1,22 @@
 #!/usr/bin/env bash
 # Builds the lab's second VPC (zone labz2, vnet labv2, subnet 172.16.5.0/24, container
 # 10102 on node-1) and configures the Proxmox firewall that gives every VPC its FW-01
-# defaults — allow inside and outbound, deny inbound (issue #373). Runs after vpc.sh,
-# mtu.sh and egress.sh; every step is idempotent, safe to re-run. The API calls are
-# the pvesh equivalents of pve-client's set_vnet_firewall_options,
-# ensure_vnet_firewall_rule and set_vm_firewall_options; docs/firewall-reference.md
-# turns these runs into the reference the provider copies. Never touches a real host;
-# see ci/lab/README.md.
+# defaults — allow inside and outbound, deny inbound (issue #373). Guest enforcement
+# needs the per-interface firewall=1 flag on every asserted net0 too (#566): the CT
+# restarts rebuild the firewall-bridge topology. Runs after vpc.sh, mtu.sh and
+# egress.sh; every step is idempotent, safe to re-run. The API calls are the pvesh
+# equivalents of pve-client's set_vnet_firewall_options, ensure_vnet_firewall_rule
+# and set_vm_firewall_options; docs/firewall-reference.md turns these runs into the
+# reference the provider copies. Never touches a real host; see ci/lab/README.md.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # --- the lab values (issue #373; the first VPC comes from vpc.sh #269 / mtu.sh #355) ---
 CONTROLLER=evpn1 # the EVPN controller vpc.sh created; both zones share it
-# Second zone: its own VRF VXLAN, vnet and subnet — a second VPC. The exit nodes
-# mirror vpc.sh's zone (the proven pattern: the anycast gateway 172.16.5.1 lands in
-# vrf_labz2 on both nodes, so the container reaches it through its own node). They
-# do NOT weaken the isolation assertion: the VRFs have no route into each other
-# (NET-05's first layer), so 172.16.5.x still cannot reach 172.16.4.x even with a
-# default route in vrf_labz2.
+# Second zone: its own VRF VXLAN, vnet and subnet — a second VPC. Exit nodes mirror
+# vpc.sh's zone (anycast gateway 172.16.5.1 in vrf_labz2 on both nodes). They do NOT
+# weaken the isolation assertion: the VRFs have no route into each other (NET-05's
+# first layer), so 172.16.5.x still cannot reach 172.16.4.x.
 ZONE2=labz2
 ZONE2_VRF_VXLAN=4001
 ZONE2_MTU=1450 # the same VXLAN overhead as zone labz (underlay 1500 - 50)
@@ -63,8 +62,7 @@ fail() {
 # All SDN and firewall API writes go through node-1 (cluster-wide API, same as vpc.sh).
 sdn_exists() { lab_ssh 1 pvesh get "$1" >/dev/null 2>&1; }
 
-# --- 1. Second zone, vnet and subnet (the same create-only-when-missing pattern as
-# vpc.sh: re-running changes nothing). ---
+# --- 1. Second zone, vnet and subnet (create-only-when-missing, as vpc.sh) ---
 if sdn_exists "/cluster/sdn/zones/$ZONE2"; then
   log "zone $ZONE2 already exists"
 else
@@ -135,17 +133,14 @@ wait_sdn_task() { # wait_sdn_task <upid>
 }
 wait_sdn_task "$UPID"
 
-# --- 3. Container 10102 on node-1, attached to the labv2 bridge (the same pattern
-# as mtu.sh's 10101 on node-1). ---
+# --- 3. Container 10102 on node-1, attached to the labv2 bridge (as mtu.sh's 10101).
 if lab_ssh "$CT2_NODE" "test -f /etc/pve/lxc/$CT2_ID.conf"; then
   log "container $CT2_ID already exists"
 else
   log "node-$CT2_NODE: refreshing the template list"
   template="$(lab_ssh "$CT2_NODE" bash -s <<'REMOTE'
 set -euo pipefail
-# 'pveam update' prints "update successful" on stdout; silence it so the captured
-# output is exactly the template name (a stale index is fine: the empty-list check
-# below reports it).
+# silence pveam update's stdout so the capture is exactly the template name
 pveam update >/dev/null || true
 pveam available --section system |
   awk '$1 == "system" && $2 ~ /^debian-13-standard_/ && $3 == "amd64" { print $2 }' |
@@ -165,7 +160,7 @@ REMOTE
   lab_ssh "$CT2_NODE" pct create "$CT2_ID" "local:vztmpl/$template" \
     --unprivileged 1 \
     --rootfs local-lvm:4 \
-    --net0 "name=eth0,bridge=$VNET2,ip=$CT2_IP/24,gw=$GATEWAY2,mtu=$CT_MTU"
+    --net0 "name=eth0,bridge=$VNET2,ip=$CT2_IP/24,gw=$GATEWAY2,mtu=$CT_MTU,firewall=1"
 fi
 
 ct_running() { lab_ssh "$CT2_NODE" pct status "$CT2_ID" 2>/dev/null | grep -q running; }
@@ -175,9 +170,8 @@ if ! ct_running; then
 fi
 wait_for "container $CT2_ID" 120 ct_running
 
-# The container must resolve the zone-2 gateway's ARP — the same signal mtu.sh uses
-# (under the full policy the node answers the anycast gateway's ARP but not its ICMP
-# echo, so a ping-to-gateway would be a false negative).
+# The container must resolve the zone-2 gateway's ARP (mtu.sh's signal: the node
+# answers the gateway's ARP but not its ICMP echo — a ping would be a false negative).
 lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ip neigh flush dev eth0 >/dev/null 2>&1 || true
 gw_resolves() {
   lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ping -c1 -W2 "$GATEWAY2" >/dev/null 2>&1 || true
@@ -192,37 +186,28 @@ if ! wait_for "container $CT2_ID resolving the gateway $GATEWAY2 (ARP)" 180 gw_r
   fail "container $CT2_ID cannot resolve the gateway $GATEWAY2 (ARP)"
 fi
 
-# vrf_labz2 must exist where the container lives (vpc.sh checks vrf_labz the same
-# way); node-2 only gets a log line — nothing in this issue runs on it for zone 2.
+# vrf_labz2 must exist where the container lives (vpc.sh checks vrf_labz the same way).
 vrf2_listed() { lab_ssh "$CT2_NODE" ip vrf show 2>/dev/null | grep -qE "^vrf_${ZONE2}([[:space:]]|$)"; }
 wait_for "node-$CT2_NODE: vrf_$ZONE2 listed by 'ip vrf show'" 60 vrf2_listed
 
-# --- 4. The router's route into the first VPC (assertion 4's path). Why: the router
-# netns has no default route (net.sh gives it only the VLAN-98 segment and
-# 203.0.113.1/32), so without this route a ping to 172.16.4.10 would die in the
-# router with "network unreachable" and prove nothing about the firewall. The route
-# points at node-1, the SDN primary exit node: node-1 receives on vmbr1.98 and routes
-# into vrf_labz (egress.sh's main-table route), the VXLAN carries it to node-2, and
-# only the guest firewall on node-2 can still drop it. 'ip route replace' keeps a
-# re-run identical; net.sh rebuilds the netns from scratch every run anyway.
+# --- 4. The router's route into the first VPC (assertion 4's path). The router netns
+# has no default route (net.sh: only VLAN-98 + 203.0.113.1/32), so without it a ping
+# to 172.16.4.10 dies with "network unreachable" and proves nothing. The route points
+# at node-1 (SDN primary exit): received on vmbr1.98, routed into vrf_labz (egress.sh
+# main-table route), VXLAN-carried to node-2, where only the guest firewall can still
+# drop it. 'ip route replace' keeps a re-run identical (net.sh rebuilds the netns).
 log "router: routing $SUBNET1 via the exit node $NODE1_VLAN98"
 sudo ip netns exec router ip route replace "$SUBNET1" via "$NODE1_VLAN98" dev rtr0.98
 
 # --- 5. The VNet firewalls: the VPC-level half of FW-01 -------------------------
-# Why: the VNet firewall IS the VPC firewall — pve-client's set_vnet_firewall_options
-# and ensure_vnet_firewall_rule target exactly these endpoints. What Proxmox does by
-# itself: the VNet firewall is OFF and would forward everything (policy_forward
-# defaults to ACCEPT) — with it untouched, FW-01's "deny" would not exist at this
-# layer. Two calls per VNet: (a) options enable=1, policy_forward=DROP — forwarded
-# traffic denied by default; (b) forward rules allowing the VNet's own VPC range: an
-# "inside" rule (source AND destination in the VPC's own subnet) and an "outbound"
-# rule (source in the VPC, destination anywhere) — FW-01 says allow inside and
-# outbound. The outbound rule matters if PVE applies the forward chain to routed
-# egress; assertion 2 of check-firewall.sh judges whether egress survives.
-# Established traffic needs no rule and no call: the Proxmox firewall is stateful —
-# its generated rulesets accept 'ct state established,related' before the policy
-# (assertion 1's ping replies are the evidence).
-# 'pvesh set' with unchanged values is harmless, so no digest dance is needed here.
+# pve-client's set_vnet_firewall_options / ensure_vnet_firewall_rule target these
+# endpoints. Per VNet: (a) options enable=1, policy_forward=DROP — FW-01 "deny";
+# (b) an "inside" forward rule (source AND dest in the VPC's subnet) and an
+# "outbound" rule (source in the VPC) — FW-01 "allow inside and outbound". #563:
+# the stock pve-firewall ignores VNet rules (API-only; only the nft backend
+# consumes them) — assertions 1-3 pass via the SDN nephos table; these calls are
+# what the provider copies. Established traffic needs no rule (rulesets accept
+# 'ct state established,related' first); unchanged 'pvesh set' is harmless.
 set_vnet_fw() { # set_vnet_fw <vnet> <inside-marker> <out-marker> <subnet>
   local vnet=$1 m_in=$2 m_out=$3 subnet=$4
   local base="/cluster/sdn/vnets/$vnet/firewall"
@@ -250,12 +235,11 @@ set_vnet_fw "$VNET1" "$M_VNET_INSIDE_1" "$M_VNET_OUT_1" "$SUBNET1"
 set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
 
 # --- 6. The firewall gate + the node firewall: enable PERMISSIVELY -------------
-# Verified in pve-firewall 6.0.9 source (PVE/Firewall.pm): the CLUSTER firewall's
-# enable is the master gate — compile() returns empty rulesets while it is off and
-# the daemon removes every PVEFW chain (run 48575748774's silence). IN/OUT policies
-# are CLUSTER options the node reads; policy_in defaults to DROP, so permissive
-# cluster policies are required or VXLAN/keepalived/egress drop. The node endpoint
-# takes no policy_* (run 48579082918's --policy_in rejected: not in host schema).
+# Verified in pve-firewall 6.0.9 source: the CLUSTER firewall's enable is the master
+# gate (compile() returns empty rulesets while off). IN/OUT policies are CLUSTER
+# options; policy_in defaults to DROP, so permissive cluster policies are required
+# or VXLAN/keepalived/egress drop. The node endpoint takes no policy_* (run
+# 48579082918's --policy_in rejected: not in the host schema).
 log "enabling the cluster firewall with permissive policies (the compilation gate)"
 lab_ssh 1 pvesh set /cluster/firewall/options --enable 1 --policy_in ACCEPT --policy_out ACCEPT --policy_forward ACCEPT
 for n in 1 2; do
@@ -266,23 +250,17 @@ for n in 1 2; do
 done
 
 # --- 7. The guest firewalls: the per-VM half of FW-01 ---------------------------
-# Why: policy_forward=DROP at the VNet level does not necessarily cover traffic that
-# is routed to a guest and delivered to it (through the VRF/VXLAN to its veth); the
-# guest firewall is the layer that sees it. pve-client's set_vm_firewall_options is
-# the same call on the qemu path; the lab's test machines are containers, so the lxc
-# path is the pvesh equivalent here. What Proxmox does by itself: a guest's firewall
-# is OFF and policy_in defaults to ACCEPT — without this, anything that can route to
-# the guest reaches it, and assertion 4 would fail. Per guest: options enable=1,
-# policy_in=DROP (deny inbound), plus one in rule allowing the guest's own VPC range
-# (neighbour traffic can arrive as a NEW connection, so established-accept alone may
-# not cover it). policy_out is deliberately NOT set: Proxmox's default ACCEPT is
-# FW-01's "allow outbound".
-# The guest-firewall pvesh calls run through fw_ssh: runs 48563542849 + rerun died
-# inside the first such call — this script built the path with the lab node NUMBER
-# ("/nodes/2/...") instead of the node NAME ("/nodes/node-2/..."); PVE resolved "2"
-# as IP 0.0.0.2 (inet_aton) and sshed there (RST, exit 255). Fixed (confirmed by run
-# 48571306524); the wrapper stays so a future misbehaving call leaves the
-# daemon-side truth in the log, not just an exit code.
+# The guest firewall is the layer that sees traffic routed to a guest and delivered
+# to it. Per guest: options enable=1, policy_in=DROP (FW-01 "deny inbound"), one in
+# rule for the guest's own VPC range (neighbour traffic arrives as NEW connections),
+# policy_out left at Proxmox's default ACCEPT (FW-01 "allow outbound"). #566: the
+# .fw enable alone never enforces — pve-firewall compiles guest chains only for
+# interfaces carrying firewall=1 — so set_net_fw_flag sets the flag and the CT
+# restart rebuilds the fwbr topology (spike #563; identical since PVE 7, not
+# nested-specific). The pvesh calls run through fw_ssh: runs 48563542849 + rerun
+# died in the first — the path used the lab node NUMBER ("/nodes/2/...") instead of
+# its NAME; PVE resolved "2" as IP 0.0.0.2 (inet_aton) and sshed there (exit 255).
+# Fixed (run 48571306524); the wrapper stays for the daemon-side truth in the log.
 fw_diag() { # fw_diag <ct> — collect the daemon-side truth after a failed guest-firewall call
   log "diagnostics: node-1 daemon journals (pvedaemon/pve-firewall/pvestatd, last 3 min)"
   lab_ssh 1 'journalctl --since "-3 min" --no-pager -u pvedaemon -u pve-firewall -u pvestatd 2>&1 | tail -60' || true
@@ -290,8 +268,7 @@ fw_diag() { # fw_diag <ct> — collect the daemon-side truth after a failed gues
   lab_ssh 1 "pct status $1 2>&1; pct config $1 2>&1 | head -25" || true
 }
 
-fw_ssh() { # fw_ssh <ct> <pvesh args...> — a guest-firewall call that must succeed:
-  # on failure, dump the daemon-side truth, then exit.
+fw_ssh() { # fw_ssh <ct> <pvesh args...> — must succeed; on failure dump the truth, then exit.
   local ct=$1 rc=0
   shift
   lab_ssh 1 pvesh "$@" || rc=$?
@@ -301,6 +278,26 @@ fw_ssh() { # fw_ssh <ct> <pvesh args...> — a guest-firewall call that must suc
   log "ERROR: the guest-firewall call on ct $ct failed (exit $rc): pvesh $*"
   fw_diag "$ct"
   exit 1
+}
+
+# The per-interface firewall flag (#566, spike #563): pve-firewall compiles guest
+# chains only for interfaces carrying firewall=1 (`next if !$net->{firewall}` — a
+# silent skip) and pve-container builds the fwbr/fwln/fwpr topology — the only path
+# into the guest chains — only for such interfaces. Idempotent; read back after.
+set_net_fw_flag() { # set_net_fw_flag <node> <ct>
+  local node=$1 ct=$2 net0
+  net0="$(lab_ssh "$node" pct config "$ct" | sed -n 's/^net0: //p')"
+  [ -n "$net0" ] || fail "ct $ct: no net0 in the config"
+  if [[ ",$net0," != *",firewall=1,"* ]]; then
+    net0="${net0/firewall=0/firewall=1}" # replace if present…
+    [[ ",$net0," == *",firewall=1,"* ]] || net0="$net0,firewall=1" # …else append
+    log "ct $ct: setting firewall=1 on net0"
+    lab_ssh "$node" "pct set $ct -net0 '$net0'"
+  fi
+  net0="$(lab_ssh "$node" pct config "$ct" | sed -n 's/^net0: //p')" # readback
+  [[ ",$net0," == *",firewall=1,"* ]] ||
+    fail "ct $ct: firewall=1 missing after pct set (net0: $net0)"
+  log "ct $ct: net0 carries firewall=1"
 }
 
 guest_fw_apply() { # guest_fw_apply <node> <ct> <marker> <subnet> <runner>
@@ -321,36 +318,38 @@ guest_fw_apply() { # guest_fw_apply <node> <ct> <marker> <subnet> <runner>
 ct_up() { lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
 ct_stopped() { ! lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
 
-fw_enforce_diag() { # fw_enforce_diag <lab-node-number> <ct> — always-on enforcement
-  # diagnostics after every set_guest_fw: the node firewall options, the pve-firewall
-  # unit state, the guest's rules file on the node (.fw — run 48575748774's diagnostic
-  # asked for .rules and found nothing), and the pve-firewall journal.
+fw_enforce_diag() { # fw_enforce_diag <lab-node-number> <ct> — enforcement evidence
+  # after every set_guest_fw. #563: a successful compile logs NOTHING (an empty
+  # journal is normal) and `nft list ruleset` cannot see the iptables-legacy
+  # backend the stock pve-firewall uses — so the evidence is iptables-save (the
+  # PVEFW host chains + the guest veth chains), the fwbr topology and the net0
+  # readback, next to the .fw file itself.
   local node=$1 ct=$2
   log "=== enforcement diagnostics: ct $ct on node-$node ==="
-  log "--- node-$node firewall options ---"
-  lab_ssh "$node" "pvesh get /nodes/node-$node/firewall/options --output-format json 2>&1 | head -8" || true
-  log "--- node-$node pve-firewall unit state ---"
-  lab_ssh "$node" "systemctl is-active pve-firewall 2>&1" || true
+  log "--- ct $ct net0 (the per-interface firewall flag, #566) ---"
+  lab_ssh "$node" "pct config $ct 2>&1 | grep '^net0:'" || true
+  log "--- node-$node iptables-save: PVEFW + guest veth chains ---"
+  lab_ssh "$node" "iptables-save 2>&1 | grep -E 'PVEFW|veth[0-9]+i[0-9]+-(IN|OUT)' | head -40" || true
+  log "--- node-$node firewall-bridge topology (fwbr/fwln/fwpr) ---"
+  lab_ssh "$node" "ip -br link 2>&1 | grep -E 'fwbr|fwln|fwpr' || echo '(none)'" || true
   log "--- node-$node guest rules file /etc/pve/firewall/$ct.fw (full) ---"
   lab_ssh "$node" "cat /etc/pve/firewall/$ct.fw 2>&1" || true
-  log "--- node-$node pve-firewall journal (last 3 min) ---"
-  lab_ssh "$node" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
 }
 
 set_guest_fw() { # set_guest_fw <lab-node-number> <ct> <marker> <subnet>
   local node=$1 ct=$2 marker=$3 subnet=$4
 
-  # stop -> set -> start, ALWAYS. Run 48571306524: the live-apply attempt wrote
-  # the config but assertions 4/5 proved it did not ENFORCE; run 48575748774:
-  # boot-time application alone does not enforce either — the node-firewall
-  # enable (section 6) + the pve-firewall restart below are what force
-  # compilation. A few seconds' downtime per container, lab-only and safe
-  # (keepalived and the egress guard run on the nodes). The assertions run
-  # after this section; the wait_for guarantees every container is running.
+  # stop -> flag -> set -> start, ALWAYS (#566): the per-interface firewall=1 flag
+  # AND the .fw config are both required, and the restart is what rebuilds the
+  # firewall-bridge topology; runs 48571306524/48575748774 showed neither
+  # live-apply nor boot-time config alone ever enforced. Lab-only downtime, safe
+  # (keepalived and the egress guard run on the nodes); the assertions run after
+  # this section.
   log "ct $ct: stopping it, applying the firewall, starting it again"
   lab_ssh "$node" pct stop "$ct"
   wait_for "container $ct stopped" 60 ct_stopped "$node" "$ct" ||
     log "WARN: ct $ct did not report stopped within 60 s — continuing anyway"
+  set_net_fw_flag "$node" "$ct"
   guest_fw_apply "$node" "$ct" "$marker" "$subnet" fw_ssh
   lab_ssh "$node" pct start "$ct"
   wait_for "container $ct running again" 120 ct_up "$node" "$ct"
@@ -361,16 +360,14 @@ set_guest_fw "$CT3_NODE" "$CT3_ID" "$M_GUEST_IN_1" "$SUBNET1"
 set_guest_fw "$CT2_NODE" "$CT2_ID" "$M_GUEST_IN_2" "$SUBNET2"
 
 # Restart pve-firewall on both nodes AFTER the guest-firewall config: force a full
-# ruleset recompile regardless of whether this nested build's change-notification
-# path works. If the section-6 enable alone woke the daemon, the restart is
-# harmless belt-and-suspenders; if notifications are broken, the restart IS the
-# fix. The journal tails show which step triggered compilation (entries appearing
-# = awake; silent = still idle).
+# ruleset recompile regardless of the change-notification path (harmless if the
+# daemon was already awake). #563: a successful compile logs nothing, so the journal
+# tail stays daemon-start evidence only — the compiled state is read from
+# iptables-save (fw_enforce_diag and section 8).
 for n in 1 2; do
   log "restarting pve-firewall on node-$n to force a full recompile"
   lab_ssh "$n" systemctl restart pve-firewall
-  log "--- node-$n pve-firewall journal after the restart (rulesets compiled?) ---"
-  lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
+  lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -5' || true
 done
 
 # --- 8. The state every run should leave as evidence (the #269 lesson: verbosity is
@@ -393,8 +390,10 @@ for pair in "$CT1_NODE $CT1_ID $SUBNET1" "$CT3_NODE $CT3_ID $SUBNET1" "$CT2_NODE
   lab_ssh 1 pvesh get "/nodes/node-$1/lxc/$2/firewall/rules" --output-format json || true
 done
 for n in 1 2; do
-  log "--- node-$n: the enforcement layer — iptables PVE-FORWARD + full nft ruleset ---"
-  lab_ssh "$n" 'echo "== iptables PVE-FORWARD =="; iptables -S PVE-FORWARD 2>&1 | head -n 20; echo; echo "== nft list ruleset (PVEFW chains, hooks, guest chains, rules) =="; nft list ruleset 2>&1' || true
+  # #563: the stock backend is iptables-legacy — `nft list ruleset` cannot see it and
+  # PVE-FORWARD never existed; the evidence is iptables-save (PVEFW + guest chains).
+  log "--- node-$n: the enforcement layer — iptables-save PVEFW + guest chains, fwbr topology ---"
+  lab_ssh "$n" 'echo "== PVEFW host + fwbr chains =="; iptables-save 2>&1 | grep -E "PVEFW|PVESIG" | head -40; echo; echo "== guest chains (veth<vmid>i0-IN/OUT) =="; iptables-save 2>&1 | grep -E "veth[0-9]+i[0-9]+-(IN|OUT)" | head -40; echo; echo "== firewall-bridge topology =="; ip -br link 2>&1 | grep -E "fwbr|fwln|fwpr" || echo "(none)"' || true
 done
 
-log "firewall setup done: zone $ZONE2/vnet $VNET2 ($SUBNET2) with ct $CT2_ID at $CT2_IP; VNet firewalls (policy_forward=DROP) and guest firewalls (policy_in=DROP) on both VPCs (${SECONDS} s)"
+log "firewall setup done: zone $ZONE2/vnet $VNET2 ($SUBNET2) with ct $CT2_ID at $CT2_IP; VNet firewalls (policy_forward=DROP) and guest firewalls (policy_in=DROP + per-interface firewall=1, #566) on both VPCs (${SECONDS} s)"

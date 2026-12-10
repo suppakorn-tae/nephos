@@ -9,25 +9,36 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (resolved — landed non-blocking; enforcement is a nested-PVE build anomaly):**
-> attempt #6 (run 48588615468, branch `373-forge` @ `1100899`) characterized the
-> enforcement layer and settled it: the config side is applied end to end (cluster
-> firewall `enable:1` with `policy_in/out/forward: ACCEPT`, both node firewalls
-> enabled, the guest `.fw` present with `policy_in: DROP`, pve-firewall restarted
-> cleanly) — yet `nft list ruleset` on both nodes shows **only** the SDN's own table
-> (`table inet nephos`), with **zero** `PVEFW*` / guest chains, `iptables PVE-FORWARD`
-> does not exist, and the pve-firewall journal is empty. **pve-firewall compiles and
-> applies nothing on this nested-PVE build — a build anomaly, not a script bug** (the
-> SDN's own nft rules are present, so the nft backend works). Assertions 4/5/6, which
-> need real packet filtering, therefore cannot pass here.
+> **Status (root cause found — spike #563; lab fix landed as #566; step still non-blocking):**
+> The "nested-PVE build anomaly" this status used to cite was **wrong**, and #563
+> dissolved it — source-verified against pve-firewall 4.2/5.0/6.0, pve-container
+> 6.1.9, libpve-common-perl 9.2.9 and the PVE 9.3.1 admin guide. **(1) Guest
+> enforcement needs a per-interface `firewall=1` flag on each guest NIC in addition
+> to the `.fw` `enable: 1`:** pve-firewall's compile loop skips interfaces without
+> it (`next if !$net->{firewall}` — silent, identical since PVE 7), and
+> pve-container only builds the `fwbr`/`fwln`/`fwpr` firewall-bridge topology — the
+> only path into the guest chains — for such interfaces. The lab never set the
+> flag, so `policy_in: DROP` was never compiled or enforceable, with a perfectly
+> healthy daemon. **(2) The run's evidence was invalid:** the stock backend is
+> iptables-legacy (the pve-firewall unit forces it via `update-alternatives`), which
+> `nft list ruleset` cannot see; `PVE-FORWARD` is a chain pve-firewall has never
+> created; and a successful compile logs nothing, so an empty journal proves nothing
+> either way. **#566** sets `firewall=1` on every asserted net0 (read back after the
+> write), restarts the CTs so pve-container rebuilds the topology, and
+> `check-firewall.sh` verifies enforcement with `iptables-save` and the real chain
+> names — `PVEFW-INPUT/OUTPUT/FORWARD`, `PVEFW-FWBR-IN/OUT`, `veth<vmid>i0-IN/OUT`
+> hooked, `fwbr<vmid>i0` present (`PVEFW-PREROUTING` is **not** required: it exists
+> only when `protection_synflood` is enabled or `nf_conntrack_helpers` is set — both
+> default off; its absence is informational, not a failure).
 >
-> **Decision (Tae, 2026-12-11, #373):** land the scripts and this reference; the CI
-> firewall step is **non-blocking** (`continue-on-error` in `pve-lab.yml`) so PRs don't
-> fail while enforcement can't be validated on this build. **#563** tracks investigating
-> the anomaly and validating enforcement on real hardware / VMs. The configuration below
-> is what `ci/lab/firewall.sh` applies; the six assertions are judged by
-> `ci/lab/check-firewall.sh`. The "what the first run taught" section grows with every
-> CI round.
+> **Decision (Tae, 2026-12-11, #373 — unchanged):** the CI firewall step stays
+> **non-blocking** (`continue-on-error` in `pve-lab.yml`) until a green CI run proves
+> enforcement with the flag set; the lead/Tae then decide the flip. Also corrected by
+> #563: VNet-level firewall rules are **ignored by the stock pve-firewall** (API-only;
+> only the nft backend consumes them), so assertions 1–3 pass via the SDN `nephos` nft
+> table, not the VNet rules. The configuration below is what `ci/lab/firewall.sh`
+> applies; the six assertions are judged by `ci/lab/check-firewall.sh`. The "what the
+> first run taught" section grows with every CI round.
 
 ## Lab topology (the values used)
 
@@ -65,11 +76,23 @@ And what Proxmox does by itself that must be **changed** (the defaults are open)
   everything forwarded across the VNet passes.
 - A guest firewall is **off** and `policy_in` would be ACCEPT — anything that can
   route to the guest reaches it.
+- A guest NIC's `firewall` flag is **off** by default, and the `.fw` `enable` alone
+  never enforces: PVE compiles a guest's chains and builds its firewall-bridge
+  topology only for interfaces carrying `firewall=1` (#566, spike #563 — see the
+  guest-layer prerequisite below).
 
 ## The calls, in order — per VNet (the VPC-level layer)
 
 Run once per VNet (`labv`, `labv2`; the provider runs them per VPC). pve-client
 equivalents in parentheses.
+
+> **Correction (#563):** the stock pve-firewall (the iptables backend) **ignores
+> VNet-level firewall rules** — `load_vnetfw_conf()` is called only from the API
+> layer, never from `compile()`; only the nft backend consumes
+> `/etc/sdn/firewall/*.fw` (PVE admin guide: "Any VNet-level rules will be ignored
+> by the stock pve-firewall and have no effect!"). The calls below are what
+> pve-client implements and what the lab configures, but on the lab's stock backend
+> they are inert — assertions 1–3 pass via the SDN `nephos` nft table instead.
 
 1. **Options** — `set_vnet_firewall_options`:
 
@@ -102,16 +125,37 @@ equivalents in parentheses.
      --comment nephos:<id> --enable 1
    ```
 
-   Why: FW-01 "allow outbound". *Observed (pending first run):* whether PVE applies
-   the VNet forward chain to routed egress at all — if it does not, this rule is
-   harmless; if it does, egress (assertion 2) depends on it. The first run's logs
-   (`iptables -S PVE-FORWARD` on both nodes) show where the rules land.
+   Why: FW-01 "allow outbound". *Observed (#563):* the stock backend never applies
+   VNet forward chains at all (see the correction above), so on this backend the
+   rule is inert and egress (assertion 2) does not depend on it. Where chains do
+   land is read from `iptables-save` on both nodes — not `nft list ruleset` (blind
+   to iptables-legacy) and never `PVE-FORWARD` (a chain pve-firewall never created).
 
 ## The calls, in order — per guest (the VM-level layer)
 
 Run once per VM/container. pve-client's `set_vm_firewall_options` is the same call on
 the qemu path (`/nodes/{node}/qemu/{vmid}/firewall/...`); the lab's test machines are
 containers, so the lxc path is used here.
+
+**Prerequisite — the per-interface firewall flag (#566; the gate everything below
+passes through).** The `.fw` enable is necessary but **not sufficient**: PVE compiles
+a guest's chains and builds its `fwbr`/`fwln`/`fwpr` firewall-bridge topology (the
+only path into those chains) only for interfaces carrying `firewall=1`. Admin guide:
+"Each virtual network device has its own firewall enable flag… **required in
+addition to the general firewall enable option.**" Set it on every NIC the VPC
+firewall must protect, then restart the guest so pve-container rebuilds the
+topology:
+
+```
+pct set {vmid} -net0 {existing net0 options},firewall=1
+pct reboot {vmid}
+```
+
+The `.fw` options endpoint never sets it (`set_options` only writes the `.fw` file);
+the flag lives in the guest's `netX` config (GUI: the per-device **"Firewall"**
+checkbox). The provider needs an equivalent net-device update call; the lab does it
+in `firewall.sh` (`set_net_fw_flag`, read back after the write) inside each guest's
+stop → apply → start window.
 
 4. **Options** — `set_vm_firewall_options`:
 
@@ -190,6 +234,13 @@ second layer. Lab assertion 3 proves both directions fail.
 | 4 | router netns pings `172.16.4.10` via the exit node | fail (that is the assertion) — guest `policy_in=DROP` |
 | 5 | explicit tcp/22 accept from `198.51.100.1`; only that works | tcp/22 through (fast refusal = past the firewall), ping and tcp/23 still dropped |
 | 6 | rule change takes effect within 10 s (FW-03) | measured in both directions (block and allow) |
+
+With the #566 flag set, assertions 4–6 judge real guest filtering: before them,
+`check-firewall.sh` verifies each guest's compiled enforcement state with
+`iptables-save` — the PVEFW host/fwbr chains declared, the `veth<vmid>i0-IN/OUT`
+chains declared **and** jumped to, the `fwbr<vmid>i0` topology present — and
+assertion 4 passes only when the inbound block coincides with compiled, hooked
+chains, so a pass can never hide behind a firewall that was never compiled.
 
 ## What the first run taught
 
@@ -315,3 +366,27 @@ and the call list above is corrected to match the observed behaviour)*
   unfiltered → a nested-environment quirk and the six assertions are untestable on
   this nested PVE 9 LXC build — a finding for Tae, not a script bug. Either way the
   scripts' config side is fully verified.
+- Attempt #6 (run 48588615468) **observed what looked like an anomaly**: the config
+  side applied end to end, yet `nft list ruleset` on both nodes showed only the SDN's
+  `table inet nephos` with zero `PVEFW*`/guest chains, `iptables PVE-FORWARD` did not
+  exist, and the pve-firewall journal was empty. The run concluded "nested-PVE build
+  anomaly — not a script bug", and the step was landed non-blocking (Tae's decision,
+  still standing).
+- Spike #563 + lab fix #566 (this round) **dissolved the anomaly**: every observation
+  above was real, but the readings were wrong. Re-read against the shipped source
+  (pve-firewall 4.2/5.0/6.0, pve-container 6.1.9, libpve-common-perl 9.2.9, PVE 9.3.1
+  admin guide): the daemon was healthy all along; guest chains were never generated
+  because no interface carried `firewall=1` (`next if !$net->{firewall}` — a silent
+  skip, identical since PVE 7, and pve-container never built the
+  `fwbr`/`fwln`/`fwpr` topology — the only path into the guest chains); `nft list
+  ruleset` cannot see the iptables-legacy backend the stock unit forces; `PVE-FORWARD`
+  is a chain pve-firewall has never created; and a successful compile logs nothing, so
+  the empty journal proved nothing either way. **Lesson for the provider:** the guest
+  firewall is two gates — `.fw` `enable: 1` **and** the per-NIC `firewall=1` flag —
+  and the provider must set the flag on every net device it protects. Lab fix:
+  `firewall.sh` sets `firewall=1` on every asserted net0 (`set_net_fw_flag`, read back
+  after the write) and restarts each CT inside its stop → apply → start window;
+  `check-firewall.sh` verifies the compiled state with `iptables-save` (real chain
+  names) and gates assertion 4 on it. The step stays **non-blocking** until a green
+  run proves enforcement; flipping it to blocking is a lead/Tae call after that — the
+  CI implications are reported on #566.
