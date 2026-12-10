@@ -42,6 +42,8 @@ async fn occupancy_free_when_nextid_accepts_the_vmid() {
         assert_eq!(nextid.method, Method::GET);
         assert_eq!(nextid.path, NEXTID);
         assert_eq!(nextid.query, query);
+        assert!(!status.auth.is_empty());
+        assert_eq!(nextid.auth, status.auth);
     }
 }
 
@@ -49,18 +51,16 @@ async fn occupancy_free_when_nextid_accepts_the_vmid() {
 async fn occupancy_occupied_when_nextid_says_already_exists() {
     let f = quorate_cluster().await;
     let c = f.client();
-    for body in [
-        json!({"message": format!("VM {VMID} already exists")}),
-        json!({
-            "message": "Parameter verification failed.",
-            "errors": {"vmid": format!("VM {VMID} already exists")}
-        }),
-        json!({
-            "message": "Parameter verification failed.",
-            "errors": {"vmid": format!("guest ID {VMID} is already in use")}
-        }),
+    for conflict in [
+        format!("VM {VMID} already exists"),
+        format!("guest ID {VMID} is already in use"),
     ] {
-        f.on_status("GET", NEXTID, 400, body);
+        f.on_status(
+            "GET",
+            NEXTID,
+            400,
+            json!({"data": null, "message": "Parameter verification failed.", "errors": {"vmid": conflict}}),
+        );
         assert_eq!(
             c.vmid_occupancy(VMID).await.unwrap(),
             VmidOccupancy::Occupied
@@ -80,13 +80,44 @@ async fn occupancy_errors_on_other_400() {
             "GET",
             NEXTID,
             400,
-            json!({"message": "Parameter verification failed.", "errors": {"vmid": field_error}}),
+            json!({"data": null, "message": "Parameter verification failed.", "errors": {"vmid": field_error}}),
         );
         assert!(matches!(
             c.vmid_occupancy(VMID).await,
             Err(Error::Api { status: 400, message }) if message == "VMID occupancy request failed"
         ));
     }
+}
+
+#[tokio::test]
+async fn occupancy_rejects_conflict_json_embedded_in_a_400_message() {
+    let f = quorate_cluster().await;
+    let suffix = json!({"vmid": format!("VM {VMID} already exists")});
+    f.on_status(
+        "GET",
+        NEXTID,
+        400,
+        json!({"message": format!("Parameter verification failed. {suffix}"), "data": null}),
+    );
+    assert!(matches!(
+        f.client().vmid_occupancy(VMID).await,
+        Err(Error::Api { status: 400, message }) if message == "VMID occupancy request failed"
+    ));
+}
+
+#[tokio::test]
+async fn occupancy_rejects_matching_data_with_errors() {
+    let f = quorate_cluster().await;
+    f.on_status(
+        "GET",
+        NEXTID,
+        200,
+        json!({"data": VMID, "errors": {"vmid": format!("VM {VMID} already exists")}}),
+    );
+    assert!(matches!(
+        f.client().vmid_occupancy(VMID).await,
+        Err(Error::Decode(message)) if message == "invalid VMID occupancy response"
+    ));
 }
 
 #[tokio::test]
@@ -119,16 +150,19 @@ async fn occupancy_errors_when_not_quorate() {
 #[tokio::test]
 async fn occupancy_errors_on_http_failure() {
     let f = quorate_cluster().await;
-    f.on_status(
-        "GET",
-        NEXTID,
-        500,
-        json!({"message": "cannot read example-guest on node-2 in example-pool with example-tag"}),
-    );
-    assert!(matches!(
-        f.client().vmid_occupancy(VMID).await,
-        Err(Error::Api { status: 500, message }) if message == "VMID occupancy request failed"
-    ));
+    let c = f.client();
+    for code in [403, 500] {
+        f.on_status(
+            "GET",
+            NEXTID,
+            code,
+            json!({"message": "cannot read example-guest on node-2 in example-pool with example-tag"}),
+        );
+        assert!(matches!(
+            c.vmid_occupancy(VMID).await,
+            Err(Error::Api { status, message }) if status == code && message == "VMID occupancy request failed"
+        ));
+    }
 }
 
 #[tokio::test]

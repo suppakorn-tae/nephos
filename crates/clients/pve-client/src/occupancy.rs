@@ -1,8 +1,14 @@
 //! Read-only cluster-wide VMID occupancy without exposing guest details.
 
+use std::collections::BTreeMap;
+
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::{Response, StatusCode, redirect};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::PveClient;
+use crate::config::{TlsTrust, parse_fingerprint, pinned_tls_config};
 use crate::error::{Error, Result};
 
 /// Whether any guest config (VM or container, any pool or node) holds a VMID.
@@ -26,51 +32,133 @@ impl PveClient {
 
         // nextid checks the cluster's guest IDs independently of VM.Audit.
         let requested = vmid.to_string();
-        let result: Result<Value> = self
-            .get(&["cluster", "nextid"], &[("vmid", requested.clone())])
-            .await;
-        match result {
-            Ok(data)
+        let response = self.nextid_response(&requested).await?;
+        match response.status() {
+            StatusCode::OK => {
+                let body = response.bytes().await?;
+                let envelope: NextIdSuccess =
+                    serde_json::from_slice(&body).map_err(|_| invalid_response())?;
+                if !envelope.errors.is_empty() {
+                    return Err(invalid_response());
+                }
+                let data = envelope.data;
                 if data.as_u64() == Some(u64::from(vmid))
-                    || data.as_str() == Some(requested.as_str()) =>
-            {
-                Ok(VmidOccupancy::Free)
+                    || data.as_str() == Some(requested.as_str())
+                {
+                    return Ok(VmidOccupancy::Free);
+                }
+                Err(Error::Decode(
+                    "nextid did not return the requested VMID".into(),
+                ))
             }
-            Ok(_) => Err(Error::Decode(
-                "nextid did not return the requested VMID".into(),
-            )),
-            Err(Error::Api {
-                status: 400,
-                ref message,
-            }) if vmid_already_exists(message, vmid) => Ok(VmidOccupancy::Occupied),
-            Err(error) => Err(redact_response(error)),
+            StatusCode::BAD_REQUEST => {
+                let body = response.bytes().await?;
+                let conflict = serde_json::from_slice::<NextIdConflict>(&body);
+                if conflict.is_ok_and(|envelope| envelope.matches_vmid(vmid)) {
+                    return Ok(VmidOccupancy::Occupied);
+                }
+                Err(occupancy_api_error(400))
+            }
+            status => Err(occupancy_api_error(status.as_u16())),
         }
+    }
+
+    // The shared transport unwraps successful data and flattens errors. This
+    // lookup needs the original envelope and uses the same request safeguards.
+    async fn nextid_response(&self, vmid: &str) -> Result<Response> {
+        let config = &self.config;
+        let mut url = config.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|()| Error::Config("base URL cannot carry a path".into()))?
+            .pop_if_empty()
+            .extend(["api2", "json", "cluster", "nextid"]);
+
+        let mut auth = HeaderValue::from_str(&format!(
+            "PVEAPIToken={}={}",
+            config.token_id,
+            config.token_secret.expose()
+        ))
+        .map_err(|_| Error::Config("token contains invalid characters".into()))?;
+        auth.set_sensitive(true);
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(config.request_timeout)
+            .user_agent("nephos-pve-client")
+            .redirect(redirect::Policy::none())
+            .no_proxy();
+        match &config.trust {
+            TlsTrust::System => {}
+            TlsTrust::CaPem(pem) => {
+                let certs = reqwest::Certificate::from_pem_bundle(pem)
+                    .map_err(|e| Error::Config(format!("CA certificate: {e}")))?;
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+            TlsTrust::Fingerprint(fp) => {
+                builder = builder.use_preconfigured_tls(pinned_tls_config(parse_fingerprint(fp)?)?);
+            }
+        }
+        Ok(builder
+            .build()?
+            .get(url)
+            .header(AUTHORIZATION, auth)
+            .query(&[("vmid", vmid)])
+            .send()
+            .await?)
     }
 }
 
-fn vmid_already_exists(message: &str, vmid: u32) -> bool {
-    let exists = format!("VM {vmid} already exists");
-    let in_use = format!("guest ID {vmid} is already in use");
-    let is_conflict = |detail: &str| [exists.as_str(), in_use.as_str()].contains(&detail.trim());
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NextIdSuccess {
+    data: Value,
+    #[serde(default)]
+    errors: BTreeMap<String, Value>,
+}
 
-    if is_conflict(message) {
-        return true;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NextIdConflict {
+    #[serde(rename = "data")]
+    _data: (),
+    message: String,
+    errors: NextIdFieldErrors,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NextIdFieldErrors {
+    vmid: String,
+}
+
+impl NextIdConflict {
+    fn matches_vmid(&self, vmid: u32) -> bool {
+        // Both nextid implementations use raise_param_exc with a vmid field.
+        // https://github.com/proxmox/pve-manager/blob/41d80bf23787cfff8b234f8d9ce0c9b42a67dff2/PVE/API2/Cluster.pm#L1031-L1040
+        // https://github.com/proxmox/pve-manager/blob/41abdcc76b1e47bcddc85615cff25c6911f7a94e/PVE/API2/Cluster.pm#L1071-L1080
+        self.message.trim_end() == "Parameter verification failed."
+            && (self.errors.vmid == format!("VM {vmid} already exists")
+                || self.errors.vmid == format!("guest ID {vmid} is already in use"))
     }
-    // The HTTP layer appends Proxmox's JSON field errors to the response message.
-    message
-        .find(" {")
-        .and_then(|start| serde_json::from_str::<Value>(&message[start + 1..]).ok())
-        .is_some_and(|errors| errors["vmid"].as_str().is_some_and(is_conflict))
+}
+
+fn invalid_response() -> Error {
+    Error::Decode("invalid VMID occupancy response".into())
+}
+
+fn occupancy_api_error(status: u16) -> Error {
+    Error::Api {
+        status,
+        message: "VMID occupancy request failed".into(),
+    }
 }
 
 fn redact_response(error: Error) -> Error {
     // API and deserialization errors can contain server-provided guest details.
     match error {
-        Error::Api { status, .. } => Error::Api {
-            status,
-            message: "VMID occupancy request failed".into(),
-        },
-        Error::Decode(_) => Error::Decode("invalid VMID occupancy response".into()),
+        Error::Api { status, .. } => occupancy_api_error(status),
+        Error::Decode(_) => invalid_response(),
         other => other,
     }
 }
