@@ -238,6 +238,7 @@ mod tests {
                         SharedHost(Arc::clone(&host)),
                         lab.path().join("keepalived.conf"),
                         lab.path().join("vrrp"),
+                        lab.path().join("sbin"),
                     ),
                     SharedHost(Arc::clone(&host)),
                 ),
