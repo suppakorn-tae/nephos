@@ -9,16 +9,17 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (attempt #3):** run 48571306524 (attempt #2) confirmed the node-name
-> fix — every guest-firewall call succeeded and the readback shows
-> `enable=1, policy_in=DROP` on all three containers — but assertions 4/5
-> proved the live-applied guest firewall does not ENFORCE within the assertion
-> window, and assertion 6 hit a second lab-script bug (both below). Fixed; the
-> configuration below is what `ci/lab/firewall.sh` applies, and the six
-> assertions are judged by `ci/lab/check-firewall.sh`. Sections marked
-> *observed* are confirmed by a lab run; everything else is the design intent
-> the first green run will confirm or correct. The "what the first run taught"
-> section at the bottom grows with every CI round.
+> **Status (attempt #4):** run 48575748774 (attempt #3) proved boot-time
+> application alone does not enforce either: `pve-firewall` was active yet
+> completely silent (no journal entries), the node firewall unconfigured, and
+> nothing was filtered. The surviving hypothesis — an unconfigured node firewall
+> gates pve-firewall's compilation — is now tested directly: the lab enables the
+> node firewall **permissively** on both nodes and restarts `pve-firewall` to
+> force a recompile. The configuration below is what `ci/lab/firewall.sh`
+> applies, and the six assertions are judged by `ci/lab/check-firewall.sh`.
+> Sections marked *observed* are confirmed by a lab run; everything else is the
+> design intent the first green run will confirm or correct. The "what the first
+> run taught" section at the bottom grows with every CI round.
 
 ## Lab topology (the values used)
 
@@ -207,17 +208,32 @@ and the call list above is corrected to match the observed behaviour)*
   **live-applied guest firewall does not enforce delivered traffic within the
   assertion window**. Assertions 1/2 "passing" in that run is consistent with
   a fully inactive firewall (nothing filtered = trivially passes). Two
-  candidate mechanisms, to be settled by the always-on enforcement
-  diagnostics now logged after every `set_guest_fw` (node firewall options,
-  `pve-firewall` unit state, the guest's rules file on the node, the
-  `pve-firewall` journal): (a) the lab's node firewall being off gates
-  pve-firewall's compilation entirely; (b) only boot-time application
-  (stop → set → start) enforces.
-- Lab behaviour (updated after run 48571306524): `ci/lab/firewall.sh` now
-  applies the guest firewall with stop → set → start **always** — boot-time
-  application is the reliable path in this nested build — and logs the
-  enforcement diagnostics after each container, so the next run's log
-  answers (a) vs (b).
+  candidate mechanisms were logged for: (a) the lab's node firewall being off
+  gating pve-firewall's compilation entirely; (b) only boot-time application
+  (stop → set → start) enforcing.
+- Lab behaviour (updated after run 48571306524): `ci/lab/firewall.sh` applies
+  the guest firewall with stop → set → start **always**, and logs the
+  enforcement diagnostics after each container.
+- Run 48575748774 (attempt #3) **killed (b)**: the stop → set → start path ran
+  for all three containers and assertions 4/5/6 still failed — boot-time
+  application alone does not enforce either (assertion 6 measured tcp/22 still
+  getting through 30 s after the rule was deleted). The staged diagnostics
+  were decisive: `pve-firewall` **active** on both nodes, its journal **empty**
+  ("-- No entries --" over three minutes), and the node firewall options an
+  empty-file digest — unconfigured. The daemon runs but never compiles the
+  guest rulesets. Surviving hypothesis (a): the unconfigured/disabled node
+  firewall gates pve-firewall's compilation work on that node. The lab now
+  tests it directly: `firewall.sh` enables the node firewall **permissively**
+  on both nodes (`enable=1`, every policy ACCEPT — the node firewall must not
+  filter host-originated or forwarded traffic; VXLAN, keepalived, the egress
+  guard and the VRF routing all run on the nodes) before the guest-firewall
+  config, then restarts `pve-firewall` on both nodes to force a full
+  recompile; the journal is logged after each step, so the run shows which one
+  woke the daemon.
+- Diagnostic lesson from the same run: the propagation check asked for
+  `/etc/pve/firewall/<vmid>.rules` and found nothing — PVE's guest firewall
+  file is `<vmid>.fw`. The config was there all along (pvesh proved it); the
+  diagnostic's filename was wrong. Fixed.
 - The same run exposed a second lab-script bug (not Proxmox): `rule_pos` in
   `ci/lab/check-firewall.sh` passed the rule marker as a trailing perl
   argument, so perl treated it as an input FILENAME, never parsed the rules
@@ -231,4 +247,6 @@ and the call list above is corrected to match the observed behaviour)*
   allow; both ≤ 10 s). If live changes also do not enforce after boot-time
   setup, assertion 6 will fail with measured data — that failure is a finding
   (FW-03 live enforcement in this nested build), recorded here and possibly a
-  decision for Tae, not something to paper over.
+  decision for Tae, not something to paper over. Run 48575748774 exercised
+  exactly that path and the measurement is recorded above; it will be
+  re-measured once enforcement works.
