@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-10 — boot-storage room uses the last sample (issue #525, decided by Tae: option 1)
+
+- **Best-effort storage check**: CAP-04 requires placement to check vCPUs and memory; the boot-storage check is an extra guard against the selected storage's last `used_bytes` sample, read under the storage row lock by `nephos-store` `hosts.rs` (#510). Disks cloned since that sample are not counted, so two placements between samples can overbook storage. This is accepted because storage is LVM-thin (STO-01), a new disk does not use its full size at once, and Proxmox warns when a thin pool fills. Rejected: provisioned-size accounting with an overcommit ratio, and per-disk reservations settled by later samples (see #525 and PR #512 reviews).
+
 ## 2026-12-10 — A4 bulk-transfer limit raised to 120 s (issue #532, Tae: via orchestrator)
 
 - **The lab's 50 MiB bulk assertion (`ci/lab/check-mtu.sh` assertion 4) gets a 120 s limit, up from 60 s, and the receiver's hard kill 150 s, up from 90 s**: on 2026-12-10 the same code path ran on six lab runs and produced 34 s, 46 s and 50 s passes interleaved with 73 s, 83 s and an 88 s+ receiver timeout — one head (48538674413) failed then passed on rerun — so the 60 s limit (set from #355's perf estimate) sits inside the runner-variance distribution and fails roughly half of runs, blocking PRs at the MTU step and keeping the nightly red. The 120 s limit keeps ≥38 % headroom over the worst observed 88 s; the receiver's hard kill must outlast the limit (150 > 120) or a slow-but-healthy path dies before the verdict. A blackholed or degraded path still fails at 150 s. What the assertion proves (50 MiB, byte count, cross-host) is unchanged.
