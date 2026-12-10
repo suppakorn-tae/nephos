@@ -105,6 +105,52 @@ packets cross between the nodes unfragmented; the 1451-byte packet is refused
 with "Frag needed and DF set (mtu = 1450)"; 50 MiB of bulk TCP moved in 50 s
 (limit 60 s); and a full-size packet reached "the internet" through the egress.
 
+## SDN apply
+
+Spike #2 (R-02, AD-05): what does a cluster-wide SDN apply — the
+`PUT /cluster/sdn` the engine's batched applier calls — do to traffic that is
+already running? `ci/lab/sdn-apply.sh` measures it on this lab, after the MTU
+step:
+
+- it starts the issue's traffic from container `10100`: a ping every 0.2 s to
+  `172.16.4.11` (the other container, across the hosts) and to `203.0.113.1`
+  ("the internet"), each for 120 s in the background;
+- then three rounds; each round creates the throwaway VNet `labtmp` (VNI 5099)
+  in zone `labz`, applies the SDN and waits for the task, deletes `labtmp` and
+  applies again — six timed applies in all, each timed from the apply call to
+  its task finishing;
+- after the rounds it reads the ping files and prints **one table**: one row
+  per round and target with the round's two apply seconds (`create+delete`),
+  the pings lost while that round's applies ran, and the longest gap between
+  consecutive ping replies. Losses and gaps are attributed to the round whose
+  window contains the reply that ended them. Shape of the table:
+
+  ```
+  round  target         apply_s  lost  longest_gap_s
+  1      172.16.4.11    7+8      0     0.42
+  1      203.0.113.1    7+8      1     0.42
+  ...
+  ```
+
+- the run **fails only if any longest gap exceeds 5 s** — a running VM should
+  not notice an apply. Small packet loss passes: the numbers are the point
+  (they decide whether AD-05's 3 s debounce stands; see
+  [docs/dev-decisions.md](../../docs/dev-decisions.md)). Two more assertions
+  guard the measurement itself: both ping files must be complete (ping's own
+  statistics parsed), and the loss must stay small (a path down for most of
+  the run would hide gaps behind its own silence).
+
+The throwaway VNet is deleted and applied again at the end, and the script
+starts by cleaning up a leftover `labtmp`, so re-running it (or a workflow
+re-run) gives the same result.
+
+Result on the last green lab run: run 48544717598 (head `d090172`, 2026-12-10) —
+passed: six applies (3 rounds × create+delete), each 7 s after the create and
+8 s after the delete; the cross-host leg lost nothing (580/580 received,
+longest gap 1.08 s) and the egress leg received 576/589 — 13 lost, distributed
+4+5+4 across the rounds with no gap over 1.06 s; worst gap 1.08 s against the
+5 s limit (total 126 s).
+
 ## Run it locally
 
 Needs Linux with `/dev/kvm`, `qemu-system-x86`, `qemu-utils`, `sshpass`, `iproute2` and sudo —
