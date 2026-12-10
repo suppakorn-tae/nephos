@@ -9,9 +9,12 @@
 # egress-related — forwarding, the VRF route, the nft table, keepalived — is
 # the agent's to apply; this script prepares only what the agent does not own:
 # the keepalived/nftables packages, the same prerequisite shape vpc.sh covers
-# for FRR. check-egress.sh then judges the four assertions, unchanged. Runs
-# after vpc.sh on a lab that has NOT been set up by hand; never touches a real
-# host — see ci/lab/README.md.
+# for FRR. After the apply it also directly exercises the #490 pref-850
+# gateway-ARP exemption (section 3, issue #515) — the fresh-cache check the
+# hand-written path used to prove — so the script is more than package prep +
+# an idempotency proof. check-egress.sh then judges the four assertions,
+# unchanged. Runs after vpc.sh on a lab that has NOT been set up by hand;
+# never touches a real host — see ci/lab/README.md.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -98,5 +101,34 @@ for n in 1 2; do
   fi
   log "node-$n: idempotent — the second run printed 'nothing to change'"
 done
+
+# --- 3. The #490 pref-850 gateway-ARP exemption, directly (issue #515). The
+# hand-written path (ci/lab/egress.sh) proved it with this fresh-cache check;
+# the agent path dropped it, so it is restored here: the exemption is what lets
+# the nodes answer the anycast gateway's ARP under the full egress policy.
+# Flush the neighbour cache INSIDE the container — flushing the node's table
+# proves nothing, the gateway is an anycast address local to each node — then
+# provoke ARP and wait for the neighbour to reach REACHABLE (the gw_resolves +
+# wait_for shape #355's gateway gate uses, not egress.sh's fixed 10x1s loop).
+# The ping result is NOT the signal: under the full policy the node answers
+# the gateway's ARP but not its ICMP echo (#461), so gating on the ping would
+# be a false negative. ---
+GATEWAY=172.16.4.1 # the VPC anycast gateway (the value vpc.sh/check-egress.sh use)
+CT_ID=10100        # the test container, on node-2 (vpc.sh)
+
+# Fresh neighbour cache so the resolution is provably fresh (#490).
+lab_ssh 2 pct exec "$CT_ID" -- ip neigh flush dev eth0 >/dev/null 2>&1 || true
+gw_resolves() {
+  # Provoke a fresh ARP exchange; the ping result is deliberately ignored.
+  lab_ssh 2 pct exec "$CT_ID" -- ping -c1 -W2 "$GATEWAY" >/dev/null 2>&1 || true
+  lab_ssh 2 pct exec "$CT_ID" -- ip neigh show "$GATEWAY" 2>/dev/null |
+    grep -q REACHABLE
+}
+if ! wait_for "container $CT_ID resolving the gateway $GATEWAY (fresh cache, agent-applied policy)" 120 gw_resolves; then
+  log "diagnostics: container $CT_ID neighbour table"
+  lab_ssh 2 pct exec "$CT_ID" -- ip neigh show 2>&1 || true
+  fail "container $CT_ID did not resolve the gateway $GATEWAY with a fresh neighbour cache under the agent-applied policy — the #490 pref-850 gateway-ARP exemption is not working"
+fi
+log "gateway-ARP check passed: container $CT_ID resolved $GATEWAY with a fresh neighbour cache under the agent-applied policy (#490 pref-850 exemption works)"
 
 log "agent egress applied on both nodes (${SECONDS} s); check-egress.sh judges the four assertions next"
