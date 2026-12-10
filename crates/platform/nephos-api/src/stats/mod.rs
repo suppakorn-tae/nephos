@@ -164,7 +164,7 @@ fn csv_cell(value: &str) -> String {
     format!("\"{prefix}{}\"", value.replace('"', "\"\""))
 }
 
-/// Typical wall-clock duration for the same image release and exact add-on versions.
+/// Typical wall-clock duration from create snapshots matching the image release and add-on versions.
 pub(crate) async fn typical_seconds(
     pool: &PgPool,
     vm_id: Uuid,
@@ -182,8 +182,6 @@ pub(crate) async fn typical_seconds(
                join operations o on o.image_build_id = b.id
               where o.resource_kind = 'vm' and o.action = 'create' and o.status = 'succeeded'
                 and o.finished_at >= o.created_at
-                and exists (select 1 from operation_steps s
-                             where s.operation_id = o.id and s.outcome = 'ok')
                 and t.addons = coalesce((select jsonb_object_agg(a.addon_id, a.version)
                                            from operation_addons a where a.operation_id = o.id),
                                         '{}'::jsonb)

@@ -54,18 +54,39 @@ async fn session(pool: &PgPool, name: &str, is_admin: bool) -> String {
     )
     .await
     .unwrap();
-    token
+    format!("__Host-nephos={token}")
 }
 
-async fn get(app: &Router, path: &str, token: &str) -> (StatusCode, header::HeaderMap, String) {
+async fn bearer_token(app: &Router, cookie: &str) -> String {
     let response = app
         .clone()
         .oneshot(
-            Request::get(path)
-                .header(header::COOKIE, format!("__Host-nephos={token}"))
-                .body(Body::empty())
+            Request::post("/api/profile/tokens")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"stats-test","expires_in_days":1}"#))
                 .unwrap(),
         )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    format!("Bearer {}", json["token"].as_str().unwrap())
+}
+
+async fn get(
+    app: &Router,
+    path: &str,
+    credential: Option<(header::HeaderName, &str)>,
+) -> (StatusCode, header::HeaderMap, String) {
+    let mut request = Request::get(path);
+    if let Some((name, value)) = credential {
+        request = request.header(name, value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
     let (parts, body) = response.into_parts();
@@ -130,15 +151,36 @@ async fn statistics_count_successful_runs_within_the_window_and_export_the_same_
     let admin = session(pool, "admin", true).await;
     let viewer = session(pool, "viewer", false).await;
     let app = crate::router(AppState::new(database));
+    let viewer_bearer = bearer_token(&app, &viewer).await;
+    let admin_bearer = bearer_token(&app, &admin).await;
+    let admin_cookie = Some((header::COOKIE, admin.as_str()));
     for path in [STATS_PATH, CSV_PATH] {
-        assert_eq!(get(&app, path, "").await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(get(&app, path, &viewer).await.0, StatusCode::FORBIDDEN);
+        for (credential, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some((header::COOKIE, viewer.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some((header::AUTHORIZATION, viewer_bearer.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some((header::AUTHORIZATION, admin_bearer.as_str())),
+                StatusCode::OK,
+            ),
+        ] {
+            let (actual, _, body) = get(&app, path, credential).await;
+            assert_eq!(actual, status, "{path}: {body}");
+        }
         assert_eq!(
-            get(&app, &format!("{path}?days=31"), &admin).await.0,
+            get(&app, &format!("{path}?days=31"), admin_cookie.clone())
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
     }
-    let (status, _, body) = get(&app, STATS_PATH, &admin).await;
+    let (status, _, body) = get(&app, STATS_PATH, admin_cookie.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
     assert_eq!(rows.len(), 4);
@@ -150,7 +192,7 @@ async fn statistics_count_successful_runs_within_the_window_and_export_the_same_
     assert_eq!(clone["median_seconds"], 22.0);
     assert_eq!(clone["p95_seconds"], 31.0);
 
-    let (status, headers, body) = get(&app, &format!("{CSV_PATH}?days=2"), &admin).await;
+    let (status, headers, body) = get(&app, &format!("{CSV_PATH}?days=2"), admin_cookie).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers[header::CONTENT_TYPE], "text/csv; charset=utf-8");
     assert_eq!(
@@ -217,9 +259,10 @@ async fn estimate_uses_the_latest_twenty_exact_matches_and_requires_five() {
         .await
         .unwrap();
     let admin = session(pool, "admin", true).await;
+    let admin_cookie = Some((header::COOKIE, admin.as_str()));
     let app = crate::router(AppState::new(database.clone()));
     let path = format!("/api/operations/{id}");
-    let (status, _, body) = get(&app, &path, &admin).await;
+    let (status, _, body) = get(&app, &path, admin_cookie.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["typical_seconds"],
@@ -229,10 +272,27 @@ async fn estimate_uses_the_latest_twenty_exact_matches_and_requires_five() {
     sqlx::query("delete from operation_addons where operation_id in
         (select id from operations where status = 'succeeded' and resource_name not in ('1', '2', '3', '4'))")
         .execute(database.pool()).await.unwrap();
-    let (status, _, body) = get(&app, &path, &admin).await;
+    let (status, _, body) = get(&app, &path, admin_cookie.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["typical_seconds"],
         Value::Null
+    );
+
+    sqlx::raw_sql(
+        "delete from operation_steps where operation_id =
+            (select id from operations where resource_name = '5');
+         insert into operation_addons (operation_id, addon_id, version)
+         select o.id, a.id, '1'
+           from operations o cross join addons a where o.resource_name = '5';",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _, body) = get(&app, &path, admin_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["typical_seconds"],
+        json!(3.0)
     );
 }
