@@ -32,8 +32,15 @@ ct_ping() { # ct_ping <count> <ip> — ping from inside the test container
 }
 
 vip_on() { # vip_on <1|2> — does this node hold the egress address right now?
+  # Any prefix counts (#487): the proto renders virtual_addresses as /32
+  # (Vec<Ipv4Addr> cannot express a prefix), so grepping for the hand-written
+  # conf's /24 was unpassable — lab run 48467817753 had the VIP held as
+  # 198.51.100.10/32 while this reported "does not hold the VIP". The address
+  # itself must still match exactly: awk compares the whole address field
+  # (198.51.100.10, prefix ignored), so 198.51.100.1 or 198.51.100.100 do not
+  # match, and a missing/moved VIP still fails every caller of vip_on.
   lab_ssh "$1" 'ip -4 -o addr show dev vmbr1.98 2>/dev/null' |
-    grep -q "inet ${VIP}/24"
+    awk -v addr="$VIP" '{ split($4, f, "/"); if (f[1] == addr) found = 1 } END { exit !found }'
 }
 
 # guard_pkts <1|2> — "<rule#> <packets>" per rule of the guard chain, parsed
