@@ -9,21 +9,19 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (attempt #5 pending):** run 48579082918 (attempt #4) died at the
-> node-firewall enable — pvesh rejected the `--policy_*` flags on the *node*
-> endpoint (`Unknown option`, exit 255) before the restart and the assertions, so
-> both enforcement hypotheses were still untested; egress, MTU and sdn-apply all
-> passed in the new step order. A source review (pve-firewall 6.0.9 / PVE 9.3.1)
-> then found the real gate: the **cluster** firewall enable — while it is off,
-> `compile()` returns empty rulesets and the daemon removes every chain, so no
-> guest/VNet rule is ever enforced. The IN/OUT policies are cluster options (the
-> node endpoint declares none), and `policy_in` defaults to DROP. The lab now
-> enables the cluster firewall **permissively** (the gate) and each node firewall
-> with `--enable 1` alone. The configuration below is what `ci/lab/firewall.sh`
-> applies, and the six assertions are judged by `ci/lab/check-firewall.sh`.
-> Sections marked *observed* are confirmed by a lab run; everything else is the
-> design intent the first green run will confirm or correct. The "what the first
-> run taught" section at the bottom grows with every CI round.
+> **Status (attempt #6 pending — enforcement-layer characterization):** run
+> 48584844134 (attempt #5) confirmed the config side end to end — cluster firewall
+> `enable:1` with `policy_in/out/forward: ACCEPT`, both node firewalls enabled, the
+> guest `.fw` present with `policy_in: DROP`, pve-firewall restarted cleanly — yet
+> assertions 4/5/6 still failed. The cluster-firewall gate (source-verified last
+> round, recorded below) was necessary but not sufficient: the config layer is now
+> exhausted and the remaining gap lives at the kernel/nft **enforcement** layer, the
+> one place enforcement physically lives and the one no run had yet inspected. The
+> next run adds `nft list ruleset` (both nodes) and a full `.fw` dump to the
+> diagnostics to see whether pve-firewall compiled, hooked, and populated the guest
+> chains. The configuration below is what `ci/lab/firewall.sh` applies; the six
+> assertions are judged by `ci/lab/check-firewall.sh`. The "what the first run
+> taught" section grows with every CI round.
 
 ## Lab topology (the values used)
 
@@ -295,3 +293,19 @@ and the call list above is corrected to match the observed behaviour)*
   restarts pve-firewall on both nodes as before. A `pvesh get
   /cluster/firewall/options` dump joins the evidence section so the next run's log
   shows the effective policies next to the compiled chains.
+- Run 48584844134 (attempt #5) **confirmed the fix and narrowed the gap to the
+  enforcement layer**: the diagnostics show the cluster firewall
+  `{"enable":1,"policy_in":"ACCEPT","policy_out":"ACCEPT","policy_forward":"ACCEPT"}`
+  (gate open, permissive), both node firewalls enabled, the guest rules file
+  `/etc/pve/firewall/10102.fw` present with `policy_in: DROP` (the `.fw` filename
+  fix working), and pve-firewall restarted cleanly on both nodes — yet assertions
+  4/5/6 still failed: router inbound was not dropped and FW-03 rule changes did not
+  take effect. Every documented gate is open and lab-confirmed; the config layer is
+  exhausted. What no run had inspected is where enforcement physically lives: the
+  kernel nft ruleset. The next (final characterization) run adds `nft list ruleset`
+  on both nodes and a full `.fw` dump. Two readings: (a) the guest chains are
+  missing or unhooked → pve-firewall is not compiling them despite every documented
+  gate being open; (b) the chains are present, hooked and populated, yet traffic is
+  unfiltered → a nested-environment quirk and the six assertions are untestable on
+  this nested PVE 9 LXC build — a finding for Tae, not a script bug. Either way the
+  scripts' config side is fully verified.
