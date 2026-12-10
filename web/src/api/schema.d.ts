@@ -192,6 +192,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/hosts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Changes a host's capacity settings or whether it accepts new placements. */
+        patch: operations["admin_update_host"];
+        trace?: never;
+    };
     "/api/admin/hosts/{id}/agent-reset": {
         parameters: {
             query?: never;
@@ -2471,6 +2488,26 @@ export interface components {
          * @enum {string}
          */
         ThemeMode: "system" | "light" | "dark";
+        /** @description Host settings to change. Omitted or null fields keep their current value. */
+        UpdateHostRequest: {
+            /**
+             * Format: double
+             * @description The CPU overcommit ratio, from 1.0 through 10.0.
+             */
+            cpu_overcommit_ratio?: number | null;
+            /**
+             * Format: int32
+             * @description The number of hardware threads available to Nephos.
+             */
+            cpu_thread_limit?: number | null;
+            /** @description Whether to stop accepting new placements on this host. */
+            maintenance?: boolean | null;
+            /**
+             * Format: int32
+             * @description The memory in MiB available to Nephos.
+             */
+            memory_limit_mib?: number | null;
+        };
         /** @description A replacement pool definition. The subnet must match the existing pool. */
         UpdateIpPoolRequest: components["schemas"]["CreateIpPoolRequest"] & {
             enabled: boolean;
@@ -3259,6 +3296,67 @@ export interface operations {
             };
             /** @description Only administrators may list hosts */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_update_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The host to update */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateHostRequest"];
+            };
+        };
+        responses: {
+            /** @description The host settings were updated */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The patch is empty, invalid, or would leave too little capacity */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may update hosts */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No host with this id */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

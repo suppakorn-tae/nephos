@@ -687,6 +687,82 @@
         }
       }
     },
+    "/api/admin/hosts/{id}": {
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Changes a host's capacity settings or whether it accepts new placements.",
+        "operationId": "admin_update_host",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The host to update",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateHostRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The host settings were updated"
+          },
+          "400": {
+            "description": "The patch is empty, invalid, or would leave too little capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may update hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No host with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/hosts/{id}/agent-reset": {
       "post": {
         "tags": [
@@ -7810,6 +7886,47 @@
           "light",
           "dark"
         ]
+      },
+      "UpdateHostRequest": {
+        "type": "object",
+        "description": "Host settings to change. Omitted or null fields keep their current value.",
+        "properties": {
+          "cpu_overcommit_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The CPU overcommit ratio, from 1.0 through 10.0.",
+            "maximum": 10,
+            "minimum": 1
+          },
+          "cpu_thread_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The number of hardware threads available to Nephos.",
+            "minimum": 1
+          },
+          "maintenance": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to stop accepting new placements on this host."
+          },
+          "memory_limit_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The memory in MiB available to Nephos.",
+            "minimum": 0
+          }
+        }
       },
       "UpdateIpPoolRequest": {
         "allOf": [
