@@ -5,10 +5,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nephos_proto::{ConfigSection, KeepalivedInstance};
+use nephos_proto::{
+    ConfigSection, DesiredHostConfig, EgressSnat, KeepalivedInstance, NatRule, VrfEgressRoute,
+};
 
-use super::{KeepalivedPlane, render_conf};
-use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane};
+use super::{KeepalivedPlane, policy, render_conf};
+use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, HostCall, HostError, Output};
 
 /// The reference's proven values (docs/egress-reference.md): the egress VLAN
@@ -54,7 +56,9 @@ fn ka_plane(
 ) -> (KeepalivedPlane<FileDataPlane, FakeHost>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let inner = FileDataPlane::new(dir.path().to_owned());
-    inner.apply(ConfigSection::Keepalived, stored).unwrap();
+    inner
+        .apply(ConfigSection::Keepalived, stored, &empty_config())
+        .unwrap();
     let plane = KeepalivedPlane::with_host(
         inner,
         FakeHost::new(responses),
@@ -107,12 +111,63 @@ fn user_missing() -> Result<Output, HostError> {
     })
 }
 
+/// A config with one egress VPC — the lab's shape
+/// (`ci/lab/fixtures/node-1.json`, example values): the SNAT rule names the
+/// VPC subnet and its VRF device, the VRF route the gateway, the egress
+/// interface and the node-local source whose /24 is the egress VLAN's
+/// connected network.
+fn egress_config() -> DesiredHostConfig {
+    let mut config = empty_config();
+    let vpc_id = "01936f8a-0000-7000-8000-000000000001"
+        .parse()
+        .expect("fixture UUID");
+    config.nat_rules = vec![NatRule::EgressSnat(EgressSnat {
+        vpc_id,
+        subnet_id: "01936f8a-0000-7000-8000-000000000002"
+            .parse()
+            .expect("fixture UUID"),
+        subnet: "172.16.4.0".parse().expect("fixture address"),
+        vrf_id: 1001,
+        vrf_device: "vrf_labz".to_owned(),
+        source_address: "198.51.100.10".parse().expect("fixture address"),
+        egress_interface: "vmbr1.98".to_owned(),
+    })];
+    config.vrf_routes = vec![VrfEgressRoute {
+        vpc_id,
+        vrf_id: 1001,
+        default_via: "198.51.100.1".parse().expect("fixture address"),
+        source_address: "198.51.100.11".parse().expect("fixture address"),
+        egress_interface: "vmbr1.98".to_owned(),
+        mtu: 1450,
+    }];
+    config
+}
+
+/// The policy for a config with no egress sections: the notify scripts only
+/// tear down — the safe default for a host that never had egress (#486).
+fn no_policy() -> policy::EgressPolicy {
+    policy::derive(&empty_config())
+}
+
+/// The policy derived from [`egress_config`].
+fn egress_policy() -> policy::EgressPolicy {
+    policy::derive(&egress_config())
+}
+
 /// The reference's conf for node-1: priority 150, `state BACKUP`, VRID 98, the
 /// shared address on the egress VLAN, `advert_int 1`, and `notify` writing
 /// MASTER/BACKUP/FAULT into the state dir — plus the `global_defs` block that
 /// enables script security, without which `keepalived --config-test` exits 6
 /// (SECURITY VIOLATION) on a conf with notify scripts (#445). Node-2 differs
 /// only in priority.
+///
+/// Two additions over the lab reference, forced by the agent's own gate: every
+/// `notify` line names `root` as its user (with script security on, a line
+/// without a user token runs as `keepalived_script`, which can write neither
+/// the root-owned state dir nor an `ip` command), and the MASTER/BACKUP
+/// scripts carry the egress policy route (#486) — derived from no egress
+/// sections here, so they only tear the policy down. The policy's own goldens
+/// are below.
 #[test]
 fn conf_matches_the_reference() {
     let node_1 = r#"# Managed by nephos-node. Do not edit: rebuilt from the stored config.
@@ -129,13 +184,14 @@ vrrp_instance nephos-egress {
     virtual_ipaddress {
         198.51.100.10
     }
-    notify_master "/bin/sh -c 'printf MASTER > /run/nephos-node/vrrp/nephos-egress'"
-    notify_backup "/bin/sh -c 'printf BACKUP > /run/nephos-node/vrrp/nephos-egress'"
-    notify_fault "/bin/sh -c 'printf FAULT > /run/nephos-node/vrrp/nephos-egress'"
+    notify_master "/bin/sh -c 'printf MASTER > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true'" root
+    notify_backup "/bin/sh -c 'printf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true'" root
+    notify_fault "/bin/sh -c 'printf FAULT > /run/nephos-node/vrrp/nephos-egress'" root
 }
 "#;
+    let no_egress = no_policy();
     assert_eq!(
-        render_conf(&[instance("nephos-egress", 150)]),
+        render_conf(&[instance("nephos-egress", 150)], &no_egress),
         node_1,
         "node-1's conf must be exactly the reference's shape"
     );
@@ -145,7 +201,7 @@ vrrp_instance nephos-egress {
     // brings it back to node-1 when it returns — no `nopreempt` anywhere.
     let node_2 = node_1.replace("priority 150", "priority 100");
     assert_eq!(
-        render_conf(&[instance("nephos-egress", 100)]),
+        render_conf(&[instance("nephos-egress", 100)], &no_egress),
         node_2,
         "node-2's conf must differ from node-1's only in priority"
     );
@@ -154,11 +210,12 @@ vrrp_instance nephos-egress {
     // security — even with no instances — so `--config-test` cannot exit 6 on
     // a conf the agent wrote.
     assert!(
-        render_conf(&[instance("nephos-egress", 150)]).contains("enable_script_security"),
+        render_conf(&[instance("nephos-egress", 150)], &no_egress)
+            .contains("enable_script_security"),
         "the conf must enable script security for the notify scripts"
     );
     assert!(
-        render_conf(&[]).contains("enable_script_security"),
+        render_conf(&[], &no_egress).contains("enable_script_security"),
         "even an empty conf enables script security"
     );
 }
@@ -182,7 +239,7 @@ fn a_bad_conf_is_not_moved_into_place() {
         ],
     );
     let error = plane
-        .apply(ConfigSection::Keepalived, &rendered)
+        .apply(ConfigSection::Keepalived, &rendered, &empty_config())
         .unwrap_err();
     assert!(
         matches!(error, DataPlaneError::Host(HostError::Failed { .. })),
@@ -235,18 +292,23 @@ fn inactive_service_is_started() {
             Ok(ok("")),
         ],
     );
-    plane.apply(ConfigSection::Keepalived, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::Keepalived, &rendered, &empty_config())
+        .unwrap();
 
     // The checked conf moved into place, exactly as rendered, and the state
     // dir the notify commands write to exists.
     assert_eq!(
         fs::read_to_string(dir.path().join("keepalived.conf")).unwrap(),
-        render_conf(&[instance("nephos-egress", 150)])
+        render_conf(&[instance("nephos-egress", 150)], &no_policy())
     );
     assert!(dir.path().join("run/vrrp").exists());
     // And the cycle now sees the section in place.
     assert_eq!(
-        plane.current(ConfigSection::Keepalived).unwrap().as_deref(),
+        plane
+            .current(ConfigSection::Keepalived, &empty_config())
+            .unwrap()
+            .as_deref(),
         Some(rendered.as_str())
     );
     assert_eq!(
@@ -282,7 +344,7 @@ fn inactive_service_is_started() {
         ],
     );
     let error = plane
-        .apply(ConfigSection::Keepalived, &rendered)
+        .apply(ConfigSection::Keepalived, &rendered, &empty_config())
         .unwrap_err();
     assert!(
         matches!(
@@ -320,11 +382,13 @@ fn empty_instances_stop_keepalived() {
             Ok(ok("")),
         ],
     );
-    plane.apply(ConfigSection::Keepalived, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::Keepalived, &rendered, &empty_config())
+        .unwrap();
 
     // The header-only conf lands, with no instances in it.
     let conf = fs::read_to_string(dir.path().join("keepalived.conf")).unwrap();
-    assert_eq!(conf, render_conf(&empty));
+    assert_eq!(conf, render_conf(&empty, &no_policy()));
     assert!(
         !conf.contains("vrrp_instance"),
         "the empty conf has no instances"
@@ -358,7 +422,9 @@ fn missing_script_user_is_created_before_the_check() {
             Ok(ok("")),
         ],
     );
-    plane.apply(ConfigSection::Keepalived, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::Keepalived, &rendered, &empty_config())
+        .unwrap();
     assert_eq!(
         plane.host().calls(),
         [
@@ -372,7 +438,7 @@ fn missing_script_user_is_created_before_the_check() {
     // And the conf still lands exactly as rendered.
     assert_eq!(
         fs::read_to_string(dir.path().join("keepalived.conf")).unwrap(),
-        render_conf(&[instance("nephos-egress", 150)])
+        render_conf(&[instance("nephos-egress", 150)], &no_policy())
     );
 }
 
@@ -392,7 +458,9 @@ fn existing_script_user_is_a_noop_and_the_cycle_is_settled() {
             Ok(ok("")),
         ],
     );
-    plane.apply(ConfigSection::Keepalived, &rendered).unwrap();
+    plane
+        .apply(ConfigSection::Keepalived, &rendered, &empty_config())
+        .unwrap();
     assert_eq!(
         plane.host().calls(),
         [
@@ -406,7 +474,72 @@ fn existing_script_user_is_a_noop_and_the_cycle_is_settled() {
     // no section — `apply-file` prints exactly `nothing to change`, and the
     // user check never runs again.
     assert_eq!(
-        plane.current(ConfigSection::Keepalived).unwrap().as_deref(),
+        plane
+            .current(ConfigSection::Keepalived, &empty_config())
+            .unwrap()
+            .as_deref(),
         Some(rendered.as_str())
+    );
+}
+
+/// #486: with one egress VPC configured, the MASTER notify script installs the
+/// policy route — tear down first, the subnet route into the VRF, the
+/// connected and default routes out the egress interface, and the `ip rule`
+/// last — and the same config always renders the same script, so re-running on
+/// every election flip converges instead of drifting (ARC-03).
+#[test]
+fn the_master_script_installs_the_policy_route_idempotently() {
+    let conf = render_conf(&[instance("nephos-egress", 150)], &egress_policy());
+    assert_eq!(
+        conf,
+        render_conf(&[instance("nephos-egress", 150)], &egress_policy()),
+        "the same config must render the same script"
+    );
+    let master = conf
+        .lines()
+        .find(|line| line.contains("notify_master"))
+        .expect("the master notify line");
+    assert_eq!(
+        master,
+        r#"    notify_master "/bin/sh -c 'printf MASTER > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true; ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1; ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1; ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1; ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1'" root"#
+    );
+}
+
+/// #486: the BACKUP notify script only tears the policy down — the VPC's
+/// traffic rides the SDN's BGP steering in the VRF table from then on — and
+/// never installs: no `replace`, no `add`, no `ip rule add` on the backup.
+#[test]
+fn the_backup_script_tears_the_policy_route_down() {
+    let conf = render_conf(&[instance("nephos-egress", 150)], &egress_policy());
+    let backup = conf
+        .lines()
+        .find(|line| line.contains("notify_backup"))
+        .expect("the backup notify line");
+    assert_eq!(
+        backup,
+        r#"    notify_backup "/bin/sh -c 'printf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true'" root"#
+    );
+    assert!(
+        !backup.contains("ip route replace") && !backup.contains("ip rule add"),
+        "the backup installs nothing: {backup}"
+    );
+}
+
+/// The policy table is agent-private: its number mirrors the lab reference's
+/// proven 98 and is deliberately not the `virtual_router_id` — a host whose
+/// VRRP ids are renumbered keeps the same policy table, and flushing it can
+/// never touch the VRF table (e.g. 1001) where BGP/SDN routes live (#486).
+#[test]
+fn the_policy_table_is_independent_of_the_vrid() {
+    let mut renumbered = instance("renumbered", 150);
+    renumbered.virtual_router_id = 51;
+    let conf = render_conf(&[renumbered], &egress_policy());
+    assert!(
+        conf.contains("table 98") && conf.contains("lookup 98"),
+        "the policy commands must use table 98, not VRID 51: {conf}"
+    );
+    assert!(
+        !conf.contains("table 51") && !conf.contains("lookup 51"),
+        "the policy table must not follow the VRID: {conf}"
     );
 }

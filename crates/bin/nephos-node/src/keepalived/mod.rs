@@ -1,18 +1,20 @@
 //! Keepalived: the VRRP instances that move the shared egress address between
 //! exit nodes (NET-12). The conf is rendered, checked with `keepalived
 //! --config-test`, moved into place and reloaded; the `notify` commands write
-//! each instance's VRRP state to files the report reads.
+//! each instance's VRRP state to files the report reads and — per #486 —
+//! install or tear down the egress policy route, so egress follows the VIP.
 
 #[cfg(test)]
 mod tests;
 
+mod policy;
 mod render;
 pub mod state;
 
 use std::fs;
 use std::path::PathBuf;
 
-use nephos_proto::{ConfigSection, KeepalivedInstance};
+use nephos_proto::{ConfigSection, DesiredHostConfig, KeepalivedInstance};
 use tracing::info;
 
 use crate::dataplane::{DataPlane, DataPlaneError};
@@ -35,8 +37,8 @@ pub struct KeepalivedPlane<D, H = RealHost> {
     /// Where the `notify` commands write the state; [`STATE_DIR`] on a real
     /// host. Created on apply, so a notify write cannot fail on a missing
     /// directory (the unit has no `RuntimeDirectory`). The conf's `notify`
-    /// lines always name [`STATE_DIR`] — `render_conf` is pure and takes only
-    /// the instances — so a test that points this at a temp dir still asserts
+    /// lines always name [`STATE_DIR`] — `render_conf` is pure and never sees
+    /// these paths — so a test that points this at a temp dir still asserts
     /// the real path in the golden text.
     state_dir: PathBuf,
 }
@@ -80,29 +82,44 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
 
 impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
     /// The stored text, but `None` when the conf at [`CONF_PATH`] differs from
-    /// `render_conf(stored)` (or is missing): the machine is not in the state
-    /// the section asks for, so the cycle applies again.
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
-        let stored = self.inner.current(section)?;
+    /// `render_conf(stored, policy derived from config)` (or is missing): the
+    /// machine is not in the state the section asks for, so the cycle applies
+    /// again. The policy comes from the config, not from the stored text
+    /// (#486): a change in the egress sections re-renders the conf even when
+    /// the instances themselves are unchanged.
+    fn current(
+        &self,
+        section: ConfigSection,
+        config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError> {
+        let stored = self.inner.current(section, config)?;
         if section != ConfigSection::Keepalived {
             return Ok(stored);
         }
         let Some(text) = stored else {
             return Ok(None);
         };
-        let wanted = render_conf(&parse(&text)?);
+        let wanted = render_conf(&parse(&text)?, &policy::derive(config));
         Ok(match fs::read_to_string(&self.conf_path) {
             Ok(live) if live == wanted => Some(text),
             _ => None,
         })
     }
 
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::Keepalived {
             let instances = parse(rendered)?;
-            self.apply_conf(&render_conf(&instances), instances.is_empty())?;
+            self.apply_conf(
+                &render_conf(&instances, &policy::derive(config)),
+                instances.is_empty(),
+            )?;
         }
-        self.inner.apply(section, rendered)
+        self.inner.apply(section, rendered, config)
     }
 }
 

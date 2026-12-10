@@ -1,7 +1,10 @@
 //! Pure rendering of the whole `keepalived.conf`: one `vrrp_instance` per
-//! [`KeepalivedInstance`], in the shape `docs/egress-reference.md` proved.
+//! [`KeepalivedInstance`], in the shape `docs/egress-reference.md` proved,
+//! with the egress policy route (#486) embedded in the notify scripts.
 
 use nephos_proto::KeepalivedInstance;
+
+use super::policy::EgressPolicy;
 
 /// Where keepalived reads its configuration.
 pub const CONF_PATH: &str = "/etc/keepalived/keepalived.conf";
@@ -20,23 +23,32 @@ const ADVERT_INT: u8 = 1;
 /// then one `vrrp_instance` per instance, in the shape `docs/egress-reference.md`
 /// proved, with `notify` writing MASTER/BACKUP/FAULT to [`STATE_DIR`]/`<name>`.
 ///
+/// The MASTER and BACKUP scripts also install and tear down the egress policy
+/// route (#486): the [`EgressPolicy`] derived from the config becomes the `ip`
+/// commands after the state write, so the VIP and the egress path move
+/// together. Every `notify` line names `root` as its user (the third token):
+/// with `enable_script_security` on, keepalived runs a script as the user named
+/// on its line, and without the token the scripts would run as
+/// `keepalived_script` — which cannot write [`STATE_DIR`] (root-owned, created
+/// by the agent) nor run `ip rule`/`ip route`. `/bin/sh` itself passes the
+/// security check (root-owned 0755), so naming `root` keeps the check happy.
+///
 /// Per the reference, each instance starts in `state BACKUP` (so the higher
 /// priority holds the addresses once both nodes run) and preempts: keepalived
 /// preempts by default, and the reference's VIP must follow the priority back
 /// when node-1 returns, so no `nopreempt` line is written. `advert_int` is the
-/// constant above. The `notify_*` commands are inline `sh -c` writes of the
-/// state word into [`STATE_DIR`], not the reference's script paths: the scripts
-/// there also rebuild policy routing, which belongs to the wiring issues, and
-/// this issue's contract is only that the state reaches files the report reads.
+/// constant above. The `notify_*` commands are inline `sh -c` strings, not the
+/// reference's script paths: one line per state keeps the conf self-contained
+/// and `--config-test`-checked.
 ///
 /// Instances (and the addresses inside one) are sorted, so the same set always
-/// renders the same text and a re-run never flaps the VIP. Instance names are
-/// embedded verbatim: the proto only requires a non-empty name, and a name
-/// keepalived's parser rejects fails `--config-test` before the conf moves into
-/// place; a quote inside a name cannot break out of the `sh -c` string because
-/// it is shell-escaped (the bytes the shell finally writes to are still the raw
-/// name).
-pub fn render_conf(instances: &[KeepalivedInstance]) -> String {
+/// renders the same text and a re-run never flaps the VIP. Instance names and
+/// device names are embedded verbatim: the proto only requires non-empty
+/// values, and a value keepalived's parser rejects fails `--config-test`
+/// before the conf moves into place; a quote inside one cannot break out of
+/// the `sh -c` string because it is shell-escaped (the bytes the shell finally
+/// runs — or writes to a file — are still the raw value).
+pub fn render_conf(instances: &[KeepalivedInstance], policy: &EgressPolicy) -> String {
     let mut out = String::new();
     out.push_str("# Managed by nephos-node. Do not edit: rebuilt from the stored config.\n");
     // keepalived's global `script_security` defaults to false, and a conf with
@@ -57,12 +69,12 @@ pub fn render_conf(instances: &[KeepalivedInstance]) -> String {
         if index > 0 {
             out.push('\n');
         }
-        render_instance(&mut out, instance);
+        render_instance(&mut out, instance, policy);
     }
     out
 }
 
-fn render_instance(out: &mut String, instance: &KeepalivedInstance) {
+fn render_instance(out: &mut String, instance: &KeepalivedInstance, policy: &EgressPolicy) {
     out.push_str(&format!("vrrp_instance {} {{\n", instance.name));
     out.push_str("    state BACKUP\n");
     out.push_str(&format!("    interface {}\n", instance.interface));
@@ -80,21 +92,30 @@ fn render_instance(out: &mut String, instance: &KeepalivedInstance) {
     }
     out.push_str("    }\n");
     let name = sh_single_quoted(&instance.name);
-    for (keyword, state) in [
-        ("notify_master", "MASTER"),
-        ("notify_backup", "BACKUP"),
-        ("notify_fault", "FAULT"),
+    let state_file = format!("{STATE_DIR}/{name}");
+    // The state write comes first so the report sees the state even when a
+    // later policy command fails; the policy commands then follow in order
+    // (#486). `notify_fault` carries no policy commands: a faulted instance
+    // neither installs nor tears anything down.
+    for (keyword, state, commands) in [
+        ("notify_master", "MASTER", policy.master_commands()),
+        ("notify_backup", "BACKUP", policy.backup_commands()),
+        ("notify_fault", "FAULT", Vec::new()),
     ] {
-        out.push_str(&format!(
-            "    {keyword} \"/bin/sh -c 'printf {state} > {STATE_DIR}/{name}'\"\n"
-        ));
+        let mut script = format!("printf {state} > {state_file}");
+        for command in commands {
+            script.push_str("; ");
+            script.push_str(&command);
+        }
+        out.push_str(&format!("    {keyword} \"/bin/sh -c '{script}'\" root\n"));
     }
     out.push_str("}\n");
 }
 
 /// Escape `name` for the single-quoted `sh -c` string: a literal `'` cannot
 /// appear inside `'…'`, so each one becomes the shell's `'\''` idiom. What the
-/// shell finally sees — and the file path written — is still the raw name.
-fn sh_single_quoted(name: &str) -> String {
+/// shell finally sees — and the file path written, or the device name handed
+/// to `ip` — is still the raw value.
+pub(crate) fn sh_single_quoted(name: &str) -> String {
     name.replace('\'', "'\\''")
 }

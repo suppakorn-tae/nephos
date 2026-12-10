@@ -6,7 +6,7 @@ mod render;
 
 use std::path::{Path, PathBuf};
 
-use nephos_proto::{ConfigSection, GatewayConfig};
+use nephos_proto::{ConfigSection, DesiredHostConfig, GatewayConfig};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -296,8 +296,12 @@ fn parse(text: &str) -> Result<Vec<GatewayConfig>, GatewayError> {
 }
 
 impl<D: DataPlane, P: Pct, H: Host> DataPlane for GatewayPlane<D, P, H> {
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
-        let stored = self.inner.current(section)?;
+    fn current(
+        &self,
+        section: ConfigSection,
+        config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError> {
+        let stored = self.inner.current(section, config)?;
         if section != ConfigSection::Gateways {
             return Ok(stored);
         }
@@ -315,7 +319,12 @@ impl<D: DataPlane, P: Pct, H: Host> DataPlane for GatewayPlane<D, P, H> {
         Ok(Some(text))
     }
 
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::Gateways {
             // Try every gateway; one broken container must not hide the others.
             let mut errors = Vec::new();
@@ -329,7 +338,7 @@ impl<D: DataPlane, P: Pct, H: Host> DataPlane for GatewayPlane<D, P, H> {
                 return Err(GatewayError::Several(errors.join("; ")).into());
             }
         }
-        self.inner.apply(section, rendered)
+        self.inner.apply(section, rendered, config)
     }
 }
 

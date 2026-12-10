@@ -1,53 +1,62 @@
-//! VRF egress routes (NET-04, NET-13): the `ip -batch` lines that make a
-//! host's VRF default routes exactly what the config wants, and the data
-//! plane that runs them on the host.
+//! VRF egress routes (NET-04, NET-13): the agent installs no default route in
+//! a VPC's VRF table — the MASTER's egress follows the VIP through the
+//! keepalived notify scripts' policy route (#486), and the BACKUP rides the
+//! SDN's BGP steering. What remains is the migration path: a default an older
+//! agent installed is removed once, and only that one — a BGP route is never
+//! touched.
 
-use std::net::IpAddr;
-
-use nephos_proto::{ConfigSection, VrfEgressRoute};
+use nephos_proto::{ConfigSection, DesiredHostConfig, VrfEgressRoute};
 use tracing::warn;
 
 use crate::dataplane::{DataPlane, DataPlaneError};
 use crate::host::{Host, RealHost, run_ok};
 
-/// The `ip -batch` lines that make the routes exactly `wanted`, given
-/// `previous` (the last applied list).
-///
-/// Each wanted route becomes one `route replace` line in the form
-/// `docs/egress-reference.md` proves for a VRF's default route: `table
-/// <vrf_id>` — the numeric routing table the config carries — `via
-/// <default_via>`, `dev <egress_interface>`, `src <source_address>` and `mtu
-/// <mtu>` (the VXLAN-adjusted MTU, NET-04). Each previous route whose
-/// `vrf_id` is no longer wanted becomes a matching `route del default` line.
-///
-/// Deletions come first, then replacements, both sorted by `vrf_id`, so the
-/// same two lists always render the same batch. The batch runs under `ip
-/// -force -batch -`, which continues past a line the kernel rejects — but
-/// its exit status still counts the failure, so [`RoutePlane`] checks a
-/// removed route is still there before the batch asks for its `del`.
-pub fn route_batch(previous: &[VrfEgressRoute], wanted: &[VrfEgressRoute]) -> String {
-    let mut out = String::new();
-    let mut removed: Vec<&VrfEgressRoute> = previous
-        .iter()
-        .filter(|route| !wanted.iter().any(|w| w.vrf_id == route.vrf_id))
-        .collect();
-    removed.sort_by_key(|route| route.vrf_id);
-    for route in removed {
-        out.push_str(&format!("route del default table {}\n", route.vrf_id));
-    }
-    let mut kept: Vec<&VrfEgressRoute> = wanted.iter().collect();
-    kept.sort_by_key(|route| route.vrf_id);
-    for route in kept {
-        out.push_str(&format!(
-            "route replace default via {} dev {} src {} mtu {} table {}\n",
-            route.default_via,
-            route.egress_interface,
-            route.source_address,
-            route.mtu,
-            route.vrf_id
-        ));
-    }
-    out
+/// Whether one `ip route show` line is a default route an older agent
+/// installed: it starts with `default`, carries the exact token shape the old
+/// `route replace` wrote — `via`, `dev`, `src` and `mtu` — and is not a BGP
+/// route. The SDN's steering default (`proto bgp`), which the BACKUP rides,
+/// must survive every reconciliation (#486): it never carries the agent's
+/// `src`+`mtu` shape, and the agent's old line never carries `proto bgp`.
+pub fn is_agent_owned(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.first() == Some(&"default")
+        && ["via", "dev", "src", "mtu"]
+            .iter()
+            .all(|key| follows(&words, key, None))
+        && !follows(&words, "proto", Some("bgp"))
+}
+
+/// The `ip -batch` line that removes the default route one `ip route show`
+/// line describes: the selector carries the line's own `via`, `dev`, `src` and
+/// `mtu`, so only that exact route is deleted. The BGP steering default shares
+/// the `default` prefix and the table but has a different gateway and device,
+/// so it can never match this selector (#486). `None` when the line is not in
+/// the shape [`is_agent_owned`] accepted.
+pub fn del_from_line(line: &str, vrf_id: u32) -> Option<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let value = |key: &str| {
+        words
+            .windows(2)
+            .find(|pair| pair[0] == key)
+            .map(|pair| pair[1])
+    };
+    let (Some(via), Some(dev), Some(src), Some(mtu)) =
+        (value("via"), value("dev"), value("src"), value("mtu"))
+    else {
+        return None;
+    };
+    Some(format!(
+        "route del default via {via} dev {dev} src {src} mtu {mtu} table {vrf_id}\n"
+    ))
+}
+
+/// Whether one token is followed by the given value; `None` asks only that the
+/// token be followed by anything. A pair match, not a substring match: `via
+/// 10.0.0.1` must not match `10.0.0.10`.
+fn follows(words: &[&str], key: &str, value: Option<&str>) -> bool {
+    words
+        .windows(2)
+        .any(|pair| pair[0] == key && value.is_none_or(|value| pair[1] == value))
 }
 
 /// Applies the `VrfRoutes` section to the host and stores the rendered text
@@ -82,8 +91,17 @@ impl<D: DataPlane, H: Host> RoutePlane<D, H> {
 }
 
 impl<D: DataPlane, H: Host> DataPlane for RoutePlane<D, H> {
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
-        let stored = self.inner.current(section)?;
+    /// The stored text, but `None` while a default route the agent installed
+    /// still sits in any stored route's VRF table: the machine is not in the
+    /// state the section asks for — the agent installs no defaults now — so
+    /// the cycle applies again and removes it. A BGP route does not count: it
+    /// is not the agent's to remove (#486).
+    fn current(
+        &self,
+        section: ConfigSection,
+        config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError> {
+        let stored = self.inner.current(section, config)?;
         if section != ConfigSection::VrfRoutes {
             return Ok(stored);
         }
@@ -91,78 +109,76 @@ impl<D: DataPlane, H: Host> DataPlane for RoutePlane<D, H> {
             return Ok(None);
         };
         for route in parse(&text)? {
-            if !self.default_in_place(&route) {
+            if self.agent_owned_default(&route).is_some() {
                 return Ok(None);
             }
         }
         Ok(Some(text))
     }
 
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::VrfRoutes {
-            let wanted = parse(rendered)?;
-            let previous = match self.inner.current(section)? {
+            // The batch is built from what is live, not from what the config
+            // wants: the wanted routes install nothing (#486), and the
+            // previous routes only say which tables to look in.
+            let previous = match self.inner.current(section, config)? {
                 Some(text) => parse(&text)?,
                 None => Vec::new(),
             };
-            let batch = route_batch(&self.still_present(&previous, &wanted), &wanted);
-            run_ok(
-                &self.host,
-                "ip",
-                &["-force", "-batch", "-"],
-                Some(batch.as_bytes()),
-            )?;
+            let batch = self.stale_agent_defaults(&previous);
+            if !batch.is_empty() {
+                run_ok(
+                    &self.host,
+                    "ip",
+                    &["-force", "-batch", "-"],
+                    Some(batch.as_bytes()),
+                )?;
+            }
         }
-        self.inner.apply(section, rendered)
+        self.inner.apply(section, rendered, config)
     }
 }
 
 impl<D: DataPlane, H: Host> RoutePlane<D, H> {
-    /// The previous routes that still need a `route del`: those whose VRF
-    /// table still holds the route the last apply installed.
-    ///
-    /// `ip -force -batch` continues past a line the kernel rejects, but its
-    /// exit status stays non-zero, and a `route del` of an already-gone route
-    /// is rejected (the kernel answers `ESRCH`). Checking the table first
-    /// keeps the batch to commands that should succeed — without it, every
-    /// VPC deletion would fail the apply forever, because PVE deletes the
-    /// VRF (and with it the table's routes) before the next config lands. A
-    /// route that disappears between this check and the batch costs one
-    /// failed cycle and converges on the next. A check that cannot run drops
-    /// the del: a table the kernel no longer knows has no route left to
-    /// delete, and if `ip` itself is broken the replaces fail and the apply
-    /// reports it.
-    fn still_present(
-        &self,
-        previous: &[VrfEgressRoute],
-        wanted: &[VrfEgressRoute],
-    ) -> Vec<VrfEgressRoute> {
-        previous
-            .iter()
-            .filter(|route| wanted.iter().all(|w| w.vrf_id != route.vrf_id))
-            .filter(|route| self.default_in_place(route))
-            .cloned()
-            .collect()
+    /// The `ip -batch` lines removing the agent-owned default routes still
+    /// live in the previous routes' VRF tables (#486's migration): one line
+    /// per table, built from the live route's own tokens, sorted by `vrf_id`,
+    /// so the same state always renders the same batch. A table whose check
+    /// cannot run contributes nothing: a table the kernel no longer knows has
+    /// no route left to delete, and if `ip` itself is broken the apply reports
+    /// it on the next cycle.
+    fn stale_agent_defaults(&self, previous: &[VrfEgressRoute]) -> String {
+        let mut out = String::new();
+        let mut sorted: Vec<&VrfEgressRoute> = previous.iter().collect();
+        sorted.sort_by_key(|route| route.vrf_id);
+        let mut seen = std::collections::BTreeSet::new();
+        for route in sorted {
+            if !seen.insert(route.vrf_id) {
+                continue;
+            }
+            if let Some(del) = self
+                .agent_owned_default(route)
+                .as_deref()
+                .and_then(|line| del_from_line(line, route.vrf_id))
+            {
+                out.push_str(&del);
+            }
+        }
+        out
     }
 
-    /// Whether the host still shows the wanted default route for `route`:
-    /// `ip route show table <vrf_id> default` printing a `default` line via
-    /// `route.default_via`. A route that cannot be checked — the command
+    /// The agent-owned default line in `route`'s VRF table, if any:
+    /// `ip route show table <vrf_id> default` printing a line
+    /// [`is_agent_owned`] accepts. A check that cannot run — the command
     /// failed, or the kernel no longer knows the table (it exits 2 with
-    /// "FIB table does not exist" once the VRF is gone) — counts as not in
-    /// place, like a gateway that cannot be inspected: the cycle applies
-    /// again, and the apply reports the real error if `ip` itself is broken.
-    fn default_in_place(&self, route: &VrfEgressRoute) -> bool {
-        self.show_default(route).is_some_and(|stdout| {
-            stdout
-                .lines()
-                .any(|line| shows_via(line, route.default_via))
-        })
-    }
-
-    /// `ip route show table <vrf_id> default`, or `None` when the command
-    /// could not run or the kernel no longer knows the table.
-    fn show_default(&self, route: &VrfEgressRoute) -> Option<String> {
+    /// "FIB table does not exist" once the VRF is gone) — means there is
+    /// nothing for the agent to remove: the VRF's routes went with it.
+    fn agent_owned_default(&self, route: &VrfEgressRoute) -> Option<String> {
         let table = route.vrf_id.to_string();
         match run_ok(
             &self.host,
@@ -170,25 +186,17 @@ impl<D: DataPlane, H: Host> RoutePlane<D, H> {
             &["route", "show", "table", table.as_str(), "default"],
             None,
         ) {
-            Ok(out) => Some(out.stdout),
+            Ok(out) => out
+                .stdout
+                .lines()
+                .find(|line| is_agent_owned(line))
+                .map(str::to_owned),
             Err(error) => {
                 warn!(vrf_id = route.vrf_id, %error, "cannot show the VRF table's default route");
                 None
             }
         }
     }
-}
-
-/// Whether one line of `ip route show` output is a `default` route via `via`:
-/// the line starts with `default` and the token after `via` is exactly `via`
-/// (a substring match would let `via 10.0.0.1` match `10.0.0.10`).
-fn shows_via(line: &str, via: IpAddr) -> bool {
-    let via = via.to_string();
-    let words: Vec<&str> = line.split_whitespace().collect();
-    words.first() == Some(&"default")
-        && words
-            .windows(2)
-            .any(|pair| pair[0] == "via" && pair[1] == via.as_str())
 }
 
 /// Parses a stored or rendered `vrf_routes` section.

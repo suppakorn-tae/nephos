@@ -4,7 +4,7 @@
 //! rendered text — the same wrapper shape as
 //! [`GatewayPlane`](crate::gateway::GatewayPlane), for one section.
 
-use nephos_proto::{ConfigSection, NatRule};
+use nephos_proto::{ConfigSection, DesiredHostConfig, NatRule};
 use tracing::warn;
 
 use crate::dataplane::{DataPlane, DataPlaneError};
@@ -43,8 +43,12 @@ impl<D: DataPlane, H: Host> EgressPlane<D, H> {
 }
 
 impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
-        let stored = self.inner.current(section)?;
+    fn current(
+        &self,
+        section: ConfigSection,
+        config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError> {
+        let stored = self.inner.current(section, config)?;
         if section != ConfigSection::NatRules {
             return Ok(stored);
         }
@@ -72,7 +76,12 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
         }
     }
 
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::NatRules {
             let rules = parse(rendered)?;
             // The node must forward for any egress to work, and Debian guests
@@ -95,7 +104,7 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
             run_ok(&self.host, "nft", &["-c", "-f", "-"], Some(text.as_bytes()))?;
             run_ok(&self.host, "nft", &["-f", "-"], Some(text.as_bytes()))?;
         }
-        self.inner.apply(section, rendered)
+        self.inner.apply(section, rendered, config)
     }
 }
 

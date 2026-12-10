@@ -73,11 +73,24 @@ pub fn render(
 
 /// What the host currently has and how to change it. The only place the agent
 /// touches the machine; a fake in tests proves "panel down = untouched".
+///
+/// Both methods receive the whole [`DesiredHostConfig`], not just the section:
+/// the keepalived plane renders its notify scripts from the egress sections
+/// too (#486), and a plane that ignores the config simply does not read it.
 pub trait DataPlane: Send + Sync {
     /// The rendered text currently in place for `section`, if any.
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError>;
+    fn current(
+        &self,
+        section: ConfigSection,
+        config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError>;
     /// Puts `rendered` in place for `section`. Must be safe to repeat.
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError>;
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError>;
 }
 
 /// Renders each section into a file under the state directory. The commands
@@ -100,7 +113,11 @@ impl FileDataPlane {
 }
 
 impl DataPlane for FileDataPlane {
-    fn current(&self, section: ConfigSection) -> Result<Option<String>, DataPlaneError> {
+    fn current(
+        &self,
+        section: ConfigSection,
+        _config: &DesiredHostConfig,
+    ) -> Result<Option<String>, DataPlaneError> {
         let path = self.file(section);
         match fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text)),
@@ -109,7 +126,35 @@ impl DataPlane for FileDataPlane {
         }
     }
 
-    fn apply(&self, section: ConfigSection, rendered: &str) -> Result<(), DataPlaneError> {
+    fn apply(
+        &self,
+        section: ConfigSection,
+        rendered: &str,
+        _config: &DesiredHostConfig,
+    ) -> Result<(), DataPlaneError> {
         write_atomic(&self.file(section), rendered.as_bytes(), 0o644).map_err(Into::into)
+    }
+}
+
+/// Helpers shared by the crate's test suites.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+
+    /// A config whose sections are all empty: for tests of planes that ignore
+    /// the config or that build their own section fixtures.
+    pub fn empty_config() -> DesiredHostConfig {
+        DesiredHostConfig {
+            protocol_version: nephos_proto::ProtocolVersion::new(1, 0),
+            host_id: "01936f8a-0000-7000-8000-000000000007"
+                .parse()
+                .expect("fixture host id"),
+            version: 1,
+            nat_rules: Vec::new(),
+            vrf_routes: Vec::new(),
+            keepalived_instances: Vec::new(),
+            gateways: Vec::new(),
+            arp_probes: Vec::new(),
+        }
     }
 }
