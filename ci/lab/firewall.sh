@@ -213,20 +213,16 @@ sudo ip netns exec router ip route replace "$SUBNET1" via "$NODE1_VLAN98" dev rt
 # and ensure_vnet_firewall_rule target exactly these endpoints. What Proxmox does by
 # itself: the VNet firewall is OFF and would forward everything (policy_forward
 # defaults to ACCEPT) — with it untouched, FW-01's "deny" would not exist at this
-# layer. Two calls per VNet:
-#   (a) options: enable=1, policy_forward=DROP — forwarded traffic is denied by
-#       default;
-#   (b) forward rules allowing the VNet's own VPC range: an "inside" rule (source AND
-#       destination in the VPC's own subnet) and an "outbound" rule (source in the
-#       VPC, destination anywhere) — FW-01 says allow inside and outbound. The
-#       outbound rule matters if PVE applies the forward chain to routed egress;
-#       assertion 2 of check-firewall.sh judges whether egress survives.
+# layer. Two calls per VNet: (a) options enable=1, policy_forward=DROP — forwarded
+# traffic denied by default; (b) forward rules allowing the VNet's own VPC range: an
+# "inside" rule (source AND destination in the VPC's own subnet) and an "outbound"
+# rule (source in the VPC, destination anywhere) — FW-01 says allow inside and
+# outbound. The outbound rule matters if PVE applies the forward chain to routed
+# egress; assertion 2 of check-firewall.sh judges whether egress survives.
 # Established traffic needs no rule and no call: the Proxmox firewall is stateful —
 # its generated rulesets accept 'ct state established,related' before the policy
-# (the issue's "established" piece is something Proxmox does by itself; assertion 1's
-# ping replies are the evidence).
-# 'pvesh set' with unchanged values is harmless, so no digest dance is needed here
-# (pve-client skips the write via a digest diff; the lab just re-sets).
+# (assertion 1's ping replies are the evidence).
+# 'pvesh set' with unchanged values is harmless, so no digest dance is needed here.
 set_vnet_fw() { # set_vnet_fw <vnet> <inside-marker> <out-marker> <subnet>
   local vnet=$1 m_in=$2 m_out=$3 subnet=$4
   local base="/cluster/sdn/vnets/$vnet/firewall"
@@ -253,33 +249,40 @@ set_vnet_fw() { # set_vnet_fw <vnet> <inside-marker> <out-marker> <subnet>
 set_vnet_fw "$VNET1" "$M_VNET_INSIDE_1" "$M_VNET_OUT_1" "$SUBNET1"
 set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
 
-# --- 6. The guest firewalls: the per-VM half of FW-01 ---------------------------
+# --- 6. The node firewall: enable it PERMISSIVELY on both nodes -------------------
+# Why: run 48575748774's diagnostics — pve-firewall active yet completely silent
+# (no journal entries), guest configs present, nothing enforced, boot-time
+# application included. Most consistent explanation: an unconfigured node firewall
+# gates pve-firewall's compilation work on that node. The node firewall must NOT
+# filter here — VXLAN, keepalived, the egress guard and the VRF routing all run on
+# the nodes — so every policy stays ACCEPT; the per-guest rulesets (policy_in=DROP)
+# are the actual filtering. Direct test of the node-firewall-gates hypothesis.
+for n in 1 2; do
+  log "enabling the node-$n firewall permissively (enable=1, policies ACCEPT)"
+  lab_ssh "$n" pvesh set "/nodes/node-$n/firewall/options" \
+    --enable 1 --policy_in ACCEPT --policy_out ACCEPT --policy_forward ACCEPT
+  log "--- node-$n pve-firewall journal after the enable (daemon woke up?) ---"
+  lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
+done
+
+# --- 7. The guest firewalls: the per-VM half of FW-01 ---------------------------
 # Why: policy_forward=DROP at the VNet level does not necessarily cover traffic that
 # is routed to a guest and delivered to it (through the VRF/VXLAN to its veth); the
 # guest firewall is the layer that sees it. pve-client's set_vm_firewall_options is
-# the same call on the qemu path; the lab's test machines are containers, so the
-# lxc path (/nodes/<node>/lxc/<id>/firewall/...) is the pvesh equivalent here.
-# What Proxmox does by itself: a guest's firewall is OFF and policy_in defaults to
-# ACCEPT — without this, anything that can route to the guest reaches it, and
-# assertion 4 (inbound from outside the VPC) would fail.
-# Per guest: options enable=1, policy_in=DROP (deny inbound), plus one in rule
-# allowing the guest's own VPC range (allow inside — neighbour traffic can arrive as
-# a NEW connection at the destination guest, so the established-accept alone may not
-# cover it). policy_out is deliberately NOT set: Proxmox's default ACCEPT is
-# FW-01's "allow outbound", and setting it would only restate the default.
-# The guest-firewall pvesh calls below run through fw_ssh. Runs 48563542849
-# and its rerun died inside the first such call with an ssh error from within
-# the nested lab — "proxy handler failed: ssh: connect to host 0.0.0.2 port
-# 22: Connection refused" after ~75 s — with no trace in either node's journal
-# and the diagnostics' own lab_ssh calls succeeding milliseconds later. Root
-# cause (found in this script): the pvesh path was built with the lab node
-# NUMBER ("2") instead of the node NAME ("node-2"); PVE resolved "2" as the IP
-# 0.0.0.2 (inet_aton) and tried to ssh there — an immediate refusal, hence the
-# RST rather than a firewall drop. Fixed by using node names (confirmed by run
-# 48571306524: every guest-firewall call then succeeded); the wrapper stays so
-# that if a call still misbehaves, the next run's log carries the daemon-side
-# truth (node-1's journals + the guest's pct status/config) instead of just an
-# exit code.
+# the same call on the qemu path; the lab's test machines are containers, so the lxc
+# path is the pvesh equivalent here. What Proxmox does by itself: a guest's firewall
+# is OFF and policy_in defaults to ACCEPT — without this, anything that can route to
+# the guest reaches it, and assertion 4 would fail. Per guest: options enable=1,
+# policy_in=DROP (deny inbound), plus one in rule allowing the guest's own VPC range
+# (neighbour traffic can arrive as a NEW connection, so established-accept alone may
+# not cover it). policy_out is deliberately NOT set: Proxmox's default ACCEPT is
+# FW-01's "allow outbound".
+# The guest-firewall pvesh calls run through fw_ssh: runs 48563542849 + rerun died
+# inside the first such call — this script built the path with the lab node NUMBER
+# ("/nodes/2/...") instead of the node NAME ("/nodes/node-2/..."); PVE resolved "2"
+# as IP 0.0.0.2 (inet_aton) and sshed there (RST, exit 255). Fixed (confirmed by run
+# 48571306524); the wrapper stays so a future misbehaving call leaves the
+# daemon-side truth in the log, not just an exit code.
 fw_diag() { # fw_diag <ct> — collect the daemon-side truth after a failed guest-firewall call
   log "diagnostics: node-1 daemon journals (pvedaemon/pve-firewall/pvestatd, last 3 min)"
   lab_ssh 1 'journalctl --since "-3 min" --no-pager -u pvedaemon -u pve-firewall -u pvestatd 2>&1 | tail -60' || true
@@ -319,20 +322,17 @@ ct_up() { lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
 ct_stopped() { ! lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
 
 fw_enforce_diag() { # fw_enforce_diag <lab-node-number> <ct> — always-on enforcement
-  # diagnostics after every set_guest_fw (run 48571306524: the config was
-  # written but assertions 4/5 proved it was not enforced): the node firewall
-  # options (is enable=1?), the pve-firewall unit state, the guest's rules file
-  # on the node, and the pve-firewall journal. The next run's log settles
-  # mechanism (a) — the node firewall being off gates pve-firewall's
-  # compilation entirely — vs (b) — only boot-time application enforces.
+  # diagnostics after every set_guest_fw: the node firewall options, the pve-firewall
+  # unit state, the guest's rules file on the node (.fw — run 48575748774's diagnostic
+  # asked for .rules and found nothing), and the pve-firewall journal.
   local node=$1 ct=$2
   log "=== enforcement diagnostics: ct $ct on node-$node ==="
   log "--- node-$node firewall options ---"
   lab_ssh "$node" "pvesh get /nodes/node-$node/firewall/options --output-format json 2>&1 | head -8" || true
   log "--- node-$node pve-firewall unit state ---"
   lab_ssh "$node" "systemctl is-active pve-firewall 2>&1" || true
-  log "--- node-$node guest rules file /etc/pve/firewall/$ct.rules ---"
-  lab_ssh "$node" "cat /etc/pve/firewall/$ct.rules 2>&1 | head -20" || true
+  log "--- node-$node guest rules file /etc/pve/firewall/$ct.fw ---"
+  lab_ssh "$node" "cat /etc/pve/firewall/$ct.fw 2>&1 | head -20" || true
   log "--- node-$node pve-firewall journal (last 3 min) ---"
   lab_ssh "$node" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
 }
@@ -340,15 +340,13 @@ fw_enforce_diag() { # fw_enforce_diag <lab-node-number> <ct> — always-on enfor
 set_guest_fw() { # set_guest_fw <lab-node-number> <ct> <marker> <subnet>
   local node=$1 ct=$2 marker=$3 subnet=$4
 
-  # stop -> set -> start, ALWAYS. Run 48571306524: the live-apply attempt
-  # wrote the config (readback: enable=1, policy_in=DROP on all three
-  # containers) but assertions 4/5 proved it did not ENFORCE within the
-  # assertion window; boot-time application is the reliable path in this
-  # nested build. A few seconds' downtime per container, lab-only and safe —
-  # keepalived and the egress guard run on the nodes, not inside the
-  # containers. The six assertions run after this section, so every container
-  # must be running when they do; the wait_for below guarantees it. If a call
-  # fails, fw_ssh dumps the daemon-side truth and exits.
+  # stop -> set -> start, ALWAYS. Run 48571306524: the live-apply attempt wrote
+  # the config but assertions 4/5 proved it did not ENFORCE; run 48575748774:
+  # boot-time application alone does not enforce either — the node-firewall
+  # enable (section 6) + the pve-firewall restart below are what force
+  # compilation. A few seconds' downtime per container, lab-only and safe
+  # (keepalived and the egress guard run on the nodes). The assertions run
+  # after this section; the wait_for guarantees every container is running.
   log "ct $ct: stopping it, applying the firewall, starting it again"
   lab_ssh "$node" pct stop "$ct"
   wait_for "container $ct stopped" 60 ct_stopped "$node" "$ct" ||
@@ -362,7 +360,20 @@ set_guest_fw "$CT1_NODE" "$CT1_ID" "$M_GUEST_IN_1" "$SUBNET1"
 set_guest_fw "$CT3_NODE" "$CT3_ID" "$M_GUEST_IN_1" "$SUBNET1"
 set_guest_fw "$CT2_NODE" "$CT2_ID" "$M_GUEST_IN_2" "$SUBNET2"
 
-# --- 7. The state every run should leave as evidence (the #269 lesson: verbosity is
+# Restart pve-firewall on both nodes AFTER the guest-firewall config: force a full
+# ruleset recompile regardless of whether this nested build's change-notification
+# path works. If the section-6 enable alone woke the daemon, the restart is
+# harmless belt-and-suspenders; if notifications are broken, the restart IS the
+# fix. The journal tails show which step triggered compilation (entries appearing
+# = awake; silent = still idle).
+for n in 1 2; do
+  log "restarting pve-firewall on node-$n to force a full recompile"
+  lab_ssh "$n" systemctl restart pve-firewall
+  log "--- node-$n pve-firewall journal after the restart (rulesets compiled?) ---"
+  lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
+done
+
+# --- 8. The state every run should leave as evidence (the #269 lesson: verbosity is
 # cheap, and docs/firewall-reference.md is written from these logs). ---
 log "=== firewall state after setup ==="
 for vnet in "$VNET1" "$VNET2"; do
