@@ -179,14 +179,14 @@ pub(crate) async fn create_token(
     body: Result<Json<CreateTokenRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Error> {
     let Json(body) = body.map_err(|_| Error::BadRequest("a token name and expiry are required"))?;
-    if body.name.chars().any(char::is_control) {
-        return Err(Error::BadRequest(
-            "a token name cannot contain control characters",
-        ));
-    }
     let name = body.name.trim();
     if !(1..=64).contains(&name.chars().count()) {
         return Err(Error::BadRequest("a token name must be 1 to 64 characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Error::BadRequest(
+            "a token name cannot contain control characters",
+        ));
     }
     if !(1..=365).contains(&body.expires_in_days) {
         return Err(Error::BadRequest("token expiry must be 1 to 365 days"));
@@ -322,7 +322,11 @@ mod tests {
                 status
             );
         }
-        for name in ["bad\0name", "bad\u{7f}name", "name\t"] {
+        let body = json!({"name": "  build bot\t", "expires_in_days": 1});
+        let created = post_json(&server, TOKENS_PATH, body, Some(&cookie)).await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        assert_eq!(created.json()["name"], "build bot");
+        for name in ["bad\0name", "bad\u{7f}name"] {
             let body = json!({"name": name, "expires_in_days": 1});
             assert_eq!(
                 post_json(&server, TOKENS_PATH, body, Some(&cookie))
