@@ -101,6 +101,7 @@ OpenID Connect providers; any number, each switchable (AUTH-02, AUTH-04).
 - **Unique** `(issuer_url)`
 - **FK** `(client_secret_id) -> secrets(id)` — on delete restrict
 - **Index** `(client_secret_id)` — — FK: joins, and delete checks on secrets
+- **Trigger** `reset_oidc_project_grants` (`AFTER UPDATE`, row level) — removes grants from that provider's linked identities when the provider is disabled or its groups claim, issuer URL, or client ID changes. If any grants were removed, records one `oidc.group_grants.reset` system audit event with `removed_grants` in the same transaction.
 
 ### `user_identities`
 
@@ -275,7 +276,7 @@ Tenant boundary: owns every resource (PRJ-01). Name is used in hostnames (EP-07)
 
 ### `project_members`
 
-Membership with a fixed role (ACC-01). Every project keeps at least one owner.
+Manual membership with a fixed role (ACC-01). Every project keeps at least one manual owner. A NULL `added_by` does not change a membership's provenance.
 
 | Column | Type | Null | Key | Default | Notes |
 |---|---|---|---|---|---|
@@ -291,6 +292,25 @@ Membership with a fixed role (ACC-01). Every project keeps at least one owner.
 - **FK** `(added_by) -> users(id)` — on delete set null
 - **Index** `(user_id)` — — FK: joins, and delete checks on users
 - **Index** `(added_by)` — — FK: joins, and delete checks on users
+
+### `oidc_project_grants`
+
+OIDC-derived project roles for linked identities (ACC-03). Existing manual memberships are preserved and no grants are backfilled.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `identity_id` | `uuid` |  | PK FK |  | linked OIDC identity |
+| `project_id` | `uuid` |  | PK FK |  |  |
+| `role` | `project_role` |  |  |  |  |
+
+- **PK** `(identity_id, project_id)`
+- **FK** `(identity_id) -> user_identities(id)` — on delete cascade
+- **FK** `(project_id) -> projects(id)` — on delete cascade
+- **Index** `(project_id)` — FK joins and delete checks on projects
+
+### `project_effective_members` (view)
+
+Returns `project_id`, `user_id`, and `role` from manual memberships and OIDC grants, resolving each linked identity to its user. Returns one row per project and user with the strongest role in enum order: Owner, Member, Viewer.
 
 ### `project_quotas`
 
