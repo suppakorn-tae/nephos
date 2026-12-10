@@ -12,6 +12,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Caller, Error, ErrorView};
 
+mod quota;
+pub use quota::SetProjectQuotaRequest;
+
 /// Path of `GET /api/admin/overview`.
 pub const OVERVIEW_PATH: &str = "/api/admin/overview";
 
@@ -124,18 +127,6 @@ pub struct QuotaView {
     #[schema(required = true)]
     pub max_subnets_per_vpc: Option<i32>,
     #[schema(required = true)]
-    pub max_pseudo_public_ips: Option<i32>,
-}
-
-/// Replacement quota caps. Omitted and null limits are unlimited.
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SetProjectQuotaRequest {
-    pub max_vcpu: Option<i32>,
-    pub max_memory_mib: Option<i64>,
-    pub max_disk_gib: Option<i32>,
-    pub max_vpcs: Option<i32>,
-    pub max_subnets_per_vpc: Option<i32>,
     pub max_pseudo_public_ips: Option<i32>,
 }
 
