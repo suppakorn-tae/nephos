@@ -97,6 +97,15 @@ export default function AdminPage() {
           </p>
         </Link>
         <Link
+          href="/admin/settings"
+          className="group flex flex-col gap-3 rounded-sm border border-border bg-layer p-6 hover:border-accent-text transition-colors"
+        >
+          <div>
+            <h2 className="font-semibold text-fg group-hover:text-accent-text transition-colors">Settings</h2>
+            <p className="text-sm text-fg-muted">Manage platform defaults and quotas</p>
+          </div>
+        </Link>
+        <Link
           href="/admin/images"
           className="group flex flex-col gap-3 rounded-sm border border-border bg-layer p-6 hover:border-accent-text transition-colors"
         >
