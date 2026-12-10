@@ -85,9 +85,17 @@ jobs:
 
       # Spike #2 (R-02, AD-05, #356): what a cluster-wide SDN apply does to
       # running traffic — six timed applies while pings run, fails only on a
-      # gap over 5 s between replies.
+      # gap over 5 s between replies. Runs BEFORE the firewall setup so its
+      # measurement is not judged against firewall-filtered traffic.
       - name: Measure the SDN apply impact on running traffic
         run: ci/lab/sdn-apply.sh
+
+      # The firewall research (#373): firewall.sh builds a second VPC (zone labz2,
+      # vnet labv2, container 10102) and configures the Proxmox firewall that gives
+      # every VPC its FW-01 defaults; check-firewall.sh judges the six assertions.
+      # docs/firewall-reference.md is written from these runs.
+      - name: Build the second VPC, set the firewall and prove the six assertions
+        run: ci/lab/firewall.sh && ci/lab/check-firewall.sh
 
       - name: Show the cluster status
         run: |

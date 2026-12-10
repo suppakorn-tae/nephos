@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# Builds the lab's second VPC (zone labz2, vnet labv2, subnet 172.16.5.0/24, container
+# 10102 on node-1) and configures the Proxmox firewall that gives every VPC its FW-01
+# defaults — allow inside and outbound, deny inbound (issue #373). Runs after vpc.sh,
+# mtu.sh and egress.sh; every step is idempotent, safe to re-run. The API calls are
+# the pvesh equivalents of pve-client's set_vnet_firewall_options,
+# ensure_vnet_firewall_rule and set_vm_firewall_options; docs/firewall-reference.md
+# turns these runs into the reference the provider copies. Never touches a real host;
+# see ci/lab/README.md.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+# --- the lab values (issue #373; the first VPC comes from vpc.sh #269 / mtu.sh #355) ---
+CONTROLLER=evpn1 # the EVPN controller vpc.sh created; both zones share it
+# Second zone: its own VRF VXLAN, vnet and subnet — a second VPC. The exit nodes
+# mirror vpc.sh's zone (the proven pattern: the anycast gateway 172.16.5.1 lands in
+# vrf_labz2 on both nodes, so the container reaches it through its own node). They
+# do NOT weaken the isolation assertion: the VRFs have no route into each other
+# (NET-05's first layer), so 172.16.5.x still cannot reach 172.16.4.x even with a
+# default route in vrf_labz2.
+ZONE2=labz2
+ZONE2_VRF_VXLAN=4001
+ZONE2_MTU=1450 # the same VXLAN overhead as zone labz (underlay 1500 - 50)
+ZONE2_EXITNODES="node-1,node-2"
+ZONE2_EXITNODES_PRIMARY="node-1"
+VNET2=labv2
+VNET2_TAG=5001
+SUBNET2=172.16.5.0/24
+GATEWAY2=172.16.5.1 # anycast gateway in vrf_labz2, like 172.16.4.1 in vrf_labz
+CT2_ID=10102
+CT2_IP=172.16.5.10
+CT2_NODE=1 # the issue places 10102 on node-1
+CT_MTU=1450
+TEMPLATE_MATCH=debian-13-standard
+# The first VPC's pieces, which the firewall configuration below covers as well:
+VNET1=labv
+SUBNET1=172.16.4.0/24
+CT1_ID=10100 # vpc.sh, on node-2
+CT1_NODE=2
+CT3_ID=10101 # mtu.sh, on node-1
+CT3_NODE=1
+# The router's side of the VLAN-98 segment (net.sh): node-1 is the SDN primary exit
+# node; assertion 4 of check-firewall.sh routes the VPC through it.
+NODE1_VLAN98=198.51.100.11
+# Rule markers: a rule's comment is its identity, so a re-run finds its own rules
+# again (the same trick pve-client uses with its 'nephos:<id>' marker; the lab uses
+# its own prefix so it can never match a product rule).
+M_VNET_INSIDE_1="nephos-lab:fw01-forward-inside-1"
+M_VNET_OUT_1="nephos-lab:fw01-forward-out-1"
+M_VNET_INSIDE_2="nephos-lab:fw01-forward-inside-2"
+M_VNET_OUT_2="nephos-lab:fw01-forward-out-2"
+M_GUEST_IN_1="nephos-lab:fw01-in-1"
+M_GUEST_IN_2="nephos-lab:fw01-in-2"
+M_GUEST_IN_3="nephos-lab:fw01-in-3"
+
+SECONDS=0
+
+fail() {
+  log "ERROR: $*"
+  exit 1
+}
+
+# All SDN and firewall API writes go through node-1 (cluster-wide API, same as vpc.sh).
+sdn_exists() { lab_ssh 1 pvesh get "$1" >/dev/null 2>&1; }
+
+# --- 1. Second zone, vnet and subnet (the same create-only-when-missing pattern as
+# vpc.sh: re-running changes nothing). ---
+if sdn_exists "/cluster/sdn/zones/$ZONE2"; then
+  log "zone $ZONE2 already exists"
+else
+  log "creating zone $ZONE2 (VRF VXLAN $ZONE2_VRF_VXLAN, controller $CONTROLLER, exit nodes $ZONE2_EXITNODES, primary $ZONE2_EXITNODES_PRIMARY)"
+  lab_ssh 1 pvesh create /cluster/sdn/zones \
+    --zone "$ZONE2" --type evpn --controller "$CONTROLLER" \
+    --vrf-vxlan "$ZONE2_VRF_VXLAN" \
+    --exitnodes "$ZONE2_EXITNODES" --exitnodes-primary "$ZONE2_EXITNODES_PRIMARY" \
+    --mtu "$ZONE2_MTU"
+fi
+if sdn_exists "/cluster/sdn/vnets/$VNET2"; then
+  log "vnet $VNET2 already exists"
+else
+  log "creating vnet $VNET2 in zone $ZONE2 (VNI $VNET2_TAG)"
+  lab_ssh 1 pvesh create /cluster/sdn/vnets \
+    --vnet "$VNET2" --zone "$ZONE2" --tag "$VNET2_TAG"
+fi
+if lab_ssh 1 pvesh get "/cluster/sdn/vnets/$VNET2/subnets" --output-format json |
+  grep -qF "$SUBNET2"; then
+  log "subnet $SUBNET2 already exists on $VNET2"
+else
+  log "creating subnet $SUBNET2 on $VNET2 (gateway $GATEWAY2)"
+  lab_ssh 1 pvesh create "/cluster/sdn/vnets/$VNET2/subnets" \
+    --type subnet --subnet "$SUBNET2" --gateway "$GATEWAY2" --snat 0
+fi
+
+# --- 2. Apply the SDN and wait for the task (the same polling as vpc.sh: done when
+# the task stops with exit status OK or WARNINGS). ---
+log "applying the SDN"
+apply_out="$(lab_ssh 1 pvesh set /cluster/sdn 2>&1)" || true
+UPID="$(printf '%s\n' "$apply_out" | grep '^UPID:' | tail -n 1 || true)"
+case "$UPID" in
+  UPID:*) ;;
+  *) fail "no UPID in the response to 'pvesh set /cluster/sdn': $apply_out" ;;
+esac
+
+wait_sdn_task() { # wait_sdn_task <upid>
+  local upid=$1 node state
+  node="${upid#UPID:}"
+  node="${node%%:*}"
+  local deadline=$((SECONDS + 300))
+  while :; do
+    state="$(lab_ssh 1 pvesh get "/nodes/$node/tasks/$upid/status" --output-format json 2>/dev/null |
+      perl -MJSON::PP -0777 -ne '
+        my $t = eval { decode_json($_) };
+        next unless $t;
+        print(($t->{status} // ""), " ", ($t->{exitstatus} // ""), "\n");' 2>/dev/null)" || state=""
+    if [ "${state%% *}" = "stopped" ]; then
+      case "${state#stopped }" in
+        OK | WARNINGS*)
+          log "SDN apply finished ($SECONDS s)"
+          return 0
+          ;;
+        *)
+          log "ERROR: SDN apply task ended with exit status '${state#stopped }'"
+          lab_ssh 1 pvesh get "/nodes/$node/tasks/$upid" || true
+          exit 1
+          ;;
+      esac
+    fi
+    if [ "$SECONDS" -gt "$deadline" ]; then
+      log "ERROR: SDN apply task did not finish within 300 s"
+      lab_ssh 1 pvesh get "/nodes/$node/tasks/$upid" || true
+      exit 1
+    fi
+    sleep 3
+  done
+}
+wait_sdn_task "$UPID"
+
+# --- 3. Container 10102 on node-1, attached to the labv2 bridge (the same pattern
+# as mtu.sh's 10101 on node-1). ---
+if lab_ssh "$CT2_NODE" "test -f /etc/pve/lxc/$CT2_ID.conf"; then
+  log "container $CT2_ID already exists"
+else
+  log "node-$CT2_NODE: refreshing the template list"
+  template="$(lab_ssh "$CT2_NODE" bash -s <<'REMOTE'
+set -euo pipefail
+# 'pveam update' prints "update successful" on stdout; silence it so the captured
+# output is exactly the template name (a stale index is fine: the empty-list check
+# below reports it).
+pveam update >/dev/null || true
+pveam available --section system |
+  awk '$1 == "system" && $2 ~ /^debian-13-standard_/ && $3 == "amd64" { print $2 }' |
+  sort -V | tail -n 1
+REMOTE
+)" || fail "could not select a $TEMPLATE_MATCH template on node-$CT2_NODE"
+  [ -n "$template" ] || fail "no $TEMPLATE_MATCH template listed for node-$CT2_NODE"
+  [[ "$template" =~ ^[A-Za-z0-9._+-]+$ ]] || fail "unexpected template name: '$template'"
+  log "template: $template"
+  lab_ssh "$CT2_NODE" "test -f /var/lib/vz/template/cache/$template || pveam download local $template"
+  # Same storage check as vpc.sh/mtu.sh: the CT rootfs cannot live on 'local'.
+  if ! lab_ssh "$CT2_NODE" pvesh get /storage/local-lvm --output-format json |
+    grep -q '"content":"[^"]*rootdir'; then
+    fail "node-$CT2_NODE: storage local-lvm does not offer rootdir content"
+  fi
+  log "creating unprivileged container $CT2_ID on node-$CT2_NODE (bridge $VNET2, rootfs local-lvm:4, mtu $CT_MTU)"
+  lab_ssh "$CT2_NODE" pct create "$CT2_ID" "local:vztmpl/$template" \
+    --unprivileged 1 \
+    --rootfs local-lvm:4 \
+    --net0 "name=eth0,bridge=$VNET2,ip=$CT2_IP/24,gw=$GATEWAY2,mtu=$CT_MTU"
+fi
+
+ct_running() { lab_ssh "$CT2_NODE" pct status "$CT2_ID" 2>/dev/null | grep -q running; }
+if ! ct_running; then
+  log "starting container $CT2_ID"
+  lab_ssh "$CT2_NODE" pct start "$CT2_ID"
+fi
+wait_for "container $CT2_ID" 120 ct_running
+
+# The container must resolve the zone-2 gateway's ARP — the same signal mtu.sh uses
+# (under the full policy the node answers the anycast gateway's ARP but not its ICMP
+# echo, so a ping-to-gateway would be a false negative).
+lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ip neigh flush dev eth0 >/dev/null 2>&1 || true
+gw_resolves() {
+  lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ping -c1 -W2 "$GATEWAY2" >/dev/null 2>&1 || true
+  lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ip neigh show "$GATEWAY2" 2>/dev/null |
+    grep -q REACHABLE
+}
+if ! wait_for "container $CT2_ID resolving the gateway $GATEWAY2 (ARP)" 180 gw_resolves; then
+  log "diagnostics: container $CT2_ID state"
+  lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ip -br a 2>&1 || true
+  lab_ssh "$CT2_NODE" pct exec "$CT2_ID" -- ip route 2>&1 || true
+  lab_ssh "$CT2_NODE" pct config "$CT2_ID" 2>&1 || true
+  fail "container $CT2_ID cannot resolve the gateway $GATEWAY2 (ARP)"
+fi
+
+# vrf_labz2 must exist where the container lives (vpc.sh checks vrf_labz the same
+# way); node-2 only gets a log line — nothing in this issue runs on it for zone 2.
+vrf2_listed() { lab_ssh "$CT2_NODE" ip vrf show 2>/dev/null | grep -qE "^vrf_${ZONE2}([[:space:]]|$)"; }
+wait_for "node-$CT2_NODE: vrf_$ZONE2 listed by 'ip vrf show'" 60 vrf2_listed
+
+# --- 4. The router's route into the first VPC (assertion 4's path). Why: the router
+# netns has no default route (net.sh gives it only the VLAN-98 segment and
+# 203.0.113.1/32), so without this route a ping to 172.16.4.10 would die in the
+# router with "network unreachable" and prove nothing about the firewall. The route
+# points at node-1, the SDN primary exit node: node-1 receives on vmbr1.98 and routes
+# into vrf_labz (egress.sh's main-table route), the VXLAN carries it to node-2, and
+# only the guest firewall on node-2 can still drop it. 'ip route replace' keeps a
+# re-run identical; net.sh rebuilds the netns from scratch every run anyway.
+log "router: routing $SUBNET1 via the exit node $NODE1_VLAN98"
+sudo ip netns exec router ip route replace "$SUBNET1" via "$NODE1_VLAN98" dev rtr0.98
+
+# --- 5. The VNet firewalls: the VPC-level half of FW-01 -------------------------
+# Why: the VNet firewall IS the VPC firewall — pve-client's set_vnet_firewall_options
+# and ensure_vnet_firewall_rule target exactly these endpoints. What Proxmox does by
+# itself: the VNet firewall is OFF and would forward everything (policy_forward
+# defaults to ACCEPT) — with it untouched, FW-01's "deny" would not exist at this
+# layer. Two calls per VNet:
+#   (a) options: enable=1, policy_forward=DROP — forwarded traffic is denied by
+#       default;
+#   (b) forward rules allowing the VNet's own VPC range: an "inside" rule (source AND
+#       destination in the VPC's own subnet) and an "outbound" rule (source in the
+#       VPC, destination anywhere) — FW-01 says allow inside and outbound. The
+#       outbound rule matters if PVE applies the forward chain to routed egress;
+#       assertion 2 of check-firewall.sh judges whether egress survives.
+# Established traffic needs no rule and no call: the Proxmox firewall is stateful —
+# its generated rulesets accept 'ct state established,related' before the policy
+# (the issue's "established" piece is something Proxmox does by itself; assertion 1's
+# ping replies are the evidence).
+# 'pvesh set' with unchanged values is harmless, so no digest dance is needed here
+# (pve-client skips the write via a digest diff; the lab just re-sets).
+set_vnet_fw() { # set_vnet_fw <vnet> <inside-marker> <out-marker> <subnet>
+  local vnet=$1 m_in=$2 m_out=$3 subnet=$4
+  local base="/cluster/sdn/vnets/$vnet/firewall"
+  log "$vnet: enabling the VNet firewall (enable=1, policy_forward=DROP)"
+  lab_ssh 1 pvesh set "$base/options" --enable 1 --policy_forward DROP
+  # ensure_rule: create only when no rule with this comment exists yet.
+  if lab_ssh 1 pvesh get "$base/rules" --output-format json | grep -qF "$m_in"; then
+    log "$vnet: rule $m_in already present"
+  else
+    log "$vnet: creating forward rule $m_in (ACCEPT, source=dest=$subnet)"
+    lab_ssh 1 pvesh create "$base/rules" \
+      --type forward --action ACCEPT --source "$subnet" --dest "$subnet" \
+      --comment "$m_in" --enable 1
+  fi
+  if lab_ssh 1 pvesh get "$base/rules" --output-format json | grep -qF "$m_out"; then
+    log "$vnet: rule $m_out already present"
+  else
+    log "$vnet: creating forward rule $m_out (ACCEPT, source=$subnet)"
+    lab_ssh 1 pvesh create "$base/rules" \
+      --type forward --action ACCEPT --source "$subnet" \
+      --comment "$m_out" --enable 1
+  fi
+}
+set_vnet_fw "$VNET1" "$M_VNET_INSIDE_1" "$M_VNET_OUT_1" "$SUBNET1"
+set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
+
+# --- 6. The guest firewalls: the per-VM half of FW-01 ---------------------------
+# Why: policy_forward=DROP at the VNet level does not necessarily cover traffic that
+# is routed to a guest and delivered to it (through the VRF/VXLAN to its veth); the
+# guest firewall is the layer that sees it. pve-client's set_vm_firewall_options is
+# the same call on the qemu path; the lab's test machines are containers, so the
+# lxc path (/nodes/<node>/lxc/<id>/firewall/...) is the pvesh equivalent here.
+# What Proxmox does by itself: a guest's firewall is OFF and policy_in defaults to
+# ACCEPT — without this, anything that can route to the guest reaches it, and
+# assertion 4 (inbound from outside the VPC) would fail.
+# Per guest: options enable=1, policy_in=DROP (deny inbound), plus one in rule
+# allowing the guest's own VPC range (allow inside — neighbour traffic can arrive as
+# a NEW connection at the destination guest, so the established-accept alone may not
+# cover it). policy_out is deliberately NOT set: Proxmox's default ACCEPT is
+# FW-01's "allow outbound", and setting it would only restate the default.
+set_guest_fw() { # set_guest_fw <node> <ct> <marker> <subnet>
+  local node=$1 ct=$2 marker=$3 subnet=$4
+  local base="/nodes/$node/lxc/$ct/firewall"
+  log "ct $ct (node-$node): enabling the guest firewall (enable=1, policy_in=DROP)"
+  lab_ssh 1 pvesh set "$base/options" --enable 1 --policy_in DROP
+  if lab_ssh 1 pvesh get "$base/rules" --output-format json | grep -qF "$marker"; then
+    log "ct $ct: rule $marker already present"
+  else
+    log "ct $ct: creating in rule $marker (ACCEPT, source=$subnet)"
+    lab_ssh 1 pvesh create "$base/rules" \
+      --type in --action ACCEPT --source "$subnet" \
+      --comment "$marker" --enable 1
+  fi
+}
+set_guest_fw "$CT1_NODE" "$CT1_ID" "$M_GUEST_IN_1" "$SUBNET1"
+set_guest_fw "$CT3_NODE" "$CT3_ID" "$M_GUEST_IN_1" "$SUBNET1"
+set_guest_fw "$CT2_NODE" "$CT2_ID" "$M_GUEST_IN_2" "$SUBNET2"
+
+# --- 7. The state every run should leave as evidence (the #269 lesson: verbosity is
+# cheap, and docs/firewall-reference.md is written from these logs). ---
+log "=== firewall state after setup ==="
+for vnet in "$VNET1" "$VNET2"; do
+  log "--- vnet $vnet: options ---"
+  lab_ssh 1 pvesh get "/cluster/sdn/vnets/$vnet/firewall/options" --output-format json || true
+  log "--- vnet $vnet: rules ---"
+  lab_ssh 1 pvesh get "/cluster/sdn/vnets/$vnet/firewall/rules" --output-format json || true
+done
+for pair in "$CT1_NODE $CT1_ID $SUBNET1" "$CT3_NODE $CT3_ID $SUBNET1" "$CT2_NODE $CT2_ID $SUBNET2"; do
+  # shellcheck disable=SC2086
+  set -- $pair
+  log "--- ct $2 (node-$1): options ---"
+  lab_ssh 1 pvesh get "/nodes/$1/lxc/$2/firewall/options" --output-format json || true
+  log "--- ct $2 (node-$1): rules ---"
+  lab_ssh 1 pvesh get "/nodes/$1/lxc/$2/firewall/rules" --output-format json || true
+done
+for n in 1 2; do
+  log "--- node-$n: the PVE firewall FORWARD chain (where the rules land) ---"
+  lab_ssh "$n" 'iptables -S PVE-FORWARD 2>&1 | head -n 20' || true
+done
+
+log "firewall setup done: zone $ZONE2/vnet $VNET2 ($SUBNET2) with ct $CT2_ID at $CT2_IP; VNet firewalls (policy_forward=DROP) and guest firewalls (policy_in=DROP) on both VPCs (${SECONDS} s)"

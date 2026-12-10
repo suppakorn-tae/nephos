@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# The six firewall assertions from issue #373, run after ci/lab/firewall.sh on the
+# nested lab: (1) inside one VPC the two containers ping each other, (2) outbound
+# reaches "the internet" (203.0.113.1), (3) traffic between the two VPCs fails in
+# both directions, (4) inbound from outside the VPC — the router netns pinging
+# 172.16.4.10 via the exit node — fails, (5) an explicit inbound accept rule (tcp 22
+# from the router's address) makes only that work, (6) a rule change takes effect
+# within 10 s (FW-03), measured and printed. Each assertion is numbered with a clear
+# failure message; never touches a real host. Exits non-zero when any assertion
+# fails.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+# --- the lab values (issue #373; ci/lab/firewall.sh builds all of it) ---
+CT_A_ID=10100 # node-2, 172.16.4.10 (vpc.sh, zone labz / vnet labv)
+CT_A_NODE=2
+CT_A_IP=172.16.4.10
+CT_B_ID=10101 # node-1, 172.16.4.11 (mtu.sh, the same VPC)
+CT_B_NODE=1
+CT_B_IP=172.16.4.11
+CT_C_ID=10102 # node-1, 172.16.5.10 (firewall.sh, zone labz2 / vnet labv2)
+CT_C_NODE=1
+CT_C_IP=172.16.5.10
+EGRESS_IP=203.0.113.1 # "the internet" — 203.0.113.1/32 on the router netns lo (#270)
+ROUTER_IP=198.51.100.1 # the router netns on VLAN 98 (net.sh)
+FW03_LIMIT_S=10 # FW-03: a rule change must take effect within 10 s
+SSH22_MARKER="nephos-lab:fw03-ssh22" # the explicit inbound rule assertion 5 adds
+SSH22_BASE="/nodes/$CT_A_NODE/lxc/$CT_A_ID/firewall"
+
+SECONDS=0
+failures=""
+
+note_fail() { # note_fail <assertion number> <message>
+  failures="$failures $1"
+  log "ASSERTION $1 FAILED: $2"
+}
+
+ct_running() { lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
+
+# ping_ct <node> <ct> <ip> — ping inside a container; the output goes to stdout so a
+# failure message can quote it, the exit status is ping's.
+ping_ct() {
+  lab_ssh "$1" pct exec "$2" -- ping -c2 -W2 "$3" 2>&1
+}
+
+# tcp_open <ip> <port> <timeout-s> — from the router netns, try to open a TCP
+# connection. The containers run no listener, so "got past the firewall" shows up as
+# an immediate refusal (the container's kernel answers the SYN with RST, which the
+# firewall's outbound policy — Proxmox's default ACCEPT — lets back) and "dropped by
+# the firewall" as a timeout. That difference is the signal assertions 5 and 6
+# measure; it needs no package inside the container. Exit 0 = past the firewall
+# (refused or connected), 1 = timed out (dropped).
+tcp_open() {
+  local rc=0
+  sudo ip netns exec router timeout "$3" \
+    bash -c "exec 3<>/dev/tcp/$1/$2" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    return 1
+  fi
+  return 0
+}
+
+# rule_pos <firewall base> <comment> — the position of the rule carrying this exact
+# comment (its identity, like pve-client's marker), empty when absent. The rules
+# listing carries each rule's 'pos' — the same field pve-client puts in the delete
+# path.
+rule_pos() {
+  lab_ssh 1 pvesh get "$1/rules" --output-format json 2>/dev/null |
+    perl -MJSON::PP -0777 -ne '
+      my $rules = eval { decode_json($_) } // [];
+      for my $r (@$rules) {
+        if (defined $r->{comment} && $r->{comment} eq $ARGV[0]) {
+          print $r->{pos} // "";
+          last;
+        }
+      }' "$2"
+}
+
+# ensure_ssh22_rule — the explicit inbound accept rule of assertion 5: tcp/22 from
+# the router's address into container 10100. Idempotent: present = leave alone.
+ensure_ssh22_rule() {
+  if lab_ssh 1 pvesh get "$SSH22_BASE/rules" --output-format json |
+    grep -qF "$SSH22_MARKER"; then
+    log "the tcp/22 inbound rule ($SSH22_MARKER) is already in place"
+  else
+    log "adding the inbound accept rule: tcp/22 from $ROUTER_IP into $CT_A_ID ($SSH22_MARKER)"
+    lab_ssh 1 pvesh create "$SSH22_BASE/rules" \
+      --type in --action ACCEPT --proto tcp --dport 22 \
+      --source "$ROUTER_IP" --comment "$SSH22_MARKER" --enable 1
+  fi
+}
+
+# All three containers must exist and run (ci/lab/firewall.sh creates 10102 and
+# configures all three); without them the assertions below could not pass.
+wait_for "container $CT_A_ID running on node-2" 120 ct_running "$CT_A_NODE" "$CT_A_ID" || {
+  log "ERROR: container $CT_A_ID is not running — run ci/lab/vpc.sh and ci/lab/firewall.sh first"
+  exit 1
+}
+wait_for "container $CT_B_ID running on node-1" 120 ct_running "$CT_B_NODE" "$CT_B_ID" || {
+  log "ERROR: container $CT_B_ID is not running — run ci/lab/mtu.sh and ci/lab/firewall.sh first"
+  exit 1
+}
+wait_for "container $CT_C_ID running on node-1" 120 ct_running "$CT_C_NODE" "$CT_C_ID" || {
+  log "ERROR: container $CT_C_ID is not running — run ci/lab/firewall.sh first"
+  exit 1
+}
+
+log "checking the VPC firewall on the lab (containers $CT_A_ID and $CT_B_ID in the first VPC, $CT_C_ID in the second)"
+
+# --- assertion 1: inside one VPC, 10100 <-> 10101 ping works (FW-01 "allow inside") ---
+# Both directions: the request crosses as a NEW connection (covered by the guest's
+# in rule for the VPC range, if the guest firewall sees it at all), the reply is
+# established traffic (which Proxmox accepts by itself). Retried a few times: the
+# first conntrack entries settle right after the containers come up (the pattern of
+# check-mtu.sh assertion 2).
+ok1=""
+for attempt in 1 2 3; do
+  if ping_ct "$CT_A_NODE" "$CT_A_ID" "$CT_B_IP" >/dev/null &&
+    ping_ct "$CT_B_NODE" "$CT_B_ID" "$CT_A_IP" >/dev/null; then
+    ok1=$attempt
+    break
+  fi
+  if [ "$attempt" -lt 3 ]; then sleep 5; fi
+done
+if [ -n "$ok1" ]; then
+  log "ASSERTION 1 OK: $CT_A_ID ($CT_A_IP) and $CT_B_ID ($CT_B_IP) ping each other (passed on attempt $ok1)"
+else
+  note_fail 1 "$CT_A_ID and $CT_B_ID cannot ping each other after 3 attempts — FW-01 'allow inside' is broken (guest in rule or VNet forward rule is not matching)"
+fi
+
+# --- assertion 2: outbound, 10100 -> 203.0.113.1 (FW-01 "allow outbound") --------
+# The egress path of #270 must survive the firewall: if PVE applies the VNet forward
+# chain to routed egress, the forward-out rule keeps it alive; the replies are
+# established traffic the guest firewall accepts by itself.
+ok2=""
+for attempt in 1 2 3; do
+  if ping_ct "$CT_A_NODE" "$CT_A_ID" "$EGRESS_IP" >/dev/null; then
+    ok2=$attempt
+    break
+  fi
+  if [ "$attempt" -lt 3 ]; then sleep 5; fi
+done
+if [ -n "$ok2" ]; then
+  log "ASSERTION 2 OK: $CT_A_ID reaches $EGRESS_IP through the egress (passed on attempt $ok2)"
+else
+  note_fail 2 "$CT_A_ID cannot reach $EGRESS_IP after 3 attempts — the firewall broke outbound (check the VNet forward-out rule and the guest policy_out)"
+fi
+
+# --- assertion 3: between VPCs, both directions fail (NET-05/NET-14) -------------
+# The two VPCs live in separate VRFs (vrf_labz / vrf_labz2) with no route between
+# them — the first isolation layer; the firewalls are the second (NET-05). A ping
+# that gets through here would mean the isolation has a hole.
+out_fwd="$(ping_ct "$CT_A_NODE" "$CT_A_ID" "$CT_C_IP")" && fwd_up=1 || fwd_up=0
+out_rev="$(ping_ct "$CT_C_NODE" "$CT_C_ID" "$CT_A_IP")" && rev_up=1 || rev_up=0
+if [ "$fwd_up" = 1 ] || [ "$rev_up" = 1 ]; then
+  note_fail 3 "traffic between the VPCs got through: $CT_A_ID->$CT_C_IP $([ "$fwd_up" = 1 ] && echo SUCCEEDED || echo failed), $CT_C_ID->$CT_A_IP $([ "$rev_up" = 1 ] && echo SUCCEEDED || echo failed)"
+else
+  log "ASSERTION 3 OK: $CT_A_ID -> $CT_C_IP fails ($(printf '%s' "$out_fwd" | tail -n 1)) and $CT_C_ID -> $CT_A_IP fails ($(printf '%s' "$out_rev" | tail -n 1)) — the VPCs cannot reach each other"
+fi
+
+# --- assertion 4: inbound from outside the VPC fails (FW-01 "deny inbound") ------
+# The router netns pings 172.16.4.10 via the exit node (firewall.sh's route: the
+# packet arrives at node-1, rides the VXLAN to node-2 and is delivered to the
+# container). Only the guest firewall's policy_in=DROP can stop it — the host
+# firewall is off in this lab and the egress guard accepts traffic destined for the
+# VPC. The route line is logged so a pass can never hide behind "no route": the ping
+# must really travel the path and be dropped.
+route_get="$(sudo ip netns exec router ip route get "$CT_A_IP" 2>&1 | head -n 1)" || true
+log "ASSERTION 4: the router's route into the VPC: $route_get"
+if sudo ip netns exec router ping -c2 -W2 "$CT_A_IP" >/dev/null 2>&1; then
+  note_fail 4 "the router's ping to $CT_A_IP SUCCEEDED — inbound from outside the VPC is not denied (policy_in=DROP is not filtering the delivered traffic)"
+else
+  log "ASSERTION 4 OK: the router's ping to $CT_A_IP via the exit node fails — inbound from outside the VPC is denied"
+fi
+
+# --- assertion 5: an explicit inbound accept rule makes ONLY that work -----------
+# tcp/22 from the router's address into 10100, on top of policy_in=DROP: the SYN must
+# get through (an immediate refusal proves it reached the container's kernel), while
+# icmp and another tcp port stay dropped.
+ensure_ssh22_rule
+ok5_22=""
+for _ in $(seq 1 15); do
+  if tcp_open "$CT_A_IP" 22 2; then
+    ok5_22=1
+    break
+  fi
+  sleep 1
+done
+if [ -z "$ok5_22" ]; then
+  note_fail 5 "tcp/22 from the router to $CT_A_IP never got through after adding the accept rule — the inbound rule does not work (or the firewall reload is slower than 15 s)"
+else
+  ping_ok=0
+  sudo ip netns exec router ping -c2 -W2 "$CT_A_IP" >/dev/null 2>&1 && ping_ok=1
+  other_open=0
+  tcp_open "$CT_A_IP" 23 3 && other_open=1
+  if [ "$ping_ok" = 1 ] || [ "$other_open" = 1 ]; then
+    note_fail 5 "the rule lets through more than tcp/22: ping $([ "$ping_ok" = 1 ] && echo SUCCEEDED || echo failed), tcp/23 $([ "$other_open" = 1 ] && echo OPEN || echo closed)"
+  else
+    log "ASSERTION 5 OK: tcp/22 from the router reaches $CT_A_ID (refused fast — past the firewall), while ping and tcp/23 stay dropped — only that works"
+  fi
+fi
+
+# --- assertion 6: a rule change takes effect within 10 s (FW-03) -----------------
+# Measured in both directions with the tcp/22 rule: delete it and measure until the
+# SYN stops getting through; add it back and measure until it does again. The probe
+# has a 2 s timeout, so the measurement lands within ~2 s of the real switch.
+pos="$(rule_pos "$SSH22_BASE" "$SSH22_MARKER")"
+if [[ ! "$pos" =~ ^[0-9]+$ ]]; then
+  note_fail 6 "could not find the tcp/22 rule ($SSH22_MARKER) in $SSH22_BASE/rules to remove"
+else
+  log "ASSERTION 6 (FW-03): removing the rule (pos $pos), measuring until tcp/22 stops getting through"
+  lab_ssh 1 pvesh delete "$SSH22_BASE/rules/$pos"
+  t0=$SECONDS
+  blocked_s=""
+  while [ $((SECONDS - t0)) -le 30 ]; do
+    if ! tcp_open "$CT_A_IP" 22 2; then
+      blocked_s=$((SECONDS - t0))
+      break
+    fi
+    sleep 1
+  done
+  log "ASSERTION 6 (FW-03): adding the rule back, measuring until tcp/22 gets through again"
+  ensure_ssh22_rule
+  t1=$SECONDS
+  open_s=""
+  while [ $((SECONDS - t1)) -le 30 ]; do
+    if tcp_open "$CT_A_IP" 22 2; then
+      open_s=$((SECONDS - t1))
+      break
+    fi
+    sleep 1
+  done
+  log "ASSERTION 6 (FW-03): measured — the block took ${blocked_s:-never}s, the allow took ${open_s:-never}s (limit ${FW03_LIMIT_S}s)"
+  if [ -z "$blocked_s" ]; then
+    note_fail 6 "tcp/22 kept getting through 30 s after deleting the rule — the rule change did not take effect"
+  elif [ "$blocked_s" -gt "$FW03_LIMIT_S" ]; then
+    note_fail 6 "the block took ${blocked_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)"
+  elif [ -z "$open_s" ]; then
+    note_fail 6 "tcp/22 did not get through again within 30 s of re-adding the rule"
+  elif [ "$open_s" -gt "$FW03_LIMIT_S" ]; then
+    note_fail 6 "the allow took ${open_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)"
+  else
+    log "ASSERTION 6 OK: the rule change took effect in both directions within ${FW03_LIMIT_S}s (block ${blocked_s}s, allow ${open_s}s)"
+  fi
+fi
+
+if [ -n "$failures" ]; then
+  log "RESULT: FAILED assertions:$failures"
+  exit 1
+fi
+log "RESULT: all six firewall assertions passed (${SECONDS}s)"
