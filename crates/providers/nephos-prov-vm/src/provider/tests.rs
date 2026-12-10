@@ -406,8 +406,7 @@ async fn retry_with_the_same_address_does_not_bump() {
     let pool = db.pool();
     let (id, subnet_id, host_id) = seed_unplaced_vm(pool).await;
     place_gateway(pool, subnet_id, host_id).await;
-    // A crash between the allocation and the status write left the address
-    // on the row: a retry re-allocates and gets the same address back.
+    // Replaying placement must preserve an address that's already committed.
     sqlx::query("update virtual_machines set private_ip = '172.16.5.7' where id = $1")
         .bind(id)
         .execute(pool)
@@ -435,6 +434,68 @@ async fn retry_with_the_same_address_does_not_bump() {
         0,
         "an unchanged address does not bump"
     );
+}
+
+#[tokio::test]
+async fn interrupted_gateway_bump_rolls_back_the_address() {
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, subnet_id, host_id) = seed_unplaced_vm(pool).await;
+    place_gateway(pool, subnet_id, host_id).await;
+    let ctx = bump_ctx(pool);
+    let vm = row::load(pool, id).await.unwrap().unwrap();
+    let mut r = vm_resource(id, &vm);
+    // Interrupt the bump only after observing the reservation in its transaction.
+    sqlx::raw_sql(
+        "create function interrupt_bump() returns trigger language plpgsql as $$
+         begin
+           if exists (select 1 from virtual_machines where private_ip is not null) then
+             raise sqlstate '57014' using message = 'interrupted after reservation';
+           end if;
+           raise exception 'reservation missing at bump';
+         end
+         $$;
+         create trigger interrupt_bump before update of config_version on hosts
+         for each row execute function interrupt_bump();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // First interrupt placement, then interrupt re-reservation on the placed VM.
+    for _ in 0..2 {
+        let error = VmProvider
+            .reconcile_inner(&ctx, &mut r)
+            .await
+            .expect_err("interrupt the bump");
+        let persisted = row::load(pool, id).await.unwrap().unwrap();
+        assert_eq!(persisted.status.host_id, Some(host_id));
+        assert_eq!(config_version(pool, host_id).await, 0);
+        assert!(persisted.status.private_ip.is_none());
+        assert!(error.to_string().contains("interrupted after reservation"));
+    }
+
+    sqlx::query("drop trigger interrupt_bump on hosts")
+        .execute(pool)
+        .await
+        .unwrap();
+    // The placed VM re-reserves before contacting the unavailable test PVE.
+    for _ in 0..2 {
+        assert!(matches!(
+            VmProvider.reconcile_inner(&ctx, &mut r).await,
+            Err(Error::Pve(pve_client::Error::Transport(_)))
+        ));
+        let ip: String =
+            sqlx::query_scalar("select host(private_ip) from virtual_machines where id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ip, "172.16.5.3");
+        assert_eq!(config_version(pool, host_id).await, 1);
+    }
 }
 
 #[tokio::test]

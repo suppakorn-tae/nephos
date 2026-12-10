@@ -27,7 +27,7 @@ impl VmProvider {
     // ---- step 1: place -----------------------------------------------------
 
     /// Chooses the host and storage (nephos-sched), reserves the address
-    /// (nephos-ipam) and marks the placement with the derived MAC.
+    /// and marks the placement with the derived MAC.
     pub(super) async fn step_place(
         &self,
         ctx: &VmCtx,
@@ -51,14 +51,7 @@ impl VmProvider {
             }
         }
         r.spec = row.spec.clone();
-        // The address is the gateway host's dnsmasq reservation: bump its
-        // config version when this call allocated a new one (AD-06). A retry
-        // keeps the held address (the row's), which changes nothing.
-        let had_address = row.status.private_ip.is_some();
-        let ip = nephos_ipam::allocate_vm_address(&ctx.pool, id).await?;
-        if !had_address {
-            crate::gateway_bump::bump_gateway(&ctx.pool, row.spec.subnet_id).await;
-        }
+        let ip = crate::gateway_bump::allocate_and_bump(&ctx.pool, id, row.spec.subnet_id).await?;
         row.status.private_ip = Some(ip.to_string());
         r.status = row.status.clone();
         ensure_true(
