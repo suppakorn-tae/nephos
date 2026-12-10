@@ -267,19 +267,93 @@ set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
 # a NEW connection at the destination guest, so the established-accept alone may not
 # cover it). policy_out is deliberately NOT set: Proxmox's default ACCEPT is
 # FW-01's "allow outbound", and setting it would only restate the default.
-set_guest_fw() { # set_guest_fw <node> <ct> <marker> <subnet>
-  local node=$1 ct=$2 marker=$3 subnet=$4
-  local base="/nodes/$node/lxc/$ct/firewall"
+# The guest-firewall pvesh calls below run through fw_ssh / fw_ssh_try. Runs
+# 48563542849 and its rerun died inside the first such call with an ssh error
+# from within the nested lab — "proxy handler failed: ssh: connect to host
+# 0.0.0.2 port 22: Connection refused" after ~75 s — with no trace in either
+# node's journal and the diagnostics' own lab_ssh calls succeeding
+# milliseconds later. Root cause (found in this script): the pvesh path was
+# built with the lab node NUMBER ("2") instead of the node NAME ("node-2");
+# PVE resolved "2" as the IP 0.0.0.2 (inet_aton) and tried to ssh there — an
+# immediate refusal, hence the RST rather than a firewall drop. Fixed by using
+# node names; the wrappers stay so that if a call still misbehaves, the next
+# run's log carries the daemon-side truth (node-1's journals + the guest's
+# pct status/config) instead of just an exit code.
+fw_diag() { # fw_diag <ct> — collect the daemon-side truth after a failed guest-firewall call
+  log "diagnostics: node-1 daemon journals (pvedaemon/pve-firewall/pvestatd, last 3 min)"
+  lab_ssh 1 'journalctl --since "-3 min" --no-pager -u pvedaemon -u pve-firewall -u pvestatd 2>&1 | tail -60' || true
+  log "diagnostics: node-1 view of ct $1"
+  lab_ssh 1 "pct status $1 2>&1; pct config $1 2>&1 | head -25" || true
+}
+
+fw_ssh() { # fw_ssh <ct> <pvesh args...> — a guest-firewall call that must succeed:
+  # on failure, dump the daemon-side truth, then exit.
+  local ct=$1 rc=0
+  shift
+  lab_ssh 1 pvesh "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  log "ERROR: the guest-firewall call on ct $ct failed (exit $rc): pvesh $*"
+  fw_diag "$ct"
+  exit 1
+}
+
+fw_ssh_try() { # fw_ssh_try <ct> <pvesh args...> — the same call, but returns the exit
+  # status instead of exiting (the live-attempt probe in set_guest_fw).
+  local ct=$1 rc=0
+  shift
+  lab_ssh 1 pvesh "$@" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "WARN: the call on ct $ct failed (exit $rc): pvesh $*"
+    fw_diag "$ct"
+  fi
+  return "$rc"
+}
+
+guest_fw_apply() { # guest_fw_apply <node> <ct> <marker> <subnet> <runner>
+  local node=$1 ct=$2 marker=$3 subnet=$4 runner=$5
+  local base="/nodes/node-$node/lxc/$ct/firewall" # the node NAME, not the lab number
   log "ct $ct (node-$node): enabling the guest firewall (enable=1, policy_in=DROP)"
-  lab_ssh 1 pvesh set "$base/options" --enable 1 --policy_in DROP
+  "$runner" "$ct" set "$base/options" --enable 1 --policy_in DROP || return $?
   if lab_ssh 1 pvesh get "$base/rules" --output-format json | grep -qF "$marker"; then
     log "ct $ct: rule $marker already present"
   else
     log "ct $ct: creating in rule $marker (ACCEPT, source=$subnet)"
-    lab_ssh 1 pvesh create "$base/rules" \
+    "$runner" "$ct" create "$base/rules" \
       --type in --action ACCEPT --source "$subnet" \
-      --comment "$marker" --enable 1
+      --comment "$marker" --enable 1 || return $?
   fi
+}
+
+ct_up() { lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
+ct_stopped() { ! lab_ssh "$1" pct status "$2" 2>/dev/null | grep -q running; }
+
+set_guest_fw() { # set_guest_fw <lab-node-number> <ct> <marker> <subnet>
+  local node=$1 ct=$2 marker=$3 subnet=$4
+
+  # First attempt: change the firewall while the container runs. Changing
+  # firewall options on a running guest is an ordinary PVE operation (the GUI
+  # does it), and the reference should record what works live — that is also
+  # what the product will do.
+  if guest_fw_apply "$node" "$ct" "$marker" "$subnet" fw_ssh_try; then
+    return 0
+  fi
+
+  # Fallback: stop -> set -> start. A few seconds' downtime per container,
+  # lab-only and safe — keepalived and the egress guard run on the nodes, not
+  # inside the containers — and it sidesteps anything pathological in the
+  # live-apply path of this nested PVE build. The six assertions run after
+  # this section, so every container must be running when they do; the
+  # wait_for below guarantees it. If a fallback call fails, fw_ssh dumps the
+  # daemon-side truth and exits.
+  log "ct $ct: the live change failed — stopping it, applying the firewall, starting it again"
+  lab_ssh "$node" pct stop "$ct"
+  wait_for "container $ct stopped" 60 ct_stopped "$node" "$ct" ||
+    log "WARN: ct $ct did not report stopped within 60 s — continuing anyway"
+  guest_fw_apply "$node" "$ct" "$marker" "$subnet" fw_ssh
+  lab_ssh "$node" pct start "$ct"
+  wait_for "container $ct running again" 120 ct_up "$node" "$ct"
 }
 set_guest_fw "$CT1_NODE" "$CT1_ID" "$M_GUEST_IN_1" "$SUBNET1"
 set_guest_fw "$CT3_NODE" "$CT3_ID" "$M_GUEST_IN_1" "$SUBNET1"
@@ -298,9 +372,9 @@ for pair in "$CT1_NODE $CT1_ID $SUBNET1" "$CT3_NODE $CT3_ID $SUBNET1" "$CT2_NODE
   # shellcheck disable=SC2086
   set -- $pair
   log "--- ct $2 (node-$1): options ---"
-  lab_ssh 1 pvesh get "/nodes/$1/lxc/$2/firewall/options" --output-format json || true
+  lab_ssh 1 pvesh get "/nodes/node-$1/lxc/$2/firewall/options" --output-format json || true
   log "--- ct $2 (node-$1): rules ---"
-  lab_ssh 1 pvesh get "/nodes/$1/lxc/$2/firewall/rules" --output-format json || true
+  lab_ssh 1 pvesh get "/nodes/node-$1/lxc/$2/firewall/rules" --output-format json || true
 done
 for n in 1 2; do
   log "--- node-$n: the PVE firewall FORWARD chain (where the rules land) ---"

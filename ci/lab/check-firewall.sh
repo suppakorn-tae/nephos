@@ -25,7 +25,7 @@ EGRESS_IP=203.0.113.1 # "the internet" — 203.0.113.1/32 on the router netns lo
 ROUTER_IP=198.51.100.1 # the router netns on VLAN 98 (net.sh)
 FW03_LIMIT_S=10 # FW-03: a rule change must take effect within 10 s
 SSH22_MARKER="nephos-lab:fw03-ssh22" # the explicit inbound rule assertion 5 adds
-SSH22_BASE="/nodes/$CT_A_NODE/lxc/$CT_A_ID/firewall"
+SSH22_BASE="/nodes/node-$CT_A_NODE/lxc/$CT_A_ID/firewall" # the node NAME, not the lab number
 
 SECONDS=0
 failures=""
