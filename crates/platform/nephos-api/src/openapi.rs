@@ -82,6 +82,10 @@ use utoipa::OpenApi;
         crate::agents::list_hosts,
         crate::agents::create_token,
         crate::agents::reset_host,
+        crate::ip_pools::list_pools,
+        crate::ip_pools::create_pool,
+        crate::ip_pools::update_pool,
+        crate::ip_pools::delete_pool,
     ),
     components(schemas(
         crate::health::Ready,
@@ -131,6 +135,9 @@ use utoipa::OpenApi;
         crate::console::ConsoleKind,
         crate::agents::HostAgentView,
         crate::agents::AgentTokenView,
+        crate::ip_pools::IpPoolView,
+        crate::ip_pools::CreateIpPoolRequest,
+        crate::ip_pools::UpdateIpPoolRequest,
     ))
 )]
 pub struct ApiDoc;
