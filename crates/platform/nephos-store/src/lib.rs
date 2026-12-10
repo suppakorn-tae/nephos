@@ -23,6 +23,7 @@ pub mod sdn_apply;
 pub mod secrets;
 mod settings;
 pub mod shapes;
+pub mod tailscale;
 mod testdb;
 pub mod users;
 pub mod vpc_firewall;
