@@ -219,13 +219,26 @@ for round in $(seq 1 "$ROUNDS"); do
   log "round $round/$ROUNDS: creating the throwaway vnet $TMP_VNET (tag $TMP_VNET_TAG) in zone $ZONE"
   create_tmp_vnet
   log "round $round: applying the SDN — the create is staged, 'pvesh set /cluster/sdn' makes it live"
-  read -r s e u <<<"$(sdn_apply_timed)"
+  # The apply runs in a command substitution: its exit 1 would only kill the
+  # subshell and the read would then succeed empty — a failed apply recorded
+  # as 0 s, the run passing falsely. Capture; on failure the function's own
+  # error detail was captured too (log writes to stdout), so show it, then abort.
+  apply_out="$(sdn_apply_timed)" || {
+    if [ -n "$apply_out" ]; then printf '%s\n' "$apply_out"; fi
+    fail "round $round: the SDN apply after the create failed — aborting; a failed apply must not be recorded as 0 s"
+  }
+  read -r s e u <<<"$apply_out"
   A1[round]=$((e - s))
   W0[round]=$s
   log "round $round: the apply after the create ran ${A1[round]}s (task $u)"
   log "round $round: deleting vnet $TMP_VNET and applying again"
   delete_tmp_vnet
-  read -r s e u <<<"$(sdn_apply_timed)"
+  # As above: a failed apply must abort the run, not record 0 s.
+  apply_out="$(sdn_apply_timed)" || {
+    if [ -n "$apply_out" ]; then printf '%s\n' "$apply_out"; fi
+    fail "round $round: the SDN apply after the delete failed — aborting; a failed apply must not be recorded as 0 s"
+  }
+  read -r s e u <<<"$apply_out"
   A2[round]=$((e - s))
   W1[round]=$e
   log "round $round: the apply after the delete ran ${A2[round]}s (task $u); the round ran ${W0[round]} to ${W1[round]}"
