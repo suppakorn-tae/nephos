@@ -661,3 +661,112 @@ async fn admin_is_not_capped() {
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
     }
 }
+
+async fn restrict_project_creation(server: &TestServer) {
+    nephos_store::set_setting(
+        server.pool(),
+        "projects.creation",
+        r#"{"mode":"admins_only"}"#,
+    )
+    .await
+    .expect("restrict project creation");
+}
+
+#[tokio::test]
+async fn admins_only_blocks_non_admin_create() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    restrict_project_creation(&server).await;
+    let (_, token) = signed_in(&server, "alice", false).await;
+    let response = post_json(
+        &server,
+        "/api/projects",
+        json!({ "name": "demo" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN, "{}", response.text);
+}
+
+#[tokio::test]
+async fn admins_only_allows_admin_create() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    restrict_project_creation(&server).await;
+    let (_, token) = signed_in(&server, "admin", true).await;
+    create_project(&server, &token).await;
+}
+
+#[tokio::test]
+async fn admins_only_owner_can_rename_project() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let id = create_project(&server, &token).await;
+    restrict_project_creation(&server).await;
+
+    let renamed = patch_json(
+        &server,
+        &format!("/api/projects/{id}"),
+        json!({ "name": "renamed" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text);
+    assert_eq!(renamed.json()["name"], "renamed");
+}
+
+#[tokio::test]
+async fn admins_only_owner_can_delete_project() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let id = create_project(&server, &token).await;
+    restrict_project_creation(&server).await;
+
+    let path = format!("/api/projects/{id}");
+    let deleted = delete_json(&server, &path, Some(&token)).await;
+    assert_eq!(deleted.status, StatusCode::ACCEPTED, "{}", deleted.text);
+    let gone = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
+}
+
+#[tokio::test]
+async fn admins_only_owner_can_add_and_remove_members() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let member = create_user(&server.state, "member", false).await;
+    let id = create_project(&server, &token).await;
+    restrict_project_creation(&server).await;
+
+    let path = format!("/api/projects/{id}/members/{}", member.id);
+    let added = post_json(&server, &path, json!({ "role": "member" }), Some(&token)).await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text);
+
+    let changed = patch_json(&server, &path, json!({ "role": "viewer" }), Some(&token)).await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text);
+    assert_eq!(changed.json()["role"], "viewer");
+
+    let removed = delete_json(&server, &path, Some(&token)).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text);
+}
+
+#[tokio::test]
+async fn admins_only_list_projects_still_works() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "owner", false).await;
+    let id = create_project(&server, &token).await;
+    restrict_project_creation(&server).await;
+
+    let list = get_json(&server, "/api/projects", Some(&token)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    assert_eq!(list.json()[0]["id"], id.to_string());
+}

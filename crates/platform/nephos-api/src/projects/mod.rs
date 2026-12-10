@@ -3,7 +3,7 @@
 //! Mounts `GET|POST /api/projects`, `GET|PATCH|DELETE /api/projects/{id}` and
 //! `POST|PATCH|DELETE /api/projects/{id}/members/{user_id}` on the router.
 //! The caller's session is resolved (every route needs a signed-in caller) and
-//! `guard_project_creation` (ACC-05) guards the mutating routes. Authorisation
+//! `guard_project_creation` (ACC-05) guards `POST /api/projects`. Authorisation
 //! is per-project through [`crate::auth::project_member`]: non-members receive
 //! `404`, `Viewer` is read-only, and member management is `Owner`-only.
 
@@ -35,14 +35,17 @@ pub use handlers::{
 /// Builds the projects sub-router.
 ///
 /// `resolve_caller` runs outermost so every project route sees the signed-in
-/// caller (or answers `401`). `guard_project_creation` runs inside it and
-/// only blocks mutating requests when project creation is admin-only and the
-/// caller is not an administrator (ACC-05).
+/// caller (or answers `401`). `guard_project_creation` runs inside it on
+/// `POST /api/projects` to enforce admin-only project creation (ACC-05).
 pub fn router(state: AppState) -> Router<AppState> {
+    let create = post(handlers::create_project).route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        crate::auth::guard_project_creation,
+    ));
     Router::new()
         .route(
             handlers::PROJECTS_PATH,
-            get(handlers::list_projects).post(handlers::create_project),
+            get(handlers::list_projects).merge(create),
         )
         .route(
             handlers::PROJECT_PATH,
@@ -57,10 +60,6 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .patch(handlers::change_member_role)
                 .delete(handlers::remove_member),
         )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::auth::guard_project_creation,
-        ))
         .layer(middleware::from_fn_with_state(
             state,
             crate::auth::resolve_caller,
