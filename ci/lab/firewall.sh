@@ -331,8 +331,8 @@ fw_enforce_diag() { # fw_enforce_diag <lab-node-number> <ct> — always-on enfor
   lab_ssh "$node" "pvesh get /nodes/node-$node/firewall/options --output-format json 2>&1 | head -8" || true
   log "--- node-$node pve-firewall unit state ---"
   lab_ssh "$node" "systemctl is-active pve-firewall 2>&1" || true
-  log "--- node-$node guest rules file /etc/pve/firewall/$ct.fw ---"
-  lab_ssh "$node" "cat /etc/pve/firewall/$ct.fw 2>&1 | head -20" || true
+  log "--- node-$node guest rules file /etc/pve/firewall/$ct.fw (full) ---"
+  lab_ssh "$node" "cat /etc/pve/firewall/$ct.fw 2>&1" || true
   log "--- node-$node pve-firewall journal (last 3 min) ---"
   lab_ssh "$node" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
 }
@@ -393,8 +393,8 @@ for pair in "$CT1_NODE $CT1_ID $SUBNET1" "$CT3_NODE $CT3_ID $SUBNET1" "$CT2_NODE
   lab_ssh 1 pvesh get "/nodes/node-$1/lxc/$2/firewall/rules" --output-format json || true
 done
 for n in 1 2; do
-  log "--- node-$n: the PVE firewall FORWARD chain (where the rules land) ---"
-  lab_ssh "$n" 'iptables -S PVE-FORWARD 2>&1 | head -n 20' || true
+  log "--- node-$n: the enforcement layer — iptables PVE-FORWARD + full nft ruleset ---"
+  lab_ssh "$n" 'echo "== iptables PVE-FORWARD =="; iptables -S PVE-FORWARD 2>&1 | head -n 20; echo; echo "== nft list ruleset (PVEFW chains, hooks, guest chains, rules) =="; nft list ruleset 2>&1' || true
 done
 
 log "firewall setup done: zone $ZONE2/vnet $VNET2 ($SUBNET2) with ct $CT2_ID at $CT2_IP; VNet firewalls (policy_forward=DROP) and guest firewalls (policy_in=DROP) on both VPCs (${SECONDS} s)"
