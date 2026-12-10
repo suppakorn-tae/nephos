@@ -60,6 +60,7 @@ async fn failed_outgoing_create_with_config_outside_pool_stays_reserved() {
             Call::Ensure("node-2", false),
             Call::Create("node-2"),
             Call::Task("vzcreate", Some("OK")),
+            Call::Task("vzcreate", None),
             Call::FindVmid(STALE, Some("node-2")),
             Call::State("running", None),
             Call::FindVmid(STALE, Some("node-2")),
@@ -100,6 +101,11 @@ async fn pool_entry_disappears_while_destroy_is_still_running() {
         Call::FindVmid(STALE, None),
         Call::TaskOn("node-2", "vzdestroy", None),
         Call::TaskError("vzdestroy", 400, MISSING_TASK),
+        Call::FindVmid(STALE, None),
+        Call::FindVmid(STALE, None),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
+        Call::FindVmid(STALE, None),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
     ])
     .await
     else {
@@ -116,16 +122,37 @@ async fn pool_entry_disappears_while_destroy_is_still_running() {
     assert!(f.pve.find_lxc(STALE).await.unwrap().is_none());
 
     // Across a worker restart, neither the running task nor its missing log is proof.
-    for _ in 0..2 {
-        let mut deleting = f.resource().await;
-        assert!(matches!(
-            GatewayProvider.delete(&f.ctx(), &mut deleting).await,
-            Outcome::Wait(..)
-        ));
-        assert_eq!(f.status().await.removals, checkpoint);
-        assert_eq!(stored_pair(&f).await.0, Some(STALE as i32));
-        assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
-    }
+    let mut deleting = f.resource().await;
+    assert!(matches!(
+        GatewayProvider.delete(&f.ctx(), &mut deleting).await,
+        Outcome::Wait(..)
+    ));
+    assert_eq!(f.status().await.removals, checkpoint);
+    assert!(
+        matches!(GatewayProvider.delete(&f.ctx(), &mut deleting).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 settling until"))
+    );
+    assert_eq!(
+        f.status().await.removals.get(&STALE),
+        Some(&DestroyAttempt::Submitting)
+    );
+    assert_eq!(stored_pair(&f).await.0, Some(STALE as i32));
+
+    let mut ctx = f.ctx();
+    ctx.test_now =
+        Some(f.status().await.unproven_since[&STALE].0 + crate::quarantine::INTENT_SETTLE);
+    let mut reloaded = f.status().await;
+    clean_stale(
+        &ctx,
+        f.id,
+        &mut reloaded,
+        Instant::now(),
+        CleanupMode::Delete,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored_pair(&f).await.0, None);
+    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     f.pve.assert_finished();
 }
 
@@ -198,7 +225,8 @@ async fn fallback_missing_destroy_log_never_creates_or_starts_on_the_outgoing_no
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::Ensure("node-2", false),
         Call::FindVmid(STALE, None),
-        Call::TaskError("vzdestroy", 400, MISSING_TASK),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", Some("destroyed")),
     ])
     .await
     else {
@@ -217,7 +245,8 @@ async fn fallback_missing_destroy_log_never_creates_or_starts_on_the_outgoing_no
         "node-1"
     );
     let mut reloaded = f.resource().await;
-    assert_eq!(f.reconcile(&mut reloaded).await, awaiting_proof());
+    assert!(matches!(f.reconcile(&mut reloaded).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("S4 ") && reason.as_str().contains("locked")));
     assert_ne!(reloaded.phase, nephos_core::resource::Phase::Ready);
     assert_eq!(f.config_version(new).await, 0);
     assert_eq!(f.pve.created().len(), 1);
@@ -359,18 +388,20 @@ async fn active_delete_requires_exact_ok_for_the_matching_destroy() {
         Call::DestroyVmid(ACTIVE),
         Call::Task("vzdestroy", Some("WARNINGS: 1")),
         Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(ACTIVE, None),
     ])
     .await
     else {
         return;
     };
-    for _ in 0..2 {
-        assert_eq!(
-            GatewayProvider.delete(&f.ctx(), &mut r).await,
-            awaiting_proof()
-        );
-        assert_eq!(reserved(&f).await, [ACTIVE as i32]);
-    }
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        awaiting_proof()
+    );
+    assert_eq!(reserved(&f).await, [ACTIVE as i32]);
+    assert!(matches!(GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 settling until")));
+    assert_eq!(reserved(&f).await, [ACTIVE as i32]);
 
     // A durable checkpoint for a different VMID cannot authorize this release.
     let mismatched = DestroyAttempt::Succeeded(destroy_upid("node-1", STALE).to_string());
@@ -384,10 +415,8 @@ async fn active_delete_requires_exact_ok_for_the_matching_destroy() {
         .execute(&f.pool)
         .await
         .unwrap();
-    assert_eq!(
-        GatewayProvider.delete(&f.ctx(), &mut r).await,
-        awaiting_proof()
-    );
+    assert!(matches!(GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 settling until")));
     assert_eq!(reserved(&f).await, [ACTIVE as i32]);
     f.pve.assert_finished();
 }
@@ -431,11 +460,16 @@ async fn delete_rechecks_guards_after_a_preflight_refusal() {
 }
 
 #[tokio::test]
-async fn delete_retains_its_fence_on_an_ambiguous_response() {
+async fn delete_quarantines_an_absent_vmid_after_a_lost_response() {
     let Some((f, _, mut r)) = built([
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyError(503, "delete response unavailable"),
+        Call::FindVmid(ACTIVE, None),
+        Call::FindVmid(ACTIVE, None),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
+        Call::FindVmid(ACTIVE, None),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
     ])
     .await
     else {
@@ -449,12 +483,27 @@ async fn delete_retains_its_fence_on_an_ambiguous_response() {
         f.status().await.removals.get(&ACTIVE),
         Some(&DestroyAttempt::Submitting)
     );
-    let mut retry = f.resource().await;
+    let since = f.status().await.unproven_since[&ACTIVE].0;
+    let mut ctx = f.ctx();
+    ctx.test_now = Some(since);
+    assert!(
+        matches!(GatewayProvider.delete(&ctx, &mut f.resource().await).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 settling until"))
+    );
+    ctx.test_now = Some(since + crate::quarantine::INTENT_SETTLE);
     assert_eq!(
-        GatewayProvider.delete(&f.ctx(), &mut retry).await,
-        awaiting_proof()
+        GatewayProvider.delete(&ctx, &mut f.resource().await).await,
+        Outcome::Done
     );
     assert_eq!(reserved(&f).await, [ACTIVE as i32]);
+    let quarantine: uuid::Uuid =
+        sqlx::query_scalar("select gateway_id from quarantined_vmids where vmid = $1")
+            .bind(ACTIVE as i32)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(quarantine, f.id);
+    assert_eq!(f.placement().await.unwrap().0, None);
     f.pve.assert_finished();
 }
 

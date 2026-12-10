@@ -66,6 +66,7 @@ enum Call {
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
     Start(bool),
     Stop(bool),
+    StopPreflightError(u16),
     Destroy(bool),
     DestroyVmid(u32),
     DestroyVmidOn(u32, &'static str),
@@ -339,16 +340,28 @@ impl GatewayPve for FakePve {
         })))
     }
 
-    async fn start_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
+    async fn prepare_lxc_start(
+        &self,
+        _vmid: u32,
+    ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'_>>> {
         match self.next_call() {
-            Call::Start(task) => Ok(task.then(|| ct_upid("vzstart"))),
+            Call::Start(true) => Ok(Some(Box::pin(async { Ok(ct_upid("vzstart")) }))),
+            Call::Start(false) => Ok(None),
             call => panic!("unexpected start_lxc, expected {call:?}"),
         }
     }
 
-    async fn stop_lxc(&self, _vmid: u32) -> pve_client::Result<Option<Upid>> {
+    async fn prepare_lxc_stop(
+        &self,
+        _vmid: u32,
+    ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'_>>> {
         match self.next_call() {
-            Call::Stop(task) => Ok(task.then(|| ct_upid("vzstop"))),
+            Call::Stop(true) => Ok(Some(Box::pin(async { Ok(ct_upid("vzstop")) }))),
+            Call::Stop(false) => Ok(None),
+            Call::StopPreflightError(status) => Err(pve_client::Error::Api {
+                status,
+                message: "stop status read failed".into(),
+            }),
             call => panic!("unexpected stop_lxc, expected {call:?}"),
         }
     }
@@ -400,11 +413,19 @@ impl GatewayPve for FakePve {
         })))
     }
 
-    async fn set_lxc_nets(&self, _vmid: u32, nets: &[LxcNet]) -> pve_client::Result<bool> {
+    async fn prepare_lxc_nets(
+        &self,
+        _vmid: u32,
+        nets: &[LxcNet],
+    ) -> pve_client::Result<Option<pve_client::PreparedLxcNets<'_>>> {
         match self.next_call() {
             Call::SetNets(changed) => {
                 self.nets.lock().unwrap().push(nets.to_vec());
-                Ok(changed)
+                if changed {
+                    Ok(Some(Box::pin(async { Ok(()) })))
+                } else {
+                    Ok(None)
+                }
             }
             call => panic!("unexpected set_lxc_nets, expected {call:?}"),
         }
@@ -713,25 +734,5 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
         .unwrap();
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     assert_eq!(f.status().await.node.as_deref(), Some("node-1"));
-    f.pve.assert_finished();
-}
-
-#[tokio::test]
-async fn delete_keeps_a_legacy_allocated_but_unsubmitted_vmid_reserved() {
-    let vmid = DEFAULT_VMID_MIN as u32;
-    let Some(f) = Fixture::new([Call::FindVmid(vmid, None), Call::FindVmid(vmid, None)]).await
-    else {
-        return;
-    };
-    f.seed_active_vmid().await;
-    let mut resource = f.resource().await;
-    for _ in 0..2 {
-        assert_eq!(
-            GatewayProvider.delete(&f.ctx(), &mut resource).await,
-            crate::teardown::awaiting_proof(),
-        );
-        assert_eq!(resource.status.ct_vmid, Some(vmid));
-        assert_eq!(f.placement().await, Some((Some(DEFAULT_VMID_MIN), None)));
-    }
     f.pve.assert_finished();
 }

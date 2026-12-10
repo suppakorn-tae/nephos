@@ -40,10 +40,17 @@ impl Provider for GatewayProvider {
         r: &mut Resource<GatewaySpec, GatewayStatus>,
     ) -> Outcome {
         let deadline = Instant::now() + TASK_BUDGET;
-        let placement = match place(&ctx.pool, r.id.as_uuid(), &mut r.status).await {
+        let id = r.id.as_uuid();
+        let (placement, stale_vmid) = match place(&ctx.pool, id, &mut r.status).await {
             Ok(placement) => placement,
             Err(error) => return Outcome::Failed(error),
         };
+        if !matches!(placement, Placement::Deleting)
+            && let Err(outcome) =
+                crate::quarantine::observe_loaded(ctx, id, &mut r.status, stale_vmid).await
+        {
+            return outcome;
+        }
         r.phase = Phase::Provisioning;
         r.clear_error();
         let (node, host_id) = match placement {
@@ -154,6 +161,12 @@ impl Provider for GatewayProvider {
             r.status.task = None;
         }
         r.status.ct_vmid = active_vmid.map(|vmid| vmid as u32);
+        if let Some(vmid) = r.status.ct_vmid
+            && !teardown::has_destroy_proof(&r.status, vmid)
+            && let Err(outcome) = crate::quarantine::observe(ctx, id, &mut r.status, vmid).await
+        {
+            return outcome;
+        }
         if let Err(outcome) =
             stale::clean_stale(ctx, id, &mut r.status, deadline, CleanupMode::Delete).await
         {
@@ -187,7 +200,7 @@ impl Provider for GatewayProvider {
 fn container_delete_wait(outcome: Outcome) -> Outcome {
     if let Outcome::Wait(reason, delay) = &outcome {
         let reason = reason.as_str();
-        if !["R3 ", "R4' ", "S2 ", "S4 "]
+        if !["R3' ", "R4' ", "R7 ", "S2 ", "S4 "]
             .iter()
             .any(|prefix| reason.starts_with(prefix))
         {
@@ -220,7 +233,7 @@ async fn place(
     pool: &PgPool,
     id: Uuid,
     status: &mut GatewayStatus,
-) -> Result<Placement, UserError> {
+) -> Result<(Placement, Option<u32>), UserError> {
     let need_memory_mib = nephos_store::gateway_memory_mib(pool)
         .await
         .map_err(database_error)?;
@@ -230,7 +243,7 @@ async fn place(
     let mut tx = pool.begin().await.map_err(database_error)?;
     if lock_project_for_vmid(&mut tx, id).await? {
         tx.commit().await.map_err(database_error)?;
-        return Ok(Placement::Deleting);
+        return Ok((Placement::Deleting, None));
     }
 
     // Serialize allocation and placement for this gateway. Do not hold this
@@ -253,7 +266,7 @@ async fn place(
             .map_err(database_error)?;
     if deleting {
         tx.commit().await.map_err(database_error)?;
-        return Ok(Placement::Deleting);
+        return Ok((Placement::Deleting, None));
     }
 
     let (placed, reassigned) = if let Some(host_id) = host_id
@@ -285,7 +298,7 @@ async fn place(
             && let Some(old_vmid) = vmid
             && reassigned
         {
-            if stale::retire_active_vmid(&mut tx, id, old_host).await? {
+            if stale::retire_active_vmid(&mut tx, id, old_host, old_vmid as u32).await? {
                 (vmid, stale_vmid) = (None, Some(old_vmid));
             } else {
                 teardown::mark_fallback(&mut *tx, id, old_vmid as u32)
@@ -318,9 +331,12 @@ async fn place(
         status.config_bumped_generation = None;
         status.created = false;
     }
-    Ok(placed.map_or(
-        Placement::NoHealthyHost(need_memory_mib),
-        |(node, host_id)| Placement::Placed(node, host_id),
+    Ok((
+        placed.map_or(
+            Placement::NoHealthyHost(need_memory_mib),
+            |(node, host_id)| Placement::Placed(node, host_id),
+        ),
+        stale_vmid.map(|vmid| vmid as u32),
     ))
 }
 

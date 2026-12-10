@@ -542,11 +542,9 @@ async fn a_container_gone_after_find_waits() {
         Call::Ensure("node-1", false),
         Call::Find(Some("node-1")),
         Call::Gone,
-        Call::Find(None),
-        Call::Create("node-1"),
-        Call::Task("vzcreate", Some("OK")),
         Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::SetNets(false),
         Call::Find(Some("node-1")),
     ])
     .await
@@ -557,13 +555,8 @@ async fn a_container_gone_after_find_waits() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     f.seed_active_vmid().await;
     let mut r = f.resource().await;
-    assert_eq!(
-        f.reconcile(&mut r).await,
-        Outcome::Wait(
-            "gateway container disappeared".into(),
-            Duration::from_secs(5)
-        )
-    );
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
     assert_eq!(f.reconcile(&mut r).await, watching());
     f.pve.assert_finished();
 }
@@ -621,7 +614,7 @@ async fn create_preflight_failure() -> Option<Fixture> {
 }
 
 #[tokio::test]
-async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
+async fn a_create_preflight_refusal_allows_a_retry_with_a_fresh_vmid() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
         Call::Find(None),
@@ -630,6 +623,7 @@ async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
         Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
         Call::Find(Some("node-1")),
         Call::State("running", None),
         Call::Find(Some("node-1")),
@@ -642,14 +636,22 @@ async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     f.seed_active_vmid().await;
     let mut r = f.resource().await;
-    assert!(matches!(f.reconcile(&mut r).await, Outcome::Failed(_)));
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
     assert!(f.pve.created().is_empty());
     let original_vmid = r.status.ct_vmid.unwrap();
 
-    // The guard now passes for the existing reservation.
+    // The guard now passes, but the legacy reservation still lacks proof.
     let mut retry = f.resource().await;
+    assert!(matches!(f.reconcile(&mut retry).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R6'' ")));
+    assert_eq!(
+        super::stale::stored_pair(&f).await.0,
+        Some(original_vmid as i32)
+    );
+    assert!(f.pve.created().is_empty());
     assert_eq!(f.reconcile(&mut retry).await, watching());
-    assert_eq!(f.pve.created().last().unwrap().vmid, original_vmid);
+    assert_eq!(f.pve.created().last().unwrap().vmid, original_vmid + 1);
     f.pve.assert_finished();
 }
 

@@ -8,13 +8,13 @@ use nephos_core::resource::Resource;
 use nephos_ipam::gateway_leg_address;
 use nephos_proto::VPC_MTU;
 use nephos_store::gateways;
-use pve_client::{Error as PveError, GuardViolation, LxcCreate, LxcNet, PowerState, VmStatus};
+use pve_client::{LxcCreate, LxcNet, PowerState};
 use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::task::{preflight_failed, pve_call_failed, run_task};
+use crate::task::{preflight_failed, run_task, send_power};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
 use crate::{creation, follow, quarantine, stale, teardown};
 
@@ -43,9 +43,15 @@ pub(crate) async fn provision(
 
     let existing = match r.status.ct_vmid {
         Some(vmid) if !teardown::has_destroy(&r.status, vmid) => {
-            match quarantine::find_active(ctx, id, &mut r.status, vmid).await {
-                Ok(existing) => existing,
-                Err(outcome) => return outcome,
+            match ctx.pve.find_lxc(vmid).await {
+                Ok(Some(lxc)) => Some(lxc),
+                Ok(None) => {
+                    if let Err(outcome) = quarantine::observe(ctx, id, &mut r.status, vmid).await {
+                        return outcome;
+                    }
+                    None
+                }
+                Err(error) => return preflight_failed("find the gateway container", error),
             }
         }
         _ => None,
@@ -117,9 +123,9 @@ pub(crate) async fn provision(
     };
     r.status.created = true;
 
-    let state = match container_state(ctx, vmid).await {
+    let state = match ctx.pve.lxc_status(vmid).await {
         Ok(state) => state,
-        Err(outcome) => return outcome,
+        Err(error) => return preflight_failed("read the gateway container status", error),
     };
     if let Some(lock) = state.lock {
         return if has_subnets {
@@ -138,9 +144,14 @@ pub(crate) async fn provision(
         if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
             return outcome;
         }
-        let upid = match ctx.pve.start_lxc(vmid).await {
+        let upid = match send_power(
+            "start the gateway container",
+            ctx.pve.prepare_lxc_start(vmid).await,
+        )
+        .await
+        {
             Ok(upid) => upid,
-            Err(error) => return pve_call_failed("start the gateway container", error),
+            Err(outcome) => return outcome,
         };
         if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status.task, upid, deadline).await {
             return outcome;
@@ -216,28 +227,11 @@ async fn require_selected_node(ctx: &GatewayCtx, vmid: u32, node: &str) -> Resul
             "waiting for the gateway container on the selected host".into(),
             Duration::from_secs(5),
         )),
-        Err(error) => Err(pve_call_failed(
+        Err(error) => Err(preflight_failed(
             "confirm the gateway container location",
             error,
         )),
     }
-}
-
-pub(crate) async fn removable_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
-    let state = ctx
-        .pve
-        .lxc_status(vmid)
-        .await
-        .map_err(|error| match error {
-            PveError::Guard(GuardViolation::NotInPool { .. }) => teardown::awaiting_proof(),
-            error => preflight_failed("read the gateway container before deletion", error),
-        })?;
-    if let Some(lock) = &state.lock {
-        // A create, start or delete is still running, e.g. after a lost
-        // checkpoint. Proxmox refuses other changes until it ends.
-        return Err(locked(lock));
-    }
-    Ok(state)
 }
 
 /// Whether a reconcile of gateway `id` may still be running in another job.
@@ -374,21 +368,6 @@ async fn default_storage(pool: &PgPool, host_id: Uuid) -> Result<String, Outcome
         format!("no default storage class on host {name}"),
         Some("set a default storage class".into()),
     )))
-}
-
-/// The container's status. It was just found, so a guard refusal means it
-/// went away in between (a concurrent delete): re-check on the next run.
-async fn container_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
-    match ctx.pve.lxc_status(vmid).await {
-        Ok(state) => Ok(state),
-        Err(
-            PveError::Guard(GuardViolation::NotInPool { .. }) | PveError::Api { status: 404, .. },
-        ) => Err(Outcome::Wait(
-            "gateway container disappeared".into(),
-            Duration::from_secs(5),
-        )),
-        Err(error) => Err(pve_call_failed("read the gateway container status", error)),
-    }
 }
 
 fn locked(lock: &str) -> Outcome {

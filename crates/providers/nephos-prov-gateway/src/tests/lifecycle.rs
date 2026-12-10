@@ -96,7 +96,9 @@ async fn delete_quarantines_an_intent_after_a_crash_before_post() {
         Call::CreateCrashBeforePost,
         Call::FindVmid(FIRST, None),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
     ])
     .await
     else {
@@ -140,7 +142,9 @@ async fn a_delayed_container_on_a_quarantined_vmid_is_never_adopted_or_reused() 
         Call::Ensure("node-1", false),
         Call::CreateResponseLost,
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
     ])
     .await
     else {
@@ -207,7 +211,9 @@ async fn after_a_move_an_absent_stale_intent_is_quarantined_and_delete_finishes(
         Call::CreateResponseLost,
         Call::FindVmid(FIRST, None),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST + 1, Some("node-2")),
         Call::State("stopped", None),
         Call::DestroyVmidOn(FIRST + 1, "node-2"),
@@ -298,9 +304,11 @@ async fn delete_names_a_saved_create_task_even_after_the_settling_interval() {
 #[tokio::test]
 async fn a_legacy_fallback_intent_starts_settling_on_first_load() {
     let Some(f) = fixture([
+        Call::FindVmidError(FIRST, 503),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST, None),
-        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
     ])
     .await
     else {
@@ -321,7 +329,7 @@ async fn a_legacy_fallback_intent_starts_settling_on_first_load() {
 
     let loaded = OffsetDateTime::now_utc();
     assert!(matches!(delete(&f, loaded).await,
-        Outcome::Wait(reason, _) if reason.as_str().starts_with("R4' settling until")));
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
     assert_eq!(f.status().await.create_intent_since[&FIRST].0, loaded);
     assert_eq!(delete(&f, loaded + INTENT_SETTLE).await, Outcome::Done);
     assert_eq!(f.status().await.fallback_vmid, None);
@@ -338,6 +346,7 @@ async fn fallback_rechecks_absence_after_the_create_task_ends() {
         Call::FindVmid(FIRST, None),
         Call::Task("vzcreate", Some("OK")),
         Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(FIRST),
@@ -422,7 +431,7 @@ async fn status_and_delete_preflight_errors_never_write_a_submitting_marker() {
     let now = OffsetDateTime::now_utc();
     for _ in 0..2 {
         assert!(matches!(delete(&f, now).await,
-            Outcome::Wait(reason, _) if reason.as_str().starts_with("R3 ")));
+            Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
         assert!(f.status().await.removals.is_empty());
     }
     sqlx::query("drop trigger fail_submitting on resources")
@@ -431,5 +440,142 @@ async fn status_and_delete_preflight_errors_never_write_a_submitting_marker() {
         .unwrap();
 
     assert_eq!(delete(&f, now).await, Outcome::Done);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn legacy_slot_starts_r7_before_a_failed_first_lookup() {
+    let Some(f) = Fixture::new([
+        Call::FindVmidError(FIRST, 503),
+        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.seed_active_vmid().await;
+    let now = OffsetDateTime::now_utc();
+    assert!(matches!(delete(&f, now).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
+    assert_eq!(f.status().await.unproven_since[&FIRST].0, now);
+    assert_eq!(reservation(&f, FIRST).await, ("gateway".into(), None, true));
+    assert_eq!(delete(&f, now + INTENT_SETTLE).await, Outcome::Done);
+    assert!(f.status().await.unproven_since.is_empty());
+    assert_eq!(
+        reservation(&f, FIRST).await,
+        ("gateway".into(), Some(f.id), false)
+    );
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn stop_preflight_404_and_503_wait_without_a_destroy_submission() {
+    let Some(f) = fixture([
+        Call::FindVmid(FIRST, Some("node-1")),
+        Call::State("running", None),
+        Call::StopPreflightError(404),
+        Call::FindVmid(FIRST, Some("node-1")),
+        Call::State("running", None),
+        Call::StopPreflightError(503),
+        Call::FindVmid(FIRST, Some("node-1")),
+        Call::State("running", None),
+        Call::Stop(true),
+        Call::Task("vzstop", Some("OK")),
+        Call::DestroyVmid(FIRST),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+        Call::FindVmid(FIRST, None),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.seed_active_vmid().await;
+    let now = OffsetDateTime::now_utc();
+    for _ in 0..2 {
+        assert!(matches!(delete(&f, now).await,
+            Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ") && reason.as_str().contains("stop")));
+        assert!(f.status().await.removals.is_empty());
+    }
+    assert_eq!(delete(&f, now).await, Outcome::Done);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn stale_create_is_polled_while_its_host_remains_in_maintenance() {
+    let Some(f) = fixture([
+        Call::Ensure("node-1", false),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", None),
+        Call::Ensure("node-2", true),
+        Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+    ])
+    .await
+    else {
+        return;
+    };
+    let mut r = f.resource().await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
+    let old = f.placement().await.unwrap().1.unwrap();
+    f.host_with_storage("node-2").await;
+    f.put_in_maintenance(old).await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
+    assert_eq!(super::stale::stored_pair(&f).await.0, Some(FIRST as i32));
+    let since = f.status().await.create_intent_since[&FIRST].0;
+    assert_eq!(delete(&f, since + INTENT_SETTLE).await, Outcome::Done);
+    assert_eq!(
+        reservation(&f, FIRST).await,
+        ("gateway".into(), Some(f.id), false)
+    );
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_destroy_retry_cannot_prove_an_earlier_submission_finished() {
+    let Some(f) = fixture([
+        Call::FindVmid(FIRST, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(FIRST),
+        Call::Task("vzdestroy", None),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+        Call::FindVmid(FIRST, None),
+        Call::Occupancy(FIRST, VmidOccupancy::Free),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.seed_active_vmid().await;
+    // This is the durable state if the worker stops on either side of the send.
+    sqlx::query("update resources set status = $2 where id = $1")
+        .bind(f.id)
+        .bind(Json(GatewayStatus {
+            ct_vmid: Some(FIRST),
+            removals: [(FIRST, crate::teardown::DestroyAttempt::Submitting)].into(),
+            ..GatewayStatus::default()
+        }))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let now = OffsetDateTime::now_utc();
+    assert!(matches!(delete(&f, now).await, Outcome::Wait(..)));
+    assert!(matches!(
+        f.status().await.removals.get(&FIRST),
+        Some(crate::teardown::DestroyAttempt::RunningUnproven(_))
+    ));
+    assert_eq!(delete(&f, now + INTENT_SETTLE).await, Outcome::Done);
+    assert_eq!(
+        reservation(&f, FIRST).await,
+        ("gateway".into(), Some(f.id), false)
+    );
     f.pve.assert_finished();
 }

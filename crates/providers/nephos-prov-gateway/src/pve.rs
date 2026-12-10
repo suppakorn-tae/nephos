@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pve_client::{
-    Error, GuardViolation, Lxc, LxcCreate, LxcNet, PreparedLxcTask, PveClient, Result, TaskStatus,
-    Upid, VmStatus, VmidOccupancy,
+    Error, GuardViolation, Lxc, LxcCreate, LxcNet, PreparedLxcNets, PreparedLxcTask, PveClient,
+    Result, TaskStatus, Upid, VmStatus, VmidOccupancy,
 };
 
 #[async_trait]
@@ -34,14 +34,17 @@ pub trait GatewayPve: Send + Sync {
         fresh: bool,
     ) -> Result<Option<PreparedLxcTask<'a>>>;
 
-    async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
+    async fn prepare_lxc_start(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>>;
 
-    async fn stop_lxc(&self, vmid: u32) -> Result<Option<Upid>>;
+    async fn prepare_lxc_stop(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>>;
 
     async fn prepare_lxc_delete(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>>;
 
-    /// Sets the container's legs; `true` when Proxmox was asked to change them.
-    async fn set_lxc_nets(&self, vmid: u32, nets: &[LxcNet]) -> Result<bool>;
+    async fn prepare_lxc_nets(
+        &self,
+        vmid: u32,
+        nets: &[LxcNet],
+    ) -> Result<Option<PreparedLxcNets<'_>>>;
 }
 
 #[async_trait]
@@ -93,19 +96,23 @@ impl GatewayPve for PveClient {
         }
     }
 
-    async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        PveClient::start_lxc(self, vmid).await
+    async fn prepare_lxc_start(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
+        PveClient::prepare_lxc_start(self, vmid).await
     }
 
-    async fn stop_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        PveClient::stop_lxc(self, vmid).await
+    async fn prepare_lxc_stop(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
+        PveClient::prepare_lxc_stop(self, vmid).await
     }
 
     async fn prepare_lxc_delete(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
         PveClient::prepare_lxc_delete(self, vmid).await
     }
 
-    async fn set_lxc_nets(&self, vmid: u32, nets: &[LxcNet]) -> Result<bool> {
-        PveClient::set_lxc_nets(self, vmid, nets).await
+    async fn prepare_lxc_nets(
+        &self,
+        vmid: u32,
+        nets: &[LxcNet],
+    ) -> Result<Option<PreparedLxcNets<'_>>> {
+        PveClient::prepare_lxc_nets(self, vmid, nets).await
     }
 }

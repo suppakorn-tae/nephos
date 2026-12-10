@@ -53,6 +53,9 @@ pub struct GatewayStatus {
     /// When each pending create was recorded, including across a move.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) create_intent_since: BTreeMap<u32, quarantine::IntentSince>,
+    /// When teardown began waiting for proof for a VMID without create intent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unproven_since: BTreeMap<u32, quarantine::IntentSince>,
     /// Destroy checkpoints and terminal results stay tied to their VMID across moves.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) removals: BTreeMap<u32, teardown::DestroyAttempt>,

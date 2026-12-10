@@ -209,7 +209,7 @@ async fn delete_waits_while_the_stale_host_is_unhealthy() {
         old_host_unreachable()
     );
     assert!(matches!(GatewayProvider.delete(&f.ctx(), &mut r).await,
-        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3 ")));
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
     assert_eq!(stored_pair(&f).await.0, Some(STALE as i32));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     f.pve.assert_finished();
@@ -257,14 +257,13 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
         Call::State("running", None),
         Call::SetNets(false),
         Call::FindVmid(ACTIVE, Some("node-1")),
-        // The old host is unavailable while the replacement is rebuilt.
-        Call::FindVmid(ACTIVE, None),
-        Call::Create("node-1"),
-        Call::Task("vzcreate", Some("OK")),
-        Call::Find(Some("node-1")),
+        // The old host is unavailable while the replacement is checked.
+        Call::TaskError("vzdestroy", 503, "node unavailable"),
+        Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("running", None),
-        Call::Find(Some("node-1")),
-        // The host recovered; the saved stale task can finish.
+        Call::SetNets(false),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        // Proxmox responds while the host is still unhealthy for placement.
         Call::TaskOn("node-2", "vzdestroy", Some("OK")),
         Call::Occupancy(STALE, VmidOccupancy::Free),
         Call::FindVmid(STALE, None),
@@ -306,11 +305,6 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
     assert_eq!(r.status.removals.get(&STALE), Some(&checkpoint));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
 
-    sqlx::query("update hosts set agent_seen_at = now() where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert!(r.status.removals.is_empty());
     assert_eq!(stored_pair(&f).await, (None, None));
@@ -421,11 +415,13 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
         Call::Ensure("node-2", false),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Task("vzcreate", None),
         Call::Find(Some("node-2")),
         Call::State("running", None),
         Call::Find(Some("node-2")),
         // The move committed, but the previously persisted status is old.
         Call::Ensure("node-2", false),
+        Call::Task("vzcreate", None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),

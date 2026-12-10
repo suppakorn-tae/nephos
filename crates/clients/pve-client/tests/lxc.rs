@@ -322,3 +322,23 @@ async fn delete_distinguishes_a_preflight_503_from_a_delete_503() {
     f.on("DELETE", "/nodes/node-1/lxc/10100", json!(UPID));
     assert_eq!(c.delete_lxc(10_100).await.unwrap().unwrap().as_str(), UPID);
 }
+
+#[tokio::test]
+async fn prepare_stop_retries_status_reads_without_sending_a_post() {
+    let f = Fake::start().await;
+    let c = f.client();
+    f.lxc(10_100, TAG, true).pool_of("lxc", &[10_100]);
+    let status_path = "/nodes/node-1/lxc/10100/status/current";
+    for code in [404, 503] {
+        f.on_status("GET", status_path, code, json!(null));
+        assert!(matches!(c.prepare_lxc_stop(10_100).await,
+            Err(Error::Api { status, .. }) if status == code));
+        assert!(f.mutations().is_empty());
+    }
+    f.on("GET", status_path, json!({"status":"running"}));
+    f.on("POST", "/nodes/node-1/lxc/10100/status/stop", json!(UPID));
+    let stop = c.prepare_lxc_stop(10_100).await.unwrap().unwrap();
+    assert!(f.mutations().is_empty());
+    assert_eq!(stop.await.unwrap().as_str(), UPID);
+    assert_eq!(f.mutations().len(), 1);
+}

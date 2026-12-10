@@ -8,28 +8,96 @@ use nephos_store::gateways;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::provider::database_error;
+use crate::provider::{database_error, lock_project_for_vmid};
 use crate::task::{TaskKind, named_wait};
 use crate::teardown::{self, Target};
-use crate::{GatewayCtx, GatewayStatus};
+use crate::{GatewayCtx, GatewayStatus, follow, quarantine, steps};
 
 /// Transfers the outgoing reservation to an empty stale slot.
 pub(crate) async fn retire_active_vmid(
     conn: &mut PgConnection,
     id: Uuid,
     old_host: Uuid,
+    vmid: u32,
 ) -> Result<bool, UserError> {
     sqlx::query(
         "update vpc_gateways set stale_ct_vmid = ct_vmid,
                 stale_node = (select pve_node from hosts where id = $2), ct_vmid = null
-         where id = $1 and stale_ct_vmid is null",
+         where id = $1 and stale_ct_vmid is null and ct_vmid = $3",
     )
     .bind(id)
     .bind(old_host)
+    .bind(vmid as i32)
     .execute(conn)
     .await
     .map(|saved| saved.rows_affected() > 0)
     .map_err(database_error)
+}
+
+/// Keep a pool miss reserved while a replacement goes through fresh preflight.
+pub(crate) async fn retire_missing(
+    ctx: &GatewayCtx,
+    id: Uuid,
+    host_id: Uuid,
+    status: &mut GatewayStatus,
+    vmid: u32,
+    deadline: Instant,
+) -> Outcome {
+    match retire_missing_in(ctx, id, host_id, status, vmid, deadline).await {
+        Ok(()) => named_wait(
+            "R6'' preparing a fresh gateway VMID",
+            Duration::from_secs(5),
+        ),
+        Err(outcome) => outcome,
+    }
+}
+
+async fn retire_missing_in(
+    ctx: &GatewayCtx,
+    id: Uuid,
+    host_id: Uuid,
+    status: &mut GatewayStatus,
+    vmid: u32,
+    deadline: Instant,
+) -> Result<(), Outcome> {
+    quarantine::observe(ctx, id, status, vmid).await?;
+    let failed = |error| Outcome::Failed(database_error(error));
+    let mut tx = ctx.pool.begin().await.map_err(failed)?;
+    if lock_project_for_vmid(&mut tx, id)
+        .await
+        .map_err(Outcome::Failed)?
+    {
+        return Err(steps::deletion_in_progress());
+    }
+    steps::ensure_wanted(&mut *tx, id).await?;
+    let moved = retire_active_vmid(&mut tx, id, host_id, vmid)
+        .await
+        .map_err(Outcome::Failed)?;
+    if !moved {
+        let still_active: Option<bool> =
+            sqlx::query_scalar("select ct_vmid = $2 from vpc_gateways where id = $1 for update")
+                .bind(id)
+                .bind(vmid as i32)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?
+                .flatten();
+        if still_active != Some(true) {
+            return Err(named_wait(
+                "R6'' gateway VMID changed",
+                Duration::from_secs(5),
+            ));
+        }
+    }
+    tx.commit().await.map_err(failed)?;
+    if moved {
+        transfer_task(status, Some(vmid as i32));
+        status.ct_vmid = None;
+        follow::note_missing(status);
+        return Ok(());
+    }
+    // Both slots are occupied. Settle the fallback before reserving again.
+    follow::clear_leftover(ctx, id, status, vmid, None, deadline).await
 }
 
 pub(crate) async fn allocate_gateway_vmid(
@@ -125,19 +193,19 @@ async fn clean(
     status: &mut GatewayStatus,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let stale: Option<(i32, String)> = sqlx::query_as(
-        "select stale_ct_vmid, stale_node from vpc_gateways
+    let stale: Option<i32> = sqlx::query_scalar(
+        "select stale_ct_vmid from vpc_gateways
          where id = $1 and stale_ct_vmid is not null",
     )
     .bind(id)
     .fetch_optional(&ctx.pool)
     .await
     .map_err(|error| Outcome::Failed(database_error(error)))?;
-    let Some((vmid, node)) = stale else {
+    let Some(vmid) = stale else {
         status.stale_task = None;
         return Ok(());
     };
-    teardown::remove(ctx, id, status, vmid as u32, Target::Stale(&node), deadline).await
+    teardown::remove(ctx, id, status, vmid as u32, Target::Stale, deadline).await
 }
 
 pub(crate) async fn node_is_healthy(

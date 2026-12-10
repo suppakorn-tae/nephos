@@ -219,27 +219,45 @@ async fn unchanged_subnets_send_no_update() {
 }
 
 #[tokio::test]
-async fn a_deleted_container_is_recreated() {
+async fn a_pool_only_miss_rebuilds_with_a_fresh_vmid_and_retires_the_old_one() {
+    let old = DEFAULT_VMID_MIN as u32;
     let Some((f, host, mut r)) = built([
-        Call::Find(None),
+        Call::FindVmid(old, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(old, None),
         Call::Find(Some("node-1")),
         Call::State("running", None),
         Call::Find(Some("node-1")),
+        Call::FindVmid(old, None),
+        Call::Occupancy(old, VmidOccupancy::Occupied),
+        Call::FindVmid(old + 1, Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(false),
+        Call::FindVmid(old + 1, Some("node-1")),
     ])
     .await
     else {
         return;
     };
     assert_eq!(f.config_version(host).await, 1);
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R6'' ")));
+    assert_eq!(f.pve.created().len(), 1);
+    assert_eq!(super::stale::stored_pair(&f).await.0, Some(old as i32));
     // The container was created with its legs: no leg update.
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.pve.created().len(), 2);
+    assert_eq!(f.pve.created()[1].vmid, old + 1);
     assert!(f.pve.set_nets().is_empty());
     assert!(r.status.created);
     // The agent is told about the new container.
     assert_eq!(f.config_version(host).await, 2);
+    let mut ctx = f.ctx();
+    ctx.test_now = Some(f.status().await.unproven_since[&old].0 + crate::quarantine::INTENT_SETTLE);
+    assert_eq!(GatewayProvider.reconcile(&ctx, &mut r).await, watching());
+    // Pool membership is absent, but the config still owns the VMID.
+    assert_eq!(super::stale::stored_pair(&f).await.0, Some(old as i32));
     f.pve.assert_finished();
 }
 

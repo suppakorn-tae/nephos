@@ -72,14 +72,19 @@ pub(crate) async fn sync_legs(
             .fetch_one(&ctx.pool)
             .await
             .map_err(db_failed)?;
-    if !pending {
-        mark_bump(&ctx.pool, id, true).await.map_err(db_failed)?;
-    }
-    let changed = ctx
+    let prepared = ctx
         .pve
-        .set_lxc_nets(vmid, legs)
+        .prepare_lxc_nets(vmid, legs)
         .await
-        .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))?;
+        .map_err(|error| crate::task::preflight_failed("read the gateway legs", error))?;
+    let changed = prepared.is_some();
+    if let Some(send) = prepared {
+        if !pending {
+            mark_bump(&ctx.pool, id, true).await.map_err(db_failed)?;
+        }
+        send.await
+            .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))?;
+    }
     let mut tx = ctx.pool.begin().await.map_err(db_failed)?;
     if pending || changed {
         gateways::bump_host_config(&mut *tx, host_id)
@@ -116,10 +121,10 @@ pub(crate) async fn stop_without_subnets(
     vmid: u32,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let upid = ctx
-        .pve
-        .stop_lxc(vmid)
-        .await
-        .map_err(|error| crate::task::pve_call_failed("stop the gateway container", error))?;
+    let upid = crate::task::send_power(
+        "stop the gateway container",
+        ctx.pve.prepare_lxc_stop(vmid).await,
+    )
+    .await?;
     crate::task::run_task(ctx.pve.as_ref(), &mut status.task, upid, deadline).await
 }

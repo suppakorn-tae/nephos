@@ -113,6 +113,9 @@ pub(crate) async fn submit(
         }
     };
     let request = build(vmid);
+    if !fresh && pending(status, vmid) {
+        return Err(stale::retire_missing(ctx, id, host_id, status, vmid, deadline).await);
+    }
     let post = ctx
         .pve
         .prepare_lxc_create(&request, fresh)
@@ -130,11 +133,8 @@ pub(crate) async fn submit(
             Duration::from_secs(5),
         ));
     };
-    if pending(status, vmid) {
-        return Err(crate::task::named_wait(
-            "R4' gateway create intent still pending",
-            Duration::from_secs(5),
-        ));
+    if !fresh && !crate::teardown::has_destroy_proof(status, vmid) {
+        return Err(stale::retire_missing(ctx, id, host_id, status, vmid, deadline).await);
     }
     let failed = |error| Outcome::Failed(database_error(error));
     let mut tx = ctx.pool.begin().await.map_err(failed)?;
@@ -154,7 +154,7 @@ pub(crate) async fn submit(
              'task',
              case when status#>'{stale_task,vmid}' = $3 then 'stale_task' end,
              case when status->'fallback_vmid' = $3 then 'fallback_vmid' end
-        ], null) #- array['removals', $4], '{pending_create_vmids}', $2)
+        ], null) #- array['removals', $4] #- array['unproven_since', $4], '{pending_create_vmids}', $2)
           || jsonb_build_object('ct_vmid', $3::jsonb, 'create_intent_since',
              coalesce(status->'create_intent_since', '{}'::jsonb) || jsonb_build_object($4, $6::jsonb))
           || case when $7::jsonb is null then '{}'::jsonb
@@ -194,6 +194,7 @@ pub(crate) async fn submit(
     status.task = None;
     status.pending_create_vmids = Some(pending);
     status.create_intent_since.insert(vmid, since);
+    status.unproven_since.remove(&vmid);
     status.removals.remove(&vmid);
     if status.fallback_vmid == Some(vmid) {
         status.fallback_vmid = None;
@@ -279,12 +280,13 @@ pub(crate) async fn confirm(
         .pending_create_vmids
         .as_ref()
         .is_none_or(|vmids| vmids.contains(&vmid))
+        || status.unproven_since.contains_key(&vmid)
     {
         let mut pending = status.pending_create_vmids.clone().unwrap_or_default();
         pending.retain(|&pending| pending != vmid);
         sqlx::query(
             "update resources set status = jsonb_set(
-                 status #- array['create_intent_since', $3], '{pending_create_vmids}', $2)
+                 status #- array['create_intent_since', $3] #- array['unproven_since', $3], '{pending_create_vmids}', $2)
              where id = $1",
         )
         .bind(id)
@@ -295,6 +297,7 @@ pub(crate) async fn confirm(
         .map_err(|error| Outcome::Failed(database_error(error)))?;
         status.pending_create_vmids = Some(pending);
         status.create_intent_since.remove(&vmid);
+        status.unproven_since.remove(&vmid);
     }
     if status.ct_vmid == Some(vmid) && create_task(status) {
         status.task = None;
@@ -320,6 +323,7 @@ pub(crate) async fn reload(
     status.stale_task = saved.stale_task;
     status.pending_create_vmids = saved.pending_create_vmids;
     status.create_intent_since = saved.create_intent_since;
+    status.unproven_since = saved.unproven_since;
     status.removals = saved.removals;
     status.fallback_vmid = saved.fallback_vmid;
     Ok(())

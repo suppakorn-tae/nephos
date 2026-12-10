@@ -74,16 +74,15 @@ async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     f.pve.push([
         Call::Task("vzcreate", Some("OK")),
         Call::Find(None),
-        Call::Find(None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
     ]);
     // The template is already stored, so the retry skips `ensure_appliance`.
-    f.pve.push(create_and_start("node-1").into_iter().skip(1));
-    let mut ctx = f.ctx();
-    ctx.test_now = Some(
-        r.status.create_intent_since[&DEFAULT_VMID_MIN.cast_unsigned()].0
-            + crate::quarantine::INTENT_SETTLE,
-    );
-    assert_eq!(GatewayProvider.reconcile(&ctx, &mut r).await, watching());
+    f.pve.push(create_and_start("node-1").into_iter().skip(3));
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R6'' ")));
+    assert_eq!(f.reconcile(&mut r).await, watching());
     let created = f.pve.created();
     assert_eq!(created.len(), 2);
     assert_eq!(created[1].memory_mib, Some(256));

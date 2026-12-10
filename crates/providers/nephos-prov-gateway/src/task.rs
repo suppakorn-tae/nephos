@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use nephos_core::provider::{Outcome, UserError};
-use pve_client::{Error as PveError, Upid};
+use pve_client::{Error as PveError, PreparedLxcTask, Upid};
 
 use crate::GatewayPve;
 
@@ -132,10 +132,7 @@ pub(crate) async fn poll_checkpoint(
                 Some(kind.hint().into()),
             ))))
         }
-        Err(PveError::Api {
-            status: 400,
-            message,
-        }) if message.contains(r#""upid":"no such task""#) => Ok(Completion::Missing),
+        Err(error) if missing_task(&error) => Ok(Completion::Missing),
         Err(error) if transient_pve_error(&error) => {
             tracing::warn!(%error, %upid, "could not check gateway task");
             Err(task_wait(kind))
@@ -155,6 +152,24 @@ pub(crate) async fn poll_checkpoint(
             &format!("could not read the Proxmox gateway {} task", kind.subject()),
             error,
         ))),
+    }
+}
+
+pub(crate) fn missing_task(error: &PveError) -> bool {
+    matches!(error, PveError::Api { status: 400, message }
+        if message.contains(r#""upid":"no such task""#))
+}
+
+pub(crate) async fn send_power(
+    what: &str,
+    prepared: pve_client::Result<Option<PreparedLxcTask<'_>>>,
+) -> Result<Option<Upid>, Outcome> {
+    match prepared.map_err(|error| preflight_failed(what, error))? {
+        Some(send) => send
+            .await
+            .map(Some)
+            .map_err(|error| pve_call_failed(what, error)),
+        None => Ok(None),
     }
 }
 
@@ -198,14 +213,11 @@ pub(crate) fn pve_call_failed(what: &str, error: PveError) -> Outcome {
     Outcome::Failed(pve_error(&format!("could not {what}"), error))
 }
 
-/// A failed read before a create or destroy can be retried with the guards intact.
+/// Retry any failed guarded read before a gateway mutation.
 pub(crate) fn preflight_failed(what: &str, error: PveError) -> Outcome {
-    if matches!(error, PveError::Guard(_) | PveError::Config(_)) {
-        return pve_call_failed(what, error);
-    }
     tracing::warn!(%error, %what, "gateway preflight failed");
     named_wait(
-        format!("R3 waiting for Proxmox to {what}"),
+        format!("R3' waiting for Proxmox to {what}"),
         Duration::from_secs(30),
     )
 }
