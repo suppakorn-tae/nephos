@@ -80,6 +80,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/ip-pools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List pseudo-public IP pools. */
+        get: operations["list_pools"];
+        put?: never;
+        /** Create an enabled pseudo-public IP pool. */
+        post: operations["create_pool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/ip-pools/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Replace a pseudo-public IP pool definition and its exclusions. */
+        put: operations["update_pool"];
+        post?: never;
+        /** Delete an unused pseudo-public IP pool. */
+        delete: operations["delete_pool"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/overview": {
         parameters: {
             query?: never;
@@ -1077,6 +1113,19 @@ export interface components {
          * @enum {string}
          */
         ConsoleKind: "serial" | "graphical";
+        /** @description A pool definition. New pools are enabled by default. */
+        CreateIpPoolRequest: {
+            /** @description IPv4 addresses to exclude from allocation. Defaults to an empty list. */
+            exclusions?: string[];
+            gateway: string;
+            name: string;
+            range_end: string;
+            range_start: string;
+            /** @description IPv4 subnet in CIDR notation. */
+            subnet: string;
+            /** Format: int64 */
+            vlan_id?: number | null;
+        };
         /** @description Body of `POST /api/projects`. */
         CreateProjectRequest: {
             /** @description Optional description. */
@@ -1345,6 +1394,33 @@ export interface components {
             memory_mib: number;
             /** @description The host name. */
             name: string;
+        };
+        /** @description A pseudo-public IP pool with its current usage and allocatable capacity. */
+        IpPoolView: {
+            enabled: boolean;
+            exclusions: string[];
+            gateway: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description Last IPv4 address in the range, inclusive. */
+            range_end: string;
+            /** @description First IPv4 address in the range, inclusive. */
+            range_start: string;
+            /**
+             * Format: int64
+             * @description Number of addresses in the range after exclusions.
+             */
+            size: number;
+            /** @description IPv4 subnet in CIDR notation. */
+            subnet: string;
+            /**
+             * Format: int64
+             * @description Number of addresses currently held, including detached addresses.
+             */
+            used: number;
+            /** Format: int32 */
+            vlan_id: number | null;
         };
         /** @description A registered resource kind, for the dashboard's service list (ARC-11). */
         KindView: {
@@ -1897,6 +1973,10 @@ export interface components {
          * @enum {string}
          */
         ThemeMode: "system" | "light" | "dark";
+        /** @description A replacement pool definition. The subnet must match the existing pool. */
+        UpdateIpPoolRequest: components["schemas"]["CreateIpPoolRequest"] & {
+            enabled: boolean;
+        };
         /** @description Request body for `PATCH /api/profile`. */
         UpdateProfileRequest: {
             /** @description First name. */
@@ -2246,6 +2326,233 @@ export interface operations {
             };
             /** @description No host with this id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_pools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All IP pools */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IpPoolView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_pool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateIpPoolRequest"];
+            };
+        };
+        responses: {
+            /** @description The created IP pool */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IpPoolView"];
+                };
+            };
+            /** @description Invalid pool definition */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Pool name or subnet already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    update_pool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description IP pool ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateIpPoolRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated IP pool */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IpPoolView"];
+                };
+            };
+            /** @description Invalid pool definition */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description IP pool not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Pool name is taken or the change conflicts with a held address */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_pool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description IP pool ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description IP pool deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description IP pool not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Pool has addresses in use */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -14,6 +14,7 @@ pub mod config;
 pub mod console;
 pub mod health;
 pub mod images;
+mod ip_pools;
 pub mod openapi;
 pub mod profile;
 pub mod projects;
@@ -186,6 +187,7 @@ pub fn router(state: AppState) -> Router {
         .merge(agents::router(state.clone()))
         .merge(console::router(state.clone()))
         .merge(images::router(state.clone()))
+        .merge(ip_pools::router(state.clone()))
         .merge(resources::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))

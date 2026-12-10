@@ -206,6 +206,276 @@
         }
       }
     },
+    "/api/admin/ip-pools": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List pseudo-public IP pools.",
+        "operationId": "list_pools",
+        "responses": {
+          "200": {
+            "description": "All IP pools",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IpPoolView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Create an enabled pseudo-public IP pool.",
+        "operationId": "create_pool",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIpPoolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The created IP pool",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IpPoolView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pool definition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Pool name or subnet already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/ip-pools/{id}": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Replace a pseudo-public IP pool definition and its exclusions.",
+        "operationId": "update_pool",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "IP pool ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateIpPoolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated IP pool",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IpPoolView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pool definition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "IP pool not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Pool name is taken or the change conflicts with a held address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Delete an unused pseudo-public IP pool.",
+        "operationId": "delete_pool",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "IP pool ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "IP pool deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "IP pool not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Pool has addresses in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/overview": {
       "get": {
         "tags": [
@@ -4071,6 +4341,51 @@
           "graphical"
         ]
       },
+      "CreateIpPoolRequest": {
+        "type": "object",
+        "description": "A pool definition. New pools are enabled by default.",
+        "required": [
+          "name",
+          "subnet",
+          "range_start",
+          "range_end",
+          "gateway"
+        ],
+        "properties": {
+          "exclusions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv4 addresses to exclude from allocation. Defaults to an empty list."
+          },
+          "gateway": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "range_end": {
+            "type": "string"
+          },
+          "range_start": {
+            "type": "string"
+          },
+          "subnet": {
+            "type": "string",
+            "description": "IPv4 subnet in CIDR notation."
+          },
+          "vlan_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "maximum": 4094,
+            "minimum": 1
+          }
+        }
+      },
       "CreateProjectRequest": {
         "type": "object",
         "description": "Body of `POST /api/projects`.",
@@ -4585,6 +4900,74 @@
           "name": {
             "type": "string",
             "description": "The host name."
+          }
+        }
+      },
+      "IpPoolView": {
+        "type": "object",
+        "description": "A pseudo-public IP pool with its current usage and allocatable capacity.",
+        "required": [
+          "id",
+          "name",
+          "subnet",
+          "range_start",
+          "range_end",
+          "gateway",
+          "vlan_id",
+          "enabled",
+          "exclusions",
+          "used",
+          "size"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "exclusions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "gateway": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "range_end": {
+            "type": "string",
+            "description": "Last IPv4 address in the range, inclusive."
+          },
+          "range_start": {
+            "type": "string",
+            "description": "First IPv4 address in the range, inclusive."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of addresses in the range after exclusions."
+          },
+          "subnet": {
+            "type": "string",
+            "description": "IPv4 subnet in CIDR notation."
+          },
+          "used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of addresses currently held, including detached addresses."
+          },
+          "vlan_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -5652,6 +6035,25 @@
           "light",
           "dark"
         ]
+      },
+      "UpdateIpPoolRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CreateIpPoolRequest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          }
+        ],
+        "description": "A replacement pool definition. The subnet must match the existing pool."
       },
       "UpdateProfileRequest": {
         "type": "object",
