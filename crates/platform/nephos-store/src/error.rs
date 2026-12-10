@@ -9,6 +9,9 @@ pub enum Error {
     /// The database URL or its connection options could not be parsed.
     #[error("invalid database URL or connection options: {0}")]
     Options(String),
+    /// The requested operation conflicts with existing data.
+    #[error("{0}")]
+    Conflict(String),
     /// A connection or query failed.
     #[error("database: {0}")]
     Sql(#[from] sqlx::Error),

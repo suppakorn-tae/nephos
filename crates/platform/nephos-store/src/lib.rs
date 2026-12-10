@@ -12,6 +12,7 @@
 //! the `secrets` table.
 
 pub mod audit;
+pub mod cloudflare;
 mod error;
 pub mod events;
 pub mod gateways;
