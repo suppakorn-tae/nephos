@@ -14,7 +14,7 @@ use nephos_engine::queue::{NewJob, Queue};
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_ipam::DEFAULT_VMID_MIN;
 use nephos_store::{Database, TestDatabase};
-use pve_client::{Lxc, LxcCreate, LxcNet, Upid, VmStatus};
+use pve_client::{Lxc, LxcCreate, LxcNet, TaskStatus, Upid, VmStatus, VmidOccupancy};
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
@@ -45,15 +45,19 @@ enum Call {
     Find(Option<&'static str>),
     FindVmid(u32, Option<&'static str>),
     FindVmidError(u32, u16),
+    Occupancy(u32, VmidOccupancy),
+    OccupancyError(u32),
     /// `find_lxc` while a delete commits the gateway's marker.
     FindDuringDelete(PgPool, uuid::Uuid, Option<&'static str>),
     /// `lxc_status` after the container went away: the guard refuses it.
     Gone,
+    StateError(u16),
     /// `lxc_status`: power status and lock.
     State(&'static str, Option<&'static str>),
     /// `create_lxc` on this node; starts a `vzcreate` task.
     Create(&'static str),
     CreateRefused,
+    CreateAlreadyExists(&'static str),
     CreateResponseLost,
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
     Start(bool),
@@ -178,6 +182,46 @@ impl GatewayPve for FakePve {
         }
     }
 
+    async fn task_status(&self, task: &Upid) -> pve_client::Result<TaskStatus> {
+        let exit = match self.next_call() {
+            Call::Task("vzdestroy", exit) => {
+                assert_eq!(task.as_str().split(':').nth(5), Some("vzdestroy"));
+                exit
+            }
+            Call::TaskOn(node, "vzdestroy", exit) => {
+                assert_eq!(task.node(), node);
+                assert_eq!(task.as_str().split(':').nth(5), Some("vzdestroy"));
+                exit
+            }
+            Call::TaskError("vzdestroy", status, message) => {
+                assert_eq!(task.as_str().split(':').nth(5), Some("vzdestroy"));
+                return Err(pve_client::Error::Api {
+                    status,
+                    message: message.into(),
+                });
+            }
+            call => panic!("unexpected destroy task status, expected {call:?}"),
+        };
+        Ok(TaskStatus {
+            status: if exit.is_some() { "stopped" } else { "running" }.into(),
+            exitstatus: exit.map(str::to_owned),
+        })
+    }
+
+    async fn vmid_occupancy(&self, vmid: u32) -> pve_client::Result<VmidOccupancy> {
+        match self.next_call() {
+            Call::Occupancy(expected, occupancy) => {
+                assert_eq!(vmid, expected);
+                Ok(occupancy)
+            }
+            Call::OccupancyError(expected) => {
+                assert_eq!(vmid, expected);
+                Err(pve_client::Error::Decode("cluster lacks quorum".into()))
+            }
+            call => panic!("unexpected VMID occupancy check, expected {call:?}"),
+        }
+    }
+
     async fn find_lxc(&self, vmid: u32) -> pve_client::Result<Option<Lxc>> {
         let node = match self.next_call() {
             Call::Find(node) => node,
@@ -217,6 +261,10 @@ impl GatewayPve for FakePve {
                 pool: "nephos".into(),
             }
             .into()),
+            Call::StateError(status) => Err(pve_client::Error::Api {
+                status,
+                message: "container config disappeared".into(),
+            }),
             Call::State(status, lock) => Ok(VmStatus {
                 status: status.into(),
                 qmpstatus: None,
@@ -234,6 +282,10 @@ impl GatewayPve for FakePve {
                 assert_eq!(req.node, node);
                 self.created.lock().unwrap().push(req.clone());
                 Ok(Some(ct_upid("vzcreate")))
+            }
+            Call::CreateAlreadyExists(node) => {
+                assert_eq!(req.node, node);
+                Ok(None)
             }
             Call::CreateRefused => Err(pve_client::GuardViolation::MissingTag {
                 vmid: req.vmid,
@@ -267,14 +319,14 @@ impl GatewayPve for FakePve {
 
     async fn delete_lxc(&self, vmid: u32) -> pve_client::Result<Option<Upid>> {
         match self.next_call() {
-            Call::Destroy(task) => Ok(task.then(|| ct_upid("vzdestroy"))),
+            Call::Destroy(task) => Ok(task.then(|| destroy_upid("node-1", vmid))),
             Call::DestroyVmid(expected) => {
                 assert_eq!(vmid, expected);
-                Ok(Some(ct_upid("vzdestroy")))
+                Ok(Some(destroy_upid("node-1", vmid)))
             }
             Call::DestroyVmidOn(expected, node) => {
                 assert_eq!(vmid, expected);
-                Ok(Some(ct_upid_on(node, "vzdestroy")))
+                Ok(Some(destroy_upid(node, vmid)))
             }
             Call::DestroyError(status, message) => Err(pve_client::Error::Api {
                 status,
@@ -311,6 +363,10 @@ fn ct_upid(kind: &str) -> Upid {
 
 fn ct_upid_on(node: &str, kind: &str) -> Upid {
     Upid::parse(&format!("UPID:{node}:1:2:3:{kind}:100:nephos@pve:")).unwrap()
+}
+
+fn destroy_upid(node: &str, vmid: u32) -> Upid {
+    Upid::parse(&format!("UPID:{node}:1:2:3:vzdestroy:{vmid}:nephos@pve:")).unwrap()
 }
 
 struct Fixture {
@@ -523,6 +579,7 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
         Call::Ensure("node-2", false),
         Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
         Call::Ensure("node-1", false),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
     ])
     .await
     else {
@@ -560,32 +617,21 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
 }
 
 #[tokio::test]
-async fn delete_releases_the_vmid() {
-    let Some(f) = Fixture::new([]).await else {
+async fn delete_keeps_a_vmid_without_a_destroy_result_reserved() {
+    let vmid = DEFAULT_VMID_MIN as u32;
+    let Some(f) = Fixture::new([Call::FindVmid(vmid, None), Call::FindVmid(vmid, None)]).await
+    else {
         return;
     };
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     let mut resource = f.resource().await;
-    assert_eq!(resource.status.ct_vmid, Some(DEFAULT_VMID_MIN as u32));
     for _ in 0..2 {
         assert_eq!(
             GatewayProvider.delete(&f.ctx(), &mut resource).await,
-            Outcome::Done
+            crate::teardown::awaiting_proof(),
         );
-        assert_eq!(resource.status.ct_vmid, None);
-        assert_eq!(f.placement().await, Some((None, None)));
-        let count: i64 = sqlx::query_scalar("select count(*) from vmids")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(resource.status.ct_vmid, Some(vmid));
+        assert_eq!(f.placement().await, Some((Some(DEFAULT_VMID_MIN), None)));
     }
-
-    sqlx::query("update resources set deleting_at = now() where id = $1")
-        .bind(f.id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(f.run().await, ReconcileOutcome::Deleting);
-    assert_eq!(f.placement().await, None);
+    f.pve.assert_finished();
 }

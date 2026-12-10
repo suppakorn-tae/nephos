@@ -45,10 +45,6 @@ impl TaskKind {
         matches!(self, Self::Create | Self::Other)
     }
 
-    pub(crate) fn is_removal(self) -> bool {
-        matches!(self, Self::Stop | Self::Destroy)
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Download => "template download",

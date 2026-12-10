@@ -47,13 +47,18 @@ async fn stale_reconcile_cannot_allocate_once_project_delete_starts() {
 
 #[tokio::test]
 async fn stale_reconcile_cannot_reallocate_after_recursive_delete() {
-    let Some(f) = Fixture::new([]).await else {
+    let Some((f, host, mut stale)) = super::follow::built([
+        Call::Find(Some("node-1")),
+        Call::State("stopped", None),
+        Call::Destroy(true),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
+        Call::Find(None),
+    ])
+    .await
+    else {
         return;
     };
-    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    let mut stale = f.resource().await;
-    assert_eq!(stale.status.ct_vmid, Some(DEFAULT_VMID_MIN as u32));
-    f.host("node-1").await;
 
     // Recursive deletion marks its snapshot in memory, including when its
     // VPC ancestor has no persisted deletion marker of its own.
@@ -63,7 +68,7 @@ async fn stale_reconcile_cannot_reallocate_after_recursive_delete() {
         GatewayProvider.delete(&f.ctx(), &mut deleting).await,
         Outcome::Done
     );
-    assert_eq!(f.placement().await, Some((None, None)));
+    assert_eq!(f.placement().await, Some((None, Some(host))));
 
     // The engine has yet to remove the gateway row, and this worker loaded
     // its snapshot before deletion. Any Proxmox call fails the empty script.
@@ -74,7 +79,7 @@ async fn stale_reconcile_cannot_reallocate_after_recursive_delete() {
             Duration::from_secs(5)
         )
     );
-    assert_eq!(f.placement().await, Some((None, None)));
+    assert_eq!(f.placement().await, Some((None, Some(host))));
     let vmids: i64 = sqlx::query_scalar("select count(*) from vmids")
         .fetch_one(&f.pool)
         .await
@@ -93,11 +98,18 @@ async fn stale_reconcile_cannot_reallocate_after_recursive_delete() {
 
 #[tokio::test]
 async fn project_cascade_preserves_a_vmid_reused_after_gateway_delete() {
-    let Some(f) = Fixture::new([]).await else {
+    let Some((f, _, mut gateway)) = super::follow::built([
+        Call::Find(Some("node-1")),
+        Call::State("stopped", None),
+        Call::Destroy(true),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
+        Call::Find(None),
+    ])
+    .await
+    else {
         return;
     };
-    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    let mut gateway = f.resource().await;
     let project = gateway.project_id.as_uuid();
 
     // A gateway delete can commit its VMID release before the project gets
@@ -106,7 +118,7 @@ async fn project_cascade_preserves_a_vmid_reused_after_gateway_delete() {
         GatewayProvider.delete(&f.ctx(), &mut gateway).await,
         Outcome::Done
     );
-    assert_eq!(f.placement().await, Some((None, None)));
+    assert_eq!(f.placement().await.unwrap().0, None);
     let reused = allocate_vmid(&f.pool, VmidPurpose::Vm, DEFAULT_VMID_MIN)
         .await
         .unwrap();

@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pve_client::{Lxc, LxcCreate, LxcNet, PveClient, Result, Upid, VmStatus};
+use pve_client::{
+    Lxc, LxcCreate, LxcNet, PveClient, Result, TaskStatus, Upid, VmStatus, VmidOccupancy,
+};
 
 #[async_trait]
 pub trait GatewayPve: Send + Sync {
@@ -16,6 +18,10 @@ pub trait GatewayPve: Send + Sync {
 
     /// Polls a task until it stops or `timeout` passes (at least one poll).
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> Result<()>;
+
+    async fn task_status(&self, upid: &Upid) -> Result<TaskStatus>;
+
+    async fn vmid_occupancy(&self, vmid: u32) -> Result<VmidOccupancy>;
 
     async fn find_lxc(&self, vmid: u32) -> Result<Option<Lxc>>;
 
@@ -46,6 +52,14 @@ impl GatewayPve for PveClient {
 
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> Result<()> {
         PveClient::wait_task(self, upid, timeout).await
+    }
+
+    async fn task_status(&self, upid: &Upid) -> Result<TaskStatus> {
+        PveClient::task_status(self, upid).await
+    }
+
+    async fn vmid_occupancy(&self, vmid: u32) -> Result<VmidOccupancy> {
+        PveClient::vmid_occupancy(self, vmid).await
     }
 
     async fn find_lxc(&self, vmid: u32) -> Result<Option<Lxc>> {

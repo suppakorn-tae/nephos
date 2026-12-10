@@ -53,7 +53,7 @@ async fn defaults_to_128_without_a_setting() {
 async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     let mut calls = create_and_start("node-1");
     calls.truncate(3);
-    calls.push(Call::Task("vzcreate", Some("ERROR: boom")));
+    calls.push(Call::Task("vzcreate", None));
     let Some(f) = Fixture::new(calls).await else {
         return;
     };
@@ -64,12 +64,14 @@ async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
     let first = GatewayProvider.reconcile(&f.ctx(), &mut r).await;
-    assert!(matches!(first, Outcome::Failed(_)), "{first:?}");
+    assert!(matches!(first, Outcome::Wait(..)), "{first:?}");
     assert_eq!(f.memory_mib().await, Some(256));
 
     nephos_store::set_setting(&f.pool, "network.gateway_memory_mib", "512")
         .await
         .unwrap();
+    // The first create finishes, but another actor removes it before the retry.
+    f.pve.push([Call::Task("vzcreate", Some("OK"))]);
     // The template is already stored, so the retry skips `ensure_appliance`.
     f.pve.push(create_and_start("node-1").into_iter().skip(1));
     assert_eq!(

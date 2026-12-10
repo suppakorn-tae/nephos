@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nephos_core::provider::{Outcome, Provider, UserError, ValidationFailure};
 use nephos_core::resource::{Phase, Resource};
-use nephos_ipam::release_vmid_in;
 use nephos_store::gateways;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::stale::{self, CleanupMode};
 use crate::task::{TASK_BUDGET, TaskKind, pve_error, task_wait, transient_pve_error};
+use crate::teardown::{self, Target};
 use crate::{
     GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE,
 };
@@ -62,10 +62,10 @@ impl Provider for GatewayProvider {
             }
         };
 
-        match creation::await_active(ctx, r.id.as_uuid(), &mut r.status, deadline).await {
-            Ok(None) => {}
-            Ok(Some(error)) => return Outcome::Failed(error),
-            Err(outcome) => return outcome,
+        if !teardown::fallback_pending(&r.status)
+            && let Err(outcome) = await_provisioning(ctx, r, deadline).await
+        {
+            return outcome;
         }
 
         if r.status.template.is_none() {
@@ -99,7 +99,7 @@ impl Provider for GatewayProvider {
             ctx,
             r.id.as_uuid(),
             &mut r.status,
-            deadline,
+            Instant::now(),
             CleanupMode::Reconcile,
         )
         .await
@@ -146,42 +146,33 @@ impl Provider for GatewayProvider {
         if let Err(outcome) = creation::reload(&ctx.pool, id, &mut r.status).await {
             return outcome;
         }
-        let active_vmid = placed.and_then(|(vmid, host, _)| host.and(vmid));
+        let active_vmid = placed.and_then(|(vmid, _, _)| vmid);
         stale::transfer_task(&mut r.status, placed.and_then(|(_, _, stale)| stale));
         if r.status.ct_vmid != active_vmid.map(|vmid| vmid as u32)
             || r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download)
         {
             r.status.task = None;
         }
-        if let Some(vmid) = active_vmid {
-            r.status.ct_vmid = Some(vmid as u32);
-            let removal = r
-                .status
-                .task
-                .as_deref()
-                .is_some_and(|task| TaskKind::of(task).is_removal());
-            match creation::await_active(ctx, id, &mut r.status, deadline).await {
-                Ok(Some(error)) if removal => return Outcome::Failed(error),
-                // A failed create or start leaves nothing to wait for.
-                Ok(_) => {}
-                Err(outcome) => return outcome,
-            }
-        }
+        r.status.ct_vmid = active_vmid.map(|vmid| vmid as u32);
         if let Err(outcome) =
             stale::clean_stale(ctx, id, &mut r.status, deadline, CleanupMode::Delete).await
         {
             return outcome;
         }
         if let Some(vmid) = active_vmid
-            && let Err(outcome) =
-                steps::remove_container(ctx, id, &mut r.status, vmid as u32, deadline).await
+            && let Err(outcome) = teardown::remove(
+                ctx,
+                id,
+                &mut r.status,
+                vmid as u32,
+                Target::Active,
+                deadline,
+            )
+            .await
         {
             return outcome;
         }
         r.status.task = None;
-        if let Err(error) = mark_deleting_and_release_vmid(&ctx.pool, id).await {
-            return Outcome::Failed(error);
-        }
         r.status.ct_vmid = None;
         if let Some((_, Some(host_id), _)) = placed
             && let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await
@@ -189,6 +180,17 @@ impl Provider for GatewayProvider {
             return Outcome::Failed(database_error(error));
         }
         Outcome::Done
+    }
+}
+
+async fn await_provisioning(
+    ctx: &GatewayCtx,
+    r: &mut Resource<GatewaySpec, GatewayStatus>,
+    deadline: Instant,
+) -> Result<(), Outcome> {
+    match creation::await_active(ctx, r.id.as_uuid(), &mut r.status, deadline).await? {
+        Some(error) => Err(Outcome::Failed(error)),
+        None => Ok(()),
     }
 }
 
@@ -282,6 +284,12 @@ async fn allocate_and_place(
             && reassigned
         {
             let (active, outgoing) = stale::reserve_move_vmid(&mut tx, id, old_host, vmid).await?;
+            if outgoing.is_none() {
+                teardown::mark_fallback(&mut *tx, id, vmid as u32)
+                    .await
+                    .map_err(database_error)?;
+                status.fallback_vmid = Some(vmid as u32);
+            }
             (vmid, stale_vmid) = (active, outgoing.or(stale_vmid));
         }
         (Some((node, picked_host)), reassigned)
@@ -326,48 +334,6 @@ async fn mark_deleting(pool: &PgPool, id: Uuid) -> Result<(), UserError> {
     .await
     .map(drop)
     .map_err(database_error)
-}
-
-/// Releases the gateway's VMID, also in a deleting project: the project's
-/// resources are deleted through their providers before its finalize job runs
-/// the row cascade, so the cascade waits for this delete, never the reverse.
-async fn mark_deleting_and_release_vmid(pool: &PgPool, id: Uuid) -> Result<(), UserError> {
-    let mut tx = pool.begin().await.map_err(database_error)?;
-    // Only for the lock order (project, then gateway rows), the same as
-    // allocation and the cascade take, so a cascade that still runs, for
-    // whatever reason, serializes with this release.
-    lock_project_for_vmid(&mut tx, id).await?;
-
-    // Recursive deletion may only mark the engine's in-memory resource.
-    // Persist the marker with the release, locking the resource before its
-    // subtype to follow the order used when the rows are deleted.
-    sqlx::query(
-        "update resources set phase = 'deleting', deleting_at = now(), updated_at = now()
-         where id = $1 and deleting_at is null",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(database_error)?;
-    let vmid: Option<Option<i32>> =
-        sqlx::query_scalar("select ct_vmid from vpc_gateways where id = $1 for update")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(database_error)?;
-    if let Some(Some(vmid)) = vmid {
-        // Clear the foreign key before removing the allocation.
-        sqlx::query("update vpc_gateways set ct_vmid = null where id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        release_vmid_in(&mut tx, vmid)
-            .await
-            .map_err(database_error)?;
-    }
-    tx.commit().await.map_err(database_error)?;
-    Ok(())
 }
 
 pub(crate) async fn lock_project_for_vmid(

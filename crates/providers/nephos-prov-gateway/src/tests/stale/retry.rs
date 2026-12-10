@@ -51,8 +51,12 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
         Call::Task("vzcreate", None),
         Call::EnsureError("node-2", 503, "retry the template"),
         Call::Ensure("node-2", false),
-        Call::FindVmid(ACTIVE, None),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(ACTIVE),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
         Call::FindVmid(ACTIVE, None),
         Call::FindVmid(STALE, None),
         Call::CreateResponseLost,
@@ -98,7 +102,7 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
     assert_eq!(stored_pair(&f).await, (None, None));
     let mut deleting = f.resource().await;
     assert_eq!(deleting.status.ct_vmid, Some(ACTIVE));
-    assert_eq!(deleting.status.task, before_move.status.task);
+    assert_eq!(deleting.status.task, None);
     assert_eq!(
         deleting.status.pending_create_vmids.as_deref(),
         Some(&[STALE][..])
@@ -128,15 +132,19 @@ async fn inconclusive_stale_lookups_allow_replacement_container_and_network_chec
         Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
         Call::FindVmidError(ACTIVE, 595),
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::FindVmid(STALE, Some("node-2")),
         Call::FindVmidError(ACTIVE, 595),
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::FindVmid(STALE, Some("node-2")),
         Call::FindVmidError(ACTIVE, 404),
     ])
     .await

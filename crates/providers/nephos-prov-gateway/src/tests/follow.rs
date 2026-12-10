@@ -9,6 +9,7 @@ fn running(sync: bool) -> Vec<Call> {
         Call::Find(Some("node-1")),
         Call::State("running", None),
         Call::SetNets(sync),
+        Call::Find(Some("node-1")),
     ]
 }
 
@@ -77,7 +78,8 @@ async fn adding_a_subnet_adds_a_leg_and_bumps_the_host() {
 
 #[tokio::test]
 async fn a_failed_bump_after_a_leg_change_bumps_on_the_next_run() {
-    let Some((f, host, mut r)) = built(running(true).into_iter().chain(running(false))).await
+    let Some((f, host, mut r)) =
+        built(running(true).into_iter().take(3).chain(running(false))).await
     else {
         return;
     };
@@ -144,8 +146,8 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
         Call::State("running", Some("backup")),
     ]
     .into_iter()
-    .chain(running(true))
-    .chain(running(false))
+    .chain(running(true).into_iter().take(3))
+    .chain(running(false).into_iter().take(3))
     .chain([Call::Stop(true), Call::Task("vzstop", Some("OK"))])
     .chain([
         Call::Find(Some("node-1")),
@@ -153,9 +155,11 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
         Call::SetNets(false),
         Call::Find(Some("node-1")),
         Call::State("stopped", None),
+        Call::Find(Some("node-1")),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
         Call::SetNets(true),
+        Call::Find(Some("node-1")),
     ]);
     let Some((f, host, mut r)) = built(calls).await else {
         return;
@@ -220,7 +224,9 @@ async fn a_deleted_container_is_recreated() {
         Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {
@@ -246,7 +252,9 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
         Call::FindVmid(DEFAULT_VMID_MIN as u32 + 1, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
     ])
     .await
     else {
@@ -318,9 +326,13 @@ async fn a_leftover_on_a_node_without_a_host_row_is_removed() {
         Call::Task("vzstop", Some("OK")),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
+        Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {

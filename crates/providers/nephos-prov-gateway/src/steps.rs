@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::provider::database_error;
 use crate::task::{pve_call_failed, run_task};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
-use crate::{creation, follow};
+use crate::{creation, follow, teardown};
 
 /// Steps 4-7: legs, create, start and host config.
 pub(crate) async fn provision(
@@ -42,23 +42,29 @@ pub(crate) async fn provision(
         return waiting_for_subnet();
     }
 
-    let existing = match ctx.pve.find_lxc(vmid).await {
-        Ok(existing) => existing,
-        Err(error) => return pve_call_failed("find the gateway container", error),
+    let destroying = teardown::has_destroy(&r.status, vmid);
+    let existing = if destroying {
+        None
+    } else {
+        match ctx.pve.find_lxc(vmid).await {
+            Ok(existing) => existing,
+            Err(_) if teardown::fallback_pending(&r.status) => return teardown::awaiting_proof(),
+            Err(error) => return pve_call_failed("find the gateway container", error),
+        }
     };
     let create = match existing {
         Some(lxc) if lxc.node == node => false,
         _ if !has_subnets => return waiting_for_subnet(),
-        Some(lxc) => {
-            // A leftover from an earlier host. Remove it before creating here.
+        prior if prior.is_some() || teardown::fallback_pending(&r.status) => {
+            let old_node = prior.as_ref().map(|lxc| lxc.node.as_str());
             if let Err(outcome) =
-                follow::clear_leftover(ctx, id, &mut r.status, vmid, &lxc.node, deadline).await
+                follow::clear_leftover(ctx, id, &mut r.status, vmid, old_node, deadline).await
             {
                 return outcome;
             }
             true
         }
-        None => {
+        _ => {
             follow::note_missing(&mut r.status);
             true
         }
@@ -89,6 +95,9 @@ pub(crate) async fn provision(
         if let Err(outcome) = creation::submit(ctx, id, &mut r.status, &req, deadline).await {
             return outcome;
         }
+        if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
+            return outcome;
+        }
     }
     r.status.created = true;
 
@@ -108,6 +117,9 @@ pub(crate) async fn provision(
     }
     if has_subnets && state.power() != PowerState::Running {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
+            return outcome;
+        }
+        if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
             return outcome;
         }
         let upid = match ctx.pve.start_lxc(vmid).await {
@@ -134,6 +146,9 @@ pub(crate) async fn provision(
         }
     }
 
+    if has_subnets && let Err(outcome) = require_selected_node(ctx, vmid, node).await {
+        return outcome;
+    }
     if r.status.config_bumped_generation != Some(r.generation) {
         if let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await {
             return Outcome::Failed(database_error(error));
@@ -184,32 +199,17 @@ async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
     })
 }
 
-/// Stops and deletes container `vmid`, waiting on each task. A no-op when it
-/// is already gone.
-pub(crate) async fn remove_container(
-    ctx: &GatewayCtx,
-    id: Uuid,
-    status: &mut GatewayStatus,
-    vmid: u32,
-    deadline: Instant,
-) -> Result<(), Outcome> {
+async fn require_selected_node(ctx: &GatewayCtx, vmid: u32, node: &str) -> Result<(), Outcome> {
     match ctx.pve.find_lxc(vmid).await {
-        Ok(Some(_)) => {
-            let state = removable_state(ctx, vmid).await?;
-            creation::confirm(&ctx.pool, id, status, vmid).await?;
-            remove_unlocked(ctx, &mut status.task, vmid, &state, deadline).await?;
-            match ctx.pve.find_lxc(vmid).await {
-                Ok(None) => Ok(()),
-                Ok(Some(_)) => Err(Outcome::Wait(
-                    "waiting for the gateway container to disappear".into(),
-                    Duration::from_secs(5),
-                )),
-                Err(error) => Err(pve_call_failed("confirm gateway container removal", error)),
-            }
-        }
-        Ok(None) if creation::unresolved(status, vmid) => Err(creation::unresolved_create()),
-        Ok(None) => Ok(()),
-        Err(error) => Err(pve_call_failed("find the gateway container", error)),
+        Ok(Some(lxc)) if lxc.node == node => Ok(()),
+        Ok(_) => Err(Outcome::Wait(
+            "waiting for the gateway container on the selected host".into(),
+            Duration::from_secs(5),
+        )),
+        Err(error) => Err(pve_call_failed(
+            "confirm the gateway container location",
+            error,
+        )),
     }
 }
 
@@ -221,29 +221,6 @@ pub(crate) async fn removable_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmSta
         return Err(locked(lock));
     }
     Ok(state)
-}
-
-pub(crate) async fn remove_unlocked(
-    ctx: &GatewayCtx,
-    checkpoint: &mut Option<String>,
-    vmid: u32,
-    state: &VmStatus,
-    deadline: Instant,
-) -> Result<(), Outcome> {
-    if state.power() != PowerState::Stopped {
-        let upid = ctx
-            .pve
-            .stop_lxc(vmid)
-            .await
-            .map_err(|error| pve_call_failed("stop the gateway container", error))?;
-        run_task(ctx.pve.as_ref(), checkpoint, upid, deadline).await?;
-    }
-    let upid = ctx
-        .pve
-        .delete_lxc(vmid)
-        .await
-        .map_err(|error| pve_call_failed("delete the gateway container", error))?;
-    run_task(ctx.pve.as_ref(), checkpoint, upid, deadline).await
 }
 
 /// Whether a reconcile of gateway `id` may still be running in another job.
@@ -378,7 +355,9 @@ async fn no_default_storage(pool: &PgPool, host_id: Uuid) -> Outcome {
 async fn container_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
     match ctx.pve.lxc_status(vmid).await {
         Ok(state) => Ok(state),
-        Err(PveError::Guard(GuardViolation::NotInPool { .. })) => Err(Outcome::Wait(
+        Err(
+            PveError::Guard(GuardViolation::NotInPool { .. }) | PveError::Api { status: 404, .. },
+        ) => Err(Outcome::Wait(
             "gateway container disappeared".into(),
             Duration::from_secs(5),
         )),

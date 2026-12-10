@@ -53,9 +53,12 @@ pub(super) fn create_and_start(node: &'static str) -> Vec<Call> {
         Call::Find(None),
         Call::Create(node),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some(node)),
         Call::State("stopped", None),
+        Call::Find(Some(node)),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
+        Call::Find(Some(node)),
     ]
 }
 
@@ -142,9 +145,11 @@ async fn a_retry_after_create_does_not_create_twice() {
         Call::Task("vzcreate", Some("OK")),
         Call::Find(Some("node-1")),
         Call::State("stopped", None),
+        Call::Find(Some("node-1")),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
         Call::SetNets(false),
+        Call::Find(Some("node-1")),
         // A retry that lost its checkpoint waits for Proxmox's lock.
         Call::Find(Some("node-1")),
         Call::State("stopped", Some("create")),
@@ -177,12 +182,15 @@ async fn starts_a_stopped_container() {
         Call::Ensure("node-1", false),
         Call::Find(Some("node-1")),
         Call::State("stopped", None),
+        Call::Find(Some("node-1")),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
         Call::SetNets(false),
         Call::Find(Some("node-1")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {
@@ -206,6 +214,7 @@ async fn bumps_the_host_config_once_per_generation() {
             Call::Find(Some("node-1")),
             Call::State("running", None),
             Call::SetNets(false),
+            Call::Find(Some("node-1")),
         ]
     };
     let mut calls = vec![Call::Ensure("node-1", false)];
@@ -239,11 +248,16 @@ async fn a_leftover_on_another_node_is_removed_before_create() {
         Call::Task("vzstop", Some("OK")),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
+        Call::Find(None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("stopped", None),
+        Call::Find(Some("node-2")),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
+        Call::Find(Some("node-2")),
     ])
     .await
     else {
@@ -310,6 +324,7 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
         Call::State("stopped", None),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
         Call::Find(None),
     ]);
     let Some(f) = Fixture::new(calls).await else {
@@ -362,6 +377,7 @@ async fn delete_in_deleting_project_removes_container_and_releases_vmid() {
         Call::State("stopped", None),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
         Call::Find(None),
     ]);
     let Some(f) = Fixture::new(calls).await else {
@@ -442,6 +458,7 @@ async fn recursive_delete_waits_for_a_running_gateway_reconcile() {
         Call::Task("vzstop", Some("OK")),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
         Call::Find(None),
     ]);
     let Some(f) = Fixture::new(calls).await else {
@@ -519,7 +536,9 @@ async fn a_container_gone_after_find_waits() {
         Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {
@@ -549,7 +568,9 @@ async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
         Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {
@@ -581,9 +602,11 @@ async fn a_lost_container_task_rechecks_proxmox() {
         Call::TaskError("vzcreate", 400, missing_task),
         Call::Find(Some("node-1")),
         Call::State("stopped", None),
+        Call::Find(Some("node-1")),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
         Call::SetNets(false),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {

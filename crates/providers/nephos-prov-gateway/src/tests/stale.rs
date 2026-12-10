@@ -7,6 +7,7 @@ use crate::stale::{CleanupMode, clean_stale, old_host_unreachable};
 use super::follow::built;
 use super::*;
 
+mod proof;
 mod retry;
 
 const ACTIVE: u32 = DEFAULT_VMID_MIN as u32;
@@ -61,7 +62,9 @@ async fn a_move_takes_a_new_vmid_and_remembers_the_old_one() {
         Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
         Call::Ensure("node-3", false),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::FindVmid(STALE, Some("node-2")),
@@ -123,8 +126,9 @@ async fn the_stale_container_is_removed_once_its_host_is_healthy() {
         Call::FindVmid(STALE, Some("node-2")),
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("stopped", None),
-        Call::DestroyVmid(STALE),
-        Call::Task("vzdestroy", Some("OK")),
+        Call::DestroyVmidOn(STALE, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
         Call::FindVmid(STALE, None),
     ])
     .await
@@ -169,10 +173,21 @@ async fn a_stale_container_on_an_unhealthy_host_is_left_alone() {
 
 #[tokio::test]
 async fn a_stale_vmid_without_a_container_is_released() {
-    let Some((f, _, mut r)) = built([Call::FindVmid(STALE, None)]).await else {
+    let Some((f, _, mut r)) = built([
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
+        Call::FindVmid(STALE, None),
+    ])
+    .await
+    else {
         return;
     };
     seed_stale(&f).await;
+    f.host("node-2").await;
+    r.status.stale_task = Some(crate::stale::StaleTask {
+        vmid: STALE as i32,
+        upid: destroy_upid("node-2", STALE).to_string(),
+    });
     assert_eq!(clean(&f, &mut r.status).await, Ok(()));
     assert_eq!(stored_pair(&f).await, (None, None));
     assert_eq!(reserved(&f).await, [ACTIVE as i32]);
@@ -208,9 +223,10 @@ async fn running_cleanup_twice_releases_once() {
     let Some((f, _, mut r)) = built([
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("stopped", None),
-        Call::DestroyVmid(STALE),
-        Call::TaskError("vzdestroy", 400, r#"{"upid":"no such task"}"#),
-        Call::FindVmid(STALE, Some("node-2")),
+        Call::DestroyVmidOn(STALE, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", None),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
         Call::FindVmid(STALE, None),
     ])
     .await
@@ -219,10 +235,7 @@ async fn running_cleanup_twice_releases_once() {
     };
     seed_stale(&f).await;
     f.host("node-2").await;
-    assert!(matches!(
-        clean(&f, &mut r.status).await,
-        Err(Outcome::Wait(..))
-    ));
+    assert_eq!(clean(&f, &mut r.status).await, Ok(()));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     assert_eq!(clean(&f, &mut r.status).await, Ok(()));
     assert_eq!(reserved(&f).await, [ACTIVE as i32]);
@@ -243,19 +256,25 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
         Call::State("stopped", None),
         Call::DestroyVmidOn(STALE, "node-2"),
         Call::TaskOn("node-2", "vzdestroy", None),
-        // The old host is unavailable. The lookup does not confirm absence.
-        Call::FindVmidError(STALE, 595),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(false),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        // The old host is unavailable while the replacement is rebuilt.
         Call::FindVmid(ACTIVE, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
         // The host recovered; the saved stale task can finish.
-        Call::FindVmid(STALE, Some("node-2")),
         Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
         Call::FindVmid(STALE, None),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::FindVmid(ACTIVE, Some("node-1")),
     ])
     .await
     else {
@@ -264,10 +283,7 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
     seed_stale(&f).await;
     let old_host = f.host("node-2").await;
 
-    assert_eq!(
-        f.reconcile(&mut r).await,
-        Outcome::Wait("gateway container delete".into(), Duration::from_secs(5)),
-    );
+    assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.task, None);
     sqlx::query("update resources set status = $2 where id = $1")
         .bind(f.id)
@@ -278,8 +294,9 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
     r.status = f.status().await;
     let checkpoint = r
         .status
-        .stale_task
-        .clone()
+        .removals
+        .get(&STALE)
+        .cloned()
         .expect("checkpointed stale task");
     sqlx::query("update hosts set agent_seen_at = null where id = $1")
         .bind(old_host)
@@ -289,7 +306,7 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
 
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.pve.created().last().unwrap().vmid, ACTIVE);
-    assert_eq!(r.status.stale_task, Some(checkpoint));
+    assert_eq!(r.status.removals.get(&STALE), Some(&checkpoint));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
 
     sqlx::query("update hosts set agent_seen_at = now() where id = $1")
@@ -298,7 +315,7 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
         .await
         .unwrap();
     assert_eq!(f.reconcile(&mut r).await, watching());
-    assert_eq!(r.status.stale_task, None);
+    assert!(r.status.removals.is_empty());
     assert_eq!(stored_pair(&f).await, (None, None));
     assert_eq!(reserved(&f).await, [ACTIVE as i32]);
     f.pve.assert_finished();
@@ -308,12 +325,18 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
 async fn delete_reads_the_new_active_id_after_an_in_flight_move_commits() {
     let (old_vmid, new_vmid) = (ACTIVE, STALE);
     let Some((f, _, mut r)) = built([
+        Call::FindVmid(old_vmid, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(old_vmid),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(old_vmid, VmidOccupancy::Free),
         Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("stopped", None),
         Call::DestroyVmid(new_vmid),
-        Call::TaskError("vzdestroy", 400, r#"{"upid":"no such task"}"#),
-        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::Task("vzdestroy", None),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(new_vmid, VmidOccupancy::Free),
         Call::FindVmid(new_vmid, None),
     ])
     .await
@@ -400,38 +423,42 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
         Call::Ensure("node-2", false),
-        Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
         // The move committed, but the previously persisted status is old.
         Call::Ensure("node-2", false),
-        Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::FindVmid(new_vmid, Some("node-2")),
         // A task without a log remains inconclusive even after the host recovers.
-        Call::FindVmid(old_vmid, None),
         Call::TaskError("vzcreate", 400, r#"{"upid":"no such task"}"#),
+        Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
-        Call::FindVmid(old_vmid, None),
+        Call::FindVmid(new_vmid, Some("node-2")),
         Call::TaskError("vzcreate", 400, r#"{"upid":"no such task"}"#),
+        Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
-        Call::FindVmid(old_vmid, None),
+        Call::FindVmid(new_vmid, Some("node-2")),
         Call::Task("vzcreate", Some("OK")),
         Call::FindVmid(old_vmid, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(old_vmid),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(old_vmid, VmidOccupancy::Free),
         Call::FindVmid(old_vmid, None),
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::FindVmid(new_vmid, Some("node-2")),
     ])
     .await
     else {
@@ -477,25 +504,29 @@ async fn a_failed_outgoing_start_still_allows_stale_removal() {
         Call::FindVmid(ACTIVE, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("stopped", None),
+        Call::Find(Some("node-1")),
         Call::Start(true),
         Call::Task("vzstart", None),
         Call::Ensure("node-2", false),
-        Call::FindVmid(ACTIVE, Some("node-1")),
         Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
-        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::Find(Some("node-2")),
         Call::Task("vzstart", Some("start failed")),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(ACTIVE),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
         Call::FindVmid(ACTIVE, None),
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("running", None),
         Call::SetNets(false),
+        Call::FindVmid(STALE, Some("node-2")),
     ])
     .await
     else {
@@ -541,17 +572,21 @@ async fn a_move_quarantines_a_create_without_a_durable_upid() {
         Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
         Call::FindVmid(ACTIVE, None),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(ACTIVE),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
         Call::FindVmid(ACTIVE, None),
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("stopped", None),
-        Call::DestroyVmid(STALE),
-        Call::Task("vzdestroy", Some("OK")),
+        Call::DestroyVmidOn(STALE, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(STALE, VmidOccupancy::Free),
         Call::FindVmid(STALE, None),
     ])
     .await
@@ -603,7 +638,9 @@ async fn a_move_quarantines_an_absent_vmid_from_before_create_tracking() {
         Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
     ])
     .await
     else {
@@ -629,47 +666,6 @@ async fn a_move_quarantines_an_absent_vmid_from_before_create_tracking() {
 }
 
 #[tokio::test]
-async fn delete_releases_an_absent_stale_container_after_its_destroy_timeout() {
-    let Some((f, _, mut r)) = built([
-        Call::FindVmid(STALE, Some("node-2")),
-        Call::State("stopped", None),
-        Call::DestroyVmidOn(STALE, "node-2"),
-        Call::TaskOn("node-2", "vzdestroy", None),
-        Call::FindVmid(STALE, None),
-        Call::FindVmid(ACTIVE, None),
-    ])
-    .await
-    else {
-        return;
-    };
-    seed_stale(&f).await;
-    let old_host = f.host("node-2").await;
-    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
-    assert!(r.status.stale_task.is_some());
-    sqlx::query("update resources set status = $2 where id = $1")
-        .bind(f.id)
-        .bind(Json(&r.status))
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
-    sqlx::query("delete from hosts where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        GatewayProvider.delete(&f.ctx(), &mut r).await,
-        Outcome::Done
-    );
-    assert_eq!(r.status.stale_task, None);
-    assert_eq!(stored_pair(&f).await, (None, None));
-    assert!(reserved(&f).await.is_empty());
-    f.pve.assert_finished();
-}
-
-#[tokio::test]
 async fn stale_cleanup_uses_the_actual_holder_after_a_fallback_move() {
     let (a, b) = (ACTIVE, STALE);
     let Some((f, host1, mut r)) = built([
@@ -678,9 +674,16 @@ async fn stale_cleanup_uses_the_actual_holder_after_a_fallback_move() {
         Call::FindVmid(b, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
         // Fallback placement reuses b, which is still on the unavailable node-2.
         Call::Ensure("node-1", false),
+        Call::FindVmid(a, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(a),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(a, VmidOccupancy::Free),
         Call::FindVmid(a, None),
         Call::FindVmid(b, Some("node-2")),
         // The next move records desired node-1, but b is still on node-2.
@@ -689,11 +692,14 @@ async fn stale_cleanup_uses_the_actual_holder_after_a_fallback_move() {
         Call::State("stopped", None),
         Call::DestroyVmidOn(b, "node-2"),
         Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(b, VmidOccupancy::Free),
         Call::FindVmid(b, None),
         Call::FindVmid(a, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
     ])
     .await
     else {

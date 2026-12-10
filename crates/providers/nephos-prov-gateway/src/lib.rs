@@ -1,7 +1,7 @@
 //! The VPC gateway provider (NET-11): one unprivileged Debian LXC per VPC with
 //! a leg in every subnet (`.2`), DHCP/DNS configured by the host agent.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -14,6 +14,7 @@ mod pve;
 mod stale;
 mod steps;
 mod task;
+mod teardown;
 
 pub use pve::GatewayPve;
 
@@ -45,6 +46,12 @@ pub struct GatewayStatus {
     /// VMIDs with a possibly submitted create. Older status has no tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_create_vmids: Option<Vec<u32>>,
+    /// Destroy checkpoints and terminal results stay tied to their VMID across moves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) removals: BTreeMap<u32, teardown::DestroyAttempt>,
+    /// A move kept this VMID because the stale reservation was occupied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_vmid: Option<u32>,
     /// The generation whose container the host agent was told to configure.
     #[serde(default)]
     pub config_bumped_generation: Option<u64>,

@@ -8,12 +8,10 @@ use nephos_core::provider::Outcome;
 use nephos_core::resource::{Phase, Resource};
 use nephos_store::gateways;
 use pve_client::LxcNet;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::stale::old_host_unreachable;
-use crate::steps::{removable_state, remove_unlocked};
+use crate::teardown::{self, Target};
 use crate::{GatewayCtx, GatewaySpec, GatewayStatus};
 
 /// How often a ready gateway checks its container and legs. The engine has no
@@ -37,22 +35,22 @@ pub(crate) fn note_missing(status: &mut GatewayStatus) {
     }
 }
 
-/// Removes a leftover container on `old_node` before the gateway is created
-/// on its new host. Wait for an unhealthy node that still holds the active ID.
+/// Proves the old placement gone before reusing its VMID on the selected host.
 pub(crate) async fn clear_leftover(
     ctx: &GatewayCtx,
     id: Uuid,
     status: &mut GatewayStatus,
     vmid: u32,
-    old_node: &str,
+    old_node: Option<&str>,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    if !node_is_healthy(&ctx.pool, old_node).await? {
-        return Err(old_host_unreachable());
+    if status.fallback_vmid != Some(vmid) {
+        teardown::mark_fallback(&ctx.pool, id, vmid)
+            .await
+            .map_err(db_failed)?;
+        status.fallback_vmid = Some(vmid);
     }
-    let state = removable_state(ctx, vmid).await?;
-    crate::creation::confirm(&ctx.pool, id, status, vmid).await?;
-    remove_unlocked(ctx, &mut status.task, vmid, &state, deadline).await
+    teardown::remove(ctx, id, status, vmid, Target::Fallback(old_node), deadline).await
 }
 
 /// Points the container's legs at the VPC's live subnets and bumps the host
@@ -124,20 +122,4 @@ pub(crate) async fn stop_without_subnets(
         .await
         .map_err(|error| crate::task::pve_call_failed("stop the gateway container", error))?;
     crate::task::run_task(ctx.pve.as_ref(), &mut status.task, upid, deadline).await
-}
-
-/// Whether to attempt cleanup on `node`. A node without a host row is tried
-/// because there is no host health record indicating it should be skipped.
-async fn node_is_healthy(pool: &PgPool, node: &str) -> Result<bool, Outcome> {
-    let host: Option<Uuid> = sqlx::query_scalar("select id from hosts where pve_node = $1")
-        .bind(node)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| Outcome::Failed(database_error(error)))?;
-    let Some(host) = host else {
-        return Ok(true);
-    };
-    gateways::host_is_healthy(pool, host)
-        .await
-        .map_err(|error| Outcome::Failed(database_error(error)))
 }

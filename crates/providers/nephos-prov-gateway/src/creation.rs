@@ -52,23 +52,31 @@ pub(crate) async fn submit(
     let saved = sqlx::query(
         "update resources set status = jsonb_set(status - array_remove(array[
              case when status->'ct_vmid' = $3 then 'task' end,
-             case when status#>'{stale_task,vmid}' = $3 then 'stale_task' end
-         ], null), '{pending_create_vmids}', $2)
-         where id = $1 and deleting_at is null",
+             case when status#>'{stale_task,vmid}' = $3 then 'stale_task' end,
+             case when status->'fallback_vmid' = $3 then 'fallback_vmid' end
+         ], null) #- array['removals', $4], '{pending_create_vmids}', $2)
+         where id = $1 and deleting_at is null
+           and status #> array['removals', $4] is not distinct from $5",
     )
     .bind(id)
     .bind(Json(&pending))
     .bind(Json(request.vmid))
+    .bind(request.vmid.to_string())
+    .bind(status.removals.get(&request.vmid).map(Json))
     .execute(&ctx.pool)
     .await
     .map_err(|error| Outcome::Failed(database_error(error)))?;
     if saved.rows_affected() == 0 {
         return Err(Outcome::Wait(
-            "gateway deletion is in progress".into(),
+            "gateway deletion or removal state changed".into(),
             Duration::from_secs(5),
         ));
     }
     status.pending_create_vmids = Some(pending);
+    status.removals.remove(&request.vmid);
+    if status.fallback_vmid == Some(request.vmid) {
+        status.fallback_vmid = None;
+    }
     match ctx.pve.create_lxc(request).await {
         Ok(upid) => status.task = upid.map(|upid| upid.to_string()),
         Err(error) => {
@@ -85,8 +93,7 @@ pub(crate) async fn submit(
     }
 }
 
-/// A terminal create task resolves the intent. A missing task log still
-/// permits checking the container, but a lookup of absence proves too little.
+/// A failed or missing create can leave a config outside the pool. Keep its intent.
 pub(crate) async fn await_active(
     ctx: &GatewayCtx,
     id: Uuid,
@@ -96,7 +103,10 @@ pub(crate) async fn await_active(
     let is_create = create_task(status);
     match poll_checkpoint(ctx.pve.as_ref(), &mut status.task, deadline).await? {
         Completion::Finished(error) => {
-            if is_create && let Some(vmid) = status.ct_vmid {
+            if is_create
+                && error.is_none()
+                && let Some(vmid) = status.ct_vmid
+            {
                 confirm(&ctx.pool, id, status, vmid).await?;
             }
             Ok(error)
@@ -110,8 +120,7 @@ pub(crate) async fn await_active(
     }
 }
 
-/// Record a confirmed task result or an unlocked container. Write it before
-/// removal so a crash after destroy can still release a now-absent VMID.
+/// Record a successful create or an unlocked container found on the selected node.
 pub(crate) async fn confirm(
     pool: &PgPool,
     id: Uuid,
@@ -159,5 +168,7 @@ pub(crate) async fn reload(
     (status.ct_vmid, status.task) = (saved.ct_vmid, saved.task);
     status.stale_task = saved.stale_task;
     status.pending_create_vmids = saved.pending_create_vmids;
+    status.removals = saved.removals;
+    status.fallback_vmid = saved.fallback_vmid;
     Ok(())
 }
