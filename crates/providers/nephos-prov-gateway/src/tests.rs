@@ -39,6 +39,7 @@ fn gateway_cores_match_the_store() {
 enum Call {
     Ensure(&'static str, bool),
     EnsureError(&'static str, u16, &'static str),
+    EnsureDuringDelete(PgPool, uuid::Uuid),
     Poll(&'static str, Option<&'static str>),
     PollError(&'static str, u16, &'static str),
     /// `find_lxc`: the node the container is on.
@@ -66,6 +67,7 @@ enum Call {
     DestroyVmid(u32),
     DestroyVmidOn(u32, &'static str),
     DestroyError(u16, &'static str),
+    DestroyPreflightUnavailable,
     DestroyRefused,
     /// A container task wait: task type and exit status (`None`: running).
     Task(&'static str, Option<&'static str>),
@@ -146,6 +148,14 @@ impl GatewayPve for FakePve {
                     status,
                     message: message.into(),
                 })
+            }
+            Call::EnsureDuringDelete(pool, id) => {
+                sqlx::query("update resources set deleting_at = now() where id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                Ok((VOLID.into(), None))
             }
             call => panic!("unexpected ensure, expected {call:?}"),
         }
@@ -333,6 +343,12 @@ impl GatewayPve for FakePve {
                 status,
                 message: message.into(),
             }),
+            Call::DestroyPreflightUnavailable => Err(pve_client::Error::LxcDeletePreflight(
+                Box::new(pve_client::Error::Api {
+                    status: 503,
+                    message: "pool lookup unavailable".into(),
+                }),
+            )),
             Call::DestroyRefused => Err(pve_client::GuardViolation::MissingTag {
                 vmid,
                 tag: "nephos".into(),
@@ -541,7 +557,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn allocates_one_vmid_and_keeps_it_on_retry() {
-    let Some(f) = Fixture::new(create::create_and_start("node-1")).await else {
+    let Some(f) = Fixture::new([Call::CreateResponseLost]).await else {
         return;
     };
     sqlx::query(
@@ -563,14 +579,26 @@ async fn allocates_one_vmid_and_keeps_it_on_retry() {
         .execute(&f.pool)
         .await
         .unwrap();
-    let (first, second) = tokio::join!(
-        creation::reserve_initial_vmid(&f.pool, f.id, host),
-        creation::reserve_initial_vmid(&f.pool, f.id, host),
+    let (ctx, mut first, mut second) =
+        (f.ctx(), GatewayStatus::default(), GatewayStatus::default());
+    let build = |vmid| LxcCreate::new("node-1", vmid, VOLID);
+    let deadline = std::time::Instant::now();
+    let outcomes = tokio::join!(
+        creation::submit(&ctx, f.id, host, &mut first, build, deadline),
+        creation::submit(&ctx, f.id, host, &mut second, build, deadline),
     );
-    assert_eq!(first.unwrap(), 20_000);
-    assert_eq!(second.unwrap(), 20_000);
-    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
-    assert_eq!(f.status().await.ct_vmid, Some(20_000));
+    assert!(matches!(
+        outcomes,
+        (Err(Outcome::Wait(..)), Err(Outcome::Wait(..)))
+    ));
+    assert_eq!(
+        [first.ct_vmid, second.ct_vmid]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        [20_000]
+    );
+    assert_eq!(f.status().await.pending_create_vmids, Some(vec![20_000]));
     assert_eq!(f.placement().await, Some((Some(20_000), Some(host))));
     let vmids: Vec<(i32, String)> = sqlx::query_as("select vmid, purpose::text from vmids")
         .fetch_all(&f.pool)

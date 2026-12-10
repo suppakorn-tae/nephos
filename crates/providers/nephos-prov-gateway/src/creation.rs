@@ -5,65 +5,51 @@ use std::time::{Duration, Instant};
 use nephos_core::provider::{Outcome, UserError};
 use nephos_store::gateways;
 use pve_client::{Error as PveError, LxcCreate};
-use sqlx::{PgPool, types::Json};
+use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::provider::{database_error, lock_project_for_vmid};
 use crate::task::{Completion, TaskKind, poll_checkpoint, pve_call_failed};
 use crate::{GatewayCtx, GatewayStatus, stale, steps};
 
-/// Reserves the first VMID after provisioning has a host, template and subnet.
-pub(crate) async fn reserve_initial_vmid(
-    pool: &PgPool,
-    id: Uuid,
-    host_id: Uuid,
-) -> Result<u32, Outcome> {
+/// Reserves a fresh VMID in the same transaction that will record create intent.
+async fn reserve_vmid(db: &mut PgConnection, id: Uuid, host_id: Uuid) -> Result<u32, Outcome> {
     let failed = |error| Outcome::Failed(database_error(error));
-    let mut tx = pool.begin().await.map_err(failed)?;
-    if lock_project_for_vmid(&mut tx, id)
+    if lock_project_for_vmid(db, id)
         .await
         .map_err(Outcome::Failed)?
     {
         return Err(steps::deletion_in_progress());
     }
-    let vmid: Option<Option<i32>> = sqlx::query_scalar(
-        "select ct_vmid from vpc_gateways where id = $1 and host_id = $2 for update",
+    let unallocated: Option<bool> = sqlx::query_scalar(
+        "select ct_vmid is null from vpc_gateways where id = $1 and host_id = $2 for update",
     )
     .bind(id)
     .bind(host_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *db)
     .await
     .map_err(failed)?;
-    steps::ensure_wanted(&mut *tx, id).await?;
-    let Some(vmid) = vmid else {
-        return Err(placement_changed());
-    };
-    if !gateways::host_is_healthy(&mut *tx, host_id)
-        .await
-        .map_err(|error| Outcome::Failed(database_error(error)))?
+    steps::ensure_wanted(&mut *db, id).await?;
+    if unallocated != Some(true)
+        || !gateways::host_is_healthy(&mut *db, host_id)
+            .await
+            .map_err(|error| Outcome::Failed(database_error(error)))?
     {
-        return Err(placement_changed());
+        return Err(Outcome::Wait(
+            "gateway placement changed".into(),
+            Duration::from_secs(5),
+        ));
     }
-    let vmid = if let Some(vmid) = vmid {
-        vmid
-    } else {
-        let vmid = stale::allocate_gateway_vmid(&mut tx)
-            .await
-            .map_err(Outcome::Failed)?;
-        sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1")
-            .bind(id)
-            .bind(vmid)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-        vmid
-    };
-    tx.commit().await.map_err(failed)?;
+    let vmid = stale::allocate_gateway_vmid(db)
+        .await
+        .map_err(Outcome::Failed)?;
+    sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1")
+        .bind(id)
+        .bind(vmid)
+        .execute(db)
+        .await
+        .map_err(failed)?;
     Ok(vmid as u32)
-}
-
-fn placement_changed() -> Outcome {
-    Outcome::Wait("gateway placement changed".into(), Duration::from_secs(5))
 }
 
 pub(crate) fn unresolved_create() -> Outcome {
@@ -93,15 +79,23 @@ pub(crate) fn unresolved(status: &GatewayStatus, vmid: u32) -> bool {
 pub(crate) async fn submit(
     ctx: &GatewayCtx,
     id: Uuid,
+    host_id: Uuid,
     status: &mut GatewayStatus,
-    request: &LxcCreate,
+    build: impl FnOnce(u32) -> LxcCreate + Send,
     deadline: Instant,
-) -> Result<(), Outcome> {
-    if unresolved(status, request.vmid) {
+) -> Result<u32, Outcome> {
+    let failed = |error| Outcome::Failed(database_error(error));
+    let mut tx = ctx.pool.begin().await.map_err(failed)?;
+    let vmid = match status.ct_vmid {
+        Some(vmid) => vmid,
+        None => reserve_vmid(&mut tx, id, host_id).await?,
+    };
+    if unresolved(status, vmid) {
         return Err(unresolved_create());
     }
+    let request = build(vmid);
     let mut pending = status.pending_create_vmids.clone().unwrap_or_default();
-    pending.push(request.vmid);
+    pending.push(vmid);
     // A checkpoint for an earlier create of this VMID cannot resolve this one.
     // Preserve checkpoints for other VMIDs so they can still be cleaned up.
     let saved = sqlx::query(
@@ -115,36 +109,38 @@ pub(crate) async fn submit(
     )
     .bind(id)
     .bind(Json(&pending))
-    .bind(Json(request.vmid))
-    .bind(request.vmid.to_string())
-    .bind(status.removals.get(&request.vmid).map(Json))
-    .execute(&ctx.pool)
+    .bind(Json(vmid))
+    .bind(vmid.to_string())
+    .bind(status.removals.get(&vmid).map(Json))
+    .execute(&mut *tx)
     .await
-    .map_err(|error| Outcome::Failed(database_error(error)))?;
+    .map_err(failed)?;
     if saved.rows_affected() == 0 {
         return Err(Outcome::Wait(
             "gateway deletion or removal state changed".into(),
             Duration::from_secs(5),
         ));
     }
+    tx.commit().await.map_err(failed)?;
+    status.ct_vmid = Some(vmid);
     status.pending_create_vmids = Some(pending);
-    status.removals.remove(&request.vmid);
-    if status.fallback_vmid == Some(request.vmid) {
+    status.removals.remove(&vmid);
+    if status.fallback_vmid == Some(vmid) {
         status.fallback_vmid = None;
     }
-    match ctx.pve.create_lxc(request).await {
+    match ctx.pve.create_lxc(&request).await {
         Ok(upid) => status.task = upid.map(|upid| upid.to_string()),
         Err(error) => {
             // The client only returns these errors before submitting the POST.
             if matches!(error, PveError::Guard(_) | PveError::Config(_)) {
-                confirm(&ctx.pool, id, status, request.vmid).await?;
+                confirm(&ctx.pool, id, status, vmid).await?;
             }
             return Err(pve_call_failed("create the gateway container", error));
         }
     }
     match await_active(ctx, id, status, deadline).await? {
         Some(error) => Err(Outcome::Failed(error)),
-        None => Ok(()),
+        None => Ok(vmid),
     }
 }
 

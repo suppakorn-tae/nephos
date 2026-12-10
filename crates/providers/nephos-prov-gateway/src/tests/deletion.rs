@@ -6,6 +6,50 @@ use nephos_ipam::{VmidPurpose, allocate_vmid};
 use super::*;
 
 #[tokio::test]
+async fn delete_after_an_aborted_initial_create_intent_has_no_vmid_to_remove() {
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::Find(None),
+        Call::Find(None),
+    ])
+    .await
+    else {
+        return;
+    };
+    let host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    // Abort the transaction as the worker attempts its first durable intent.
+    sqlx::raw_sql(
+        "create function interrupt_gateway_intent() returns trigger language plpgsql as $$
+         begin
+             raise exception 'interrupted before persisting create intent';
+         end $$;
+         create trigger interrupt_gateway_intent before update on resources
+         for each row when (new.status->'pending_create_vmids'
+                             is distinct from old.status->'pending_create_vmids')
+         execute function interrupt_gateway_intent()",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut r = f.resource().await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Failed(_)));
+    assert!(f.pve.created().is_empty());
+    assert_eq!(f.status().await.pending_create_vmids, None);
+    let mut deleting = f.resource().await;
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut deleting).await,
+        Outcome::Done
+    );
+    assert_eq!(f.placement().await, Some((None, Some(host))));
+    let vmids: i64 = sqlx::query_scalar("select count(*) from vmids")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(vmids, 0);
+}
+
+#[tokio::test]
 async fn stale_reconcile_cannot_allocate_once_project_delete_starts() {
     let Some(f) = Fixture::new([]).await else {
         return;

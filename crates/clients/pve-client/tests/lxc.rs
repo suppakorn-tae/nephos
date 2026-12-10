@@ -269,3 +269,34 @@ async fn delete_twice_gives_the_same_result() {
     assert_eq!(c.delete_lxc(10_100).await.unwrap(), None);
     assert_eq!(f.mutations().len(), 1);
 }
+
+#[tokio::test]
+async fn delete_distinguishes_a_preflight_503_from_a_delete_503() {
+    let f = Fake::start().await;
+    let c = f.client();
+    f.on_status("GET", "/pools/nephos", 503, json!(null));
+    assert!(matches!(
+        c.delete_lxc(10_100).await.unwrap_err(),
+        Error::LxcDeletePreflight(source) if matches!(*source, Error::Api { status: 503, .. })
+    ));
+    assert!(f.mutations().is_empty());
+
+    f.lxc(10_100, TAG, false).pool_of("lxc", &[10_100]);
+    f.on_status("GET", "/nodes/node-1/lxc/10100/config", 503, json!(null));
+    assert!(matches!(
+        c.delete_lxc(10_100).await.unwrap_err(),
+        Error::LxcDeletePreflight(source) if matches!(*source, Error::Api { status: 503, .. })
+    ));
+    assert!(f.mutations().is_empty());
+
+    f.lxc(10_100, TAG, false);
+    f.on_status("DELETE", "/nodes/node-1/lxc/10100", 503, json!(null));
+    assert!(matches!(
+        c.delete_lxc(10_100).await.unwrap_err(),
+        Error::Api { status: 503, .. }
+    ));
+    assert_eq!(f.mutations().len(), 1);
+
+    f.on("DELETE", "/nodes/node-1/lxc/10100", json!(UPID));
+    assert_eq!(c.delete_lxc(10_100).await.unwrap().unwrap().as_str(), UPID);
+}

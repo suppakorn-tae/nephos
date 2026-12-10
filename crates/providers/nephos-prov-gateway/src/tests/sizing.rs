@@ -52,7 +52,7 @@ async fn defaults_to_128_without_a_setting() {
 #[tokio::test]
 async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     let mut calls = create_and_start("node-1");
-    calls.truncate(3);
+    calls.truncate(2);
     calls.push(Call::Task("vzcreate", None));
     let Some(f) = Fixture::new(calls).await else {
         return;
@@ -71,7 +71,8 @@ async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
         .await
         .unwrap();
     // The first create finishes, but another actor removes it before the retry.
-    f.pve.push([Call::Task("vzcreate", Some("OK"))]);
+    f.pve
+        .push([Call::Task("vzcreate", Some("OK")), Call::Find(None)]);
     // The template is already stored, so the retry skips `ensure_appliance`.
     f.pve.push(create_and_start("node-1").into_iter().skip(1));
     assert_eq!(

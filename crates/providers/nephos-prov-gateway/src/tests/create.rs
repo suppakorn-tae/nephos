@@ -50,7 +50,6 @@ impl Fixture {
 pub(super) fn create_and_start(node: &'static str) -> Vec<Call> {
     vec![
         Call::Ensure(node, false),
-        Call::Find(None),
         Call::Create(node),
         Call::Task("vzcreate", Some("OK")),
         Call::Find(Some(node)),
@@ -144,7 +143,6 @@ async fn only_the_first_leg_has_a_default_gateway() {
 async fn a_retry_after_create_does_not_create_twice() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
         // Retry: the checkpointed create ends; the container is there.
@@ -204,6 +202,7 @@ async fn starts_a_stopped_container() {
     };
     f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.seed_active_vmid().await;
     let mut r = f.resource().await;
     for _ in 0..2 {
         assert_eq!(f.reconcile(&mut r).await, watching());
@@ -232,6 +231,7 @@ async fn bumps_the_host_config_once_per_generation() {
     };
     let host = f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.seed_active_vmid().await;
     let mut r = f.resource().await;
     for _ in 0..2 {
         assert_eq!(f.reconcile(&mut r).await, watching());
@@ -279,6 +279,7 @@ async fn a_leftover_on_another_node_is_removed_before_create() {
         .unwrap();
     f.host_with_storage("node-2").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.seed_active_vmid().await;
     let mut r = f.resource().await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.node.as_deref(), Some("node-2"));
@@ -505,13 +506,12 @@ async fn recursive_delete_waits_for_a_running_gateway_reconcile() {
 #[tokio::test]
 async fn a_delete_during_create_or_start_stops_the_reconcile() {
     // Create: the marker lands after placement, before create.
-    let Some(f) = Fixture::new([Call::Ensure("node-1", false)]).await else {
+    let Some(f) = Fixture::new([]).await else {
         return;
     };
     f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
-    f.pve
-        .push([Call::FindDuringDelete(f.pool.clone(), f.id, None)]);
+    f.pve.push([Call::EnsureDuringDelete(f.pool.clone(), f.id)]);
     let deleting = Outcome::Wait(
         "gateway deletion is in progress".into(),
         Duration::from_secs(5),
@@ -519,10 +519,12 @@ async fn a_delete_during_create_or_start_stops_the_reconcile() {
     let mut r = f.resource().await;
     assert_eq!(f.reconcile(&mut r).await, deleting);
     assert!(f.pve.created().is_empty());
+    assert_eq!(f.placement().await.unwrap().0, None);
     f.pve.assert_finished();
 
     // Start: the marker lands before a stopped container is started.
     let f = Fixture::new([Call::Ensure("node-1", false)]).await.unwrap();
+    f.seed_active_vmid().await;
     f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     f.pve.push([
@@ -553,6 +555,7 @@ async fn a_container_gone_after_find_waits() {
     };
     f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
+    f.seed_active_vmid().await;
     let mut r = f.resource().await;
     assert_eq!(
         f.reconcile(&mut r).await,
@@ -569,7 +572,6 @@ async fn a_container_gone_after_find_waits() {
 async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::Find(None),
         Call::CreateRefused,
         Call::Ensure("node-1", false),
         Call::Find(None),
@@ -602,7 +604,6 @@ async fn a_lost_container_task_rechecks_proxmox() {
     let missing_task = r#"Parameter verification failed. {"upid":"no such task"}"#;
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
         // Proxmox lost the task log; the container is there and stopped.

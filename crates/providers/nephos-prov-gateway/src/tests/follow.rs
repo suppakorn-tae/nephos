@@ -247,11 +247,10 @@ async fn a_deleted_container_is_recreated() {
 async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     let Some((f, host1, mut r)) = built([
         Call::Ensure("node-2", false),
-        // Left on the old node: no stop, no delete.
-        Call::FindVmid(DEFAULT_VMID_MIN as u32, Some("node-1")),
-        Call::FindVmid(DEFAULT_VMID_MIN as u32 + 1, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        // Left on the old node: no stop, no delete.
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, Some("node-1")),
         Call::Find(Some("node-2")),
         Call::State("running", None),
         Call::Find(Some("node-2")),

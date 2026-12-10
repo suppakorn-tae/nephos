@@ -181,6 +181,10 @@ pub(crate) async fn remove(
             save_attempt(ctx, id, status, vmid, None).await?;
             return Err(awaiting_proof());
         }
+        Err(PveError::LxcDeletePreflight(error)) => {
+            save_attempt(ctx, id, status, vmid, None).await?;
+            return Err(pve_call_failed("check the gateway before deletion", *error));
+        }
         Err(error) => return Err(pve_call_failed("delete the gateway container", error)),
     };
     save_attempt(

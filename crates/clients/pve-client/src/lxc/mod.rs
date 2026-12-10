@@ -306,7 +306,11 @@ impl PveClient {
     /// A running container is refused by Proxmox; stop it first so a delete
     /// never hides a live gateway.
     pub async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        let Some(lxc) = self.find_lxc(vmid).await? else {
+        let lxc = self.find_lxc(vmid).await.map_err(|error| match error {
+            Error::Guard(_) => error,
+            _ => Error::LxcDeletePreflight(Box::new(error)),
+        })?;
+        let Some(lxc) = lxc else {
             return Ok(None);
         };
         let upid = self

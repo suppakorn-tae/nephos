@@ -3,6 +3,46 @@
 use super::*;
 
 #[tokio::test]
+async fn delete_during_a_replacement_download_only_destroys_the_old_gateway() {
+    let Some((f, old_host, mut r)) = built([
+        Call::Ensure("node-2", true),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(ACTIVE),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
+        Call::FindVmid(ACTIVE, None),
+    ])
+    .await
+    else {
+        return;
+    };
+    let new_host = f.host_with_storage("node-2").await;
+    f.put_in_maintenance(old_host).await;
+    assert_eq!(
+        f.reconcile(&mut r).await,
+        crate::task::task_wait(crate::task::TaskKind::Download)
+    );
+    // If an ID was reserved early, Proxmox has no replacement for it.
+    if f.placement().await.unwrap().0.is_some() {
+        f.pve.push([Call::FindVmid(STALE, None)]);
+    }
+    sqlx::query("update hosts set maintenance = false where id = $1")
+        .bind(old_host)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut deleting = f.resource().await;
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut deleting).await,
+        Outcome::Done
+    );
+    assert_eq!(f.placement().await, Some((None, Some(new_host))));
+    assert!(reserved(&f).await.is_empty());
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
 async fn fallback_retries_the_selected_nodes_download_without_losing_the_stop_task() {
     let Some((f, old_host, mut r)) = built([
         Call::Ensure("node-3", true),
@@ -57,7 +97,6 @@ async fn fallback_retries_the_selected_nodes_download_without_losing_the_stop_ta
 async fn delete_ignores_a_previous_create_checkpoint_on_the_same_vmid() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::FindVmid(ACTIVE, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
         Call::Task("vzcreate", Some("OK")),
@@ -97,11 +136,11 @@ async fn delete_ignores_a_previous_create_checkpoint_on_the_same_vmid() {
 async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_task() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::FindVmid(ACTIVE, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
         Call::EnsureError("node-2", 503, "retry the template"),
         Call::Ensure("node-2", false),
+        Call::CreateResponseLost,
         Call::Task("vzcreate", Some("OK")),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
@@ -109,8 +148,6 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
         Call::Task("vzdestroy", Some("OK")),
         Call::Occupancy(ACTIVE, VmidOccupancy::Free),
         Call::FindVmid(ACTIVE, None),
-        Call::FindVmid(STALE, None),
-        Call::CreateResponseLost,
         Call::FindVmid(STALE, None),
         Call::FindVmid(STALE, None),
     ])
@@ -137,10 +174,7 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
     let mut moved = f.resource().await;
     assert!(matches!(f.reconcile(&mut moved).await, Outcome::Wait(..)));
     assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
-    assert_eq!(
-        f.placement().await,
-        Some((Some(STALE as i32), Some(new_host)))
-    );
+    assert_eq!(f.placement().await, Some((None, Some(new_host))));
     sqlx::query("update hosts set maintenance = false where id = $1")
         .bind(old_host)
         .execute(&f.pool)
@@ -176,13 +210,11 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
 async fn inconclusive_stale_lookups_allow_replacement_container_and_network_checks() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::FindVmid(ACTIVE, None),
         Call::CreateResponseLost,
         Call::Ensure("node-2", false),
-        Call::FindVmidError(ACTIVE, 404),
-        Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmidError(ACTIVE, 404),
         Call::Find(Some("node-2")),
         Call::State("running", None),
         Call::Find(Some("node-2")),

@@ -1,4 +1,4 @@
-//! Reserves fresh gateway VMIDs on moves and cleans up the old reservations.
+//! Tracks and cleans up the reservations left behind by gateway moves.
 
 use std::time::{Duration, Instant};
 
@@ -13,35 +13,23 @@ use crate::task::TaskKind;
 use crate::teardown::{self, Target};
 use crate::{GatewayCtx, GatewayStatus};
 
-/// Records the old placement and allocates a fresh ID in the placement transaction.
-/// With an occupied stale slot, the move continues to use the current ID.
-pub(crate) async fn reserve_move_vmid(
+/// Transfers the outgoing reservation to an empty stale slot.
+pub(crate) async fn retire_active_vmid(
     conn: &mut PgConnection,
     id: Uuid,
     old_host: Uuid,
-    vmid: i32,
-) -> Result<(i32, Option<i32>), UserError> {
-    let saved = sqlx::query(
+) -> Result<bool, UserError> {
+    sqlx::query(
         "update vpc_gateways set stale_ct_vmid = ct_vmid,
-                stale_node = (select pve_node from hosts where id = $2)
+                stale_node = (select pve_node from hosts where id = $2), ct_vmid = null
          where id = $1 and stale_ct_vmid is null",
     )
     .bind(id)
     .bind(old_host)
-    .execute(&mut *conn)
+    .execute(conn)
     .await
-    .map_err(database_error)?;
-    if saved.rows_affected() == 0 {
-        return Ok((vmid, None));
-    }
-    let new_vmid = allocate_gateway_vmid(conn).await?;
-    sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1")
-        .bind(id)
-        .bind(new_vmid)
-        .execute(conn)
-        .await
-        .map_err(database_error)?;
-    Ok((new_vmid, Some(vmid)))
+    .map(|saved| saved.rows_affected() > 0)
+    .map_err(database_error)
 }
 
 pub(crate) async fn allocate_gateway_vmid(conn: &mut PgConnection) -> Result<i32, UserError> {
@@ -88,6 +76,13 @@ pub(crate) fn old_host_unreachable() -> Outcome {
         "old gateway host unreachable".into(),
         Duration::from_secs(30),
     )
+}
+
+pub(crate) async fn watch(ctx: &GatewayCtx, id: Uuid, status: &mut GatewayStatus) {
+    // Clean up after the replacement takes a distinct ID from the allocator.
+    if status.ct_vmid.is_some() {
+        let _ = clean_stale(ctx, id, status, Instant::now(), CleanupMode::Reconcile).await;
+    }
 }
 
 /// Finds and removes only the stored stale container. Reconcile can proceed

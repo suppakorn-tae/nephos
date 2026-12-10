@@ -86,6 +86,9 @@ pub enum Error {
     /// The isolation guard refused the call; nothing was sent.
     #[error("refused by isolation guard: {0}")]
     Guard(#[from] GuardViolation),
+    /// The guarded lookup for LXC deletion failed before the DELETE request.
+    #[error("LXC delete preflight: {0}")]
+    LxcDeletePreflight(#[source] Box<Error>),
     /// The guarded container is on a different node than the caller expected.
     #[error("container {vmid} is on node `{found}`, expected `{expected}`")]
     WrongNode {

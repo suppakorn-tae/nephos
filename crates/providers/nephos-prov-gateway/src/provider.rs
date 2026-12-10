@@ -104,17 +104,7 @@ impl Provider for GatewayProvider {
             }
         }
 
-        if let Err(outcome) = stale::clean_stale(
-            ctx,
-            r.id.as_uuid(),
-            &mut r.status,
-            Instant::now(),
-            CleanupMode::Reconcile,
-        )
-        .await
-        {
-            return outcome;
-        }
+        stale::watch(ctx, r.id.as_uuid(), &mut r.status).await;
         steps::provision(ctx, r, &node, host_id, deadline).await
     }
 
@@ -281,15 +271,14 @@ async fn place(
             && let Some(old_vmid) = vmid
             && reassigned
         {
-            let (active, outgoing) =
-                stale::reserve_move_vmid(&mut tx, id, old_host, old_vmid).await?;
-            if outgoing.is_none() {
+            if stale::retire_active_vmid(&mut tx, id, old_host).await? {
+                (vmid, stale_vmid) = (None, Some(old_vmid));
+            } else {
                 teardown::mark_fallback(&mut *tx, id, old_vmid as u32)
                     .await
                     .map_err(database_error)?;
                 status.fallback_vmid = Some(old_vmid as u32);
             }
-            (vmid, stale_vmid) = (Some(active), outgoing.or(stale_vmid));
         }
         (Some((node, picked_host)), reassigned)
     } else {

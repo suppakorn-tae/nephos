@@ -26,7 +26,6 @@ async fn recover(f: &Fixture, host: uuid::Uuid) {
 async fn failed_create_with_config_outside_pool_keeps_the_active_vmid() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::FindVmid(ACTIVE, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("disk cleanup failed")),
         // A locked config still holds the ID outside the pool.
@@ -57,11 +56,9 @@ async fn failed_outgoing_create_with_config_outside_pool_stays_reserved() {
     let Some(f) = Fixture::new(
         [
             Call::Ensure("node-1", false),
-            Call::FindVmid(ACTIVE, None),
             Call::Create("node-1"),
             Call::Task("vzcreate", None),
             Call::Ensure("node-2", false),
-            Call::FindVmid(STALE, None),
             Call::Create("node-2"),
             Call::Task("vzcreate", Some("OK")),
             Call::FindVmid(STALE, Some("node-2")),
@@ -251,13 +248,11 @@ async fn wrong_node_after_create_never_starts_or_reports_ready() {
 async fn stale_status_404_keeps_replacement_ready_on_consecutive_watches() {
     let Some(f) = Fixture::new([
         Call::Ensure("node-1", false),
-        Call::FindVmid(ACTIVE, None),
         Call::CreateResponseLost,
         Call::Ensure("node-2", false),
-        Call::FindVmid(ACTIVE, None),
-        Call::FindVmid(STALE, None),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(ACTIVE, None),
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("running", None),
         Call::FindVmid(STALE, Some("node-2")),
@@ -310,7 +305,6 @@ async fn failed_last_subnet_stop_is_rechecked_after_the_gateway_moves() {
             Call::Stop(true),
             Call::Task("vzstop", None),
             Call::Ensure("node-2", false),
-            Call::FindVmid(STALE, None),
             Call::Create("node-2"),
             Call::Task("vzcreate", Some("OK")),
             Call::FindVmid(STALE, Some("node-2")),
@@ -401,7 +395,11 @@ async fn active_delete_requires_exact_ok_for_the_matching_destroy() {
 
 #[tokio::test]
 async fn delete_rechecks_guards_after_a_preflight_refusal() {
-    for refusal in [Call::DestroyRefused, Call::Destroy(false)] {
+    for refusal in [
+        Call::DestroyRefused,
+        Call::Destroy(false),
+        Call::DestroyPreflightUnavailable,
+    ] {
         let Some((f, _, mut r)) = built([
             Call::FindVmid(ACTIVE, Some("node-1")),
             Call::State("stopped", None),
@@ -418,11 +416,9 @@ async fn delete_rechecks_guards_after_a_preflight_refusal() {
         else {
             return;
         };
-        assert_eq!(
-            GatewayProvider.delete(&f.ctx(), &mut r).await,
-            awaiting_proof()
-        );
+        let outcome = GatewayProvider.delete(&f.ctx(), &mut r).await;
         assert!(!f.status().await.removals.contains_key(&ACTIVE));
+        assert!(matches!(outcome, Outcome::Wait(..)));
         assert_eq!(reserved(&f).await, [ACTIVE as i32]);
 
         let mut retry = f.resource().await;

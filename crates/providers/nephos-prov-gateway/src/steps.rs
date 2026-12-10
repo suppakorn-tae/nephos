@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::provider::database_error;
 use crate::task::{pve_call_failed, run_task};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
-use crate::{creation, follow, teardown};
+use crate::{creation, follow, stale, teardown};
 
 pub(crate) async fn provision(
     ctx: &GatewayCtx,
@@ -41,82 +41,72 @@ pub(crate) async fn provision(
         return waiting_for_subnet();
     }
 
-    let mut initial_storage = None;
-    let vmid = if let Some(vmid) = r.status.ct_vmid {
-        vmid
-    } else {
-        match default_storage(&ctx.pool, host_id).await {
-            Ok(storage) => initial_storage = Some(storage),
-            Err(outcome) => return outcome,
-        }
-        match creation::reserve_initial_vmid(&ctx.pool, id, host_id).await {
-            Ok(vmid) => {
-                r.status.ct_vmid = Some(vmid);
-                vmid
-            }
-            Err(outcome) => return outcome,
-        }
-    };
-
-    let destroying = teardown::has_destroy(&r.status, vmid);
-    let existing = if destroying {
-        None
-    } else {
-        match ctx.pve.find_lxc(vmid).await {
+    let existing = match r.status.ct_vmid {
+        Some(vmid) if !teardown::has_destroy(&r.status, vmid) => match ctx.pve.find_lxc(vmid).await
+        {
             Ok(existing) => existing,
             Err(_) if teardown::fallback_pending(&r.status) => return teardown::awaiting_proof(),
             Err(error) => return pve_call_failed("find the gateway container", error),
-        }
+        },
+        _ => None,
     };
-    let create = match existing {
-        Some(lxc) if lxc.node == node => false,
+    let existing_vmid = match (r.status.ct_vmid, existing) {
+        (vmid, Some(lxc)) if lxc.node == node => vmid,
         _ if !has_subnets => return waiting_for_subnet(),
-        prior if prior.is_some() || teardown::fallback_pending(&r.status) => {
+        (Some(vmid), prior) if prior.is_some() || teardown::fallback_pending(&r.status) => {
             let old_node = prior.as_ref().map(|lxc| lxc.node.as_str());
             if let Err(outcome) =
                 follow::clear_leftover(ctx, id, &mut r.status, vmid, old_node, deadline).await
             {
                 return outcome;
             }
-            true
+            None
         }
         _ => {
             follow::note_missing(&mut r.status);
-            true
+            None
         }
     };
-    if create {
+    let create = existing_vmid.is_none();
+    let vmid = if let Some(vmid) = existing_vmid {
+        vmid
+    } else {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
         }
-        let storage = match initial_storage {
-            Some(storage) => storage,
-            None => match default_storage(&ctx.pool, host_id).await {
-                Ok(storage) => storage,
-                Err(outcome) => return outcome,
-            },
+        let storage = match default_storage(&ctx.pool, host_id).await {
+            Ok(storage) => storage,
+            Err(outcome) => return outcome,
         };
         let size = match container_size(&ctx.pool, id).await {
             Ok(size) => size,
             Err(error) => return Outcome::Failed(database_error(error)),
         };
-        let mut req = LxcCreate::new(node, vmid, template)
-            .hostname(format!("gw-{zone}"))
-            .resources(CORES, size.memory_mib)
-            .cpuunits(size.cpuunits)
-            .swap(size.swap_mib)
-            .rootfs(storage, ROOTFS_GIB)
-            .tag("gateway");
-        for net in legs(&subnets) {
-            req = req.net(net);
+        let nets = legs(&subnets);
+        let build = |vmid| {
+            let req = LxcCreate::new(node, vmid, template)
+                .hostname(format!("gw-{zone}"))
+                .resources(CORES, size.memory_mib)
+                .cpuunits(size.cpuunits)
+                .swap(size.swap_mib)
+                .rootfs(storage, ROOTFS_GIB)
+                .tag("gateway");
+            nets.into_iter().fold(req, LxcCreate::net)
+        };
+        let fresh = r.status.ct_vmid.is_none();
+        let submitted = creation::submit(ctx, id, host_id, &mut r.status, build, deadline).await;
+        if fresh {
+            stale::watch(ctx, id, &mut r.status).await;
         }
-        if let Err(outcome) = creation::submit(ctx, id, &mut r.status, &req, deadline).await {
-            return outcome;
-        }
+        let vmid = match submitted {
+            Ok(vmid) => vmid,
+            Err(outcome) => return outcome,
+        };
         if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
             return outcome;
         }
-    }
+        vmid
+    };
     r.status.created = true;
 
     let state = match container_state(ctx, vmid).await {
