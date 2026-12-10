@@ -9,6 +9,8 @@
 //! under [`notify::SCRIPT_DIR`] and the conf references it by full path.
 
 #[cfg(test)]
+mod exemption_tests;
+#[cfg(test)]
 mod tests;
 
 mod notify;

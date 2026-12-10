@@ -477,13 +477,15 @@ fn existing_script_user_is_a_noop_and_the_cycle_is_settled() {
     );
 }
 
-/// #486 + #496: with one egress VPC configured, the MASTER notify line names
-/// the script file the plane writes, and that file's body installs the policy
-/// route — tear down first, the subnet route into the VRF, the connected and
-/// default routes out the egress interface, and the `ip rule` last — while the
-/// same config always renders the same script, so re-running on every election
-/// flip converges instead of drifting (ARC-03). The body is #489's rendered
-/// body unchanged: the state write, then the policy commands, on one line.
+/// #486 + #490 + #496: with one egress VPC configured, the MASTER notify line
+/// names the script file the plane writes, and that file's body installs the
+/// policy route — tear down first, the subnet route into the VRF, the
+/// connected and default routes out the egress interface, the gateway-ARP
+/// exemption (#490) below rule 900, and the `ip rule` last — while the same
+/// config always renders the same script, so re-running on every election flip
+/// converges instead of drifting (ARC-03). The body is #489's rendered body
+/// plus #490's exemption commands: the state write, then the policy commands,
+/// on one line.
 #[test]
 fn the_master_script_installs_the_policy_route_idempotently() {
     let conf = render_conf(&[instance("nephos-egress", 150)]);
@@ -506,15 +508,17 @@ fn the_master_script_installs_the_policy_route_idempotently() {
         .expect("the master script");
     assert_eq!(
         master.content,
-        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf MASTER > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true; ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1; ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1; ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1; ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1\n"
+        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf MASTER > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true; ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1; ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1; ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1\n"
     );
 }
 
-/// #486 + #496: the BACKUP script file only tears the policy down — the VPC's
-/// traffic rides the SDN's BGP steering in the VRF table from then on — and
-/// never installs: no `replace`, no `add`, no `ip rule add` on the backup.
+/// #486 + #490 + #496: the BACKUP script file re-asserts the gateway-ARP
+/// exemption (#490) first — the 850 rule may be gone with a previous master —
+/// and then only tears the policy down: the VPC's traffic rides the SDN's BGP
+/// steering in the VRF table from then on. It never installs the policy: no
+/// `replace`, no `ip rule add pref 900` on the backup.
 #[test]
-fn the_backup_script_tears_the_policy_route_down() {
+fn the_backup_script_reasserts_the_exemption_and_tears_the_policy_down() {
     let conf = render_conf(&[instance("nephos-egress", 150)]);
     let backup_line = conf
         .lines()
@@ -530,11 +534,12 @@ fn the_backup_script_tears_the_policy_route_down() {
         .expect("the backup script");
     assert_eq!(
         backup.content,
-        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true\n"
+        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true\n"
     );
     assert!(
-        !backup.content.contains("ip route replace") && !backup.content.contains("ip rule add"),
-        "the backup installs nothing: {}",
+        !backup.content.contains("ip route replace")
+            && !backup.content.contains("ip rule add pref 900"),
+        "the backup installs no policy: {}",
         backup.content
     );
 }
