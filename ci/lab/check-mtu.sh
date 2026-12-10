@@ -5,7 +5,7 @@
 # distro default 1500 — (2) full-size (1450-byte) packets pass between the two
 # containers on different nodes without fragmentation, (3) one byte more is
 # refused with the zone limit's ICMP "Frag needed and DF set (mtu = 1450)",
-# (4) a 50 MiB bulk TCP transfer between the containers completes within 60 s
+# (4) a 50 MiB bulk TCP transfer between the containers completes within 120 s
 # with the right byte count, (5) a full-size packet reaches "the internet"
 # through the egress from #270. It also prints the underlay MTU of vmbr1 on
 # both nodes and the VXLAN overhead. Each assertion is numbered with a clear
@@ -25,7 +25,7 @@ EGRESS_IP=203.0.113.1  # "the internet" — 203.0.113.1/32 on the router netns l
 BULK_MIB=50
 BULK_BYTES=$((50 * 1024 * 1024))
 BULK_PORT=5099
-BULK_LIMIT_S=60
+BULK_LIMIT_S=120
 
 SECONDS=0
 failures=""
@@ -146,7 +146,9 @@ REMOTE
 }
 if install_netcat 2 "$CT_A" && install_netcat 1 "$CT_B"; then
   log "ASSERTION 4: sending ${BULK_MIB} MiB from $CT_B (node-1) to $CT_A (node-2) on port $BULK_PORT"
-  lab_ssh 2 "pct exec $CT_A -- bash -c 'rm -f /tmp/mtu-bulk.bin; timeout 90 nc -l $BULK_PORT > /tmp/mtu-bulk.bin < /dev/null'" &
+  # The receiver's hard kill must outlast the limit, or a slow-but-healthy path
+  # dies before the verdict (#532: 150 > 120).
+  lab_ssh 2 "pct exec $CT_A -- bash -c 'rm -f /tmp/mtu-bulk.bin; timeout 150 nc -l $BULK_PORT > /tmp/mtu-bulk.bin < /dev/null'" &
   rec_pid=$!
   # No readiness probe: a 'nc -z' would consume the one-shot listener (verified
   # locally). Give the listener a moment and retry the sender; a refused

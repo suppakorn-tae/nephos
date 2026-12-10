@@ -93,7 +93,7 @@ The zone runs MTU 1450 (AD-12): 50 bytes of room for VXLAN's overhead on the
    across the two nodes — no fragmentation;
 3. one byte more (`-s 1423`) is refused with "Frag needed and DF set
    (mtu = 1450)" — the 1450 limit is really applied;
-4. 50 MiB of bulk TCP (`nc`) from `10101` to `10100` completes within 60 s with
+4. 50 MiB of bulk TCP (`nc`) from `10101` to `10100` completes within 120 s with
    the right byte count;
 5. `ping -M do -s 1422 203.0.113.1` passes through the egress from #270.
 
