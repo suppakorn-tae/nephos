@@ -15,15 +15,17 @@ async function OverviewData() {
   const session = (await cookies()).get(SESSION_COOKIE);
   const options = session ? { headers: { Cookie: `${SESSION_COOKIE}=${session.value}` } } : {};
   const client = createNephosClient();
-  const [overview, projectUsage] = await Promise.all([
+  const [overview, projectUsage] = await Promise.allSettled([
     client.GET('/api/admin/overview', options),
     client.GET('/api/admin/project-usage', options),
   ]);
-  if (overview.error) throw new Error(overview.error.error);
-  if (projectUsage.error) throw new Error(projectUsage.error.error);
-  if (!overview.data || !projectUsage.data) throw new Error('Incomplete administration overview');
 
-  return <Overview overview={overview.data} projects={projectUsage.data} />;
+  return (
+    <Overview
+      overview={overview.status === 'fulfilled' ? overview.value.data : undefined}
+      projects={projectUsage.status === 'fulfilled' ? projectUsage.value.data : undefined}
+    />
+  );
 }
 
 /**

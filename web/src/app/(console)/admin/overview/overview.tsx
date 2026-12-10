@@ -131,13 +131,7 @@ const projectColumns: DataTableColumn<ProjectUsage>[] = [
   },
 ];
 
-export function Overview({
-  overview,
-  projects,
-}: {
-  overview: OverviewView;
-  projects: ProjectUsage[];
-}) {
+function CountsAndHosts({ overview }: { overview: OverviewView }) {
   const { hosts, vms, subnet_slots: slots } = overview;
   const stats = [
     { label: 'Projects', value: overview.projects },
@@ -174,14 +168,44 @@ export function Overview({
           emptyState={{ title: 'No hosts' }}
         />
       </section>
+    </>
+  );
+}
+
+function OverviewError({ message }: { message: string }) {
+  return (
+    <p role="alert" className="rounded-sm border border-border bg-layer-2 px-4 py-3 text-sm text-fg">
+      {message}
+    </p>
+  );
+}
+
+export function Overview({
+  overview,
+  projects,
+}: {
+  overview: OverviewView | undefined;
+  projects: ProjectUsage[] | undefined;
+}) {
+  return (
+    <>
+      {overview ? (
+        <CountsAndHosts overview={overview} />
+      ) : (
+        <OverviewError message="Platform counts and host capacity could not be loaded." />
+      )}
       <section aria-labelledby="admin-projects" className="flex min-w-0 flex-col gap-3">
         <h2 id="admin-projects" className="text-lg font-semibold text-fg">Projects</h2>
-        <DataTable
-          aria-label="Projects"
-          columns={projectColumns}
-          rows={projects}
-          emptyState={{ title: 'No projects' }}
-        />
+        {projects ? (
+          <DataTable
+            aria-label="Projects"
+            columns={projectColumns}
+            rows={projects}
+            emptyState={{ title: 'No projects' }}
+          />
+        ) : (
+          <OverviewError message="Project usage could not be loaded." />
+        )}
       </section>
     </>
   );

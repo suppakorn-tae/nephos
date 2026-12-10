@@ -1,11 +1,19 @@
 // @vitest-environment jsdom
-// Verifies the overview counts, project quotas, and host capacity warnings.
+// Verifies overview data, host capacity warnings, and partial API failures.
 
 import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { prerender } from 'react-dom/static';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '@/api/schema';
 import { expectNoA11yViolations } from '@/components/ui/test-utils';
+import AdminPage from '../page';
 import { Overview } from './overview';
+
+vi.mock('next/headers', () => ({ cookies: async () => new Map() }));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const overview: components['schemas']['OverviewView'] = {
   projects: 2,
@@ -60,6 +68,37 @@ function tile(label: string) {
 }
 
 describe('Administration overview', () => {
+  it('keeps the admin links available when the overview API fails', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path === '/api/admin/overview') {
+        return Response.json({ error: 'Service unavailable' }, { status: 503 });
+      }
+      expect(path).toBe('/api/admin/project-usage');
+      return Response.json([project]);
+    }));
+
+    const { prelude } = await prerender(<AdminPage />);
+    const container = document.createElement('div');
+    container.innerHTML = await new Response(prelude).text();
+    const page = within(container);
+
+    expect(page.getByRole('heading', { name: 'Overview', level: 1 })).toBeTruthy();
+    expect(page.getByRole('alert').textContent).toBe('Platform counts and host capacity could not be loaded.');
+    expect(page.getByRole('grid', { name: 'Projects' })).toBeTruthy();
+    expect(page.getByRole('link', { name: /^Users/ }).getAttribute('href')).toBe('/admin/users');
+    expect(page.getByRole('link', { name: /^Sign-in providers/ }).getAttribute('href')).toBe('/admin/sign-in');
+    expect(page.getByRole('link', { name: /^Image sources/ }).getAttribute('href')).toBe('/admin/images');
+  });
+
+  it('shows the project usage error alongside the available host capacity', () => {
+    render(<Overview overview={overview} projects={undefined} />);
+
+    const projects = within(screen.getByRole('region', { name: 'Projects' }));
+    expect(projects.getByRole('alert').textContent).toBe('Project usage could not be loaded.');
+    expect(screen.getByRole('grid', { name: 'Hosts' })).toBeTruthy();
+  });
+
   it('renders the summary and platform counts', async () => {
     render(<Overview overview={overview} projects={[project]} />);
 
