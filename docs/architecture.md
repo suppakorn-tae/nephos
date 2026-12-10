@@ -396,6 +396,7 @@ The environment holds only what Nephos needs to start. Everything an admin chang
 | NEPHOS_API_URL         | `http://nephos:8080`     | where `nephos-web` calls the API (internal network)        |
 | NEPHOS_BOOTSTRAP_ADMIN | —                        | first admin username; password printed once on first start |
 | NEPHOS_CLOUDFLARE_API_BASE | —                     | override the Cloudflare API base URL (tests use a fake server; default: the public Cloudflare API) |
+| NEPHOS_TAILSCALE_API_BASE  | —                     | override the Tailscale API base URL (tests use a fake server; default: the public Tailscale API) |
 
 Proxmox, Cloudflare, Tailscale, OIDC providers, IP pools, VPC range, image sources and host ratios are entered in *Administration* on first run and stored (secrets encrypted).
 
