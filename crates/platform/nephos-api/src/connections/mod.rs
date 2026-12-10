@@ -25,6 +25,9 @@
 mod cloudflare;
 
 #[cfg(test)]
+mod cloudflare_error_tests;
+
+#[cfg(test)]
 mod cloudflare_fake;
 
 #[cfg(test)]
@@ -115,6 +118,11 @@ pub(crate) enum ConnectionError {
          use a token scoped to Cloudflare Tunnel and DNS edit"
     )]
     TokenRejected,
+    /// Cloudflare did not give a usable answer: an upstream 5xx, a transport
+    /// failure or an undecodable body (#562). Not a verdict on the token, so
+    /// an outage never blames it; the detail is logged, never returned.
+    #[error("Cloudflare upstream unavailable; try again later")]
+    CloudflareUnavailable,
     /// Tailscale would not accept the OAuth client. The Tailscale detail is
     /// logged, never returned (and the secret is redacted from it anyway).
     #[error(
@@ -150,6 +158,29 @@ pub(crate) enum ConnectionError {
     /// A query failed; the detail is logged, never returned.
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
+}
+
+/// Maps a Cloudflare client failure to the route error (#562): only Cloudflare's
+/// own 401/403 is a genuine token rejection. Everything else the client reports
+/// — an upstream 5xx, a transport failure, an undecodable body — is
+/// `CloudflareUnavailable` (503, retryable), so an outage or a network failure
+/// never blames the caller's token. `Config` is a Nephos-side setup failure
+/// (an empty or unusable token, a bad base URL): the request never reached a
+/// Cloudflare verdict, so it stays a client error (400) with the detail logged
+/// at the call site. Decode is treated as upstream-unavailable rather than a
+/// second 502 variant: an unusable answer is as good as none, and retryable.
+impl From<cf_client::Error> for ConnectionError {
+    fn from(error: cf_client::Error) -> Self {
+        match error {
+            cf_client::Error::Api {
+                status: 401 | 403, ..
+            }
+            | cf_client::Error::Config(_) => Self::TokenRejected,
+            cf_client::Error::Api { .. }
+            | cf_client::Error::Transport(_)
+            | cf_client::Error::Decode(_) => Self::CloudflareUnavailable,
+        }
+    }
 }
 
 impl IntoResponse for ConnectionError {
@@ -210,7 +241,7 @@ impl IntoResponse for ConnectionError {
                 }),
             )
                 .into_response(),
-            Self::NoSecrets => (
+            Self::NoSecrets | Self::CloudflareUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorView {
                     error: self.to_string(),
