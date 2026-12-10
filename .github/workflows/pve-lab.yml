@@ -85,9 +85,26 @@ jobs:
 
       # Spike #2 (R-02, AD-05, #356): what a cluster-wide SDN apply does to
       # running traffic — six timed applies while pings run, fails only on a
-      # gap over 5 s between replies.
+      # gap over 5 s between replies. Runs BEFORE the firewall setup so its
+      # measurement is not judged against firewall-filtered traffic.
       - name: Measure the SDN apply impact on running traffic
         run: ci/lab/sdn-apply.sh
+
+      # The firewall research (#373): firewall.sh builds a second VPC (zone labz2,
+      # vnet labv2, container 10102) and configures the Proxmox firewall that gives
+      # every VPC its FW-01 defaults; check-firewall.sh judges the six assertions.
+      # docs/firewall-reference.md is written from these runs.
+      #
+      # NON-BLOCKING (Tae's call, 2026-12-11, #373): on this nested-PVE build
+      # pve-firewall compiles and applies nothing, so the enforcement assertions
+      # (4/5/6) cannot pass here — run 48588615468 showed nft holding only the SDN
+      # table, no PVEFW/guest chains, and an empty pve-firewall journal. That is a
+      # build anomaly, not a script bug. The step stays wired so the diagnostics keep
+      # running and the anomaly stays visible, but it must not fail the job. See
+      # #563 to investigate the anomaly and validate enforcement on real hardware.
+      - name: Build the second VPC, set the firewall and prove the six assertions
+        continue-on-error: true
+        run: ci/lab/firewall.sh && ci/lab/check-firewall.sh
 
       - name: Show the cluster status
         run: |
