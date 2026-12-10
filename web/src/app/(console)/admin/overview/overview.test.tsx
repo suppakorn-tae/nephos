@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 // Verifies overview data, host capacity warnings, and partial API failures.
 
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { prerender } from 'react-dom/static';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '@/api/schema';
 import { expectNoA11yViolations } from '@/components/ui/test-utils';
@@ -123,11 +124,50 @@ describe('Administration overview', () => {
     const lab = within(table.getByRole('row', { name: /^Lab/ }));
     const web = within(table.getByRole('row', { name: /^Web/ }));
     expect(lab.getAllByRole('gridcell').map((cell) => cell.textContent)).toEqual([
-      '4', '6 / 12', '1.5 GiB / 4 GiB', '80 GiB', '1 / 0',
+      '4', '6 / 12', '1.5 GiB / 4 GiB', '80 GiB', '1 / 0', 'Edit quota',
     ]);
     expect(web.getAllByRole('gridcell').map((cell) => cell.textContent)).toEqual([
-      '4', '6', '1.5 GiB', '80 GiB', '1',
+      '4', '6', '1.5 GiB', '80 GiB', '1', 'Edit quota',
     ]);
+  });
+
+  it('saves empty limits as null, converts memory, and warns below usage', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (request: Request) => {
+      expect(request.method).toBe('PUT');
+      expect(new URL(request.url).pathname).toBe('/api/admin/projects/lab/quota');
+      expect(await request.json()).toEqual({
+        max_vcpu: null, max_memory_mib: 2048, max_disk_gib: null,
+        max_vpcs: 0, max_subnets_per_vpc: null, max_pseudo_public_ips: null,
+      });
+      return Response.json(project);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<Overview overview={overview} projects={[project]} />);
+    await user.click(screen.getByRole('button', { name: 'Edit quota for Lab' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText(/blocks new resources; nothing running stops/)).toBeTruthy();
+    await user.clear(dialog.getByLabelText('vCPU', { selector: 'input' }));
+    const memory = dialog.getByLabelText('Memory (GiB)', { selector: 'input' });
+    await user.clear(memory);
+    await user.type(memory, '2');
+    await user.click(dialog.getByRole('button', { name: 'Save' }));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('removes every quota limit', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (request: Request) => {
+      expect(Object.values(await request.json())).toEqual([null, null, null, null, null, null]);
+      return Response.json(project);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<Overview overview={overview} projects={[project]} />);
+    await user.click(screen.getByRole('button', { name: 'Edit quota for Lab' }));
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove quota' }));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('warns at 85 percent and caps the fill when usage exceeds capacity', () => {
