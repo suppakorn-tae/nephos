@@ -1,11 +1,13 @@
-//! Proxmox VE 9 API client. Enforces the isolation guards (tag, pool, VMID >= 10000) on every call. Hotspot.
+//! Proxmox VE 9 API client with Nephos isolation guards. Hotspot.
 //!
 //! Only this crate talks to Proxmox (ARC-01), and only providers and the engine
-//! call it. The HTTP layer is crate-private, so every VM and container call goes
-//! through the guard (ISO-01/02): the VMID must be in range, the guest must be
+//! call it. The HTTP layer is crate-private, so operations that access a guest
+//! go through the guard (ISO-01/02): the VMID must be in range, the guest must be
 //! in the Nephos pool and carry the Nephos tag, checked against a fresh read,
 //! even when the API token would allow more. VMs and containers share one guard
-//! path ([`PveClient::find_vm`] / [`PveClient::find_lxc`]).
+//! path ([`PveClient::find_vm`] / [`PveClient::find_lxc`]). The read-only
+//! [`PveClient::vmid_occupancy`] check uses the VMID range guard and returns only
+//! whether the ID is in use across the cluster.
 //!
 //! Steps are safe to retry (ARC-03): `start`, `stop`, `shutdown`, `delete`,
 //! `clone`, `create_vm`, `create_lxc`, `download_url` and `make_template` return `None`
@@ -32,6 +34,7 @@ mod error;
 mod firewall;
 mod guard;
 mod lxc;
+mod occupancy;
 mod sdn;
 mod storage;
 mod task;
@@ -51,6 +54,7 @@ pub use firewall::{
 };
 pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
 pub use lxc::{Lxc, LxcCreate, LxcNet};
+pub use occupancy::VmidOccupancy;
 pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
     Vnet, VnetSpec, Zone, ZoneSpec,
