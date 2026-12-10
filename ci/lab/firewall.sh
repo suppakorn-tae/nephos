@@ -249,18 +249,18 @@ set_vnet_fw() { # set_vnet_fw <vnet> <inside-marker> <out-marker> <subnet>
 set_vnet_fw "$VNET1" "$M_VNET_INSIDE_1" "$M_VNET_OUT_1" "$SUBNET1"
 set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
 
-# --- 6. The node firewall: enable it PERMISSIVELY on both nodes -------------------
-# Why: run 48575748774's diagnostics — pve-firewall active yet completely silent
-# (no journal entries), guest configs present, nothing enforced, boot-time
-# application included. Most consistent explanation: an unconfigured node firewall
-# gates pve-firewall's compilation work on that node. The node firewall must NOT
-# filter here — VXLAN, keepalived, the egress guard and the VRF routing all run on
-# the nodes — so every policy stays ACCEPT; the per-guest rulesets (policy_in=DROP)
-# are the actual filtering. Direct test of the node-firewall-gates hypothesis.
+# --- 6. The firewall gate + the node firewall: enable PERMISSIVELY -------------
+# Verified in pve-firewall 6.0.9 source (PVE/Firewall.pm): the CLUSTER firewall's
+# enable is the master gate — compile() returns empty rulesets while it is off and
+# the daemon removes every PVEFW chain (run 48575748774's silence). IN/OUT policies
+# are CLUSTER options the node reads; policy_in defaults to DROP, so permissive
+# cluster policies are required or VXLAN/keepalived/egress drop. The node endpoint
+# takes no policy_* (run 48579082918's --policy_in rejected: not in host schema).
+log "enabling the cluster firewall with permissive policies (the compilation gate)"
+lab_ssh 1 pvesh set /cluster/firewall/options --enable 1 --policy_in ACCEPT --policy_out ACCEPT --policy_forward ACCEPT
 for n in 1 2; do
-  log "enabling the node-$n firewall permissively (enable=1, policies ACCEPT)"
-  lab_ssh "$n" pvesh set "/nodes/node-$n/firewall/options" \
-    --enable 1 --policy_in ACCEPT --policy_out ACCEPT --policy_forward ACCEPT
+  log "enabling the node-$n firewall (enable=1; IN/OUT policy is read from the cluster)"
+  lab_ssh "$n" pvesh set "/nodes/node-$n/firewall/options" --enable 1
   log "--- node-$n pve-firewall journal after the enable (daemon woke up?) ---"
   lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
 done
@@ -376,6 +376,8 @@ done
 # --- 8. The state every run should leave as evidence (the #269 lesson: verbosity is
 # cheap, and docs/firewall-reference.md is written from these logs). ---
 log "=== firewall state after setup ==="
+log "--- cluster firewall options (the gate + the effective IN/OUT policies) ---"
+lab_ssh 1 pvesh get /cluster/firewall/options --output-format json || true
 for vnet in "$VNET1" "$VNET2"; do
   log "--- vnet $vnet: options ---"
   lab_ssh 1 pvesh get "/cluster/sdn/vnets/$vnet/firewall/options" --output-format json || true
