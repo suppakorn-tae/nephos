@@ -1,12 +1,19 @@
-//! The egress policy route the keepalived notify scripts install (#486).
+//! The egress policy route the keepalived notify scripts install (#486), and
+//! the gateway-ARP exemption that keeps it from breaking the gateway's ARP
+//! (#490).
 //!
 //! The lab reference (`ci/lab/egress.sh`) proved the shape: on MASTER, an
 //! `ip rule` at preference 900 sends every VPC subnet's traffic into a private
 //! routing table (98) whose default goes out the egress interface — so the VIP
 //! and the egress path move together. On BACKUP the rule is torn down and the
-//! VPC's traffic rides the SDN's BGP steering in the VRF table instead. This
-//! module derives those commands from the config and renders them into the
-//! notify scripts; [`super::render_conf`] embeds them.
+//! VPC's traffic rides the SDN's BGP steering in the VRF table instead. Rule
+//! 900 also matches the ARP requests VPC senders make, though: without an
+//! exemption below it, the kernel's ARP locality check enters table 98 first
+//! for the node's own VPC gateway address and stops answering ARP for it
+//! (#490) — the reference prevents that with `ip rule add pref 850 to
+//! <vpc-gateway> lookup <vrf-table>`, which both scripts install. This module
+//! derives those commands from the config and renders them into the notify
+//! scripts; [`super::render_conf`] embeds them.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -32,6 +39,20 @@ pub const EGRESS_TABLE: u32 = 98;
 /// the policy route instead of the VRF table's BGP steering. With the rule
 /// absent (BACKUP), the l3mdev rules take over and steering works as before.
 pub const EGRESS_RULE_PREF: u32 = 900;
+
+/// The preference of the gateway-ARP exemption rule (#490), below
+/// [`EGRESS_RULE_PREF`]: rule 900 matches an ARP request by its sender (a VPC
+/// address), so without the exemption the kernel's ARP locality check for the
+/// node's own VPC gateway address enters table 98 first, finds a non-local
+/// match, and MASTER stops answering ARP for the gateway — container-to-
+/// gateway pings and same-subnet traffic die. A lower preference is evaluated
+/// first, so the gateway's lookups resolve in the VRF table (which carries the
+/// `local` route for the gateway) instead; container-to-container traffic still
+/// matches table 98. The value mirrors the lab reference's proven pref 850
+/// (`ci/lab/egress.sh`). The reference keeps the rule alive on BACKUP too —
+/// ARP reachability of the gateway does not depend on which node owns the
+/// egress VIP — so both scripts install it.
+pub const GATEWAY_EXEMPT_RULE_PREF: u32 = 850;
 
 /// VPC subnets are always /24 (NET-02): the mask is not sent on the wire, so
 /// the prefix length is fixed here.
@@ -119,10 +140,13 @@ pub fn derive(config: &DesiredHostConfig) -> EgressPolicy {
 impl EgressPolicy {
     /// The commands the MASTER notify script runs after writing its state file:
     /// tear any previous policy down, then rebuild it. Safe on every election
-    /// flip: the teardown runs first, the subnet routes are `replace`, and the
-    /// `ip rule` is added last — a failure mid-way leaves no rule pointing at
-    /// a half-built table, so VPC traffic falls back to the main table's BGP
-    /// steering instead of blackholing. The order mirrors the reference's
+    /// flip: the teardown runs first, the subnet routes are `replace`, the
+    /// gateway-ARP exemption goes in **before** rule 900, and the `ip rule` is
+    /// added last — a failure mid-way leaves no rule pointing at a half-built
+    /// table, so VPC traffic falls back to the main table's BGP steering
+    /// instead of blackholing, and a script that dies between the exemption and
+    /// rule 900 leaves 850 without 900 — harmless, while the reverse (900
+    /// without 850) is the ARP gap (#490). The order mirrors the reference's
     /// master script.
     pub fn master_commands(&self) -> Vec<String> {
         let mut commands = self.teardown_commands();
@@ -146,6 +170,7 @@ impl EgressPolicy {
                 egress.via,
             ));
         }
+        commands.extend(self.exemption_commands());
         for (subnet, _) in &self.vpc_routes {
             commands.push(format!(
                 "ip rule add pref {EGRESS_RULE_PREF} from {subnet}/{VPC_PREFIX} lookup {EGRESS_TABLE} || exit 1"
@@ -155,11 +180,68 @@ impl EgressPolicy {
     }
 
     /// The commands the BACKUP notify script runs after writing its state
-    /// file: tear the policy down and leave egress to the SDN's BGP steering
-    /// in the VRF table. The teardown is best-effort (`|| true`) — there is
-    /// nothing to fail on a node that was never MASTER.
+    /// file: reassert the gateway-ARP exemption first — ARP reachability of the
+    /// gateway is independent of which node owns the egress VIP, and the
+    /// reference keeps pref 850 alive on backup too (#490) — then tear the
+    /// policy down and leave egress to the SDN's BGP steering in the VRF table.
+    /// The teardown is best-effort (`|| true`) — there is nothing to fail on a
+    /// node that was never MASTER.
     pub fn backup_commands(&self) -> Vec<String> {
-        self.teardown_commands()
+        let mut commands = self.exemption_commands();
+        commands.extend(self.teardown_commands());
+        commands
+    }
+
+    /// The gateway-ARP exemption (#490): one best-effort `del` of a previous
+    /// pref-850 rule, then one block per VPC route that (re)installs it —
+    /// idempotent on every election flip, like the rest of the policy.
+    ///
+    /// A block discovers the gateway at election time — the node's own address
+    /// inside the VPC subnet, filtered out of `ip -4 -o addr show` by the
+    /// configured subnet (the anycast gateway; the config carries no gateway
+    /// address, and `.1` is a convention, not config) — reads the VRF's table
+    /// id dynamically, and adds `ip rule pref 850 to <gateway> lookup
+    /// <vrf-table>`. A host with no address in the subnet logs and skips: a
+    /// node that does not host the gateway has no local ARP to protect. A VRF
+    /// whose table cannot be read fails the script loudly (the reference's
+    /// behaviour) rather than skipping silently.
+    ///
+    /// With no VPC routes there is no exemption and nothing to reassert, so the
+    /// notify scripts stay pure teardown.
+    fn exemption_commands(&self) -> Vec<String> {
+        if self.vpc_routes.is_empty() {
+            return Vec::new();
+        }
+        // The blocks carry their own single quotes as shell syntax (the awk
+        // programs, the `case` pattern). The file carrier (notify.rs) joins
+        // command bodies VERBATIM into a root-owned `#!/bin/sh` file, so each
+        // block is pushed as the raw shell command it must run as — the
+        // conf-era `sh_single_quoted` escaping must NOT be applied here: its
+        // `'\''` sequences exist only for keepalived's conf splitter to
+        // resolve, and in a raw file body they reach the shell literally and
+        // break it ("Unterminated quoted string"). The config's subnet and
+        // VRF device interpolate raw, exactly as #489's commands effectively
+        // do for every value the panel can carry (interface names exclude
+        // `'`; subnets are dotted quads — #489's per-part escaping is the
+        // identity for those values, raw-vs-escaped byte-identical). `$`
+        // appears only in the shell syntax for the runtime-discovered values
+        // (the gateway, the table id); no config value reaches the shell
+        // through a variable.
+        let mut commands = vec![format!(
+            "ip rule del pref {GATEWAY_EXEMPT_RULE_PREF} 2>/dev/null || true"
+        )];
+        for (subnet, dev) in &self.vpc_routes {
+            let raw = format!(
+                "gw=$(ip -4 -o addr show to {subnet}/{VPC_PREFIX} | awk 'NR==1 {{ print $4 }}' | cut -d/ -f1); \
+                 if [ -n \"$gw\" ]; then \
+                 t=$(ip vrf show {dev} | awk '{{ print $2 }}'); \
+                 case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for {dev}\" >&2; exit 1;; esac; \
+                 ip rule add pref {GATEWAY_EXEMPT_RULE_PREF} to \"$gw\" lookup \"$t\" || exit 1; \
+                 else echo \"gateway ARP exemption skipped: no local address in {subnet}/{VPC_PREFIX}\" >&2; fi"
+            );
+            commands.push(raw);
+        }
+        commands
     }
 
     fn teardown_commands(&self) -> Vec<String> {
