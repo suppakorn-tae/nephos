@@ -1,6 +1,11 @@
 //! Tests for gateway wake-ups from subnet lifecycle completion.
 
 use super::*;
+use nephos_engine::operations::{
+    EngineResource, Provider as EngineProvider, Registry, Step as EngineStep,
+};
+use nephos_engine::queue::{NewJob, Queue, WorkerId};
+use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use uuid::Uuid;
 
 async fn insert_gateway(pool: &PgPool, project: Uuid, vpc_id: ResourceId) -> Uuid {
@@ -135,24 +140,8 @@ async fn gateway_enqueue_failure_does_not_fail_subnet_readiness() {
     assert!(jobs(&pool).await.is_empty());
 }
 
-async fn queue_gateway_job(pool: &PgPool, gateway_id: Uuid, leased: bool) {
-    sqlx::query(
-        "insert into jobs (job_type, dedupe_key, resource_id, run_after) \
-         values ('reconcile', $1, $2, now() + interval '5 minutes')",
-    )
-    .bind(format!("reconcile:gateway:{gateway_id}"))
-    .bind(gateway_id)
-    .execute(pool)
-    .await
-    .expect("gateway job");
-    if leased {
-        sqlx::query(
-            "update jobs set lease_owner = 'w', lease_expires_at = now() + interval '1 minute'",
-        )
-        .execute(pool)
-        .await
-        .expect("lease");
-    }
+fn gateway_job(gateway_id: Uuid) -> NewJob {
+    NewJob::new("reconcile", format!("reconcile:gateway:{gateway_id}")).for_resource(gateway_id)
 }
 
 async fn run_after_is_due(pool: &PgPool) -> bool {
@@ -169,7 +158,9 @@ async fn wakes_a_gateway_that_is_watching() {
     };
     let (project, vpc_id) = insert_project_and_vpc(&pool).await;
     let gateway_id = insert_gateway(&pool, project, vpc_id).await;
-    queue_gateway_job(&pool, gateway_id, false).await;
+    let job =
+        gateway_job(gateway_id).run_after(OffsetDateTime::now_utc() + time::Duration::minutes(5));
+    Queue::new(&pool).enqueue(&job).await.expect("gateway job");
     let ctx = ctx_for(&pool, &FakeSdn::new());
     let mut subnet = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
 
@@ -179,19 +170,77 @@ async fn wakes_a_gateway_that_is_watching() {
     assert_gateway_job(&pool, gateway_id).await;
 }
 
+struct GatewayWait {
+    ctx: Ctx,
+    subnet: Resource<Spec, Status>,
+}
+
+#[async_trait::async_trait]
+impl EngineProvider for GatewayWait {
+    fn kind(&self) -> &str {
+        "gateway"
+    }
+
+    async fn reconcile(&self, _: &mut EngineResource) -> EngineStep {
+        // The gateway has read its subnet list. The subnet becomes ready
+        // before this attempt commits a wait based on the old list.
+        let mut subnet = self.subnet.clone();
+        run(&SubnetProvider, &self.ctx, &mut subnet).await;
+        assert_eq!(
+            SubnetProvider.reconcile(&self.ctx, &mut subnet).await,
+            Outcome::Done
+        );
+        EngineStep::Wait(Duration::from_secs(300))
+    }
+
+    async fn delete(&self, _: &mut EngineResource) -> EngineStep {
+        unreachable!("the test only reconciles the gateway")
+    }
+}
+
 #[tokio::test]
-async fn leaves_a_running_gateway_job_alone() {
+async fn a_wake_during_a_gateway_lease_reruns_after_wait() {
     let Some((_test, pool)) = setup().await else {
         return;
     };
     let (project, vpc_id) = insert_project_and_vpc(&pool).await;
     let gateway_id = insert_gateway(&pool, project, vpc_id).await;
-    queue_gateway_job(&pool, gateway_id, true).await;
-    let ctx = ctx_for(&pool, &FakeSdn::new());
-    let mut subnet = new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await;
+    let queue = Queue::new(&pool);
+    let job = queue
+        .enqueue(&gateway_job(gateway_id))
+        .await
+        .expect("gateway job");
+    sqlx::query("update jobs set attempts = 2 where id = $1")
+        .bind(job.id)
+        .execute(&pool)
+        .await
+        .expect("existing retry attempts");
+    let mut registry = Registry::new();
+    registry.register(Box::new(GatewayWait {
+        ctx: ctx_for(&pool, &FakeSdn::new()),
+        subnet: new_subnet(&pool, project, "sub-1", spec_for(vpc_id, None)).await,
+    }));
+    let reconciler = Reconciler::new(pool.clone(), queue.clone(), registry);
 
-    run(&SubnetProvider, &ctx, &mut subnet).await;
+    let outcome = reconciler.run_once().await.expect("gateway attempt");
+    assert!(matches!(
+        outcome,
+        Some(ReconcileOutcome::Waiting { run_after }) if run_after > OffsetDateTime::now_utc()
+    ));
 
-    assert!(!run_after_is_due(&pool).await);
-    assert_gateway_job(&pool, gateway_id).await;
+    let rerun = queue
+        .claim(&WorkerId::generate(), Duration::from_secs(60))
+        .await
+        .expect("claim")
+        .expect("gateway job is due immediately after waiting");
+    assert_eq!(rerun.id, job.id);
+    assert_eq!(rerun.attempts, 0);
+    let pending: Vec<Uuid> = sqlx::query_scalar(
+        "select id from operations where resource_id = $1 and status = 'queued'",
+    )
+    .bind(gateway_id)
+    .fetch_all(&pool)
+    .await
+    .expect("pending gateway operations");
+    assert_eq!(pending, [rerun.operation_id.expect("wake operation")]);
 }
