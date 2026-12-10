@@ -68,14 +68,24 @@ if ! ct_running; then
 fi
 wait_for "container $CT_ID" 120 ct_running
 
-# --- 2. The container answers pings to the subnet gateway (the same wait
-# vpc.sh runs for its container: the SDN steering needs a moment to settle).
-# On timeout, dump both ends' state before failing: wait_for discards the
-# per-attempt ping output, and the plausible causes (the container's eth0
-# never got its address, or the gateway never answers ARP) look identical
-# from the workflow log alone.
-gw_pings() { lab_ssh 1 pct exec "$CT_ID" -- ping -c1 -W2 "$GATEWAY"; }
-if ! wait_for "container $CT_ID pinging the gateway $GATEWAY" 180 gw_pings; then
+# --- 2. The container resolves the subnet gateway's ARP (the same signal
+# vpc.sh and egress.sh use: the SDN steering needs a moment to settle). The
+# gateway 172.16.4.1 is an anycast address in the zone VRF; under the full
+# egress policy the node answers its ARP — via the pref-850 exemption — but
+# NOT its ICMP echo (issue #461, round 4; see ci/lab/egress.sh), so gating on
+# a ping-to-gateway is a false negative that can never pass. The neighbour
+# reaching REACHABLE is the real signal that the container's eth0 got its
+# address and the L2 path to the gateway works. On timeout the dump below
+# (ARP-aware) shows why.
+# Fresh neighbour cache so the resolution is provably fresh (issue #461).
+lab_ssh 1 pct exec "$CT_ID" -- ip neigh flush dev eth0 >/dev/null 2>&1 || true
+gw_resolves() {
+  # Provoke a fresh ARP exchange; the ping result is deliberately ignored.
+  lab_ssh 1 pct exec "$CT_ID" -- ping -c1 -W2 "$GATEWAY" >/dev/null 2>&1 || true
+  lab_ssh 1 pct exec "$CT_ID" -- ip neigh show "$GATEWAY" 2>/dev/null |
+    grep -q REACHABLE
+}
+if ! wait_for "container $CT_ID resolving the gateway $GATEWAY (ARP)" 180 gw_resolves; then
   log "diagnostics: one visible ping attempt from container $CT_ID"
   lab_ssh 1 pct exec "$CT_ID" -- ping -c2 -W2 "$GATEWAY" 2>&1 || true
   log "diagnostics: container $CT_ID network state"
@@ -128,7 +138,7 @@ echo "--- capture on labv ---"; cat /tmp/mtu-cap-labv.txt
 echo "--- capture on veth10101i0 ---"; cat /tmp/mtu-cap-veth.txt
 echo "--- capture on vxlan_labv ---"; cat /tmp/mtu-cap-vxlan.txt
 REMOTE
-  fail "container $CT_ID cannot reach the gateway $GATEWAY (state dumped above)"
+  fail "container $CT_ID cannot resolve the gateway $GATEWAY (ARP) (state dumped above)"
 fi
 
 log "second test container ready: $CT_ID at $CT_IP on node-1 (bridge $VNET, mtu $CT_MTU, ${SECONDS} s)"
