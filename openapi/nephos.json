@@ -1382,7 +1382,7 @@
           "admin"
         ],
         "summary": "`GET /api/admin/shapes` — every series and its shapes, ordered.",
-        "operationId": "list_shapes",
+        "operationId": "admin_list_shapes",
         "responses": {
           "200": {
             "description": "All series and shapes",

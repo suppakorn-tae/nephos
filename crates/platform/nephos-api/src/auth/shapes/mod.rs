@@ -5,17 +5,21 @@
 //! Changing a shape never changes existing VMs — the `shape_id` on a VM is a
 //! note of which preset was used at create time.
 
+mod views;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use nephos_store::shapes as store_shapes;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{Caller, Error, ErrorView};
+
+pub use views::{ShapeSeriesView, ShapeView};
 
 /// Path of `GET|POST /api/admin/shapes`.
 pub const SHAPES_PATH: &str = "/api/admin/shapes";
@@ -93,72 +97,14 @@ pub struct SetDefaultShapeRequest {
     pub shape_id: Uuid,
 }
 
-/// A shape series with its shapes, as the API returns it.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ShapeSeriesView {
-    /// Series code (e.g. `n1`).
-    pub code: String,
-    /// Human-readable description.
-    pub description: String,
-    /// Sort order.
-    pub sort_order: i16,
-    /// Shapes in this series.
-    pub shapes: Vec<ShapeView>,
-}
-
-/// A shape preset, as the API returns it.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ShapeView {
-    /// Shape UUID.
-    pub id: Uuid,
-    /// Series code.
-    pub series_code: String,
-    /// Size name (e.g. `medium`, `flex`).
-    pub size: String,
-    /// Full name (e.g. `n1.medium`).
-    pub name: String,
-    /// vCPUs; `null` for `flex`.
-    pub vcpu: Option<i16>,
-    /// Memory in MiB; `null` for `flex`.
-    pub memory_mib: Option<i32>,
-    /// Whether this is the default shape.
-    pub is_default: bool,
-    /// Sort order.
-    pub sort_order: i16,
-}
-
-impl From<store_shapes::ShapeSeriesWithShapes> for ShapeSeriesView {
-    fn from(s: store_shapes::ShapeSeriesWithShapes) -> Self {
-        Self {
-            code: s.series.code,
-            description: s.series.description,
-            sort_order: s.series.sort_order,
-            shapes: s.shapes.into_iter().map(ShapeView::from).collect(),
-        }
-    }
-}
-
-impl From<store_shapes::Shape> for ShapeView {
-    fn from(s: store_shapes::Shape) -> Self {
-        let name = format!("{}.{}", s.series_code, s.size);
-        Self {
-            id: s.id,
-            series_code: s.series_code,
-            size: s.size,
-            name,
-            vcpu: s.vcpu,
-            memory_mib: s.memory_mib,
-            is_default: s.is_default,
-            sort_order: s.sort_order,
-        }
-    }
-}
-
 /// `GET /api/admin/shapes` — every series and its shapes, ordered.
 #[utoipa::path(
     get,
     path = "/api/admin/shapes",
     tag = "admin",
+    // Explicit: utoipa derives the operationId from the fn name, which the
+    // catalog handler already uses; the document needs unique ids.
+    operation_id = "admin_list_shapes",
     responses(
         (status = 200, description = "All series and shapes", body = Vec<ShapeSeriesView>),
         (status = 401, description = "Not signed in", body = ErrorView),
@@ -450,76 +396,4 @@ fn map_shape_error(err: store_shapes::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn map_shape_errors_to_api_statuses() {
-        let cases: Vec<(store_shapes::Error, axum::http::StatusCode)> = vec![
-            (
-                store_shapes::Error::SeriesNotFound("x".into()),
-                axum::http::StatusCode::NOT_FOUND,
-            ),
-            (
-                store_shapes::Error::ShapeNotFound(Uuid::now_v7()),
-                axum::http::StatusCode::NOT_FOUND,
-            ),
-            (
-                store_shapes::Error::SeriesCodeTaken("x".into()),
-                axum::http::StatusCode::CONFLICT,
-            ),
-            (
-                store_shapes::Error::ShapeSizeTaken("x".into(), "y".into()),
-                axum::http::StatusCode::CONFLICT,
-            ),
-            (
-                store_shapes::Error::SeriesHasShapes("x".into()),
-                axum::http::StatusCode::CONFLICT,
-            ),
-            (
-                store_shapes::Error::ShapeInUse(Uuid::now_v7()),
-                axum::http::StatusCode::CONFLICT,
-            ),
-            (
-                store_shapes::Error::InvalidSeriesCode("x".into()),
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::InvalidShapeSize("x".into()),
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::DefaultShapeAlreadySet,
-                axum::http::StatusCode::CONFLICT,
-            ),
-            (
-                store_shapes::Error::DefaultShapeRequired,
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::FlexCannotBeDefault,
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::FlexMustBeEmpty,
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::NonFlexMustHaveSize,
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::VcpuPositive,
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-            (
-                store_shapes::Error::MemoryPositive,
-                axum::http::StatusCode::BAD_REQUEST,
-            ),
-        ];
-        for (error, expected) in cases {
-            let api_error = map_shape_error(error);
-            assert_eq!(api_error.status(), expected, "{api_error:?}");
-        }
-    }
-}
+mod tests;
