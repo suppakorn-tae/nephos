@@ -242,15 +242,17 @@ async fn an_unavailable_stale_task_does_not_block_replacement_reconcile() {
     let Some((f, _, mut r)) = built([
         Call::FindVmid(STALE, Some("node-2")),
         Call::State("stopped", None),
-        Call::DestroyVmid(STALE),
-        Call::Task("vzdestroy", None),
-        // The old host is unavailable. Only the replacement is contacted.
+        Call::DestroyVmidOn(STALE, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", None),
+        // The old host is unavailable. The lookup does not confirm absence.
+        Call::FindVmidError(STALE, 595),
         Call::FindVmid(ACTIVE, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
         Call::State("running", None),
         // The host recovered; the saved stale task can finish.
-        Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(STALE, Some("node-2")),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
         Call::FindVmid(STALE, None),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("running", None),
@@ -366,5 +368,153 @@ async fn delete_reads_the_new_active_id_after_an_in_flight_move_commits() {
     assert_eq!(deleting.await.unwrap(), Outcome::Done);
     assert_eq!(stored_pair(&f).await, (None, None));
     assert!(reserved(&f).await.is_empty());
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent() {
+    let (old_vmid, new_vmid) = (ACTIVE, STALE);
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::FindVmid(old_vmid, None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", None),
+        Call::Ensure("node-2", false),
+        Call::FindVmid(old_vmid, None),
+        Call::FindVmid(new_vmid, None),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+        // The move committed, but the previously persisted status is old.
+        Call::Ensure("node-2", false),
+        Call::FindVmid(old_vmid, None),
+        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::State("running", None),
+        Call::SetNets(false),
+        // A task without a log remains inconclusive even after the host recovers.
+        Call::FindVmid(old_vmid, None),
+        Call::TaskError("vzcreate", 400, r#"{"upid":"no such task"}"#),
+        Call::FindVmid(old_vmid, None),
+        Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(old_vmid, Some("node-1")),
+        Call::State("stopped", None),
+        Call::DestroyVmid(old_vmid),
+        Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(old_vmid, None),
+        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::State("running", None),
+        Call::SetNets(false),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old_host = f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    let creating = Outcome::Wait("gateway container create".into(), Duration::from_secs(5));
+    assert_eq!(f.reconcile(&mut r).await, creating);
+    let previous_status = r.status.clone();
+    f.host_with_storage("node-2").await;
+    f.put_in_maintenance(old_host).await;
+
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(r.status.task, None);
+    assert!(r.status.stale_task.is_some());
+    assert_eq!(reserved(&f).await, [old_vmid as i32, new_vmid as i32]);
+    r.status = previous_status;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert!(r.status.stale_task.is_some());
+
+    sqlx::query("update hosts set maintenance = false")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.reconcile(&mut r).await, creating);
+    assert_eq!(reserved(&f).await, [old_vmid as i32, new_vmid as i32]);
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert_eq!(reserved(&f).await, [new_vmid as i32]);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn delete_releases_an_absent_stale_container_after_its_destroy_timeout() {
+    let Some((f, _, mut r)) = built([
+        Call::FindVmid(STALE, Some("node-2")),
+        Call::State("stopped", None),
+        Call::DestroyVmidOn(STALE, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", None),
+        Call::FindVmid(STALE, None),
+        Call::FindVmid(ACTIVE, None),
+    ])
+    .await
+    else {
+        return;
+    };
+    seed_stale(&f).await;
+    let old_host = f.host("node-2").await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
+    assert!(r.status.stale_task.is_some());
+    assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
+    f.put_in_maintenance(old_host).await;
+
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
+    assert_eq!(r.status.stale_task, None);
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert!(reserved(&f).await.is_empty());
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn stale_cleanup_uses_the_actual_holder_after_a_fallback_move() {
+    let (a, b) = (ACTIVE, STALE);
+    let Some((f, host1, mut r)) = built([
+        Call::Ensure("node-2", false),
+        Call::FindVmid(a, Some("node-1")),
+        Call::FindVmid(b, None),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+        // Fallback placement reuses b, which is still on the unavailable node-2.
+        Call::Ensure("node-1", false),
+        Call::FindVmid(a, None),
+        Call::FindVmid(b, Some("node-2")),
+        // The next move records desired node-1, but b is still on node-2.
+        Call::Ensure("node-2", false),
+        Call::FindVmid(b, Some("node-2")),
+        Call::State("stopped", None),
+        Call::DestroyVmidOn(b, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::FindVmid(b, None),
+        Call::FindVmid(a, None),
+        Call::Create("node-2"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    let host2 = f.host_with_storage("node-2").await;
+    f.put_in_maintenance(host1).await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(
+        stored_pair(&f).await,
+        (Some(a as i32), Some("node-1".into()))
+    );
+    f.put_in_maintenance(host2).await;
+    assert_eq!(f.reconcile(&mut r).await, old_host_unreachable());
+    assert_eq!(f.placement().await, Some((Some(b as i32), Some(host1))));
+    assert_eq!(stored_pair(&f).await, (None, None));
+    f.put_in_maintenance(host1).await;
+
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(f.placement().await, Some((Some(a as i32), Some(host2))));
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert_eq!(reserved(&f).await, [a as i32]);
     f.pve.assert_finished();
 }

@@ -58,9 +58,11 @@ enum Call {
     Stop(bool),
     Destroy(bool),
     DestroyVmid(u32),
+    DestroyVmidOn(u32, &'static str),
     DestroyError(u16, &'static str),
     /// A container task wait: task type and exit status (`None`: running).
     Task(&'static str, Option<&'static str>),
+    TaskOn(&'static str, &'static str, Option<&'static str>),
     /// A container task wait that fails with an API error.
     TaskError(&'static str, u16, &'static str),
     /// `set_lxc_nets`: whether Proxmox changed a leg. The legs are recorded.
@@ -159,6 +161,10 @@ impl GatewayPve for FakePve {
                 assert_eq!(*task, ct_upid(kind));
                 task_end(task, exit)
             }
+            Call::TaskOn(node, kind, exit) => {
+                assert_eq!(*task, ct_upid_on(node, kind));
+                task_end(task, exit)
+            }
             Call::TaskError(kind, status, message) => {
                 assert_eq!(*task, ct_upid(kind));
                 Err(pve_client::Error::Api {
@@ -252,6 +258,10 @@ impl GatewayPve for FakePve {
                 assert_eq!(vmid, expected);
                 Ok(Some(ct_upid("vzdestroy")))
             }
+            Call::DestroyVmidOn(expected, node) => {
+                assert_eq!(vmid, expected);
+                Ok(Some(ct_upid_on(node, "vzdestroy")))
+            }
             Call::DestroyError(status, message) => Err(pve_client::Error::Api {
                 status,
                 message: message.into(),
@@ -282,7 +292,11 @@ fn upid(node: &str) -> Upid {
 
 /// A container task; the fake does not track which node runs it.
 fn ct_upid(kind: &str) -> Upid {
-    Upid::parse(&format!("UPID:node-1:1:2:3:{kind}:100:nephos@pve:")).unwrap()
+    ct_upid_on("node-1", kind)
+}
+
+fn ct_upid_on(node: &str, kind: &str) -> Upid {
+    Upid::parse(&format!("UPID:{node}:1:2:3:{kind}:100:nephos@pve:")).unwrap()
 }
 
 struct Fixture {

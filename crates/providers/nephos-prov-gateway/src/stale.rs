@@ -3,14 +3,15 @@
 use std::time::{Duration, Instant};
 
 use nephos_core::provider::{Outcome, UserError};
-use nephos_ipam::release_vmid_in;
+use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in, release_vmid_in};
 use nephos_store::gateways;
+use pve_client::Upid;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::provider::{allocate_gateway_vmid, database_error, lock_project_for_vmid};
+use crate::provider::{database_error, lock_project_for_vmid};
 use crate::steps::remove_found;
-use crate::task::{await_task, pve_call_failed, transient_pve_error};
+use crate::task::{TaskKind, await_stale_task, pve_call_failed, transient_pve_error};
 use crate::{GatewayCtx, GatewayStatus};
 
 /// Records the old placement and allocates a fresh ID in the placement transaction.
@@ -20,7 +21,7 @@ pub(crate) async fn reserve_move_vmid(
     id: Uuid,
     old_host: Uuid,
     vmid: i32,
-) -> Result<i32, UserError> {
+) -> Result<(i32, Option<i32>), UserError> {
     let saved = sqlx::query(
         "update vpc_gateways set stale_ct_vmid = ct_vmid,
                 stale_node = (select pve_node from hosts where id = $2)
@@ -32,7 +33,7 @@ pub(crate) async fn reserve_move_vmid(
     .await
     .map_err(database_error)?;
     if saved.rows_affected() == 0 {
-        return Ok(vmid);
+        return Ok((vmid, None));
     }
     let new_vmid = allocate_gateway_vmid(conn).await?;
     sqlx::query("update vpc_gateways set ct_vmid = $2 where id = $1")
@@ -41,7 +42,22 @@ pub(crate) async fn reserve_move_vmid(
         .execute(conn)
         .await
         .map_err(database_error)?;
-    Ok(new_vmid)
+    Ok((new_vmid, Some(vmid)))
+}
+
+pub(crate) async fn allocate_gateway_vmid(conn: &mut PgConnection) -> Result<i32, UserError> {
+    let min: Option<i32> =
+        sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(database_error)?;
+    allocate_vmid_in(
+        conn,
+        VmidPurpose::Gateway,
+        min.unwrap_or(DEFAULT_VMID_MIN).max(DEFAULT_VMID_MIN),
+    )
+    .await
+    .map_err(database_error)
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +79,18 @@ impl CleanupMode {
 pub(crate) struct StaleTask {
     vmid: i32,
     upid: String,
+}
+
+/// The saved status can predate a committed move. Attach its task to the
+/// reservation for the VMID it was started with.
+pub(crate) fn transfer_task(status: &mut GatewayStatus, stale: Option<i32>) {
+    if let Some(vmid) = stale
+        && status.ct_vmid == Some(vmid as u32)
+        && let Some(upid) = status.task.take()
+        && TaskKind::of(&upid) != TaskKind::Download
+    {
+        status.stale_task = Some(StaleTask { vmid, upid });
+    }
 }
 
 pub(crate) fn old_host_unreachable() -> Outcome {
@@ -110,37 +138,57 @@ async fn finish_cleanup(
     deadline: Instant,
     mode: CleanupMode,
 ) -> Result<(), Outcome> {
-    let pending = checkpoint.is_some();
-    if pending {
-        if !old_host_is_healthy(&ctx.pool, node)
-            .await
-            .map_err(Outcome::Failed)?
-        {
-            return mode.defer();
-        }
-        if let Some(error) = await_task(ctx.pve.as_ref(), checkpoint, deadline).await? {
-            return Err(Outcome::Failed(error));
-        }
-    }
-    let found = match ctx.pve.find_lxc(vmid as u32).await {
-        Ok(None) => {
-            return release_stale(&ctx.pool, id, vmid)
-                .await
-                .map_err(Outcome::Failed);
-        }
+    let mut found = match ctx.pve.find_lxc(vmid as u32).await {
         Err(error) if !transient_pve_error(&error) => {
             return Err(pve_call_failed("find the stale gateway container", error));
         }
         found => found,
     };
-    if !pending
-        && !old_host_is_healthy(&ctx.pool, node)
+    if let Some(task) = checkpoint.as_deref()
+        && (TaskKind::of(task).can_create_container() || !matches!(&found, Ok(None)))
+    {
+        let upid = Upid::parse(task)
+            .map_err(|error| pve_call_failed("parse the stale gateway task", error))?;
+        if !old_host_is_healthy(&ctx.pool, upid.node())
             .await
             .map_err(Outcome::Failed)?
+        {
+            return mode.defer();
+        }
+        let creation = TaskKind::of(task).can_create_container();
+        if let Some(error) = await_stale_task(ctx.pve.as_ref(), checkpoint, deadline).await?
+            && !creation
+        {
+            return Err(Outcome::Failed(error));
+        }
+        found = ctx.pve.find_lxc(vmid as u32).await;
+    }
+    let lxc = match found {
+        Ok(None) => {
+            release_stale(&ctx.pool, id, vmid)
+                .await
+                .map_err(Outcome::Failed)?;
+            *checkpoint = None;
+            return Ok(());
+        }
+        Ok(Some(lxc)) => lxc,
+        Err(error) => {
+            if transient_pve_error(&error)
+                && !old_host_is_healthy(&ctx.pool, node)
+                    .await
+                    .map_err(Outcome::Failed)?
+            {
+                return mode.defer();
+            }
+            return Err(pve_call_failed("find the stale gateway container", error));
+        }
+    };
+    if !old_host_is_healthy(&ctx.pool, &lxc.node)
+        .await
+        .map_err(Outcome::Failed)?
     {
         return mode.defer();
     }
-    found.map_err(|error| pve_call_failed("find the stale gateway container", error))?;
     remove_found(ctx, checkpoint, vmid as u32, deadline).await?;
     // A task log that disappears is inconclusive. The guarded lookup must
     // confirm the container is gone before the number can be reused.

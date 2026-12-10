@@ -41,6 +41,10 @@ impl TaskKind {
         }
     }
 
+    pub(crate) fn can_create_container(self) -> bool {
+        matches!(self, Self::Create | Self::Other)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Download => "template download",
@@ -80,6 +84,24 @@ pub(crate) async fn await_task(
     checkpoint: &mut Option<String>,
     deadline: Instant,
 ) -> Result<Option<UserError>, Outcome> {
+    await_checkpoint(pve, checkpoint, deadline, false).await
+}
+
+/// Keep an unresolved create checkpoint even when Proxmox lost its task log.
+pub(crate) async fn await_stale_task(
+    pve: &dyn GatewayPve,
+    checkpoint: &mut Option<String>,
+    deadline: Instant,
+) -> Result<Option<UserError>, Outcome> {
+    await_checkpoint(pve, checkpoint, deadline, true).await
+}
+
+async fn await_checkpoint(
+    pve: &dyn GatewayPve,
+    checkpoint: &mut Option<String>,
+    deadline: Instant,
+    stale: bool,
+) -> Result<Option<UserError>, Outcome> {
     let Some(task) = checkpoint.as_deref() else {
         return Ok(None);
     };
@@ -113,6 +135,9 @@ pub(crate) async fn await_task(
             status: 400,
             message,
         }) if message.contains(r#""upid":"no such task""#) => {
+            if stale && kind.can_create_container() {
+                return Err(task_wait(kind));
+            }
             // Proxmox reports a missing task log as an UPID parameter error.
             // The next steps re-check the world before starting anything.
             *checkpoint = None;

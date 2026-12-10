@@ -38,7 +38,7 @@ pub struct GatewayStatus {
     /// The UPID of the task being waited on.
     #[serde(default)]
     pub task: Option<String>,
-    /// A removal task for the separately reserved stale VMID.
+    /// An unfinished Proxmox task tied to the separately reserved stale VMID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stale_task: Option<stale::StaleTask>,
     /// The generation whose container the host agent was told to configure.
