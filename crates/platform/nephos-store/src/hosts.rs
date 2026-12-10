@@ -13,7 +13,7 @@
 //! (DB-11).
 
 use nephos_sched::{Candidate, StorageCandidate};
-use sqlx::PgExecutor;
+use sqlx::{AssertSqlSafe, PgConnection, PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -221,13 +221,74 @@ struct StorageRow {
     used_bytes: Option<i64>,
 }
 
+const SELECT_STORAGE: &str =
+    "SELECT id, host_id, storage_class_id, total_bytes, used_bytes FROM host_storages";
+
+impl StorageRow {
+    fn candidate(&self) -> StorageCandidate {
+        StorageCandidate {
+            id: self.id,
+            class_id: self.storage_class_id,
+            total_bytes: self.total_bytes,
+            used_bytes: self.used_bytes,
+        }
+    }
+}
+
 /// Loads every host with the vCPUs and memory already placed on it and its
-/// storages: the input of `nephos_sched::place`. Uses two plain reads; run
-/// them on one connection or transaction for a consistent view. Capacity
-/// counts a per-VM memory overhead (`overhead_mib`, from
+/// storages: the input of `nephos_sched::place`. Capacity counts a per-VM
+/// memory overhead (`overhead_mib`, from
 /// `settings::vm_memory_overhead_mib`) and one core per VPC gateway
 /// ([`crate::gateways::GATEWAY_VCPU`], CAP-11).
-pub async fn candidates(db: &sqlx::PgPool, overhead_mib: u32) -> Result<Vec<Candidate>> {
+pub async fn candidates(db: &PgPool, overhead_mib: u32) -> Result<Vec<Candidate>> {
+    read_candidates(&mut *db.acquire().await?, None, overhead_mib).await
+}
+
+/// Locks one host row and reads its placement view using the caller's
+/// transaction. Storage rows in this view are read without a row lock.
+/// Returns `None` if the host no longer exists.
+pub async fn lock_candidate(
+    tx: &mut PgConnection,
+    host_id: Uuid,
+    overhead_mib: u32,
+) -> Result<Option<Candidate>> {
+    let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM hosts WHERE id = $1 FOR UPDATE")
+        .bind(host_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if locked.is_none() {
+        return Ok(None);
+    }
+    // Take a new READ COMMITTED snapshot after any lock wait so the sums
+    // see reservations committed by the preceding holder of the host lock.
+    Ok(read_candidates(tx, Some(host_id), overhead_mib)
+        .await?
+        .pop())
+}
+
+/// Locks the selected storage and reads its capacity in the caller's transaction.
+/// Call after locking the host and VM rows. An inventory refresh of this row
+/// updates only non-key columns and does not take a host or VM row lock.
+pub async fn lock_storage_candidate(
+    tx: &mut PgConnection,
+    host_id: Uuid,
+    storage_id: Uuid,
+) -> Result<Option<StorageCandidate>> {
+    let storage: Option<StorageRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "{SELECT_STORAGE} WHERE host_id = $1 AND id = $2 FOR UPDATE"
+    )))
+    .bind(host_id)
+    .bind(storage_id)
+    .fetch_optional(tx)
+    .await?;
+    Ok(storage.as_ref().map(StorageRow::candidate))
+}
+
+async fn read_candidates(
+    db: &mut PgConnection,
+    host_id: Option<Uuid>,
+    overhead_mib: u32,
+) -> Result<Vec<Candidate>> {
     // The sums read only (host_id, vcpu, memory_mib, power_state): the
     // covering index of DB-11 answers them without touching the table.
     let hosts: Vec<HostRow> = sqlx::query_as(
@@ -243,22 +304,28 @@ pub async fn candidates(db: &sqlx::PgPool, overhead_mib: u32) -> Result<Vec<Cand
          FROM hosts h \
          LEFT JOIN (SELECT host_id, sum(vcpu) AS vcpu, sum(memory_mib) AS memory_mib, \
                            count(*) AS vms \
-                    FROM virtual_machines WHERE host_id IS NOT NULL GROUP BY host_id) u \
+                    FROM virtual_machines \
+                    WHERE host_id IS NOT NULL AND ($4::uuid IS NULL OR host_id = $4) \
+                    GROUP BY host_id) u \
                 ON u.host_id = h.id \
          LEFT JOIN (SELECT host_id, sum(memory_mib) AS memory_mib, count(*) AS gateways \
-                    FROM vpc_gateways WHERE host_id IS NOT NULL GROUP BY host_id) g \
+                    FROM vpc_gateways \
+                    WHERE host_id IS NOT NULL AND ($4::uuid IS NULL OR host_id = $4) \
+                    GROUP BY host_id) g \
                 ON g.host_id = h.id \
+         WHERE $4::uuid IS NULL OR h.id = $4 \
          ORDER BY h.id",
     )
     .bind(DEFAULT_MEMORY_HEADROOM_MIB)
     .bind(i64::from(overhead_mib))
     .bind(crate::gateways::GATEWAY_VCPU)
-    .fetch_all(db)
+    .bind(host_id)
+    .fetch_all(&mut *db)
     .await?;
-    let storages: Vec<StorageRow> = sqlx::query_as(
-        "SELECT id, host_id, storage_class_id, total_bytes, used_bytes \
-         FROM host_storages ORDER BY id",
-    )
+    let storages: Vec<StorageRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "{SELECT_STORAGE} WHERE $1::uuid IS NULL OR host_id = $1 ORDER BY id"
+    )))
+    .bind(host_id)
     .fetch_all(db)
     .await?;
     Ok(hosts
@@ -276,12 +343,7 @@ pub async fn candidates(db: &sqlx::PgPool, overhead_mib: u32) -> Result<Vec<Cand
             storages: storages
                 .iter()
                 .filter(|s| s.host_id == h.id)
-                .map(|s| StorageCandidate {
-                    id: s.id,
-                    class_id: s.storage_class_id,
-                    total_bytes: s.total_bytes,
-                    used_bytes: s.used_bytes,
-                })
+                .map(StorageRow::candidate)
                 .collect(),
         })
         .collect())

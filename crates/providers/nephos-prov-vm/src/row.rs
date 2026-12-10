@@ -4,7 +4,8 @@
 //! guarded, idempotent statement, so a retry after a crash sees the same
 //! values and applies nothing twice.
 
-use sqlx::PgPool;
+use nephos_sched::{Placement, PlacementError, Thresholds};
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -103,28 +104,77 @@ pub async fn load<'e>(db: impl sqlx::PgExecutor<'e>, id: Uuid) -> Result<Option<
     row.map(row_from).transpose()
 }
 
-/// Marks the placement: host, boot storage and the derived MAC. Guarded by
-/// `host_id IS NULL`, so a retry after the update (or a concurrent worker)
-/// changes nothing. Returns whether this call made the change.
+/// Result of trying to record a placement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// This call recorded the placement.
+    Recorded,
+    /// The VM already has a placement.
+    AlreadyPlaced,
+    /// The selected host or storage no longer fits the request.
+    HostNoLongerFits(PlacementError),
+}
+
+/// Checks capacity and records placement and the derived MAC under row locks
+/// acquired in host, VM, storage order. Refreshes the VM from its locked row.
 pub async fn set_placement(
     pool: &PgPool,
-    id: Uuid,
-    host_id: Uuid,
-    storage_id: Uuid,
+    vm: &mut VmRow,
+    placement: &Placement,
+    overhead_mib: u32,
     mac: &MacAddress,
-) -> Result<bool> {
-    let done = sqlx::query(
+) -> Result<Placed> {
+    let id = vm.id;
+    let mut tx = pool.begin().await?;
+    let candidate =
+        nephos_store::hosts::lock_candidate(&mut tx, placement.host_id, overhead_mib).await?;
+    // The query is the shared SELECT plus a fixed lock clause.
+    let locked = sqlx::query(AssertSqlSafe(format!("{SELECT} for no key update of v")))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::RowMissing(id))?;
+    *vm = row_from(locked)?;
+    // A replay can find that its own reservation consumed the last capacity.
+    if vm.status.host_id.is_some() {
+        tx.rollback().await?;
+        return Ok(Placed::AlreadyPlaced);
+    }
+    // A size edit may have committed while placement was waiting for a lock.
+    let request = vm.spec.placement_request()?;
+    let recheck = if let Some(mut host) = candidate {
+        // Inventory can refresh the storage while we wait for the VM lock.
+        // Use the sample read by FOR UPDATE, including after any lock wait.
+        host.storages =
+            nephos_store::hosts::lock_storage_candidate(&mut tx, host.id, placement.storage_id)
+                .await?
+                .into_iter()
+                .collect();
+        nephos_sched::place(&[host], &request, Thresholds::default())
+    } else {
+        Err(PlacementError::UnknownHost)
+    };
+    if let Err(reason) = recheck {
+        tx.rollback().await?;
+        return Ok(Placed::HostNoLongerFits(reason));
+    }
+
+    sqlx::query(
         "update virtual_machines \
            set host_id = $2, boot_storage_id = $3, mac_address = $4::macaddr \
          where id = $1 and host_id is null",
     )
     .bind(id)
-    .bind(host_id)
-    .bind(storage_id)
+    .bind(placement.host_id)
+    .bind(placement.storage_id)
     .bind(mac.as_str())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() > 0)
+    tx.commit().await?;
+    vm.status.host_id = Some(placement.host_id);
+    vm.status.boot_storage_id = Some(placement.storage_id);
+    vm.status.mac_address = mac.to_string();
+    Ok(Placed::Recorded)
 }
 
 /// Checkpoints (or clears) the UPID of the task a step is waiting on.

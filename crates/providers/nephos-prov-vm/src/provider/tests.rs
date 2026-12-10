@@ -6,6 +6,8 @@ use crate::spec::DesiredPower;
 use nephos_core::condition::Condition;
 use nephos_core::ids::{ProjectId, ResourceId};
 use nephos_core::kinds::Kind;
+use nephos_sched::{Placement, PlacementError, Reason, Thresholds};
+use nephos_store::{DEFAULT_VM_MEMORY_OVERHEAD_MIB, hosts};
 use nephos_store::{Database, TestDatabase};
 use time::OffsetDateTime;
 
@@ -239,12 +241,10 @@ async fn seed_unplaced_vm(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
         .execute(pool)
         .await
         .expect("insert image release");
-    sqlx::query(
-        "insert into vmids (vmid, purpose) values (9001, 'template'), (10001, 'vm') on conflict do nothing",
-    )
-    .execute(pool)
-    .await
-    .expect("insert vmids");
+    sqlx::query("insert into vmids (vmid, purpose) values (9001, 'template')")
+        .execute(pool)
+        .await
+        .expect("insert template vmid");
     let image_build_id = Uuid::now_v7();
     sqlx::query(
         "insert into image_builds (id, release_id, serial, reason, test_result, nas_volid, template_vmid) values ($1, $2, '1', 'manual', 'full', 'nas:import/u.qcow2', 9001)",
@@ -255,21 +255,48 @@ async fn seed_unplaced_vm(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
     .await
     .expect("insert image build");
 
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "insert into resources (id, project_id, kind, name) values ($1, $2, 'vm', 'web-1')",
+    let id = insert_unplaced_vm(
+        pool,
+        project.0,
+        subnet_id,
+        image_build_id,
+        storage_class_id,
+        "web-1",
+        10001,
     )
-    .bind(id)
-    .bind(project.0)
-    .execute(pool)
-    .await
-    .expect("insert vm resource");
+    .await;
+    (id, subnet_id, host_id)
+}
+
+async fn insert_unplaced_vm(
+    pool: &sqlx::PgPool,
+    project_id: Uuid,
+    subnet_id: Uuid,
+    image_build_id: Uuid,
+    storage_class_id: Uuid,
+    name: &str,
+    vmid: i32,
+) -> Uuid {
+    sqlx::query("insert into vmids (vmid, purpose) values ($1, 'vm')")
+        .bind(vmid)
+        .execute(pool)
+        .await
+        .expect("insert vmid");
+    let id = Uuid::now_v7();
+    sqlx::query("insert into resources (id, project_id, kind, name) values ($1, $2, 'vm', $3)")
+        .bind(id)
+        .bind(project_id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .expect("insert vm resource");
     let mac = crate::mac::MacAddress::from_uuid(id);
     sqlx::query(
         "insert into virtual_machines (id, kind, vmid, subnet_id, image_build_id, boot_storage_class_id, vcpu, memory_mib, boot_disk_gib, cpu_type, mac_address, login_user, power_state, desired_power, pve_task_upid) \
-         values ($1, 'vm', 10001, $2, $3, $4, 2, 4096, 20, 'x86-64-v3', $5::macaddr, 'ubuntu', 'stopped', 'running', null)",
+         values ($1, 'vm', $2, $3, $4, $5, 2, 4096, 20, 'x86-64-v3', $6::macaddr, 'ubuntu', 'stopped', 'running', null)",
     )
     .bind(id)
+    .bind(vmid)
     .bind(subnet_id)
     .bind(image_build_id)
     .bind(storage_class_id)
@@ -278,7 +305,7 @@ async fn seed_unplaced_vm(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
     .await
     .expect("insert virtual machine");
 
-    (id, subnet_id, host_id)
+    id
 }
 
 /// Places the seeded subnet's VPC gateway on the seeded host.
@@ -453,3 +480,237 @@ async fn release_bumps_the_gateway_host() {
         "the gateway host's config version bumped"
     );
 }
+
+async fn choose_placement(pool: &sqlx::PgPool, vm: &VmRow) -> Placement {
+    let request = vm.spec.placement_request().unwrap();
+    let candidates = hosts::candidates(pool, DEFAULT_VM_MEMORY_OVERHEAD_MIB)
+        .await
+        .unwrap();
+    nephos_sched::place(&candidates, &request, Thresholds::default()).unwrap()
+}
+
+async fn record_placement(pool: &sqlx::PgPool, id: Uuid, placement: &Placement) -> row::Placed {
+    let mut vm = row::load(pool, id).await.unwrap().unwrap();
+    row::set_placement(
+        pool,
+        &mut vm,
+        placement,
+        DEFAULT_VM_MEMORY_OVERHEAD_MIB,
+        &crate::mac::MacAddress::from_uuid(id),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn placement_rechecks_maintenance_under_the_host_lock() {
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, _, host_id) = seed_unplaced_vm(pool).await;
+    let vm = row::load(pool, id).await.unwrap().unwrap();
+    let placement = choose_placement(pool, &vm).await;
+    assert_eq!(placement.host_id, host_id);
+
+    assert!(hosts::set_maintenance(pool, host_id, true).await.unwrap());
+
+    assert_eq!(
+        record_placement(pool, id, &placement).await,
+        row::Placed::HostNoLongerFits(PlacementError::NoCapacity(vec![(
+            host_id,
+            Reason::Maintenance,
+        )]))
+    );
+    assert_eq!(
+        row::load(pool, id).await.unwrap().unwrap().status,
+        vm.status
+    );
+}
+
+#[tokio::test]
+async fn placement_rechecks_capacity_under_the_host_lock() {
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, _, host_id) = seed_unplaced_vm(pool).await;
+    let vm = row::load(pool, id).await.unwrap().unwrap();
+    let placement = choose_placement(pool, &vm).await;
+    assert_eq!(placement.host_id, host_id);
+    let below_need = i32::try_from(vm.spec.memory_mib).unwrap() - 1;
+
+    assert!(
+        hosts::set_memory_limit_mib(pool, host_id, Some(below_need))
+            .await
+            .unwrap()
+    );
+
+    assert_eq!(
+        record_placement(pool, id, &placement).await,
+        row::Placed::HostNoLongerFits(PlacementError::NoCapacity(vec![(
+            host_id,
+            Reason::Memory {
+                requested_mib: i64::from(below_need) + 1,
+                free_mib: i64::from(below_need),
+            },
+        )]))
+    );
+    assert_eq!(
+        row::load(pool, id).await.unwrap().unwrap().status,
+        vm.status
+    );
+}
+
+/// Wait until the workers are blocked in the database before releasing the host.
+async fn wait_for_lock_waiters(pool: &sqlx::PgPool, expected: i64, blocker: Option<i32>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity \
+                 where datname = current_database() and wait_event_type = 'Lock' \
+                 and ($1::integer is null or $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if count >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("placement reached the host lock");
+}
+
+async fn seed_fallback(pool: &sqlx::PgPool, storage_class: Uuid) -> (Uuid, Uuid) {
+    let fallback = hosts::upsert_host(
+        pool,
+        &hosts::HostInventory {
+            pve_node: "node-2".to_owned(),
+            cpu_threads: 32,
+            memory_mib: 16384,
+        },
+    )
+    .await
+    .unwrap();
+    let storage = hosts::upsert_storage(
+        pool,
+        fallback,
+        &hosts::StorageInventory {
+            pve_storage: "local-lvm".to_owned(),
+            total_bytes: 100 * GIB,
+            used_bytes: 0,
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    hosts::set_storage_class(pool, storage, Some(storage_class))
+        .await
+        .unwrap();
+    (fallback, storage)
+}
+
+#[tokio::test]
+async fn placement_retries_with_a_fresh_candidate_after_the_host_changes() {
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, _, host_id) = seed_unplaced_vm(pool).await;
+    let mut vm = row::load(pool, id).await.unwrap().unwrap();
+    let (fallback, storage) = seed_fallback(pool, vm.spec.boot_storage_class_id).await;
+    assert_eq!(choose_placement(pool, &vm).await.host_id, host_id);
+
+    let mut tx = pool.begin().await.unwrap();
+    hosts::set_maintenance(&mut *tx, host_id, true)
+        .await
+        .unwrap();
+    let ctx = bump_ctx(pool);
+    let mut r = vm_resource(id, &vm);
+    let (outcome, ()) = tokio::join!(
+        VmProvider.step_place(&ctx, &mut r, &mut vm, OffsetDateTime::now_utc()),
+        async {
+            wait_for_lock_waiters(pool, 1, None).await;
+            tx.commit().await.unwrap();
+        },
+    );
+    outcome.unwrap();
+    assert_eq!(r.status.host_id, Some(fallback));
+    assert_eq!(r.status.boot_storage_id, Some(storage));
+    let persisted = row::load(pool, id).await.unwrap().unwrap().status;
+    assert_eq!(persisted.host_id, Some(fallback));
+    assert_eq!(persisted.boot_storage_id, Some(storage));
+}
+
+#[tokio::test]
+async fn concurrent_placements_can_only_record_one_vm_when_one_fits() {
+    use row::Placed::{AlreadyPlaced, HostNoLongerFits, Recorded};
+
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (first_id, subnet_id, host_id) = seed_unplaced_vm(pool).await;
+    let first = row::load(pool, first_id).await.unwrap().unwrap();
+    let second_id = insert_unplaced_vm(
+        pool,
+        first.spec.project_id.as_uuid(),
+        subnet_id,
+        first.spec.image_build_id,
+        first.spec.boot_storage_class_id,
+        "web-2",
+        10002,
+    )
+    .await;
+    let limit = i32::try_from(first.spec.memory_mib).unwrap();
+    hosts::set_memory_limit_mib(pool, host_id, Some(limit))
+        .await
+        .unwrap();
+    let placement = choose_placement(pool, &first).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    hosts::lock_candidate(&mut tx, host_id, DEFAULT_VM_MEMORY_OVERHEAD_MIB)
+        .await
+        .unwrap();
+    let (first_result, second_result, ()) = tokio::join!(
+        record_placement(pool, first_id, &placement),
+        record_placement(pool, second_id, &placement),
+        async {
+            wait_for_lock_waiters(pool, 2, None).await;
+            tx.commit().await.unwrap();
+        },
+    );
+    let (winner, loser) = match (first_result, second_result) {
+        (Recorded, HostNoLongerFits(_)) => (first_id, second_id),
+        (HostNoLongerFits(_), Recorded) => (second_id, first_id),
+        results => panic!("expected one recorded placement, got {results:?}"),
+    };
+    assert_eq!(
+        row::load(pool, winner)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .host_id,
+        Some(host_id)
+    );
+    assert_eq!(
+        row::load(pool, loser)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .host_id,
+        None
+    );
+    assert_eq!(
+        record_placement(pool, winner, &placement).await,
+        AlreadyPlaced
+    );
+}
+
+mod placement;
