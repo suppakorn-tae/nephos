@@ -58,8 +58,10 @@ Explore the intended steps for creating and connecting to a Virtual Machine.
     login method.
 
 6. On the detail page, follow **Progress** until the status is **Running**.
-    If the operation fails, read the displayed reason and hint. Live steps are
-    not available in this view yet when no operation is shown.
+    If the operation fails, read the displayed reason and hint.
+
+    !!! warning
+        Live steps are not available in this view yet when no operation is shown.
 
     Expected result: The machine shows **Running** and **Console** is enabled.
 

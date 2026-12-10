@@ -78,8 +78,11 @@ Identify and respond to common control-plane incidents.
 1. Find the operation ID in the original API response's `operation_id`, or in
     the resource detail API's `current_operation_id`. The Virtual Machine detail
     page shows operation progress when an operation is known. **Expected:** an
-    ID identifies the same operation for follow-up. An ID display on that page
-    is **not available yet**.
+    ID identifies the same operation for follow-up.
+
+    !!! warning
+        An ID display on that page is **not available yet**.
+
 2. As a project member, read `GET /api/operations/{id}` for that ID; an
     administrator can read an operation without a project. Inspect `status`,
     `steps`, `error_message`, and `error_hint`. **Expected:** the steps show
@@ -87,8 +90,11 @@ Identify and respond to common control-plane incidents.
     the operation is missing or not visible to the caller.
 3. Inspect the server log and the relevant dependency using the incident time
     and operation ID as context. **Expected:** a dependency error or a quorum
-    wait can guide escalation. Operation IDs in every log entry are **not
-    available yet**; do not assume a missing ID means no work occurred.
+    wait can guide escalation.
+
+    !!! warning
+        Operation IDs in every log entry are **not available yet**; do not assume a missing ID means no work occurred.
+
 4. Restore the dependency with its administrator, or escalate a failed operation
     with its ID and sanitized error. **Expected:** waits resume when their cause
     clears; retries use persisted state. Exhausted retries fail the operation.
@@ -106,11 +112,19 @@ Identify and respond to common control-plane incidents.
 2. Ask the Proxmox administrator to inspect cluster quorum and host health.
     **Expected:** loss of quorum explains read-only changes. The gate pauses
     mutating jobs with `cluster is read-only` and resumes them after quorum
-    returns. A dashboard quorum banner is **not available yet**.
+    returns.
+
+    !!! warning
+        A dashboard quorum banner is **not available yet**.
+
 3. For a suspected stale agent, inspect the `nephos-node` systemd service and
     its journal on the affected host. **Expected:** a stopped service or errors
     help identify the fault. The last applied configuration stays in force when
-    the agent is down. A dashboard config-stale indicator is **not available yet**.
+    the agent is down.
+
+    !!! warning
+        A dashboard config-stale indicator is **not available yet**.
+
 4. Escalate quorum or agent errors to the Proxmox or system administrator.
     **Expected:** the underlying host, network or service fault is corrected;
     do not force quorum or change production configuration from this guide.

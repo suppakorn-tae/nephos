@@ -21,8 +21,10 @@ restores follow a separate procedure; see [STO-06](https://github.com/suppakorn-
     test record and a disposable encrypted value. Record the record's expected
     contents, the secret's identifier, purpose, and expected plaintext securely.
     The [secret store](https://github.com/suppakorn-tae/nephos/blob/main/crates/platform/nephos-store/README.md#secrets)
-    describes the library's write and read operations. A standalone operator
-    command to create or read a test secret is **not available yet**.
+    describes the library's write and read operations.
+
+    !!! warning
+        A standalone operator command to create or read a test secret is **not available yet**.
 
     Expected result: the known record and encrypted value exist before the dump,
     and their expected values can be checked after restore.
@@ -40,8 +42,10 @@ restores follow a separate procedure; see [STO-06](https://github.com/suppakorn-
     hourly. Treat a backup older than one hour, a failed dump, or an unreadable
     dump as stale or failed. Investigate and make a fresh, checked backup.
 
-    Expected result: an operator can identify a missed hourly objective. Automatic
-    stale-backup detection is **not available yet**.
+    Expected result: an operator can identify a missed hourly objective.
+
+    !!! warning
+        Automatic stale-backup detection is **not available yet**.
 
 4. Separately retain the complete `deploy/master.key` keyring and the needed
     deployment configuration, including `deploy/.env` and the Compose setup.
@@ -88,10 +92,12 @@ restores follow a separate procedure; see [STO-06](https://github.com/suppakorn-
 
 2. With the restored keyring and database, use the secret store's read operation
     for the recorded disposable secret identifier. Compare the decrypted value
-    with the recorded expected plaintext without logging either value. The
-    [store example](https://github.com/suppakorn-tae/nephos/blob/main/crates/platform/nephos-store/README.md#secrets) shows
-    the library operation; a standalone verification command is **not available
-    yet**. A successful key file load alone does not prove decryption.
+    with the recorded expected plaintext without logging either value.
+
+    !!! warning
+        The [store example](https://github.com/suppakorn-tae/nephos/blob/main/crates/platform/nephos-store/README.md#secrets) shows
+        the library operation; a standalone verification command is **not available
+        yet**. A successful key file load alone does not prove decryption.
 
     Expected result: the disposable value decrypts and matches. A missing key,
     wrong purpose, damaged ciphertext, or mismatch fails this check.

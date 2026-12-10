@@ -43,7 +43,10 @@ Proxmox applies SDN changes cluster-wide. The planned batched applier serializes
 ### Private dashboard
 
 1. Provide private DNS and network access from the LAN or tailnet to the dashboard. For remote access, the design uses a tailnet subnet router or Tailscale on the Nephos host. **Expected result:** `cloud.example.com` resolves to the private dashboard address; a Nephos user account alone does not provide network access.
-2. Obtain the trusted HTTPS certificate using ACME DNS-01. **Expected result:** HTTPS can use a trusted certificate without exposing the dashboard publicly. An optional public dashboard mode is a separate, planned feature with its own tunnel, WAF, sign-in rate limits and required TOTP; it is not available yet ([EP-01–EP-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#reaching-the-panel-private-by-default)).
+2. Obtain the trusted HTTPS certificate using ACME DNS-01. **Expected result:** HTTPS can use a trusted certificate without exposing the dashboard publicly.
+
+    !!! warning
+        An optional public dashboard mode is a separate, planned feature with its own tunnel, WAF, sign-in rate limits and required TOTP; it is not available yet ([EP-01–EP-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#reaching-the-panel-private-by-default)).
 
 ## Next steps
 

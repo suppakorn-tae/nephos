@@ -9,36 +9,35 @@ Run Compose commands from the `deploy` directory. Follow the
 validation, and return to service. A live rehearsal remains to be performed by
 Tae on a disposable or nested-Proxmox installation.
 
-## Before you begin
+!!! note "Before you begin"
+    1. Read the target release notes and check the upgrade and host agent guidance.
+        Record the current and target release image tags. Release tags use `vX.Y.Z`;
+        the matching image tag is `X.Y.Z`. Check that the target images are available
+        and that the previous images can be retrieved for recovery.
 
-1. Read the target release notes and check the upgrade and host agent guidance.
-    Record the current and target release image tags. Release tags use `vX.Y.Z`;
-    the matching image tag is `X.Y.Z`. Check that the target images are available
-    and that the previous images can be retrieved for recovery.
+        Expected result: the release requirements and both image versions are known.
+        Stop if the notes or required images are unavailable.
 
-    Expected result: the release requirements and both image versions are known.
-    Stop if the notes or required images are unavailable.
+    2. Review the target release's `migrations/` against the current release and
+        the release notes. The server embeds migrations and applies pending ones in
+        filename order when it connects to PostgreSQL at startup.
 
-2. Review the target release's `migrations/` against the current release and
-    the release notes. The server embeds migrations and applies pending ones in
-    filename order when it connects to PostgreSQL at startup.
+        !!! warning
+            A separate migration preview or downgrade command is **not available yet**.
+            Plan for a restore if startup may have applied a migration; do not assume
+            the previous image can use the upgraded database.
 
-    !!! warning
-        A separate migration preview or downgrade command is **not available yet**.
-        Plan for a restore if startup may have applied a migration; do not assume
-        the previous image can use the upgraded database.
+        Expected result: migration changes and the recovery decision are understood.
+        Stop if database compatibility or the recovery path is unclear.
 
-    Expected result: migration changes and the recovery decision are understood.
-    Stop if database compatibility or the recovery path is unclear.
+    3. Follow the backup guide to make and check a database dump, and retain the
+        matching complete keyring and deployment configuration. Rehearse restore and
+        validation in isolation with the previous image before upgrading. Review the
+        recovery point and infrastructure differences as the backup guide requires.
 
-3. Follow the backup guide to make and check a database dump, and retain the
-    matching complete keyring and deployment configuration. Rehearse restore and
-    validation in isolation with the previous image before upgrading. Review the
-    recovery point and infrastructure differences as the backup guide requires.
-
-    Expected result: a checked backup and a validated, compatible database,
-    keyring, configuration, and previous image are available. Stop if any check
-    fails or the restore cannot be validated.
+        Expected result: a checked backup and a validated, compatible database,
+        keyring, configuration, and previous image are available. Stop if any check
+        fails or the restore cannot be validated.
 
 ## Upgrade
 
@@ -66,8 +65,11 @@ Tae on a disposable or nested-Proxmox installation.
     ```
 
     Expected result: signature verification succeeds before installation. Stop
-    if it fails. The agent runs separately from Compose as a systemd service;
-    an automated agent upgrade is **not available yet**.
+    if it fails.
+
+    !!! warning
+        The agent runs separately from Compose as a systemd service;
+        an automated agent upgrade is **not available yet**.
 
 ## Verify
 
@@ -114,8 +116,10 @@ Tae on a disposable or nested-Proxmox installation.
     differences. Do not restore over a live database.
 
     Expected result: the previous image works with the restored database and
-    matching keyring, and every restore validation passes. A standalone command
-    to verify a test secret is **not available yet**.
+    matching keyring, and every restore validation passes.
+
+    !!! warning
+        A standalone command to verify a test secret is **not available yet**.
 
 3. Follow the backup guide's Return to service section only after validation
     passes and infrastructure differences are resolved. Restore access in a

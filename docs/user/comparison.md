@@ -17,7 +17,10 @@ Compare the planned Nephos workflow with other platforms.
 
 ## Where each fits
 
-- **Nephos** is planned for people who already run Proxmox VE and want a project-based cloud workflow. Its planned architecture stores desired state in PostgreSQL and applies changes through jobs; its isolation design limits managed Virtual Machines by tag, pool and ID range. These capabilities are not available yet. [Requirements][req], [architecture][arch]
+- **Nephos** is planned for people who already run Proxmox VE and want a project-based cloud workflow. Its planned architecture stores desired state in PostgreSQL and applies changes through jobs; its isolation design limits managed Virtual Machines by tag, pool and ID range. [Requirements][req], [architecture][arch]
+
+    !!! warning
+        These capabilities are not available yet.
 - **Proxmox VE** is the native place to administer virtualization on a host or cluster, including guests, storage and networking. [Overview][pve]
 - **Proxmox Datacenter Manager** provides a central view and operations across multiple remotes, while detailed configuration remains with each remote. [Introduction][pdm]
 - **Incus** is a separate instance manager for system containers and Virtual Machines, with projects and managed networks. [Incus documentation][incus], [projects][incus-projects], [networking][incus-net]
