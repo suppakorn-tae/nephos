@@ -146,13 +146,13 @@ impl Provider for GatewayProvider {
         if let Err(outcome) = creation::reload(&ctx.pool, id, &mut r.status).await {
             return outcome;
         }
-        // A template download needs no waiting once the gateway goes.
-        if r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download) {
+        let active_vmid = placed.and_then(|(vmid, host, _)| host.and(vmid));
+        stale::transfer_task(&mut r.status, placed.and_then(|(_, _, stale)| stale));
+        if r.status.ct_vmid != active_vmid.map(|vmid| vmid as u32)
+            || r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download)
+        {
             r.status.task = None;
         }
-        // Use the stored VMID of the placed gateway, as the status may predate a move.
-        stale::transfer_task(&mut r.status, placed.and_then(|(_, _, stale)| stale));
-        let active_vmid = placed.and_then(|(vmid, host, _)| host.and(vmid));
         if let Some(vmid) = active_vmid {
             r.status.ct_vmid = Some(vmid as u32);
             let removal = r

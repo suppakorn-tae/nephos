@@ -53,6 +53,7 @@ enum Call {
     State(&'static str, Option<&'static str>),
     /// `create_lxc` on this node; starts a `vzcreate` task.
     Create(&'static str),
+    CreateRefused,
     CreateResponseLost,
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
     Start(bool),
@@ -234,6 +235,11 @@ impl GatewayPve for FakePve {
                 self.created.lock().unwrap().push(req.clone());
                 Ok(Some(ct_upid("vzcreate")))
             }
+            Call::CreateRefused => Err(pve_client::GuardViolation::MissingTag {
+                vmid: req.vmid,
+                tag: "nephos".into(),
+            }
+            .into()),
             Call::CreateResponseLost => {
                 self.created.lock().unwrap().push(req.clone());
                 Err(pve_client::Error::Api {

@@ -7,6 +7,8 @@ use crate::stale::{CleanupMode, clean_stale, old_host_unreachable};
 use super::follow::built;
 use super::*;
 
+mod retry;
+
 const ACTIVE: u32 = DEFAULT_VMID_MIN as u32;
 const STALE: u32 = ACTIVE + 1;
 
@@ -156,10 +158,7 @@ async fn a_stale_container_on_an_unhealthy_host_is_left_alone() {
     };
     seed_stale(&f).await;
     assert_eq!(clean(&f, &mut r.status).await, Ok(()));
-    assert!(matches!(
-        clean(&f, &mut r.status).await,
-        Err(Outcome::Failed(_))
-    ));
+    assert_eq!(clean(&f, &mut r.status).await, Ok(()));
     assert_eq!(
         stored_pair(&f).await,
         (Some(STALE as i32), Some("node-2".into()))
@@ -313,7 +312,9 @@ async fn delete_reads_the_new_active_id_after_an_in_flight_move_commits() {
         Call::FindVmid(new_vmid, Some("node-2")),
         Call::State("stopped", None),
         Call::DestroyVmid(new_vmid),
-        Call::Task("vzdestroy", Some("OK")),
+        Call::TaskError("vzdestroy", 400, r#"{"upid":"no such task"}"#),
+        Call::FindVmid(new_vmid, Some("node-2")),
+        Call::FindVmid(new_vmid, None),
     ])
     .await
     else {
@@ -342,7 +343,10 @@ async fn delete_reads_the_new_active_id_after_an_in_flight_move_commits() {
     .unwrap();
 
     let ctx = f.ctx();
-    let deleting = tokio::spawn(async move { GatewayProvider.delete(&ctx, &mut r).await });
+    let deleting = tokio::spawn(async move {
+        let outcome = GatewayProvider.delete(&ctx, &mut r).await;
+        (outcome, r)
+    });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let is_waiting: bool = sqlx::query_scalar(
@@ -370,7 +374,18 @@ async fn delete_reads_the_new_active_id_after_an_in_flight_move_commits() {
     assert!(marked);
     moving.commit().await.unwrap();
 
-    assert_eq!(deleting.await.unwrap(), Outcome::Done);
+    let (outcome, mut r) = deleting.await.unwrap();
+    assert!(matches!(outcome, Outcome::Wait(..)));
+    assert_eq!(stored_pair(&f).await, (None, None));
+    assert_eq!(reserved(&f).await, [new_vmid as i32]);
+    assert_eq!(
+        f.placement().await,
+        Some((Some(new_vmid as i32), Some(new_host)))
+    );
+    assert_eq!(
+        GatewayProvider.delete(&f.ctx(), &mut r).await,
+        Outcome::Done
+    );
     assert_eq!(stored_pair(&f).await, (None, None));
     assert!(reserved(&f).await.is_empty());
     f.pve.assert_finished();
@@ -537,6 +552,7 @@ async fn a_move_quarantines_a_create_without_a_durable_upid() {
         Call::State("stopped", None),
         Call::DestroyVmid(STALE),
         Call::Task("vzdestroy", Some("OK")),
+        Call::FindVmid(STALE, None),
     ])
     .await
     else {
@@ -630,6 +646,12 @@ async fn delete_releases_an_absent_stale_container_after_its_destroy_timeout() {
     let old_host = f.host("node-2").await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     assert!(r.status.stale_task.is_some());
+    sqlx::query("update resources set status = $2 where id = $1")
+        .bind(f.id)
+        .bind(Json(&r.status))
+        .execute(&f.pool)
+        .await
+        .unwrap();
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     sqlx::query("delete from hosts where id = $1")
         .bind(old_host)

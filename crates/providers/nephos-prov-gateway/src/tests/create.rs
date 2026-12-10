@@ -310,6 +310,7 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
         Call::State("stopped", None),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Find(None),
     ]);
     let Some(f) = Fixture::new(calls).await else {
         return;
@@ -327,6 +328,12 @@ async fn delete_stops_then_removes_the_container_and_bumps_the_host() {
         Outcome::Wait(..)
     ));
     assert_eq!(r.status.task, Some(ct_upid("vzstop").to_string()));
+    sqlx::query("update resources set status = $2 where id = $1")
+        .bind(f.id)
+        .bind(Json(&r.status))
+        .execute(&f.pool)
+        .await
+        .unwrap();
     assert_eq!(
         f.placement().await,
         Some((Some(DEFAULT_VMID_MIN), Some(host)))
@@ -355,6 +362,7 @@ async fn delete_in_deleting_project_removes_container_and_releases_vmid() {
         Call::State("stopped", None),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Find(None),
     ]);
     let Some(f) = Fixture::new(calls).await else {
         return;
@@ -434,6 +442,7 @@ async fn recursive_delete_waits_for_a_running_gateway_reconcile() {
         Call::Task("vzstop", Some("OK")),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Find(None),
     ]);
     let Some(f) = Fixture::new(calls).await else {
         return;
@@ -527,6 +536,36 @@ async fn a_container_gone_after_find_waits() {
         )
     );
     assert_eq!(f.reconcile(&mut r).await, watching());
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_create_preflight_refusal_allows_a_retry_on_the_same_vmid() {
+    let Some(f) = Fixture::new([
+        Call::Ensure("node-1", false),
+        Call::Find(None),
+        Call::CreateRefused,
+        Call::Ensure("node-1", false),
+        Call::Find(None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::State("running", None),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    let mut r = f.resource().await;
+    assert!(matches!(f.reconcile(&mut r).await, Outcome::Failed(_)));
+    assert!(f.pve.created().is_empty());
+    let original_vmid = r.status.ct_vmid.unwrap();
+
+    // The guard now passes. The retry loads the intent written before the refusal.
+    let mut retry = f.resource().await;
+    assert_eq!(f.reconcile(&mut retry).await, watching());
+    assert_eq!(f.pve.created().last().unwrap().vmid, original_vmid);
     f.pve.assert_finished();
 }
 

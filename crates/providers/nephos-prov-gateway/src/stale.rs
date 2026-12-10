@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 use nephos_core::provider::{Outcome, UserError};
 use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in, release_vmid_in};
 use nephos_store::gateways;
-use pve_client::Upid;
+use pve_client::{Error as PveError, Upid};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::provider::{database_error, lock_project_for_vmid};
 use crate::steps::{removable_state, remove_unlocked};
-use crate::task::{Completion, TaskKind, poll_checkpoint, pve_call_failed, transient_pve_error};
+use crate::task::{Completion, TaskKind, poll_checkpoint, pve_call_failed};
 use crate::{GatewayCtx, GatewayStatus, creation};
 
 /// Records the old placement and allocates a fresh ID in the placement transaction.
@@ -151,14 +151,9 @@ async fn finish_cleanup(
     mode: CleanupMode,
 ) -> Result<(), Outcome> {
     let ct = vmid as u32;
-    let mut found = match ctx.pve.find_lxc(ct).await {
-        Err(error) if !transient_pve_error(&error) => {
-            return Err(pve_call_failed("find the stale gateway container", error));
-        }
-        found => found,
-    };
+    let mut found = ctx.pve.find_lxc(ct).await;
     if let Some(task) = checkpoint.as_deref()
-        && (TaskKind::of(task).can_create_container() || !matches!(&found, Ok(None)))
+        && (TaskKind::of(task).can_create_container() || matches!(&found, Ok(Some(_))))
     {
         let kind = TaskKind::of(task);
         let creation = kind.can_create_container();
@@ -208,14 +203,11 @@ async fn finish_cleanup(
         }
         Ok(Some(lxc)) => lxc,
         Err(error) => {
-            if transient_pve_error(&error)
-                && !old_host_is_healthy(&ctx.pool, &node)
-                    .await
-                    .map_err(Outcome::Failed)?
-            {
-                return mode.defer();
-            }
-            return Err(pve_call_failed("find the stale gateway container", error));
+            let unresolved = creation::unresolved(status, ct)
+                || checkpoint
+                    .as_deref()
+                    .is_some_and(|task| TaskKind::of(task).can_create_container());
+            return defer_lookup_error(&ctx.pool, &node, mode, unresolved, error).await;
         }
     };
     if !old_host_is_healthy(&ctx.pool, &lxc.node)
@@ -236,21 +228,42 @@ async fn finish_cleanup(
     remove_unlocked(ctx, checkpoint, ct, &state, deadline).await?;
     // A task log that disappears is inconclusive. The guarded lookup must
     // confirm the container is gone before the number can be reused.
-    if ctx
-        .pve
-        .find_lxc(ct)
-        .await
-        .map_err(|error| pve_call_failed("confirm stale gateway removal", error))?
-        .is_some()
-    {
-        return Err(Outcome::Wait(
+    match ctx.pve.find_lxc(ct).await {
+        Ok(None) => release_stale(&ctx.pool, id, vmid)
+            .await
+            .map_err(Outcome::Failed),
+        Ok(Some(_)) => Err(Outcome::Wait(
             "waiting for the stale gateway container to disappear".into(),
             Duration::from_secs(5),
-        ));
+        )),
+        Err(error) => defer_lookup_error(&ctx.pool, &lxc.node, mode, false, error).await,
     }
-    release_stale(&ctx.pool, id, vmid)
+}
+
+async fn defer_lookup_error(
+    pool: &PgPool,
+    node: &str,
+    mode: CleanupMode,
+    unresolved: bool,
+    error: PveError,
+) -> Result<(), Outcome> {
+    tracing::warn!(%error, %node, "stale gateway container lookup was inconclusive");
+    if matches!(mode, CleanupMode::Reconcile) {
+        return Ok(());
+    }
+    if !old_host_is_healthy(pool, node)
         .await
-        .map_err(Outcome::Failed)
+        .map_err(Outcome::Failed)?
+    {
+        return mode.defer();
+    }
+    if unresolved {
+        return mode.defer_create();
+    }
+    Err(Outcome::Wait(
+        "waiting to confirm the stale gateway container state".into(),
+        Duration::from_secs(30),
+    ))
 }
 
 async fn old_host_is_healthy(pool: &PgPool, node: &str) -> Result<bool, UserError> {

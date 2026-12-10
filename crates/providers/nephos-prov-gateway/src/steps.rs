@@ -197,7 +197,15 @@ pub(crate) async fn remove_container(
         Ok(Some(_)) => {
             let state = removable_state(ctx, vmid).await?;
             creation::confirm(&ctx.pool, id, status, vmid).await?;
-            remove_unlocked(ctx, &mut status.task, vmid, &state, deadline).await
+            remove_unlocked(ctx, &mut status.task, vmid, &state, deadline).await?;
+            match ctx.pve.find_lxc(vmid).await {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => Err(Outcome::Wait(
+                    "waiting for the gateway container to disappear".into(),
+                    Duration::from_secs(5),
+                )),
+                Err(error) => Err(pve_call_failed("confirm gateway container removal", error)),
+            }
         }
         Ok(None) if creation::unresolved(status, vmid) => Err(creation::unresolved_create()),
         Ok(None) => Ok(()),

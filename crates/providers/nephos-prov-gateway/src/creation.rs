@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use nephos_core::provider::{Outcome, UserError};
-use pve_client::LxcCreate;
+use pve_client::{Error as PveError, LxcCreate};
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
@@ -47,12 +47,18 @@ pub(crate) async fn submit(
     }
     let mut pending = status.pending_create_vmids.clone().unwrap_or_default();
     pending.push(request.vmid);
+    // A checkpoint for an earlier create of this VMID cannot resolve this one.
+    // Preserve checkpoints for other VMIDs so they can still be cleaned up.
     let saved = sqlx::query(
-        "update resources set status = jsonb_set(status, '{pending_create_vmids}', $2)
+        "update resources set status = jsonb_set(status - array_remove(array[
+             case when status->'ct_vmid' = $3 then 'task' end,
+             case when status#>'{stale_task,vmid}' = $3 then 'stale_task' end
+         ], null), '{pending_create_vmids}', $2)
          where id = $1 and deleting_at is null",
     )
     .bind(id)
     .bind(Json(&pending))
+    .bind(Json(request.vmid))
     .execute(&ctx.pool)
     .await
     .map_err(|error| Outcome::Failed(database_error(error)))?;
@@ -63,12 +69,16 @@ pub(crate) async fn submit(
         ));
     }
     status.pending_create_vmids = Some(pending);
-    status.task = ctx
-        .pve
-        .create_lxc(request)
-        .await
-        .map_err(|error| pve_call_failed("create the gateway container", error))?
-        .map(|upid| upid.to_string());
+    match ctx.pve.create_lxc(request).await {
+        Ok(upid) => status.task = upid.map(|upid| upid.to_string()),
+        Err(error) => {
+            // The client only returns these errors before submitting the POST.
+            if matches!(error, PveError::Guard(_) | PveError::Config(_)) {
+                confirm(&ctx.pool, id, status, request.vmid).await?;
+            }
+            return Err(pve_call_failed("create the gateway container", error));
+        }
+    }
     match await_active(ctx, id, status, deadline).await? {
         Some(error) => Err(Outcome::Failed(error)),
         None => Ok(()),
@@ -133,17 +143,21 @@ pub(crate) async fn confirm(
 }
 
 /// Delete can load its typed status before a concurrent reconcile finishes.
+/// Reload intent and the checkpoints together after waiting for reconcile.
 pub(crate) async fn reload(
     pool: &PgPool,
     id: Uuid,
     status: &mut GatewayStatus,
 ) -> Result<(), Outcome> {
-    let pending: Option<Option<Json<Vec<u32>>>> =
-        sqlx::query_scalar("select status->'pending_create_vmids' from resources where id = $1")
+    let saved: Option<Json<GatewayStatus>> =
+        sqlx::query_scalar("select status from resources where id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await
             .map_err(|error| Outcome::Failed(database_error(error)))?;
-    status.pending_create_vmids = pending.flatten().map(|Json(vmids)| vmids);
+    let saved = saved.map(|Json(status)| status).unwrap_or_default();
+    (status.ct_vmid, status.task) = (saved.ct_vmid, saved.task);
+    status.stale_task = saved.stale_task;
+    status.pending_create_vmids = saved.pending_create_vmids;
     Ok(())
 }
