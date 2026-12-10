@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use axum::extract::{Query, State, rejection::QueryRejection};
 use axum::http::header;
+use axum::middleware;
 use axum::response::IntoResponse;
 use axum::{Json, Router, routing::get};
 use serde::{Deserialize, Serialize};
@@ -38,10 +39,14 @@ pub(crate) struct ProvisioningStat {
     p95_seconds: f64,
 }
 
-pub(crate) fn router() -> Router<AppState> {
+pub(crate) fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(STATS_PATH, get(provisioning_stats))
         .route(CSV_PATH, get(provisioning_stats_csv))
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            crate::auth::resolve_caller,
+        ))
 }
 
 async fn load_stats(
