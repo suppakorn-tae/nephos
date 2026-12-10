@@ -1,26 +1,17 @@
 //! Allocation of /24 subnets, VPC addresses, pseudo-public IPs and VMIDs.
 //!
-//! **Allocation is an insert** (architecture, ARC-03): every function picks
-//! the lowest free value and writes it to a table with a unique constraint.
-//! A unique violation means another worker won the race, so the function
-//! picks again. No lock is held, and nothing here talks to Proxmox.
+//! Allocators use unique constraints to arbitrate concurrent claims (ARC-03).
+//! Pool APIs commit independently. The `*_in` APIs use the caller's transaction
+//! and document how to retry. An owner that already holds a value gets the
+//! same value back, and releasing an unheld value is a no-op.
 //!
-//! Every function takes a `&PgPool` and commits on its own (a retry after a unique violation cannot
-//! run inside a caller's transaction, which Postgres would have aborted); the `*_in` functions of
-//! the `network` module are the exception. Calls are retry-safe: allocating for an owner that
-//! already holds a value returns that value, and every release is a no-op when nothing is held.
-//!
-//! The caller creates the owning `resources` row (and the subtype's other
-//! parents) first, as the foreign keys require.
-//!
-//! The one exception to "allocation is an insert" is [`reap_orphan_vmid`],
-//! which deletes `vmids` rows that nothing references anymore and that are
-//! older than a grace period: it is how a VMID leaked by a crash between
-//! `allocate_vmid` and the caller's insert comes back.
+//! Create the owning `resources` row and any required parents before allocation.
+//! [`reap_orphan_vmid`] removes abandoned VMIDs after a grace period.
 
 mod error;
 mod gateway;
 mod network;
+mod vm_address;
 mod vmid;
 pub use error::{Error, Result};
 pub use gateway::gateway_leg_address;
@@ -29,6 +20,7 @@ use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use std::net::Ipv4Addr;
 use uuid::Uuid;
+pub use vm_address::{allocate_vm_address, allocate_vm_address_in, release_vm_address};
 pub use vmid::*;
 
 /// The default VPC range (NET-02).
@@ -297,75 +289,11 @@ pub async fn address_map(pool: &PgPool, range: Ipv4Net) -> Result<Vec<MapEntry>>
         .collect())
 }
 
-/// Gives a Virtual Machine the lowest free address of its subnet (NET-03):
-/// `.3` to `.254`; `.0` network, `.1` the anycast router on every host, `.2` the VPC gateway, `.255` broadcast.
-/// Returns the address it already has, if any. The VM row must exist.
-pub async fn allocate_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<Ipv4Addr> {
-    for _ in 0..MAX_ATTEMPTS {
-        let current: Option<(Option<IpNet>,)> =
-            sqlx::query_as("select private_ip from virtual_machines where id = $1")
-                .bind(vm_id)
-                .fetch_optional(pool)
-                .await?;
-        match current {
-            None => return Err(Error::NotFound("virtual machine")),
-            Some((Some(ip),)) => return host_v4(ip.addr()),
-            Some((None,)) => {}
-        }
-        // `c.ip is not null` keeps a full subnet from matching, so the row is
-        // left unchanged (never set to NULL) and no row is returned.
-        let taken = sqlx::query_scalar::<_, Option<IpNet>>(
-            "update virtual_machines v set private_ip = c.ip \
-               from subnets s, lateral ( \
-                 select set_masklen(network(s.cidr)::inet + n, 32) as ip \
-                   from generate_series(3, 254) as n \
-                  where not exists (select 1 from virtual_machines o \
-                                     where o.private_ip = set_masklen(network(s.cidr)::inet + n, 32)) \
-                  order by n limit 1) c \
-              where v.id = $1 and s.id = v.subnet_id and v.private_ip is null and c.ip is not null \
-             returning v.private_ip",
-        )
-        .bind(vm_id)
-        .fetch_optional(pool)
-        .await;
-        match taken {
-            Ok(Some(Some(ip))) => return host_v4(ip.addr()),
-            // No row updated: the VM is gone, was set concurrently, or the subnet is full.
-            Ok(Some(None) | None) => {
-                let full: bool = sqlx::query_scalar(
-                    "select private_ip is null from virtual_machines where id = $1",
-                )
-                .bind(vm_id)
-                .fetch_optional(pool)
-                .await?
-                .unwrap_or(false);
-                if full {
-                    return Err(Error::Exhausted("subnet addresses"));
-                }
-            }
-            Err(e) if lost_race(&e, "private_ip") => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(Error::Contended("subnet addresses"))
-}
-
 fn host_v4(ip: std::net::IpAddr) -> Result<Ipv4Addr> {
     match ip {
         std::net::IpAddr::V4(v4) => Ok(v4),
         std::net::IpAddr::V6(_) => Err(Error::InvalidRange(ip.to_string())),
     }
-}
-
-/// Frees a Virtual Machine's address. Returns whether one was held.
-pub async fn release_vm_address(pool: &PgPool, vm_id: Uuid) -> Result<bool> {
-    let done = sqlx::query(
-        "update virtual_machines set private_ip = null where id = $1 and private_ip is not null",
-    )
-    .bind(vm_id)
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() > 0)
 }
 
 /// Whether `e` is a foreign-key violation (23001 restrict or 23503): the

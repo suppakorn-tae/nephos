@@ -310,9 +310,15 @@ async fn insert_unplaced_vm(
 
 /// Places the seeded subnet's VPC gateway on the seeded host.
 async fn place_gateway(pool: &sqlx::PgPool, subnet_id: Uuid, host_id: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    insert_gateway(&mut tx, subnet_id, host_id).await;
+    tx.commit().await.unwrap();
+}
+
+async fn insert_gateway(conn: &mut sqlx::PgConnection, subnet_id: Uuid, host_id: Uuid) {
     let vpc_id: Uuid = sqlx::query_scalar("select vpc_id from subnets where id = $1")
         .bind(subnet_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .expect("read vpc_id");
     // The gateway is a child resource of the VPC (vpc_gateways.id, kind
@@ -324,14 +330,14 @@ async fn place_gateway(pool: &sqlx::PgPool, subnet_id: Uuid, host_id: Uuid) {
     )
     .bind(gateway_id)
     .bind(vpc_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .expect("insert gateway resource");
     sqlx::query("insert into vpc_gateways (id, vpc_id, host_id) values ($1, $2, $3)")
         .bind(gateway_id)
         .bind(vpc_id)
         .bind(host_id)
-        .execute(pool)
+        .execute(conn)
         .await
         .expect("insert vpc_gateway");
 }
@@ -406,8 +412,7 @@ async fn retry_with_the_same_address_does_not_bump() {
     let pool = db.pool();
     let (id, subnet_id, host_id) = seed_unplaced_vm(pool).await;
     place_gateway(pool, subnet_id, host_id).await;
-    // A crash between the allocation and the status write left the address
-    // on the row: a retry re-allocates and gets the same address back.
+    // Replaying placement must preserve an address that's already committed.
     sqlx::query("update virtual_machines set private_ip = '172.16.5.7' where id = $1")
         .bind(id)
         .execute(pool)
@@ -435,6 +440,68 @@ async fn retry_with_the_same_address_does_not_bump() {
         0,
         "an unchanged address does not bump"
     );
+}
+
+#[tokio::test]
+async fn interrupted_gateway_bump_rolls_back_the_address() {
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, subnet_id, host_id) = seed_unplaced_vm(pool).await;
+    place_gateway(pool, subnet_id, host_id).await;
+    let ctx = bump_ctx(pool);
+    let vm = row::load(pool, id).await.unwrap().unwrap();
+    let mut r = vm_resource(id, &vm);
+    // Interrupt the bump only after observing the reservation in its transaction.
+    sqlx::raw_sql(
+        "create function interrupt_bump() returns trigger language plpgsql as $$
+         begin
+           if exists (select 1 from virtual_machines where private_ip is not null) then
+             raise sqlstate '57014' using message = 'interrupted after reservation';
+           end if;
+           raise exception 'reservation missing at bump';
+         end
+         $$;
+         create trigger interrupt_bump before update of config_version on hosts
+         for each row execute function interrupt_bump();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // First interrupt placement, then interrupt re-reservation on the placed VM.
+    for _ in 0..2 {
+        let error = VmProvider
+            .reconcile_inner(&ctx, &mut r)
+            .await
+            .expect_err("interrupt the bump");
+        let persisted = row::load(pool, id).await.unwrap().unwrap();
+        assert_eq!(persisted.status.host_id, Some(host_id));
+        assert_eq!(config_version(pool, host_id).await, 0);
+        assert!(persisted.status.private_ip.is_none());
+        assert!(error.to_string().contains("interrupted after reservation"));
+    }
+
+    sqlx::query("drop trigger interrupt_bump on hosts")
+        .execute(pool)
+        .await
+        .unwrap();
+    // The placed VM re-reserves before contacting the unavailable test PVE.
+    for _ in 0..2 {
+        assert!(matches!(
+            VmProvider.reconcile_inner(&ctx, &mut r).await,
+            Err(Error::Pve(pve_client::Error::Transport(_)))
+        ));
+        let ip: String =
+            sqlx::query_scalar("select host(private_ip) from virtual_machines where id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ip, "172.16.5.3");
+        assert_eq!(config_version(pool, host_id).await, 1);
+    }
 }
 
 #[tokio::test]
@@ -562,7 +629,7 @@ async fn placement_rechecks_capacity_under_the_host_lock() {
     );
 }
 
-/// Wait until the workers are blocked in the database before releasing the host.
+/// Wait until the workers are blocked by the test's database locks.
 async fn wait_for_lock_waiters(pool: &sqlx::PgPool, expected: i64, blocker: Option<i32>) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -582,7 +649,7 @@ async fn wait_for_lock_waiters(pool: &sqlx::PgPool, expected: i64, blocker: Opti
         }
     })
     .await
-    .expect("placement reached the host lock");
+    .expect("worker reached the database lock");
 }
 
 async fn seed_fallback(pool: &sqlx::PgPool, storage_class: Uuid) -> (Uuid, Uuid) {
@@ -713,4 +780,5 @@ async fn concurrent_placements_can_only_record_one_vm_when_one_fits() {
     );
 }
 
+mod gateway_races;
 mod placement;

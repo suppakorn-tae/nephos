@@ -191,6 +191,40 @@ async fn insert_vm(pool: &PgPool, subnet: Uuid, n: i32) -> Uuid {
 }
 
 #[tokio::test]
+async fn vm_address_follows_the_callers_transaction() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let project = Uuid::now_v7();
+    let subnet = resource(&pool, project, "subnet", "s").await;
+    allocate_subnet(&pool, DEFAULT_VPC_RANGE, &new_subnet(subnet, 1, "v"))
+        .await
+        .expect("subnet");
+    let vm = insert_vm(&pool, subnet, 1).await;
+    let expected = Ipv4Addr::new(172, 16, 4, 3);
+    let stored_address = || {
+        sqlx::query_scalar::<_, Option<IpNet>>(
+            "select private_ip from virtual_machines where id = $1",
+        )
+        .bind(vm)
+        .fetch_one(&pool)
+    };
+
+    let mut tx = pool.begin().await.expect("begin");
+    assert_eq!(allocate_vm_address_in(&mut tx, vm).await.unwrap(), expected);
+    tx.rollback().await.expect("rollback");
+    assert!(stored_address().await.unwrap().is_none());
+
+    let mut tx = pool.begin().await.expect("begin");
+    assert_eq!(allocate_vm_address_in(&mut tx, vm).await.unwrap(), expected);
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        stored_address().await.unwrap().map(|ip| ip.addr()),
+        Some(expected.into())
+    );
+}
+
+#[tokio::test]
 async fn twenty_concurrent_vm_addresses_fill_from_dot_two() {
     let Some((_test, pool)) = setup().await else {
         return;
