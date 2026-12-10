@@ -1,0 +1,173 @@
+# Firewall reference — the VPC firewall the provider copies
+
+Issue #373 (FW-01, FW-03, NET-05, NET-14, PRJ-03). This document lists the exact
+Proxmox API calls that give every VPC its safe defaults — **allow inside and
+outbound, deny inbound** — and blocks traffic between VPCs, in the order they must
+run. Every call ran (or will run, until the first green run says otherwise) on the
+nested two-node Proxmox VE lab (the `pve-lab` workflow, driven by `ci/lab/firewall.sh`
+and judged by `ci/lab/check-firewall.sh`). The scripts are the executable version of
+this reference. **Never run anything here against a real host from CI or from an
+agent** — the lab exists so this document is written from evidence, not guesses.
+
+> **Status (attempt #1):** the configuration below is what `ci/lab/firewall.sh`
+> applies; the six assertions are judged by `ci/lab/check-firewall.sh`. Sections
+> marked *observed* are confirmed by a lab run; everything else is the design intent
+> the first run will confirm or correct. The "what the first run taught" section at
+> the bottom grows with every CI round.
+
+## Lab topology (the values used)
+
+| What | Value |
+|---|---|
+| Nodes | `node-1` (underlay 10.99.0.11, VLAN-98 198.51.100.11), `node-2` (10.99.0.12, 198.51.100.12) |
+| VPC 1 | zone `labz`, vnet `labv` (VNI 5000), subnet `172.16.4.0/24`, anycast gateway `172.16.4.1`, VRF `vrf_labz`; CT 10100 (`172.16.4.10`, node-2), CT 10101 (`172.16.4.11`, node-1) |
+| VPC 2 | zone `labz2`, vnet `labv2` (VNI 5001), subnet `172.16.5.0/24`, anycast gateway `172.16.5.1`, VRF `vrf_labz2`; CT 10102 (`172.16.5.10`, node-1) |
+| "The internet" | `203.0.113.1/32` on the router netns loopback (#270) |
+| Router | netns on the runner, `198.51.100.1/24` on VLAN 98; `firewall.sh` adds `172.16.4.0/24 via 198.51.100.11` (the exit node) so inbound tests really travel the path |
+
+All API calls go through **node-1** (`pvesh` is a cluster-wide API there, the same
+node `vpc.sh` uses for every SDN write).
+
+## What Proxmox does by itself (nothing to call)
+
+These are the reasons the call list below is short — each piece of FW-01 that
+Proxmox already provides:
+
+- **Stateful inspection.** Every PVE firewall ruleset (host, guest, VNet) accepts
+  `ct state established,related` before its policy. Return traffic — a ping reply,
+  an SNAT reply coming back into the VPC — needs **no rule**. The lab's "established
+  traffic" requirement is this, not an API call.
+- **Guest outbound default.** A guest firewall's `policy_out` defaults to `ACCEPT`;
+  FW-01's "allow outbound" at the guest layer is the default, never set.
+- **Rule application.** `pve-firewall` reloads its rulesets when a rule or option
+  changes — there is no "apply" call (FW-03; the lab measures the reload, assertion
+  6).
+- **ARP and the gateway.** The VNet firewall filters IP; ARP for the anycast gateway
+  is never touched by it, so container → gateway resolution keeps working.
+
+And what Proxmox does by itself that must be **changed** (the defaults are open):
+
+- The VNet firewall is **off**; with it untouched, `policy_forward` would be ACCEPT —
+  everything forwarded across the VNet passes.
+- A guest firewall is **off** and `policy_in` would be ACCEPT — anything that can
+  route to the guest reaches it.
+
+## The calls, in order — per VNet (the VPC-level layer)
+
+Run once per VNet (`labv`, `labv2`; the provider runs them per VPC). pve-client
+equivalents in parentheses.
+
+1. **Options** — `set_vnet_firewall_options`:
+
+   ```
+   pvesh set /cluster/sdn/vnets/{vnet}/firewall/options \
+     --enable 1 --policy_forward DROP
+   ```
+
+   Why: the VNet firewall **is** the VPC firewall. `policy_forward=DROP` makes
+   forwarded traffic denied by default — FW-01's "deny" at this layer.
+
+2. **Forward rule: inside** — `ensure_vnet_firewall_rule` (comment = rule identity,
+   the `nephos:<id>` marker pattern):
+
+   ```
+   pvesh create /cluster/sdn/vnets/{vnet}/firewall/rules \
+     --type forward --action ACCEPT \
+     --source {vpc-subnet} --dest {vpc-subnet} \
+     --comment nephos:<id> --enable 1
+   ```
+
+   Why: FW-01 "allow inside" — both ends in the VPC's own range.
+
+3. **Forward rule: outbound** — `ensure_vnet_firewall_rule`:
+
+   ```
+   pvesh create /cluster/sdn/vnets/{vnet}/firewall/rules \
+     --type forward --action ACCEPT \
+     --source {vpc-subnet} \
+     --comment nephos:<id> --enable 1
+   ```
+
+   Why: FW-01 "allow outbound". *Observed (pending first run):* whether PVE applies
+   the VNet forward chain to routed egress at all — if it does not, this rule is
+   harmless; if it does, egress (assertion 2) depends on it. The first run's logs
+   (`iptables -S PVE-FORWARD` on both nodes) show where the rules land.
+
+## The calls, in order — per guest (the VM-level layer)
+
+Run once per VM/container. pve-client's `set_vm_firewall_options` is the same call on
+the qemu path (`/nodes/{node}/qemu/{vmid}/firewall/...`); the lab's test machines are
+containers, so the lxc path is used here.
+
+4. **Options** — `set_vm_firewall_options`:
+
+   ```
+   pvesh set /nodes/{node}/lxc/{vmid}/firewall/options \
+     --enable 1 --policy_in DROP
+   ```
+
+   Why: FW-01 "deny inbound" at the layer that sees traffic actually delivered to
+   the guest — including traffic routed to it through the VRF/VXLAN, which the VNet
+   forward policy may not cover. `policy_in=DROP` drops silently (no ICMP reply to
+   strangers).
+
+5. **In rule: inside** — `ensure_vm_firewall_rule`:
+
+   ```
+   pvesh create /nodes/{node}/lxc/{vmid}/firewall/rules \
+     --type in --action ACCEPT --source {vpc-subnet} \
+     --comment nephos:<id> --enable 1
+   ```
+
+   Why: FW-01 "allow inside" — neighbour traffic can arrive as a NEW connection at
+   the destination guest (the reply direction is established and accepted by
+   Proxmox itself); without this rule, a same-VPC ping could be dropped even with
+   the VNet layer open.
+
+6. **Customer rules on top** (the product's FW-02 security groups / FW-03 user
+   rules) are plain `ensure_vm_firewall_rule` / `ensure_vnet_firewall_rule` calls
+   with the customer's fields; assertion 5 of the lab is exactly this pattern:
+
+   ```
+   pvesh create /nodes/{node}/lxc/{vmid}/firewall/rules \
+     --type in --action ACCEPT --proto tcp --dport 22 \
+     --source {router-address} \
+     --comment nephos:<id> --enable 1
+   ```
+
+## What is the same for every VPC
+
+Everything above is parameterised by exactly four values — `{vnet}`, `{vpc-subnet}`,
+`{node}` and `{vmid}` — plus the rule markers. The provider copies this list per
+VPC without variation:
+
+- the same two VNet calls (options `enable=1, policy_forward=DROP`; inside +
+  outbound forward rules for the VPC's own subnet);
+- the same two guest calls per VM (options `enable=1, policy_in=DROP`; in rule for
+  the VPC's own subnet);
+- nothing else: no cluster firewall change (`enable_cluster_firewall` stays the
+  installer's one-time decision, dev-decisions 2026-12-05), no `policy_out`, no
+  established rule (Proxmox's statefulness covers it), no apply call.
+
+Between VPCs there is **no call and no rule**: the second VPC simply never appears
+in the first VPC's subnets. Isolation is structural — separate zones, separate VRFs,
+no route between them (NET-05's first layer) — and the firewalls above are the
+second layer. Lab assertion 3 proves both directions fail.
+
+## The six assertions (ci/lab/check-firewall.sh)
+
+| # | Assertion | Expected |
+|---|---|---|
+| 1 | `10100` ↔ `10101` ping (inside one VPC, both directions) | pass — inside rules + established |
+| 2 | `10100` → `203.0.113.1` (outbound through the egress of #270) | pass — forward-out rule + established replies |
+| 3 | `10100` → `172.16.5.10` and `10102` → `172.16.4.10` | fail (that is the assertion) — no route between the VRFs |
+| 4 | router netns pings `172.16.4.10` via the exit node | fail (that is the assertion) — guest `policy_in=DROP` |
+| 5 | explicit tcp/22 accept from `198.51.100.1`; only that works | tcp/22 through (fast refusal = past the firewall), ping and tcp/23 still dropped |
+| 6 | rule change takes effect within 10 s (FW-03) | measured in both directions (block and allow) |
+
+## What the first run taught
+
+*(grows with every CI round — each failed run records what Proxmox actually does,
+and the call list above is corrected to match the observed behaviour)*
+
+- attempt #1: pending the first `pve-lab` run.
