@@ -16,6 +16,7 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 
 use super::error::ErrorView;
+use super::tokens::BrowserSession;
 use super::{Caller, Error, UserView, password, session};
 use crate::AppState;
 
@@ -125,14 +126,14 @@ pub async fn login(
 
 /// `POST /api/auth/logout` — end the session and clear the cookie.
 ///
-/// Always answers `204`, also when there was no live session: signing out
-/// twice is harmless.
+/// Anonymous requests also receive `204`, so signing out twice is harmless.
 #[utoipa::path(
     post,
     path = "/api/auth/logout",
     tag = "auth",
     responses(
         (status = 204, description = "Signed out; the answer clears the session cookie"),
+        (status = 403, description = "This action needs a browser session", body = ErrorView),
         (status = 500, description = "The database is not reachable", body = ErrorView)
     )
 )]
@@ -161,8 +162,8 @@ pub async fn me(caller: Caller) -> Json<UserView> {
 /// `POST /api/auth/password` — change your own password.
 ///
 /// The current password must be given, the new one must satisfy the policy,
-/// and every other session of the user is ended; the session that makes the
-/// change stays signed in. `must_change` is cleared.
+/// and every other session and API token is ended. The session making the
+/// change stays signed in and `must_change` is cleared.
 #[utoipa::path(
     post,
     path = "/api/auth/password",
@@ -172,16 +173,17 @@ pub async fn me(caller: Caller) -> Json<UserView> {
         (status = 204, description = "The password is changed"),
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 401, description = "Not signed in, or the current password is wrong", body = ErrorView),
+        (status = 403, description = "This action needs a browser session", body = ErrorView),
         (status = 422, description = "The new password is outside the policy", body = ErrorView)
     )
 )]
 pub async fn change_password(
     State(state): State<AppState>,
-    caller: Caller,
+    session: BrowserSession,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, Error> {
     let pool = state.db().pool();
-    let Some(credential) = users::password_credential(pool, caller.id()).await? else {
+    let Some(credential) = users::password_credential(pool, session.user_id).await? else {
         return Err(Error::BadRequest(
             "this account has no local password; an administrator can set one",
         ));
@@ -196,7 +198,11 @@ pub async fn change_password(
         ));
     }
     let hash = password::hash(&body.new)?;
-    users::set_password(pool, caller.id(), &hash, false).await?;
-    users::delete_sessions(pool, caller.id(), Some(&caller.session_token_hash)).await?;
+    users::set_password_and_end_credentials(pool, session.user_id, &hash, &session.token_hash)
+        .await
+        .map_err(|error| match error {
+            users::Error::NotFound(_) => Error::Unauthorized,
+            other => other.into(),
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }

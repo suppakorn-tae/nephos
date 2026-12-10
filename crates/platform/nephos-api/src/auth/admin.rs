@@ -169,7 +169,7 @@ pub async fn create_user(
 /// `PATCH /api/admin/users/{id}` — edit names, the admin flag or the disabled
 /// flag.
 ///
-/// Disabling a user ends their sessions. Disabling or demoting the last
+/// Disabling a user ends their sessions and API tokens. Disabling or demoting the last
 /// enabled admin is refused with `409` (AUTH-04).
 #[utoipa::path(
     patch,
@@ -222,9 +222,8 @@ pub async fn update_user(
 
 /// `POST /api/admin/users/{id}/password` — reset a user's password.
 ///
-/// The server generates a new password and returns it once; every session of
-/// the user ends and the account must change the password at the next
-/// sign-in.
+/// The server generates a new password and returns it once. Every session
+/// and API token ends and the account must change the password at the next sign-in.
 #[utoipa::path(
     post,
     path = "/api/admin/users/{id}/password",
@@ -248,7 +247,6 @@ pub async fn reset_password(
     let generated = password::generate();
     let hash = password::hash(generated.expose())?;
     users::set_password(pool, id, &hash, true).await?;
-    users::delete_sessions(pool, id, None).await?;
     Ok(Json(ResetPasswordResponse {
         password: generated.expose().to_owned(),
     }))
