@@ -987,6 +987,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vpcs/{vpc_id}/firewall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a VPC's firewall rules. Any member reads; a non-member gets `404` so
+         *     the project is not revealed (ACC-01).
+         */
+        get: operations["get_firewall"];
+        /**
+         * Replace both directions of a VPC firewall in one transaction, then bump the
+         *     generation and queue the reconcile job so the provider converges (FW-03).
+         */
+        put: operations["put_firewall"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/{kind}": {
         parameters: {
             query?: never;
@@ -1149,6 +1173,11 @@ export interface components {
              */
             resource_id: string;
         };
+        /**
+         * @description A rule action, spelled lowercase like the `fw_action` enum it maps to.
+         * @enum {string}
+         */
+        ActionView: "accept" | "drop" | "reject";
         /** @description Body of `POST /api/profile/ssh-keys`. */
         AddSshKeyRequest: {
             /** @description A name for the key, unique per user. */
@@ -1829,6 +1858,11 @@ export interface components {
             name: string;
         };
         /**
+         * @description A rule protocol, spelled lowercase like the `ip_protocol` enum.
+         * @enum {string}
+         */
+        ProtocolView: "any" | "tcp" | "udp" | "icmp";
+        /**
          * @description A provider as the API returns it. The client secret itself is never
          *     included (NFR-02).
          */
@@ -1889,6 +1923,15 @@ export interface components {
             database: string;
             /** @description `"ready"` when every dependency is reachable, otherwise `"not ready"`. */
             status: string;
+        };
+        /**
+         * @description The body of `PUT .../firewall`: both directions, replaced together. The
+         *     handler parses the JSON itself so a bad rule answers `400` naming its index,
+         *     so this type documents the request shape for OpenAPI but is never built.
+         */
+        ReplaceFirewallRequest: {
+            inbound?: components["schemas"]["RuleView"][];
+            outbound?: components["schemas"]["RuleView"][];
         };
         /** @description Answer of `POST /api/admin/users/{id}/password`. */
         ResetPasswordResponse: {
@@ -1967,6 +2010,17 @@ export interface components {
              * @description Last change, UTC.
              */
             updated_at: string;
+        };
+        /**
+         * @description One firewall rule as the API reads and writes it. `peer` is an IPv4 CIDR
+         *     and `ports` a single port (`"22"`) or an inclusive range (`"8000-8100"`).
+         */
+        RuleView: {
+            action: components["schemas"]["ActionView"];
+            comment?: string | null;
+            peer?: string | null;
+            ports?: string | null;
+            protocol: components["schemas"]["ProtocolView"];
         };
         /** @description Body of `POST /api/admin/shapes/default`. */
         SetDefaultShapeRequest: {
@@ -2371,6 +2425,15 @@ export interface components {
              * @description All live Virtual Machines.
              */
             total: number;
+        };
+        /**
+         * @description Both directions in evaluation order, plus the policy an empty direction
+         *     falls back to.
+         */
+        VpcFirewallView: {
+            defaults: string;
+            inbound: components["schemas"]["RuleView"][];
+            outbound: components["schemas"]["RuleView"][];
         };
         /** @description Body of `POST` and `PATCH` on a resource. */
         WriteResourceRequest: {
@@ -5695,6 +5758,123 @@ export interface operations {
             };
             /** @description Not a member of the project */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_firewall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The VPC's id */
+                vpc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The firewall rules of both directions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VpcFirewallView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or the VPC is not in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    put_firewall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The VPC's id */
+                vpc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplaceFirewallRequest"];
+            };
+        };
+        responses: {
+            /** @description The firewall rules after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VpcFirewallView"];
+                };
+            };
+            /** @description A rule is invalid; the message names its index */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The caller may not write to the project */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or the VPC is not in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The project is being deleted */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

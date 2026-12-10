@@ -207,6 +207,7 @@ pub fn router(state: AppState) -> Router {
         .merge(images::router(state.clone()))
         .merge(ip_pools::router(state.clone()))
         .merge(resources::router(state.clone()))
+        .merge(resources::vpc_firewall::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))
         .with_state(state)

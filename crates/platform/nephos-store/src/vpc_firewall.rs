@@ -2,6 +2,7 @@
 
 use std::ops::Bound;
 
+use sqlx::PgConnection;
 use sqlx::PgPool;
 use sqlx::postgres::types::PgRange;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
@@ -153,7 +154,9 @@ fn validate(rules: &[Rule]) -> Result<()> {
     Ok(())
 }
 
-/// Atomically replace one direction. Empty rules restore that direction's policy.
+/// Atomically replace one direction on `pool`, in a transaction of its own.
+/// Empty rules restore that direction's policy. Kept for callers that change a
+/// single direction; the API replaces both at once with [`replace_both`].
 pub async fn replace(
     pool: &PgPool,
     vpc_id: Uuid,
@@ -162,18 +165,56 @@ pub async fn replace(
 ) -> Result<()> {
     validate(rules)?;
     let mut tx = pool.begin().await?;
+    lock_vpc(&mut tx, vpc_id).await?;
+    replace_direction(&mut tx, vpc_id, direction, rules).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    // Serialize writers even when the direction has no rows to lock yet.
+/// Atomically replace both directions inside the caller's transaction (#372).
+///
+/// Calling [`replace`] twice commits one direction before the other is even
+/// validated, so a failure in between leaves the two directions half-updated.
+/// This runs in one transaction the caller controls: a failure part-way leaves
+/// nothing changed, and the VPC's generation bump and reconcile job can commit
+/// together. The VPC row is locked once, serialising concurrent writers.
+pub async fn replace_both(
+    conn: &mut PgConnection,
+    vpc_id: Uuid,
+    inbound: &[Rule],
+    outbound: &[Rule],
+) -> Result<()> {
+    validate(inbound)?;
+    validate(outbound)?;
+    lock_vpc(conn, vpc_id).await?;
+    replace_direction(conn, vpc_id, Direction::In, inbound).await?;
+    replace_direction(conn, vpc_id, Direction::Out, outbound).await?;
+    Ok(())
+}
+
+/// Locks the VPC row (`for no key update`), serialising writers even when a
+/// direction has no rows to lock yet. `NotFound` when the VPC is absent.
+async fn lock_vpc(conn: &mut PgConnection, vpc_id: Uuid) -> Result<()> {
     sqlx::query_scalar::<_, Uuid>("select id from vpcs where id = $1 for no key update")
         .bind(vpc_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or(Error::NotFound)?;
+    Ok(())
+}
 
+/// Deletes one direction's rules and re-inserts `rules` in order. The caller
+/// has validated `rules` and holds the VPC lock.
+async fn replace_direction(
+    conn: &mut PgConnection,
+    vpc_id: Uuid,
+    direction: Direction,
+    rules: &[Rule],
+) -> Result<()> {
     sqlx::query("delete from vpc_firewall_rules where vpc_id = $1 and direction = $2")
         .bind(vpc_id)
         .bind(direction)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
     for (position, rule) in (0_i16..).zip(rules) {
@@ -194,19 +235,22 @@ pub async fn replace(
         .bind(rule.peer_cidr.map(|net| IpNet::V4(net.trunc())))
         .bind(ports)
         .bind(rule.comment.as_deref())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
-    tx.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "vpc_firewall_tests.rs"]
+mod atomicity_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::fresh_database;
 
-    async fn vpc(pool: &PgPool) -> Uuid {
+    pub(super) async fn vpc(pool: &PgPool) -> Uuid {
         sqlx::query_scalar(
             "with project as (insert into projects (name) values ('test') returning id),
              resource as (
@@ -221,7 +265,7 @@ mod tests {
         .unwrap()
     }
 
-    fn rule(action: Action) -> Rule {
+    pub(super) fn rule(action: Action) -> Rule {
         Rule {
             action,
             protocol: Protocol::Udp,

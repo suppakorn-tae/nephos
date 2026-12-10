@@ -22,6 +22,7 @@ mod subnet;
 mod subnet_parse;
 mod vm;
 mod vpc;
+pub(crate) mod vpc_firewall;
 
 #[cfg(test)]
 mod detail_tests;
