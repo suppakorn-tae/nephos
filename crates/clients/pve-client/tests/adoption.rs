@@ -230,6 +230,7 @@ const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn clone_request() -> pve_client::AdoptionCloneRequest {
     pve_client::AdoptionCloneRequest {
+        adoption_id: "0190e0a0-0000-7000-8000-000000000001".parse().unwrap(),
         source_vmid: 9001,
         source_identity: pve_client::AdoptionSourceIdentity {
             smbios_uuid: SOURCE_UUID.parse().unwrap(),
@@ -286,6 +287,10 @@ async fn clones_opted_in_source_with_full_clone_and_reserved_destination() {
     assert_eq!(form.get("full").unwrap(), "1");
     assert_eq!(form.get("pool").unwrap(), "nephos");
     assert_eq!(form.get("name").unwrap(), "adoption-operation-123");
+    assert_eq!(
+        form.get("description").unwrap(),
+        "nephos-adoption:0190e0a0-0000-7000-8000-000000000001"
+    );
 }
 
 #[tokio::test]
@@ -362,4 +367,238 @@ async fn clone_refusals_never_write_source_or_submit_clone() {
         );
         assert!(f.mutations().is_empty(), "{case}: {:?}", f.requests());
     }
+}
+
+const CLONE_UPID: &str = "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:9001:nephos@pve!panel:";
+const MARKER: &str = "nephos-adoption:0190e0a0-0000-7000-8000-000000000001";
+const COPY_UUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const COPY_GENID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const COPY_CONFIG: &str = "/nodes/node-1/qemu/10001/config?current=1";
+
+fn copy_identity() -> pve_client::AdoptionCopyIdentity {
+    pve_client::AdoptionCopyIdentity {
+        smbios_uuid: COPY_UUID.parse().unwrap(),
+        vmgenid: COPY_GENID.parse().unwrap(),
+    }
+}
+
+fn copy_config() -> serde_json::Value {
+    json!({
+        "name": "adoption-operation-123", "description": MARKER,
+        "tags": "other;example", "digest": DIGEST,
+        "smbios1": format!("manufacturer=example,uuid={COPY_UUID}"), "vmgenid": COPY_GENID
+    })
+}
+
+async fn finish_fake() -> Fake {
+    let f = Fake::start().await;
+    f.pool(&[10001])
+        .on(
+            "GET",
+            &format!("/nodes/node-1/tasks/{CLONE_UPID}/status"),
+            json!({"status":"stopped", "exitstatus":"OK"}),
+        )
+        .on("GET", COPY_CONFIG, copy_config())
+        .on("PUT", "/nodes/node-1/qemu/10001/config", json!(null));
+    f
+}
+
+#[tokio::test]
+async fn finalize_merges_tags_and_removes_marker_with_digest() {
+    let f = finish_fake().await;
+    let upid = pve_client::Upid::parse(CLONE_UPID).unwrap();
+    let client = f.client();
+    let req = clone_request();
+    let identity = client.observe_adoption_copy(&req, &upid).await.unwrap();
+    assert_eq!(identity, copy_identity());
+    assert!(f.mutations().is_empty());
+    client
+        .finish_adoption_clone(&req, &upid, &identity)
+        .await
+        .unwrap();
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].path, "/nodes/node-1/qemu/10001/config");
+    let form: std::collections::HashMap<_, _> =
+        url::form_urlencoded::parse(writes[0].body.as_bytes())
+            .into_owned()
+            .collect();
+    assert_eq!(form["tags"], "other;example;nephos-managed");
+    assert_eq!(form["description"], "");
+    assert_eq!(form["digest"], DIGEST);
+    assert!(
+        f.requests()
+            .iter()
+            .any(|r| r.path.ends_with("/config") && r.query == "current=1")
+    );
+    let mut finalized = copy_config();
+    finalized.as_object_mut().unwrap().remove("description");
+    finalized["tags"] = json!("other;example;nephos-managed");
+    f.on("GET", COPY_CONFIG, finalized);
+    assert!(
+        f.client()
+            .finish_adoption_clone(&req, &upid, &identity)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn finalize_refuses_replacements_even_with_the_exact_marker() {
+    for (changed_uuid, changed_genid) in [(true, true), (true, false), (false, true)] {
+        let f = finish_fake().await;
+        let client = f.client();
+        let req = clone_request();
+        let upid = pve_client::Upid::parse(CLONE_UPID).unwrap();
+        let identity = client.observe_adoption_copy(&req, &upid).await.unwrap();
+        let mut replacement = copy_config();
+        if changed_uuid {
+            replacement["smbios1"] = json!(format!("uuid={SOURCE_UUID}"));
+        }
+        if changed_genid {
+            replacement["vmgenid"] = json!(SOURCE_UUID);
+        }
+        f.on("GET", COPY_CONFIG, replacement);
+        let result = client.finish_adoption_clone(&req, &upid, &identity).await;
+        assert!(matches!(result, Err(Error::Guard(_))), "{result:?}");
+        assert!(f.mutations().is_empty(), "{:?}", f.requests());
+    }
+}
+
+#[tokio::test]
+async fn observation_and_finalization_require_both_copy_identifiers() {
+    for key in ["smbios1", "vmgenid"] {
+        let f = finish_fake().await;
+        let client = f.client();
+        let req = clone_request();
+        let upid = pve_client::Upid::parse(CLONE_UPID).unwrap();
+        let mut config = copy_config();
+        config.as_object_mut().unwrap().remove(key);
+        f.on("GET", COPY_CONFIG, config);
+        let observed = client.observe_adoption_copy(&req, &upid).await;
+        assert!(
+            matches!(observed, Err(Error::Guard(_))),
+            "{key}: {observed:?}"
+        );
+        let result = client
+            .finish_adoption_clone(&req, &upid, &copy_identity())
+            .await;
+        assert!(matches!(result, Err(Error::Guard(_))), "{key}: {result:?}");
+        assert!(f.mutations().is_empty(), "{key}: {:?}", f.requests());
+    }
+}
+
+#[tokio::test]
+async fn finalize_refuses_unverified_targets_without_writes() {
+    for case in [
+        "wrong_task",
+        "wrong_source",
+        "running",
+        "failed",
+        "missing",
+        "replacement",
+        "partial_marker",
+        "wrong_name",
+        "digest",
+        "locked",
+        "source",
+        "low",
+    ] {
+        let f = finish_fake().await;
+        let mut req = clone_request();
+        let mut upid = CLONE_UPID;
+        match case {
+            "wrong_task" => upid = common::UPID,
+            "wrong_source" => req.source_vmid = 9002,
+            "running" => {
+                f.on(
+                    "GET",
+                    &format!("/nodes/node-1/tasks/{CLONE_UPID}/status"),
+                    json!({"status":"running"}),
+                );
+            }
+            "failed" => {
+                f.on(
+                    "GET",
+                    &format!("/nodes/node-1/tasks/{CLONE_UPID}/status"),
+                    json!({"status":"stopped", "exitstatus":"ERROR"}),
+                );
+            }
+            "missing" => {
+                f.pool(&[]);
+            }
+            "replacement" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/10001/config?current=1",
+                    json!({"name":req.name, "tags":"nephos-managed", "digest":DIGEST}),
+                );
+            }
+            "partial_marker" => {
+                f.on("GET", "/nodes/node-1/qemu/10001/config?current=1", json!({"name":req.name, "description":format!("{MARKER}extra"), "digest":DIGEST}));
+            }
+            "wrong_name" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/10001/config?current=1",
+                    json!({"name":"replacement", "description":MARKER, "digest":DIGEST}),
+                );
+            }
+            "digest" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/10001/config?current=1",
+                    json!({"name":req.name, "description":MARKER}),
+                );
+            }
+            "locked" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/10001/config?current=1",
+                    json!({"name":req.name, "description":MARKER, "digest":DIGEST, "lock":"clone"}),
+                );
+            }
+            "source" => req.new_vmid = req.source_vmid,
+            "low" => req.new_vmid = 9999,
+            _ => unreachable!(),
+        }
+        assert!(
+            f.client()
+                .finish_adoption_clone(
+                    &req,
+                    &pve_client::Upid::parse(upid).unwrap(),
+                    &copy_identity()
+                )
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert!(f.mutations().is_empty(), "{case}: {:?}", f.requests());
+    }
+}
+
+#[tokio::test]
+async fn finalize_digest_conflict_is_reported() {
+    let f = finish_fake().await;
+    f.on_status(
+        "PUT",
+        "/nodes/node-1/qemu/10001/config",
+        409,
+        json!({"message":"digest mismatch"}),
+    );
+    assert!(
+        f.client()
+            .finish_adoption_clone(
+                &clone_request(),
+                &pve_client::Upid::parse(CLONE_UPID).unwrap(),
+                &copy_identity(),
+            )
+            .await
+            .is_err()
+    );
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].path, "/nodes/node-1/qemu/10001/config");
+    assert!(writes[0].body.contains(DIGEST));
 }

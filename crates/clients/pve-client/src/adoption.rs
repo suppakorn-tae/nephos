@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::{GuestKind, upid_from};
-use crate::guard::valid_name;
+use crate::guard::{parse_tags, valid_name};
+use crate::types::Vm;
 use crate::{Error, GuardViolation, PveClient, Result, Upid, VmidOccupancy};
 use reqwest::Method;
 
@@ -40,9 +41,18 @@ pub struct AdoptionSourceIdentity {
     pub config_digest: String,
 }
 
+/// Destination identifiers to record immediately after the clone task succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionCopyIdentity {
+    pub smbios_uuid: uuid::Uuid,
+    pub vmgenid: uuid::Uuid,
+}
+
 /// A reserved destination and the identity reviewed when adopting a source.
 #[derive(Debug, Clone)]
 pub struct AdoptionCloneRequest {
+    /// Persisted unique identifier of this adoption.
+    pub adoption_id: uuid::Uuid,
     pub source_vmid: u32,
     pub source_identity: AdoptionSourceIdentity,
     pub new_vmid: u32,
@@ -87,7 +97,11 @@ impl PveClient {
     /// An uncertain submission must be resolved using task provenance, not retried blindly.
     pub async fn clone_adoption_source(&self, req: &AdoptionCloneRequest) -> Result<Upid> {
         self.guard().check_vmid(req.new_vmid)?;
-        if !SOURCE_VMIDS.contains(&req.new_vmid) || !valid_name(&req.name) {
+        if !SOURCE_VMIDS.contains(&req.new_vmid)
+            || !valid_name(&req.name)
+            || req.adoption_id.is_nil()
+            || req.source_vmid == req.new_vmid
+        {
             return Err(Error::Config("invalid adoption destination or name".into()));
         }
         let refuse = |vmid: u32, why: &str| GuardViolation::NotOwned {
@@ -120,6 +134,10 @@ impl PveClient {
             ("full", "1".into()),
             ("pool", self.guard().pool().to_owned()),
             ("name", req.name.clone()),
+            (
+                "description",
+                format!("nephos-adoption:{}", req.adoption_id),
+            ),
         ];
         let result = self
             .send(
@@ -136,6 +154,112 @@ impl PveClient {
             )
             .await?;
         upid_from(&result)
+    }
+
+    /// Observe the destination as soon as the clone task finishes successfully.
+    /// Persist this identity before finalizing and reuse it on every retry.
+    pub async fn observe_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+    ) -> Result<AdoptionCopyIdentity> {
+        let (_, identity) = self.read_adoption_copy(req, upid).await?;
+        Ok(identity)
+    }
+
+    /// Finalize only the copy with the identity recorded after the clone task.
+    pub async fn finish_adoption_clone(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+    ) -> Result<()> {
+        let (vm, current) = self.read_adoption_copy(req, upid).await?;
+        if &current != identity {
+            return Err(refuse_copy(vm.vmid, "destination identifiers changed"));
+        }
+        let merged = if self.guard().has_tag(&vm.tags) {
+            vm.tags.clone()
+        } else {
+            parse_tags(&vm.tags)
+                .chain([self.guard().tag()])
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        self.put_config(
+            &vm,
+            &crate::client::VmConfigUpdate::new()
+                .set("tags", merged)
+                .set("description", ""),
+        )
+        .await
+    }
+
+    async fn read_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+    ) -> Result<(Vm, AdoptionCopyIdentity)> {
+        let vmid = req.new_vmid;
+        self.guard().check_vmid(vmid)?;
+        let refuse = |why: &str| refuse_copy(vmid, why);
+        if !SOURCE_VMIDS.contains(&vmid)
+            || req.source_vmid == vmid
+            || req.adoption_id.is_nil()
+            || !valid_name(&req.name)
+        {
+            return Err(refuse("invalid destination identity"));
+        }
+        let parts: Vec<_> = upid.as_str().split(':').collect();
+        if parts.get(5) != Some(&"qmclone")
+            || parts.get(6) != Some(&req.source_vmid.to_string().as_str())
+        {
+            return Err(refuse("task is not a clone of the source"));
+        }
+        let task = self.task_status(upid).await?;
+        if task.status != "stopped" || task.exitstatus.as_deref() != Some("OK") {
+            return Err(refuse("clone task did not finish successfully"));
+        }
+        let node = self
+            .pool_member_node(GuestKind::Vm, vmid)
+            .await?
+            .ok_or_else(|| refuse("destination is not in the pool"))?;
+        let config: BTreeMap<String, Value> = self
+            .get(
+                &["nodes", &node, "qemu", &vmid.to_string(), "config"],
+                &[("current", "1".into())],
+            )
+            .await?;
+        let text = |key: &str| config.get(key).and_then(Value::as_str).unwrap_or("");
+        if text("description") != format!("nephos-adoption:{}", req.adoption_id)
+            || text("name") != req.name
+        {
+            return Err(refuse("destination identity does not match"));
+        }
+        let digest = text("digest");
+        if digest.len() != 40
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || config.contains_key("lock")
+        {
+            return Err(refuse(
+                "destination digest is missing or destination is locked",
+            ));
+        }
+        let identity = AdoptionCopyIdentity {
+            smbios_uuid: smbios_uuid(text("smbios1"))
+                .ok_or_else(|| refuse("destination SMBIOS UUID is missing or invalid"))?,
+            vmgenid: uuid::Uuid::parse_str(text("vmgenid"))
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| refuse("destination vmgenid is missing or invalid"))?,
+        };
+        let vm = Vm {
+            vmid,
+            node,
+            tags: text("tags").to_owned(),
+            config,
+        };
+        Ok((vm, identity))
     }
 
     /// List QEMU members of the configured pool that lack the Nephos tag.
@@ -226,14 +350,25 @@ impl PveClient {
     }
 }
 
-fn source_identity(smbios: Option<&str>, digest: Option<&str>) -> Option<AdoptionSourceIdentity> {
-    let mut uuids = smbios?
+fn refuse_copy(vmid: u32, why: &str) -> Error {
+    GuardViolation::NotOwned {
+        kind: "adoption VM",
+        id: vmid.to_string(),
+        why: why.into(),
+    }
+    .into()
+}
+
+fn smbios_uuid(smbios: &str) -> Option<uuid::Uuid> {
+    let mut uuids = smbios
         .split(',')
         .filter_map(|part| part.strip_prefix("uuid="));
-    let smbios_uuid = uuid::Uuid::parse_str(uuids.next()?).ok()?;
-    if smbios_uuid.is_nil() || uuids.next().is_some() {
-        return None;
-    }
+    let id = uuid::Uuid::parse_str(uuids.next()?).ok()?;
+    (!id.is_nil() && uuids.next().is_none()).then_some(id)
+}
+
+fn source_identity(smbios: Option<&str>, digest: Option<&str>) -> Option<AdoptionSourceIdentity> {
+    let smbios_uuid = smbios_uuid(smbios?)?;
     let digest = digest?;
     if digest.len() != 40 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

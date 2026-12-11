@@ -44,7 +44,9 @@ mod task;
 mod types;
 mod volume_storage;
 
-pub use adoption::{AdoptionCandidate, AdoptionCloneRequest, AdoptionSourceIdentity};
+pub use adoption::{
+    AdoptionCandidate, AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionSourceIdentity,
+};
 pub use agent::{
     AgentExec, AgentExecStatus, AgentFilesystem, AgentInterface, AgentIpAddress, AgentOsInfo,
 };
