@@ -1181,6 +1181,10 @@ Moving an outside VM into a project; original stays until confirmed (UC-19, ADP-
 | `copy_smbios_uuid` | `text` | yes |  |  | recorded destination SMBIOS UUID |
 | `copy_vmgenid` | `text` | yes |  |  | recorded destination generation ID |
 | `decision` | `text` | yes |  |  | confirm or rollback decision |
+| `finalize_state` | `text` | yes |  |  | copy finalization checkpoint: `submitting` or `done` |
+| `source_stop_task_upid` | `text` | yes |  |  | source stop UPID, `submitting`, or `already-stopped` |
+| `source_delete_task_upid` | `text` | yes |  |  | source deletion UPID or `submitting` |
+| `copy_delete_task_upid` | `text` | yes |  |  | copy deletion UPID or `submitting` |
 | `method` | `text` |  |  |  |  |
 | `vm_id` | `uuid` | yes | FK U |  |  |
 | `status` | `adoption_status` |  |  | `'copying'` |  |
@@ -1196,6 +1200,7 @@ Moving an outside VM into a project; original stays until confirmed (UC-19, ADP-
 - **Check** `source_vmid >= 100`
 - **Check** `method in ('backup_restore', 'full_clone')`
 - **Check** `decision in ('confirm', 'rollback')`
+- **Check** `finalize_state in ('submitting', 'done')`
 - **Unique index** `(source_vmid) where status in ('copying', 'awaiting_confirm', 'failed')` — — one live or unresolved adoption per cluster-wide source VMID
 - **Index** `(project_id)` — — FK: joins, and delete checks on projects
 - **Index** `(requested_by)` — — FK: joins, and delete checks on users

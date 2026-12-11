@@ -3,6 +3,8 @@
 mod common;
 #[path = "adoption/prepare.rs"]
 mod prepare;
+#[path = "adoption/rollback.rs"]
+mod rollback;
 
 use common::{Fake, SECRET};
 use pve_client::{Config, Error, Guard, GuardViolation, PveClient};

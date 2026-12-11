@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 
 use super::*;
 
-const SUBMITTING: &str = "adoption-clone-submitting";
+pub(super) const SUBMITTING: &str = "adoption-clone-submitting";
 
 #[derive(sqlx::FromRow)]
 struct PendingCopy {
@@ -126,21 +126,12 @@ impl VmProvider {
             vnet: &copy.vnet,
             mac: &copy.mac,
         };
-        if ctx
+        if !ctx
             .pve
             .configure_adoption_copy(&req, &upid, &identity, &network)
             .await?
         {
-            let final_req = AdoptionCloneRequest {
-                name: copy.name.clone(),
-                ..req.clone()
-            };
-            ctx.pve
-                .finish_adoption_clone(&final_req, &upid, &identity)
-                .await?;
-            ctx.pve
-                .verify_prepared_adoption_copy(&req, &upid, &identity, &network)
-                .await?;
+            return Err(invalid("prepared copy is missing its adoption marker"));
         }
         sqlx::query("update adoptions set status = 'awaiting_confirm' where id = $1")
             .bind(adoption_id)
@@ -185,39 +176,51 @@ async fn set_task(conn: &mut PgConnection, vm_id: Uuid, upid: &str) -> Result<()
 
 impl PendingCopy {
     fn request(&self, adoption_id: Uuid) -> Result<AdoptionCloneRequest> {
-        let (uuid, digest) = self
-            .source_identity
-            .as_deref()
-            .and_then(|value| value.split_once(':'))
-            .ok_or_else(|| invalid("source identity is missing or invalid"))?;
-        if digest.len() != 40 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(invalid("source identity has an invalid digest"));
-        }
         Ok(AdoptionCloneRequest {
             adoption_id,
-            source_vmid: u32::try_from(self.source_vmid)
-                .map_err(|_| invalid("invalid source VMID"))?,
-            source_identity: AdoptionSourceIdentity {
-                smbios_uuid: parse_uuid(uuid)?,
-                config_digest: digest.to_ascii_lowercase(),
-            },
-            new_vmid: u32::try_from(self.vmid).map_err(|_| invalid("invalid destination VMID"))?,
+            source_vmid: adoption_vmid(self.source_vmid)?,
+            source_identity: source_identity(self.source_identity.as_deref())?,
+            new_vmid: adoption_vmid(self.vmid)?,
             name: format!("adoption-{adoption_id}"),
         })
     }
 
     fn identity(&self) -> Result<Option<AdoptionCopyIdentity>> {
-        match (
+        copy_identity(
             self.copy_smbios_uuid.as_deref(),
             self.copy_vmgenid.as_deref(),
-        ) {
-            (None, None) => Ok(None),
-            (Some(uuid), Some(genid)) => Ok(Some(AdoptionCopyIdentity {
-                smbios_uuid: parse_uuid(uuid)?,
-                vmgenid: parse_uuid(genid)?,
-            })),
-            _ => Err(invalid("copy identity is incomplete")),
-        }
+        )
+    }
+}
+
+pub(super) fn adoption_vmid(value: i32) -> Result<u32> {
+    u32::try_from(value).map_err(|_| invalid("invalid adoption VMID"))
+}
+
+pub(super) fn source_identity(value: Option<&str>) -> Result<AdoptionSourceIdentity> {
+    let (uuid, digest) = value
+        .and_then(|value| value.split_once(':'))
+        .ok_or_else(|| invalid("source identity is missing or invalid"))?;
+    if digest.len() != 40 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("source identity has an invalid digest"));
+    }
+    Ok(AdoptionSourceIdentity {
+        smbios_uuid: parse_uuid(uuid)?,
+        config_digest: digest.to_ascii_lowercase(),
+    })
+}
+
+pub(super) fn copy_identity(
+    uuid: Option<&str>,
+    genid: Option<&str>,
+) -> Result<Option<AdoptionCopyIdentity>> {
+    match (uuid, genid) {
+        (None, None) => Ok(None),
+        (Some(uuid), Some(genid)) => Ok(Some(AdoptionCopyIdentity {
+            smbios_uuid: parse_uuid(uuid)?,
+            vmgenid: parse_uuid(genid)?,
+        })),
+        _ => Err(invalid("copy identity is incomplete")),
     }
 }
 
@@ -228,7 +231,7 @@ fn parse_uuid(value: &str) -> Result<Uuid> {
         .ok_or_else(|| invalid("adoption contains an invalid UUID"))
 }
 
-fn invalid(value: &str) -> Error {
+pub(super) fn invalid(value: &str) -> Error {
     Error::BadRowValue {
         column: "adoptions",
         value: value.into(),

@@ -6,12 +6,12 @@ use reqwest::Method;
 use serde_json::Value;
 
 use super::{
-    AdoptionCopyIdentity, AdoptionSourceIdentity, CandidateConfig, SOURCE_VMIDS, refuse_copy,
-    smbios_uuid, source_identity,
+    AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionSourceIdentity, CandidateConfig,
+    SOURCE_VMIDS, refuse_copy, smbios_uuid, source_identity,
 };
 use crate::client::{GuestKind, upid_from};
 use crate::guard::valid_name;
-use crate::types::Pool;
+use crate::types::{Pool, Vm};
 use crate::{Error, PveClient, Result, Upid};
 
 /// Identities recorded for a confirmed adoption. The caller establishes confirmation.
@@ -36,16 +36,32 @@ pub(super) fn retirement_node(pool: &Pool, vmid: u32) -> Result<&str> {
     Err(refuse_copy(vmid, "guest is not a unique QEMU pool member"))
 }
 
-enum SourcePower {
+pub(super) enum AdoptionPower {
     Running,
     Stopped,
 }
 
 impl PveClient {
+    pub(super) async fn checked_rollback_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+    ) -> Result<Vm> {
+        let (vm, current) = self.read_copy_configuration(req, upid).await?;
+        let marker = format!("nephos-adoption:{}", req.adoption_id);
+        if &current != identity
+            || vm.config.get("description").and_then(Value::as_str) != Some(&marker)
+        {
+            return Err(refuse_copy(vm.vmid, "copy marker or identifiers changed"));
+        }
+        Ok(vm)
+    }
+
     async fn checked_retirement_source(
         &self,
         req: &ConfirmedAdoptionSource,
-    ) -> Result<(String, SourcePower)> {
+    ) -> Result<(String, AdoptionPower)> {
         let refuse = |why| refuse_copy(req.source_vmid, why);
         if req.source_vmid == req.copy_vmid
             || !SOURCE_VMIDS.contains(&req.source_vmid)
@@ -81,20 +97,7 @@ impl PveClient {
             return Err(refuse("copy identity or ownership cannot be verified"));
         }
 
-        let status = self
-            .guest_status(GuestKind::Vm, source_node, req.source_vmid)
-            .await?;
-        if let Some(lock) = status.lock {
-            return Err(Error::Locked {
-                vmid: req.source_vmid,
-                lock,
-            });
-        }
-        let power = match (status.status.as_str(), status.qmpstatus.as_deref()) {
-            ("stopped", None | Some("stopped")) => SourcePower::Stopped,
-            ("running", _) => SourcePower::Running,
-            _ => return Err(refuse("source power state is ambiguous")),
-        };
+        let power = self.adoption_power(source_node, req.source_vmid).await?;
         let source: CandidateConfig = self
             .get(
                 &[
@@ -144,7 +147,7 @@ impl PveClient {
         form: &[(&str, String)],
     ) -> Result<Option<Upid>> {
         let (node, power) = self.checked_retirement_source(req).await?;
-        if matches!(power, SourcePower::Stopped) {
+        if matches!(power, AdoptionPower::Stopped) {
             return Ok(None);
         }
         let data = self
@@ -165,6 +168,18 @@ impl PveClient {
         Ok(Some(upid_from(&data)?))
     }
 
+    pub(super) async fn adoption_power(&self, node: &str, vmid: u32) -> Result<AdoptionPower> {
+        let status = self.guest_status(GuestKind::Vm, node, vmid).await?;
+        if let Some(lock) = status.lock {
+            return Err(Error::Locked { vmid, lock });
+        }
+        match (status.status.as_str(), status.qmpstatus.as_deref()) {
+            ("stopped", None | Some("stopped")) => Ok(AdoptionPower::Stopped),
+            ("running", _) => Ok(AdoptionPower::Running),
+            _ => Err(refuse_copy(vmid, "guest power state is ambiguous")),
+        }
+    }
+
     /// Delete a verified, stopped source. Checkpoint the task and wait for its
     /// completion. An absent pool member alone does not prove deletion.
     pub async fn delete_adoption_source(
@@ -172,13 +187,20 @@ impl PveClient {
         req: &ConfirmedAdoptionSource,
     ) -> Result<Option<Upid>> {
         let (node, power) = self.checked_retirement_source(req).await?;
-        if !matches!(power, SourcePower::Stopped) {
+        if !matches!(power, AdoptionPower::Stopped) {
             return Err(refuse_copy(req.source_vmid, "source is not stopped"));
         }
+        self.purge_adoption_guest(&node, req.source_vmid)
+            .await
+            .map(Some)
+    }
+
+    // Callers must verify the exact guest and its stopped state before purging.
+    pub(super) async fn purge_adoption_guest(&self, node: &str, vmid: u32) -> Result<Upid> {
         let data = self
             .send(
                 Method::DELETE,
-                &["nodes", &node, "qemu", &req.source_vmid.to_string()],
+                &["nodes", node, "qemu", &vmid.to_string()],
                 // Proxmox filters unreferenced image volumes by the target VMID.
                 &[
                     ("purge", "1".into()),
@@ -187,6 +209,6 @@ impl PveClient {
                 &[],
             )
             .await?;
-        Ok(Some(upid_from(&data)?))
+        upid_from(&data)
     }
 }

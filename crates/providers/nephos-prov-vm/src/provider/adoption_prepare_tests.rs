@@ -10,15 +10,16 @@ use sqlx::PgPool;
 
 use super::*;
 
-const TASK: &str = "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:9001:nephos@pve!panel:";
-const SOURCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-const COPY: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-const GENID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
-const COPY_CONFIG: &str = "/nodes/node-1/qemu/10001/config";
+pub(super) const TASK: &str =
+    "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:9001:nephos@pve!panel:";
+pub(super) const SOURCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+pub(super) const COPY: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+pub(super) const GENID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+pub(super) const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(super) const COPY_CONFIG: &str = "/nodes/node-1/qemu/10001/config";
 const SOURCE_CLONE: &str = "/nodes/node-1/qemu/9001/clone";
 
-async fn fixture() -> Option<(TestDatabase, Database, Uuid, Uuid)> {
+pub(super) async fn fixture() -> Option<(TestDatabase, Database, Uuid, Uuid)> {
     let test = match TestDatabase::new().await {
         Ok(test) => test,
         Err(error) => {
@@ -90,7 +91,7 @@ async fn fixture() -> Option<(TestDatabase, Database, Uuid, Uuid)> {
     Some((test, db, adoption, vm))
 }
 
-async fn proxmox(adoption: Uuid) -> (Fake, Value) {
+pub(super) async fn proxmox(adoption: Uuid) -> (Fake, Value) {
     let pve = Fake::start().await;
     pve.pool(&[9001])
         .vm(9001, None, true)
@@ -194,13 +195,10 @@ async fn retries_keep_the_reservation_task_and_identity_and_prepare_only_the_cop
     configured["name"] = json!("new-guest");
     configured["net0"] = json!("virtio=02:00:00:00:00:0A,bridge=vnet1,link_down=1");
     configured.as_object_mut().unwrap().remove("ipconfig0");
-    let mut finalized = configured.clone();
-    finalized["tags"] = json!("existing;nephos-managed");
-    finalized.as_object_mut().unwrap().remove("description");
     pve.on_seq(
         "GET",
         &format!("{COPY_CONFIG}?current=1"),
-        vec![copy, configured, finalized],
+        vec![copy, configured],
     );
     assert_eq!(
         VmProvider::prepare_adoption(&ctx, adoption).await.unwrap(),
@@ -239,7 +237,7 @@ async fn retries_keep_the_reservation_task_and_identity_and_prepare_only_the_cop
         )
     );
     let writes = pve.mutations();
-    assert_eq!(writes.len(), 3);
+    assert_eq!(writes.len(), 2);
     for write in &writes[1..] {
         assert_eq!(write.method, "PUT");
         assert_eq!(write.path, COPY_CONFIG);
@@ -247,7 +245,8 @@ async fn retries_keep_the_reservation_task_and_identity_and_prepare_only_the_cop
         assert!(!write.body.contains("scsi0"));
     }
     assert!(writes[1].body.contains("bridge%3Dvnet1"));
-    assert!(writes[2].body.contains("nephos-managed"));
+    assert!(!writes[1].body.contains("description"));
+    assert!(!writes[1].body.contains("nephos-managed"));
 }
 
 #[tokio::test]

@@ -200,6 +200,27 @@ impl PveClient {
         .await
     }
 
+    /// Delete a stopped adoption copy with the exact marker and recorded identities.
+    pub async fn delete_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+    ) -> Result<Upid> {
+        let vm = self.checked_rollback_copy(req, upid, identity).await?;
+        if !matches!(
+            self.adoption_power(&vm.node, vm.vmid).await?,
+            retire::AdoptionPower::Stopped
+        ) {
+            return Err(refuse_copy(vm.vmid, "copy is not stopped"));
+        }
+        let current = self.checked_rollback_copy(req, upid, identity).await?;
+        if vm.node != current.node {
+            return Err(refuse_copy(vm.vmid, "copy moved during the power check"));
+        }
+        self.purge_adoption_guest(&current.node, current.vmid).await
+    }
+
     async fn read_adoption_copy(
         &self,
         req: &AdoptionCloneRequest,
