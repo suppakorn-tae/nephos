@@ -56,3 +56,49 @@ describe('palette actions', () => {
     expect(screen.getByRole('option', { name: 'Provisioning statistics' })).toBeTruthy();
   });
 });
+
+describe('keyboard shortcuts', () => {
+  it('opens with ? outside editable fields and restores focus on Escape', async () => {
+    const user = userEvent.setup();
+    render(<><input aria-label="Text" /><div contentEditable role="textbox" aria-label="Editor" /><button>Before</button><CommandPalette groups={[]} showAdmin={false} /></>);
+    await user.click(screen.getByRole('textbox', { name: 'Text' }));
+    await user.keyboard('?');
+    expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull();
+    await user.click(screen.getByRole('textbox', { name: 'Editor' }));
+    await user.keyboard('?');
+    expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull();
+    const before = screen.getByRole('button', { name: 'Before' });
+    await user.click(before);
+    await user.keyboard('?');
+    expect(await screen.findByRole('dialog', { name: 'Keyboard shortcuts' })).toBeTruthy();
+    expect(screen.getByText('Ctrl+]')).toBeTruthy();
+    expect(screen.getByText('Ctrl+Shift+C')).toBeTruthy();
+    expect(screen.getByText('Ctrl+Shift+V')).toBeTruthy();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(before));
+  });
+
+  it('opens from the palette and shows the platform modifier', async () => {
+    const user = userEvent.setup();
+    render(<CommandPalette groups={[]} showAdmin={false} />);
+    const trigger = screen.getByRole('button', { name: 'Open command palette' });
+    await user.click(trigger);
+    await user.type(await screen.findByRole('searchbox', { name: 'Search navigation' }), 'Keyboard shortcuts');
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(await screen.findByRole('dialog', { name: 'Keyboard shortcuts' })).toBeTruthy();
+    expect(screen.getByText('Ctrl+K')).toBeTruthy();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it('shows the Command modifier on macOS', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    const user = userEvent.setup();
+    render(<CommandPalette groups={[]} showAdmin={false} />);
+    await user.keyboard('?');
+    expect(await screen.findByText('⌘+K')).toBeTruthy();
+    platform.mockRestore();
+  });
+});
