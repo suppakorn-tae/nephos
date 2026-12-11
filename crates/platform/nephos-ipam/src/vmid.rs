@@ -111,6 +111,8 @@ pub async fn release_vmid_in(conn: &mut sqlx::PgConnection, vmid: i32) -> Result
 /// (a crash between the two leaks one integer, and with no owner column this
 /// is the only way it comes back). Referenced VMIDs are never touched — the
 /// `on delete restrict` foreign keys refuse such a delete as a backstop.
+/// Volume VMIDs require explicit release because they can back independent
+/// disks without a referencing row.
 /// Returns how many VMIDs were reaped.
 pub async fn reap_orphan_vmid(pool: &PgPool, grace_minutes: i32) -> Result<u64> {
     if grace_minutes < 0 {
@@ -120,6 +122,7 @@ pub async fn reap_orphan_vmid(pool: &PgPool, grace_minutes: i32) -> Result<u64> 
         let done = sqlx::query(
             "delete from vmids v \
              where v.allocated_at < now() - make_interval(mins => $1) \
+               and v.purpose <> 'volume' \
                and not exists (select 1 from virtual_machines m where m.vmid = v.vmid) \
                and not exists (select 1 from vpc_gateways g where g.ct_vmid = v.vmid) \
                and not exists (select 1 from vpc_gateways g where g.stale_ct_vmid = v.vmid) \

@@ -395,12 +395,10 @@ async fn vmid_floor_below_10000_is_refused() {
 }
 
 #[tokio::test]
-async fn orphan_vmid_reaper_takes_back_only_unreferenced_aged_vmids() {
+async fn orphan_vmid_reaper_keeps_aged_unreferenced_volume_vmids() {
     let Some((_test, pool)) = setup().await else {
         return;
     };
-    // Three VMIDs: one referenced by a VM row, one an aged orphan, one a
-    // fresh orphan (younger than the grace period).
     let referenced = allocate_vmid(&pool, VmidPurpose::Vm, DEFAULT_VMID_MIN)
         .await
         .expect("referenced");
@@ -410,12 +408,16 @@ async fn orphan_vmid_reaper_takes_back_only_unreferenced_aged_vmids() {
     let fresh_orphan = allocate_vmid(&pool, VmidPurpose::Cache, DEFAULT_VMID_MIN)
         .await
         .expect("fresh orphan");
-    // Age the first two past the grace period; keep the third fresh.
+    let volume = allocate_vmid(&pool, VmidPurpose::Volume, DEFAULT_VMID_MIN)
+        .await
+        .expect("volume");
+    // Age all but the fresh orphan past the grace period.
     sqlx::query(
-        "update vmids set allocated_at = now() - interval '2 hours' where vmid in ($1, $2)",
+        "update vmids set allocated_at = now() - interval '2 hours' where vmid in ($1, $2, $3)",
     )
     .bind(referenced)
     .bind(old_orphan)
+    .bind(volume)
     .execute(&pool)
     .await
     .expect("age");
@@ -423,7 +425,7 @@ async fn orphan_vmid_reaper_takes_back_only_unreferenced_aged_vmids() {
     insert_vm(&pool, Uuid::now_v7(), referenced).await;
 
     let reaped = reap_orphan_vmid(&pool, 60).await.expect("reap");
-    assert_eq!(reaped, 1, "only the aged unreferenced VMID is reaped");
+    assert_eq!(reaped, 1, "only the aged gateway orphan is reaped");
 
     let rows: Vec<i32> = sqlx::query_scalar("select vmid from vmids order by vmid")
         .fetch_all(&pool)
@@ -438,6 +440,7 @@ async fn orphan_vmid_reaper_takes_back_only_unreferenced_aged_vmids() {
         "a VMID younger than the grace period is kept"
     );
     assert!(!rows.contains(&old_orphan), "the aged orphan is gone");
+    assert!(rows.contains(&volume), "the aged volume VMID is kept");
 
     // A second pass reaps nothing.
     assert_eq!(
