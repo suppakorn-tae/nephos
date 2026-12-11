@@ -11,7 +11,7 @@ Generated from the database design document (LaTeX on Tae's Mac, `homelab/nephos
 | `login_method` | `password`, `oidc`, `api_token` |
 | `resource_phase` | `pending`, `provisioning`, `ready`, `updating`, `error`, `deleting` |
 | `condition_status` | `true`, `false`, `unknown` |
-| `vmid_purpose` | `vm`, `gateway`, `template`, `cache` |
+| `vmid_purpose` | `vm`, `gateway`, `template`, `cache`, `volume` |
 | `fw_direction` | `in`, `out` |
 | `fw_action` | `accept`, `drop`, `reject` |
 | `ip_protocol` | `any`, `tcp`, `udp`, `icmp` |
