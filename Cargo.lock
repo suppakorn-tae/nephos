@@ -2038,6 +2038,7 @@ dependencies = [
  "nephos-api",
  "nephos-engine",
  "nephos-prov-gateway",
+ "nephos-prov-image",
  "nephos-prov-subnet",
  "nephos-prov-vm",
  "nephos-prov-volume",
