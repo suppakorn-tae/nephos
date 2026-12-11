@@ -197,35 +197,37 @@ impl Reconciler {
             }
             Tail::Wait(run_after, _) => {
                 let (wait_seq, count) = wait_slot.unwrap_or((seq, 1));
-                sqlx::query("update operations set status = 'waiting' where id = $1")
-                    .bind(operation_id)
-                    .execute(&mut *tx)
-                    .await?;
-                // The wait job has its own dedupe key: the in-flight
-                // `reconcile:{resource}` job is still leased while this runs,
-                // and `on conflict do nothing` would drop the wait. The key is
-                // per wait cycle (step and its repeat count), so a re-run of
-                // this step queues it once.
-                // It carries the operation, so the resumed run continues it.
-                sqlx::query(
-                    "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
-                     values ('reconcile', $1, $2, $3, $4)
-                     on conflict (dedupe_key) do nothing",
+                enqueue_step_wait(
+                    &mut tx,
+                    resource.id,
+                    operation_id,
+                    run_after,
+                    wait_seq,
+                    count,
                 )
-                .bind(format!(
-                    "reconcile:wait:{}:{}:{}:{}",
-                    resource.id, operation_id, wait_seq, count
-                ))
-                .bind(resource.id)
-                .bind(operation_id)
-                .bind(run_after)
-                .execute(&mut *tx)
                 .await?;
-                notify(&mut tx).await?;
             }
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn adoption_wait(
+        &self,
+        resource: Uuid,
+        operation: Uuid,
+        seq: u32,
+        started: OffsetDateTime,
+        duration: StdDuration,
+        reason: &'static str,
+    ) -> Result<ReconcileOutcome> {
+        let finished = OffsetDateTime::now_utc();
+        let run_after = finished + TimeDuration::try_from(duration).unwrap_or(TimeDuration::ZERO);
+        let mut tx = self.pool.begin().await?;
+        let (slot, count) = record_wait(&mut tx, operation, seq, started, finished, reason).await?;
+        enqueue_step_wait(&mut tx, resource, operation, run_after, slot, count).await?;
+        tx.commit().await?;
+        Ok(ReconcileOutcome::Waiting { run_after })
     }
 
     /// The reason of a run that already ended in an error at this generation,
@@ -265,4 +267,23 @@ impl Reconciler {
                 .unwrap_or_default()
         }))
     }
+}
+
+pub(super) async fn end_adoption_step(
+    conn: &mut PgConnection,
+    operation: Uuid,
+    seq: u32,
+    name: &str,
+    started: OffsetDateTime,
+    error: Option<&str>,
+) -> Result<()> {
+    let finished = OffsetDateTime::now_utc();
+    let (outcome, status) = match error {
+        Some(_) => (StepOutcome::Failed, "failed"),
+        None => (StepOutcome::Ok, "succeeded"),
+    };
+    insert_step(conn, operation, seq, name, started, finished, outcome).await?;
+    sqlx::query("update operations set status = $2::op_status, finished_at = $3, error_message = $4 where id = $1")
+        .bind(operation).bind(status).bind(finished).bind(error).execute(conn).await?;
+    Ok(())
 }

@@ -184,6 +184,11 @@ impl Reconciler {
     /// runs under the child's lease: running its provider here as well would
     /// race it.
     async fn child_outcome(&self, child_id: Uuid) -> Result<ChildrenBlock> {
+        if adoption_pending(&mut *self.pool.acquire().await?, child_id).await? {
+            let poll = OffsetDateTime::now_utc()
+                + TimeDuration::try_from(CHILD_POLL).unwrap_or(TimeDuration::ZERO);
+            return Ok(ChildrenBlock::Wait(poll));
+        }
         sqlx::query(
             "update resources set phase = 'deleting', deleting_at = now(), updated_at = now()
              where id = $1 and deleting_at is null",

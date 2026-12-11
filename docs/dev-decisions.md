@@ -170,3 +170,8 @@ The orchestrator accepted the remaining race between these reads and the write. 
 Independent block disks use their own reserved volume VMID. Proxmox QEMU destroy and `try_deallocate_drive` only free disks owned by the guest VMID. The guarded detach may leave one `unusedN` reference on the guest being destroyed. Nephos leaves that entry for Proxmox and checks the exact backing disk in storage after the destroy task. #666 must prove the owner rule on nested Proxmox VE.
 
 The volume provider clears the attachment and keeps the disk, resource and volume VMID by default. An explicit `delete_with_vm` queues a normal volume delete after verification. A missing disk sets the volume to Error, retains its reservation and emits an error log.
+
+### Leased adoption dispatch (#652)
+
+- Admission queues `adoption_prepare`, `adoption_confirm` or `adoption_rollback` on the pending VM's reconcile job. Only a leased job whose operation matches the committed decision and stage can call the adoption provider. The cluster read-only gate pauses every provider step. Other VM jobs cannot reconcile or delete a copy while the adoption is unresolved, and project teardown waits to preserve its destination network. A legacy rolled-back row still linked to a VM stays fenced because successful cleanup removes that link.
+- A failed preparation keeps the reservations fenced and records the failure on the operation. A failed confirm or rollback keeps its decision and checkpoints for inspection. Publication or release commits with operation success because rollback removes the pending VM and its leased job.

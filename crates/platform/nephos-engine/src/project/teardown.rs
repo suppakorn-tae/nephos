@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::Result;
@@ -38,12 +38,16 @@ pub fn finalize_project_id(dedupe_key: &str) -> Option<Uuid> {
 /// is left once no resource remains. Everything commits in one transaction.
 pub async fn request_delete(pool: &PgPool, project_id: Uuid, actor: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let top_level: Vec<Uuid> = sqlx::query_scalar(
-        "select id from resources where project_id = $1 and parent_id is null order by id",
-    )
-    .bind(project_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let top_level: Vec<Uuid> = if adoption_pending(&mut tx, project_id).await? {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "select id from resources where project_id = $1 and parent_id is null order by id",
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await?
+    };
     for id in top_level {
         crate::reconcile::request_delete(&mut tx, id, Some(actor)).await?;
     }
@@ -85,6 +89,10 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
         tx.commit().await?;
         return Ok(Finalized::Done);
     }
+    if adoption_pending(&mut tx, project_id).await? {
+        tx.commit().await?;
+        return Ok(Finalized::Waiting);
+    }
     let remaining: bool =
         sqlx::query_scalar("select exists (select 1 from resources where project_id = $1)")
             .bind(project_id)
@@ -110,6 +118,17 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
     cascade_in(&mut tx, project_id).await?;
     tx.commit().await?;
     Ok(Finalized::Done)
+}
+
+// Keep the destination network available while an adoption can still finish.
+async fn adoption_pending(conn: &mut PgConnection, project_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from adoptions where project_id = $1 and vm_id is not null
+                        and status <> 'confirmed')",
+    )
+    .bind(project_id)
+    .fetch_one(conn)
+    .await?)
 }
 
 #[cfg(test)]

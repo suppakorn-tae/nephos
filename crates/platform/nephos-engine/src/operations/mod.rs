@@ -5,6 +5,7 @@
 pub mod adapter;
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,6 +35,9 @@ pub enum Step {
     Error(String),
 }
 
+/// Provider-owned lifecycle changes to commit with the operation, or a single step.
+pub type AdoptionStep = ControlFlow<sqlx::Transaction<'static, sqlx::Postgres>, Step>;
+
 /// A provider registered by kind.
 ///
 /// Object-safe so the registry can hold one boxed provider per resource kind.
@@ -55,6 +59,11 @@ pub trait Provider: Send + Sync {
     /// already gone (ARC-08); the engine frees allocations and removes the
     /// row afterwards. Safe to call any number of times (ARC-03).
     async fn delete(&self, resource: &mut EngineResource) -> Step;
+
+    /// Advances an adoption, with the finish path reading the committed decision.
+    async fn adoption_step(&self, _id: Uuid, _finish: bool) -> AdoptionStep {
+        ControlFlow::Continue(Step::Error("provider does not support adoption".into()))
+    }
 }
 
 /// One reconcile operation for a resource, tracked in memory and persisted

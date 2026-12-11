@@ -48,6 +48,19 @@ pub(crate) fn register_volume(
     ));
 }
 
+/// Register the VM provider and its adoption steps under the same resource kind.
+pub(crate) fn register_vm(
+    registry: &mut nephos_engine::operations::Registry,
+    ctx: nephos_prov_vm::VmCtx,
+) {
+    use nephos_engine::operations::adapter::TypedProvider;
+    use nephos_prov_vm::VmProvider;
+
+    registry.register(Box::new(TypedProvider::new(VmProvider, ctx).with_adoption(
+        |ctx, id, finish| Box::pin(VmProvider::adoption_step(ctx, id, finish)),
+    )));
+}
+
 /// How long a worker waits for a queue wake-up before polling again. An idle
 /// tick is not an error and does not trigger backoff.
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);

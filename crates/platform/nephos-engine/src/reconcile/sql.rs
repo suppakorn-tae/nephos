@@ -53,6 +53,9 @@ pub async fn request_delete(
     let Some(deleting) = deleting else {
         return Ok(None);
     };
+    if adoption_pending(conn, resource_id).await? {
+        return Ok(None);
+    }
     if deleting {
         let earlier: Option<(Uuid, bool)> = sqlx::query_as(
             "select id, status <> 'failed' from operations where resource_id = $1 and action = 'delete'
@@ -109,6 +112,35 @@ pub(super) async fn delete_operation_for_dispatch(
     .bind(operation_id)
     .fetch_optional(pool)
     .await?)
+}
+
+/// Gives each recorded wait its own job while the original job is still leased.
+pub(super) async fn enqueue_step_wait(
+    conn: &mut PgConnection,
+    resource_id: Uuid,
+    operation_id: Uuid,
+    run_after: OffsetDateTime,
+    seq: u32,
+    count: i64,
+) -> Result<()> {
+    sqlx::query("update operations set status = 'waiting' where id = $1")
+        .bind(operation_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "insert into jobs (job_type, dedupe_key, resource_id, operation_id, run_after)
+         values ('reconcile', $1, $2, $3, $4) on conflict (dedupe_key) do nothing",
+    )
+    .bind(format!(
+        "reconcile:wait:{resource_id}:{operation_id}:{seq}:{count}"
+    ))
+    .bind(resource_id)
+    .bind(operation_id)
+    .bind(run_after)
+    .execute(&mut *conn)
+    .await?;
+    notify(conn).await?;
+    Ok(())
 }
 
 pub(super) async fn notify(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {

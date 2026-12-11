@@ -3,11 +3,21 @@
 use super::*;
 
 impl Reconciler {
-    pub(super) async fn reconcile(&self, resource_id: Uuid, adopt: Option<Uuid>) -> Result<Run> {
+    pub(super) async fn reconcile(
+        &self,
+        resource_id: Uuid,
+        adopt: Option<Uuid>,
+        leased: bool,
+    ) -> Result<Run> {
         let mut resource = match self.load_resource(resource_id).await? {
             Some(r) => r,
             None => return Ok(Run::new(ReconcileOutcome::Current, None)),
         };
+        if resource.kind == "vm"
+            && let Some(outcome) = self.dispatch_adoption(&resource, adopt, leased).await?
+        {
+            return Ok(Run::new(outcome, None));
+        }
         let applied = Some(resource.generation);
 
         // Deletion: owned children first, then the resource itself (ARC-08).
@@ -210,7 +220,7 @@ impl Reconciler {
         // Aborts the heartbeat however this function ends.
         let _stop = AbortOnDrop(heartbeat);
         tokio::select! {
-            result = self.reconcile(resource_id, job.operation_id) => result,
+            result = self.reconcile(resource_id, job.operation_id, true) => result,
             _ = lost_rx => {
                 tracing::warn!(job_id = %job.id, "job lease lost while it ran; run stopped");
                 Err(Error::LeaseLost(job.id))
