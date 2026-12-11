@@ -1,0 +1,74 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "cloud.debian.org/v1alpha1",
+      "kind": "Build",
+      "metadata": {
+        "labels": {
+          "cloud.debian.org/vendor": "generic",
+          "cloud.debian.org/version": "20261209-2687",
+          "debian.org/arch": "amd64",
+          "debian.org/dist": "debian",
+          "debian.org/release": "trixie"
+        }
+      },
+      "data": {
+        "info": {
+          "arch": "amd64",
+          "build_id": "cloud-admin-team-master",
+          "release": "trixie",
+          "release_baseid": "13",
+          "release_id": "13",
+          "type": "official",
+          "vendor": "generic",
+          "version": "20261209-2687"
+        },
+        "packages": [
+          {
+            "name": "adduser",
+            "version": "3.152"
+          },
+          {
+            "name": "apparmor",
+            "version": "4.1.0-1"
+          },
+          {
+            "name": "apt",
+            "version": "3.0.4"
+          },
+          {
+            "name": "apt-listchanges",
+            "version": "4.8"
+          },
+          {
+            "name": "apt-utils",
+            "version": "3.0.4"
+          },
+          {
+            "name": "base-files",
+            "version": "13.8+deb13u8"
+          },
+          {
+            "name": "base-passwd",
+            "version": "3.6.7"
+          },
+          {
+            "name": "bash",
+            "version": "5.2.37-2+b10"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "cloud.debian.org/v1alpha1",
+      "kind": "Upload",
+      "data": {
+        "familyRef": null,
+        "provider": "cloud.debian.org",
+        "ref": "trixie/20261209-2687/debian-13-generic-amd64-20261209-2687.tar.xz"
+      }
+    }
+  ]
+}
