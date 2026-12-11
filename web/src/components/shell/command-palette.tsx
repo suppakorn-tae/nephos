@@ -1,0 +1,64 @@
+// Search and navigate console pages from a keyboard-accessible command palette.
+'use client';
+
+import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { Autocomplete, Button, Dialog, Input, ListBox, ListBoxItem, SearchField, useFilter } from 'react-aria-components';
+import { Modal } from '@/components/ui/dialog';
+import { ADMIN_ITEM, DASHBOARD_ITEM, type NavGroup } from './nav';
+import { TOP_BAR_FOCUS } from './styles';
+
+const ADMIN_PAGES = [
+  ADMIN_ITEM,
+  { id: 'admin-hosts', label: 'Hosts', href: '/admin/hosts' },
+  { id: 'admin-users', label: 'Users', href: '/admin/users' },
+  { id: 'admin-sign-in', label: 'Sign-in providers', href: '/admin/sign-in' },
+  { id: 'admin-settings', label: 'Administration settings', href: '/admin/settings' },
+  { id: 'admin-images', label: 'Image sources', href: '/admin/images' },
+  { id: 'admin-provisioning', label: 'Provisioning statistics', href: '/admin/provisioning' },
+];
+
+export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGroup[]; showAdmin: boolean }) {
+  const [isOpen, setOpen] = useState(false);
+  const router = useRouter();
+  const { contains } = useFilter({ sensitivity: 'base' });
+  const items = [DASHBOARD_ITEM, ...groups.flatMap((group) => group.items), ...(showAdmin ? ADMIN_PAGES : [])];
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (isOpen && event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setOpen(true);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen]);
+
+  return (
+    <>
+      <Button aria-label="Open command palette" onPress={() => setOpen(true)} className={`h-12 cursor-pointer px-3 text-sm text-[#f2f4f8] data-[hovered]:bg-[#192036] ${TOP_BAR_FOCUS}`}>
+        Search <span aria-hidden="true" className="ml-1 text-[#b6bfd1]">⌘K</span>
+      </Button>
+      <Modal isOpen={isOpen} onOpenChange={setOpen}>
+        <Dialog aria-label="Command palette" className="outline-none">
+          <Autocomplete filter={contains}>
+            <SearchField aria-label="Search navigation" autoFocus className="border-b border-border p-3">
+              <Input placeholder="Search navigation" className="h-10 w-full rounded-sm border border-border-strong bg-layer-2 px-3 text-sm text-fg outline-none placeholder:text-fg-muted focus-visible:outline-2 focus-visible:outline-focus" />
+            </SearchField>
+            <ListBox aria-label="Navigation results" items={items} onAction={(key) => {
+              const item = items.find((entry) => entry.id === key);
+              if (item) { setOpen(false); router.push(item.href); }
+            }} className="max-h-80 overflow-auto p-2 outline-none" renderEmptyState={() => <div className="px-3 py-2 text-sm text-fg-muted">No matching pages.</div>}>
+              {(item) => <ListBoxItem id={item.id} textValue={item.label} className="cursor-pointer rounded-sm px-3 py-2 text-sm text-fg outline-none data-[focused]:bg-hover data-[focus-visible]:outline-2 data-[focus-visible]:outline-focus">{item.label}</ListBoxItem>}
+            </ListBox>
+          </Autocomplete>
+        </Dialog>
+      </Modal>
+    </>
+  );
+}

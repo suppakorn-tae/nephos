@@ -87,7 +87,7 @@ describe('console shell', () => {
     const user = userEvent.setup();
     renderShell();
     const names: string[] = [];
-    for (let i = 0; i < 9; i += 1) {
+    for (let i = 0; i < 10; i += 1) {
       await user.tab();
       const el = document.activeElement as HTMLElement;
       names.push(el.getAttribute('aria-label') ?? el.textContent?.trim().replace(/\s+/g, ' ') ?? '');
@@ -98,6 +98,7 @@ describe('console shell', () => {
       '', // logo link (its accessible name is the image alt)
       'Services',
       'Project: ml',
+      'Open command palette',
       'Notifications',
       'Theme',
       'Account: Tae Krabtong',
@@ -335,5 +336,39 @@ describe('live updates', () => {
       FakeEventSource.last.emit('operation', '{"id":"op-1","state":"running"}', '7');
     });
     expect(seen).toEqual([{ type: 'operation', id: '7', data: { id: 'op-1', state: 'running' } }]);
+  });
+});
+
+
+describe('command palette', () => {
+  it('opens with shortcuts, filters and navigates with the keyboard', async () => {
+    const user = userEvent.setup();
+    renderShell();
+    await user.keyboard('{Control>}k{/Control}');
+    const search = await screen.findByRole('searchbox', { name: 'Search navigation' });
+    expect(document.activeElement).toBe(search);
+    await user.type(search, 'Virtual Machines');
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(navigation.push).toHaveBeenCalledWith('/compute/virtual-machines');
+    await user.keyboard('{Meta>}k{/Meta}');
+    expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull());
+  });
+
+  it('opens from the button and limits administration pages to administrators', async () => {
+    const user = userEvent.setup();
+    const view = renderShell({ user: { ...USER, isAdmin: false } });
+    await user.click(screen.getByRole('button', { name: 'Open command palette' }));
+    await user.type(await screen.findByRole('searchbox', { name: 'Search navigation' }), 'Provisioning statistics');
+    expect(screen.getByText('No matching pages.')).toBeTruthy();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open command palette' })));
+    view.unmount();
+    renderShell();
+    await user.click(screen.getByRole('button', { name: 'Open command palette' }));
+    await user.type(await screen.findByRole('searchbox', { name: 'Search navigation' }), 'Provisioning statistics');
+    expect(screen.getByRole('option', { name: 'Provisioning statistics' })).toBeTruthy();
   });
 });
