@@ -169,7 +169,7 @@ pub(crate) async fn list_tokens(
         (status = 201, description = "Created; save the token now", body = CreateTokenResponse),
         (status = 400, description = "Invalid name or expiry", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
-        (status = 403, description = "This action needs a browser session", body = ErrorView),
+        (status = 403, description = "This action needs a browser session; an enrolled owner also needs an authenticator-verified session", body = ErrorView),
         (status = 409, description = "The name is already in use", body = ErrorView)
     )
 )]
@@ -207,6 +207,9 @@ pub(crate) async fn create_token(
     .await
     .map_err(|error| match error {
         users::Error::NotFound(_) => Error::Unauthorized,
+        // AUTH-05/AUTH-06 (#596): the missing proof is a 403 with the
+        // requirement only — never why the owner is enrolled.
+        users::Error::TotpProofRequired => Error::TotpProofRequired,
         _ => Error::Internal("could not store a personal API token".to_owned()),
     })?
     .ok_or(Error::Conflict("a token with this name already exists"))?;

@@ -3737,7 +3737,7 @@
             }
           },
           "403": {
-            "description": "This action needs a browser session",
+            "description": "This action needs a browser session; an enrolled owner also needs an authenticator-verified session",
             "content": {
               "application/json": {
                 "schema": {

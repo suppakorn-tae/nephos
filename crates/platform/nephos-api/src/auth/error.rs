@@ -22,6 +22,12 @@ pub enum Error {
     /// Signed in, but not allowed to do this.
     #[error("only an administrator can do this")]
     Forbidden,
+    /// AUTH-05/AUTH-06 (#596): an enrolled owner must mint a personal API
+    /// token from a session that proved the authenticator. The message
+    /// states the requirement; it never reveals whether or why the owner
+    /// is enrolled.
+    #[error("this action needs an authenticator-verified session")]
+    TotpProofRequired,
     /// The username or the password is wrong; deliberately says neither.
     #[error("the username or password is wrong")]
     InvalidCredentials,
@@ -78,7 +84,9 @@ impl Error {
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::Unauthorized | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::AccountDisabled => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::AccountDisabled | Self::TotpProofRequired => {
+                StatusCode::FORBIDDEN
+            }
             Self::TooManyAttempts { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::LastAdmin | Self::UsernameTaken(_) | Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotFound => StatusCode::NOT_FOUND,
