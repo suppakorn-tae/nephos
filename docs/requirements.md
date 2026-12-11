@@ -432,7 +432,7 @@ Existing VMs (e.g. a daily-driver workstation) can move into Nephos. Once adopt
 |        |                                                                                                                                                               |          |
 |:-------|:--------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------|
 | ID     | Requirement                                                                                                                                                   | Priority |
-| ADP-01 | An admin can adopt a VM that is outside Nephos into a project; the dashboard lists candidates (VMs without the Nephos tag).                                   | Must     |
+| ADP-01 | An admin opts a VM into adoption by moving it into the Nephos pool in Proxmox. As a read-only exception to ISO-01, the dashboard lists VMs in that pool without the Nephos tag as candidates for adoption into a project. | Must     |
 | ADP-02 | Adoption gives the VM a new ID from the Nephos range (backup + restore or full clone), adds the tag and pool, and keeps its disks, data and attached devices. | Must     |
 | ADP-03 | The adopted VM’s NIC moves to a subnet of the project’s VPC and gets a new address from it; old addresses are not kept.                                       | Must     |
 | ADP-04 | The original VM is left untouched until the user confirms; then it is stopped and deleted. Rolling back before confirmation leaves no trace.                  | Must     |

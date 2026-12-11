@@ -8,6 +8,8 @@
 //! path ([`PveClient::find_vm`] / [`PveClient::find_lxc`]). The read-only
 //! [`PveClient::vmid_occupancy`] check uses the VMID range guard and returns only
 //! whether the ID is in use across the cluster.
+//! [`PveClient::list_adoption_candidates`] reads QEMU members of the configured
+//! pool that lack the management tag, regardless of their source VMID.
 //!
 //! Steps are safe to retry (ARC-03): `start`, `stop`, `shutdown`, `delete`,
 //! `clone`, `create_vm`, `create_lxc`, `download_url` and `make_template` return `None`
@@ -25,6 +27,7 @@
 //! A new VM is created untagged and then tagged ([`PveClient::create_vm`],
 //! [`PveClient::finish_untagged_create`]): a pool-scoped token cannot set tags at create.
 
+mod adoption;
 mod agent;
 mod client;
 mod config;
@@ -40,6 +43,7 @@ mod storage;
 mod task;
 mod types;
 
+pub use adoption::AdoptionCandidate;
 pub use agent::{
     AgentExec, AgentExecStatus, AgentFilesystem, AgentInterface, AgentIpAddress, AgentOsInfo,
 };
