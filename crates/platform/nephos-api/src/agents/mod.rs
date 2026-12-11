@@ -277,6 +277,7 @@ async fn config(
         keepalived_instances: Vec::new(),
         gateways: gateways::gateways_for_host(state.db().pool(), host_id).await?,
         arp_probes: Vec::new(),
+        agent_release: None,
     };
     // A config that does not validate must not reach an agent: it keeps its last
     // good config (#199) and the panel answers `500` instead.

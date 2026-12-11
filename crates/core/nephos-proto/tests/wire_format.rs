@@ -92,6 +92,7 @@ fn config() -> DesiredHostConfig {
             interface: "vmbr0.40".to_owned(),
             interval_seconds: 3,
         }],
+        agent_release: None,
     }
 }
 
