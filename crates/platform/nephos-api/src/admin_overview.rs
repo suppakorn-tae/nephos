@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Caller, Error, ErrorView};
 
+pub(crate) mod host;
 mod quota;
+pub use host::HostCapacityView;
 pub use quota::SetProjectQuotaRequest;
 
 /// Path of `GET /api/admin/overview`.
@@ -48,25 +50,6 @@ pub struct SubnetSlots {
     pub used: i64,
     /// `total - used`.
     pub free: i64,
-}
-
-/// One host's capacity and use.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct HostCapacityView {
-    /// Host id.
-    pub id: Uuid,
-    /// Host name.
-    pub name: String,
-    /// The host takes no new Virtual Machines.
-    pub maintenance: bool,
-    /// `floor(thread limit * overcommit ratio)`.
-    pub vcpu_capacity: i64,
-    /// vCPUs placed on the host (gateways count one each).
-    pub vcpu_used: i64,
-    /// Memory Nephos may use on the host, MiB.
-    pub memory_capacity_mib: i64,
-    /// Memory placed on the host, MiB.
-    pub memory_used_mib: i64,
 }
 
 /// The platform overview.
@@ -202,6 +185,10 @@ pub async fn admin_overview(
                 .map(|(_, n)| n.clone())
                 .unwrap_or_default(),
             maintenance: c.maintenance,
+            cpu_overcommit_ratio: c.cpu_overcommit_ratio,
+            cpu_thread_limit: c.cpu_thread_limit,
+            cpu_threads: c.cpu_threads,
+            memory_mib: c.memory_mib,
             vcpu_capacity: c.vcpu_capacity(),
             vcpu_used: c.used_vcpu,
             memory_capacity_mib: c.memory_limit_mib,

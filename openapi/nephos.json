@@ -6403,12 +6403,36 @@
           "id",
           "name",
           "maintenance",
+          "cpu_overcommit_ratio",
+          "cpu_thread_limit",
+          "cpu_threads",
+          "memory_mib",
           "vcpu_capacity",
           "vcpu_used",
           "memory_capacity_mib",
           "memory_used_mib"
         ],
         "properties": {
+          "cpu_overcommit_ratio": {
+            "type": "number",
+            "format": "double",
+            "description": "Configured CPU overcommit ratio.",
+            "readOnly": true
+          },
+          "cpu_thread_limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hardware threads available to Nephos, defaulting to all threads.",
+            "readOnly": true,
+            "minimum": 0
+          },
+          "cpu_threads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total hardware threads.",
+            "readOnly": true,
+            "minimum": 0
+          },
           "id": {
             "type": "string",
             "format": "uuid",
@@ -6422,6 +6446,12 @@
             "type": "integer",
             "format": "int64",
             "description": "Memory Nephos may use on the host, MiB."
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total physical memory, MiB.",
+            "readOnly": true
           },
           "memory_used_mib": {
             "type": "integer",
