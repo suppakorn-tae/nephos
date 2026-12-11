@@ -2,6 +2,7 @@
 
 import Image from 'next/image';
 import Link from 'next/link';
+import { CommandPalette } from './command-palette';
 import { LiveStatus } from './live-status';
 import { NavDrawer } from './nav-drawer';
 import type { NavGroup } from './nav';
@@ -34,6 +35,7 @@ export function TopBar({ groups, user }: { groups: readonly NavGroup[]; user: Sh
       <ServicesMenu groups={groups} />
       <ProjectSwitcher />
       <div className="flex-1" />
+      <CommandPalette groups={groups} showAdmin={user.isAdmin} />
       <LiveStatus />
       <NotificationsButton />
       <ThemeMenu />
