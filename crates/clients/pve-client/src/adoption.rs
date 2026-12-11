@@ -207,20 +207,18 @@ impl PveClient {
         upid: &Upid,
         identity: &AdoptionCopyIdentity,
     ) -> Result<Upid> {
-        let (vm, current) = self.read_copy_configuration(req, upid).await?;
-        let marker = format!("nephos-adoption:{}", req.adoption_id);
-        if &current != identity
-            || vm.config.get("description").and_then(Value::as_str) != Some(&marker)
-        {
-            return Err(refuse_copy(vm.vmid, "copy marker or identifiers changed"));
-        }
+        let vm = self.checked_rollback_copy(req, upid, identity).await?;
         if !matches!(
             self.adoption_power(&vm.node, vm.vmid).await?,
             retire::AdoptionPower::Stopped
         ) {
             return Err(refuse_copy(vm.vmid, "copy is not stopped"));
         }
-        self.purge_adoption_guest(&vm.node, vm.vmid).await
+        let current = self.checked_rollback_copy(req, upid, identity).await?;
+        if vm.node != current.node {
+            return Err(refuse_copy(vm.vmid, "copy moved during the power check"));
+        }
+        self.purge_adoption_guest(&current.node, current.vmid).await
     }
 
     async fn read_adoption_copy(

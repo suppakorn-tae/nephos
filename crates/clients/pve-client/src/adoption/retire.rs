@@ -6,12 +6,12 @@ use reqwest::Method;
 use serde_json::Value;
 
 use super::{
-    AdoptionCopyIdentity, AdoptionSourceIdentity, CandidateConfig, SOURCE_VMIDS, refuse_copy,
-    smbios_uuid, source_identity,
+    AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionSourceIdentity, CandidateConfig,
+    SOURCE_VMIDS, refuse_copy, smbios_uuid, source_identity,
 };
 use crate::client::{GuestKind, upid_from};
 use crate::guard::valid_name;
-use crate::types::Pool;
+use crate::types::{Pool, Vm};
 use crate::{Error, PveClient, Result, Upid};
 
 /// Identities recorded for a confirmed adoption. The caller establishes confirmation.
@@ -42,6 +42,22 @@ pub(super) enum AdoptionPower {
 }
 
 impl PveClient {
+    pub(super) async fn checked_rollback_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+    ) -> Result<Vm> {
+        let (vm, current) = self.read_copy_configuration(req, upid).await?;
+        let marker = format!("nephos-adoption:{}", req.adoption_id);
+        if &current != identity
+            || vm.config.get("description").and_then(Value::as_str) != Some(&marker)
+        {
+            return Err(refuse_copy(vm.vmid, "copy marker or identifiers changed"));
+        }
+        Ok(vm)
+    }
+
     async fn checked_retirement_source(
         &self,
         req: &ConfirmedAdoptionSource,
