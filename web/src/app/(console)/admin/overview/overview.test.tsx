@@ -2,13 +2,18 @@
 // Verifies overview data, host capacity warnings, and partial API failures.
 
 import { render, screen, waitFor, within } from '@testing-library/react';
-import { prerender } from 'react-dom/static';
 import userEvent from '@testing-library/user-event';
+import { prerender } from 'react-dom/static';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '@/api/schema';
 import { expectNoA11yViolations } from '@/components/ui/test-utils';
 import AdminPage from '../page';
 import { Overview } from './overview';
+
+vi.mock('react', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react')>(),
+  Suspense: ({ children }: { children: React.ReactNode }) => children,
+}));
 
 vi.mock('next/headers', () => ({ cookies: async () => new Map() }));
 
@@ -98,6 +103,7 @@ describe('Administration overview', () => {
     expect(page.getByRole('link', { name: /^Users/ }).getAttribute('href')).toBe('/admin/users');
     expect(page.getByRole('link', { name: /^Sign-in providers/ }).getAttribute('href')).toBe('/admin/sign-in');
     expect(page.getByRole('link', { name: /^Image sources/ }).getAttribute('href')).toBe('/admin/images');
+    expect(page.getByRole('link', { name: /^IP pools/ }).getAttribute('href')).toBe('/admin/ip-pools');
   });
 
   it('shows the project usage error alongside the available host capacity', () => {
