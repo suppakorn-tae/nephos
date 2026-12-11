@@ -36,14 +36,19 @@ impl VmProvider {
         now: OffsetDateTime,
     ) -> Result<Outcome> {
         let overhead_mib = nephos_store::vm_memory_overhead_mib(&ctx.pool).await?;
+        let cluster_limits = nephos_store::cluster_limits(&ctx.pool).await?;
         let id = r.id.as_uuid();
         let mac = crate::mac::MacAddress::from_uuid(id);
         let mut can_retry = true;
         loop {
             let request = row.spec.placement_request()?;
             let candidates = nephos_store::hosts::candidates(&ctx.pool, overhead_mib).await?;
-            let placement =
-                nephos_sched::place(&candidates, &request, nephos_sched::Thresholds::default())?;
+            let placement = nephos_sched::place(
+                &candidates,
+                &request,
+                nephos_sched::Thresholds::default(),
+                cluster_limits,
+            )?;
             match row::set_placement(&ctx.pool, row, &placement, overhead_mib, &mac).await? {
                 row::Placed::Recorded | row::Placed::AlreadyPlaced => break,
                 row::Placed::HostNoLongerFits(_) if can_retry => can_retry = false,

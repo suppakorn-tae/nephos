@@ -14,6 +14,8 @@
 //!   overcommit (CAP-02);
 //! - a storage of the requested class must stay at or below the refuse
 //!   threshold (default 80 %) once the new disk is on it (CAP-07);
+//! - placement refuses a VM that would pass a cluster-wide total (CPU
+//!   threads, memory and disk; unset = no limit) (CAP-10);
 //! - among the hosts that fit, the one with the most free memory wins; ties
 //!   go to the lower host ID, so the result is deterministic.
 
@@ -42,6 +44,14 @@ impl Default for Thresholds {
             warn_percent: DEFAULT_WARN_PERCENT,
         }
     }
+}
+
+/// Cluster-wide totals Nephos may use; every field `None` = no limit (CAP-10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ClusterLimits {
+    pub cpu_threads: Option<i32>,
+    pub memory_mib: Option<i64>,
+    pub disk_bytes: Option<i64>,
 }
 
 /// State of a storage against the thresholds.
@@ -176,6 +186,14 @@ pub enum Reason {
         /// The storage's disk limit in GiB.
         disk_limit_gib: i32,
     },
+    /// The cluster-wide total would be passed (CAP-10).
+    #[error("cluster {kind} limit exceeded: {used} + {requested} > {limit}")]
+    ClusterOverLimit {
+        kind: &'static str,
+        used: i64,
+        requested: i64,
+        limit: i64,
+    },
 }
 
 /// Placement failed.
@@ -293,7 +311,50 @@ pub fn place(
     hosts: &[Candidate],
     req: &Request,
     thresholds: Thresholds,
+    cluster_limits: ClusterLimits,
 ) -> Result<Placement, PlacementError> {
+    // CAP-10: cluster-wide totals are hard caps; unset (= None) means no
+    // limit and exactly at the limit still passes.
+    let (mut used_vcpu, mut used_mem, mut used_disk) = (0, 0, 0);
+    for host in hosts {
+        used_vcpu += host.used_vcpu;
+        used_mem += host.used_memory_mib;
+        used_disk += host
+            .storages
+            .iter()
+            .map(|s| s.used_bytes.unwrap_or(0))
+            .sum::<i64>();
+    }
+    for (limit, requested, used, kind) in [
+        (
+            cluster_limits.cpu_threads.map(i64::from),
+            i64::from(req.vcpu),
+            used_vcpu,
+            "cpu threads",
+        ),
+        (
+            cluster_limits.memory_mib,
+            req.memory_mib,
+            used_mem,
+            "memory",
+        ),
+        (cluster_limits.disk_bytes, req.disk_bytes, used_disk, "disk"),
+    ] {
+        let Some(limit) = limit else {
+            continue;
+        };
+        if i128::from(used) + i128::from(requested) > i128::from(limit) {
+            let reason = Reason::ClusterOverLimit {
+                kind,
+                used,
+                requested,
+                limit,
+            };
+            return Err(PlacementError::NoCapacity(
+                hosts.iter().map(|h| (h.id, reason.clone())).collect(),
+            ));
+        }
+    }
     if let Some(pinned) = req.pinned_host {
         let host = hosts
             .iter()

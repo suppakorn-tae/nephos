@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{Database, TestDatabase};
-use nephos_sched::{PlacementError, Reason, Request, Thresholds, place};
+use nephos_sched::{ClusterLimits, PlacementError, Reason, Request, Thresholds, place};
 
 async fn db() -> Option<(TestDatabase, Database)> {
     let test = match TestDatabase::new().await {
@@ -101,7 +101,13 @@ async fn candidates_feed_placement_and_the_covering_index_serves_the_sums() {
             .iter()
             .all(|c| c.used_vcpu == 0 && c.used_memory_mib == 0)
     );
-    let p = place(&cands, &req, Thresholds::default()).unwrap();
+    let p = place(
+        &cands,
+        &req,
+        Thresholds::default(),
+        ClusterLimits::default(),
+    )
+    .unwrap();
     assert!(ids.contains(&p.host_id));
 
     // Maintenance takes a host out; the other one is chosen.
@@ -109,7 +115,14 @@ async fn candidates_feed_placement_and_the_covering_index_serves_the_sums() {
     set_maintenance(pool, ids[1], false).await.unwrap();
     let cands = candidates(pool, 0).await.unwrap();
     assert_eq!(
-        place(&cands, &req, Thresholds::default()).unwrap().host_id,
+        place(
+            &cands,
+            &req,
+            Thresholds::default(),
+            ClusterLimits::default()
+        )
+        .unwrap()
+        .host_id,
         ids[1]
     );
 
@@ -273,7 +286,12 @@ async fn disk_limit_refuses_a_placement_that_would_pass_it() {
         pinned_host: None,
     };
     assert_eq!(
-        place(&cands, &req, Thresholds::default()),
+        place(
+            &cands,
+            &req,
+            Thresholds::default(),
+            ClusterLimits::default()
+        ),
         Err(PlacementError::NoCapacity(vec![(
             cands[0].id,
             Reason::StorageOverDiskLimit {

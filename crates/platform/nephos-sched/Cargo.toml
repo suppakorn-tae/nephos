@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 thiserror = { workspace = true }
+serde = { workspace = true }
 uuid = { workspace = true }
 
 [lints]

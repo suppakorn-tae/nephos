@@ -156,3 +156,56 @@ async fn vm_memory_overhead_refuses_above_1024() {
         64
     );
 }
+
+#[tokio::test]
+async fn cluster_limits_absent_is_no_limit() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    assert_eq!(
+        cluster_limits(db.pool()).await.expect("read"),
+        nephos_sched::ClusterLimits::default()
+    );
+}
+
+#[tokio::test]
+async fn cluster_limits_reads_back_what_was_written() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    set_setting(
+        db.pool(),
+        CLUSTER_LIMITS_KEY,
+        r#"{"cpu_threads": 64, "memory_mib": 131072, "disk_bytes": 1099511627776}"#,
+    )
+    .await
+    .expect("write");
+    assert_eq!(
+        cluster_limits(db.pool()).await.expect("read"),
+        nephos_sched::ClusterLimits {
+            cpu_threads: Some(64),
+            memory_mib: Some(131072),
+            disk_bytes: Some(1099511627776),
+        }
+    );
+}
+
+#[tokio::test]
+async fn cluster_limits_ignores_invalid_values() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    for value in [
+        r#"{"cpu_threads": "abc"}"#,
+        r#"{"memory_mib": "128"}"#,
+        r#"{"unknown": 1}"#,
+    ] {
+        set_setting(db.pool(), CLUSTER_LIMITS_KEY, value)
+            .await
+            .expect("write");
+        assert_eq!(
+            cluster_limits(db.pool()).await.expect("fallback"),
+            nephos_sched::ClusterLimits::default()
+        );
+    }
+}

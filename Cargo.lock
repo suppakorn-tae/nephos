@@ -2328,6 +2328,7 @@ dependencies = [
 name = "nephos-sched"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "thiserror 2.0.21",
  "uuid",
 ]

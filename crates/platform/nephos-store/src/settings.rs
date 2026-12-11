@@ -2,27 +2,21 @@
 //! An admin changes these in the dashboard; the server reads them at runtime.
 //! An absent setting falls back to its documented default (see
 //! `docs/database/schema.md` and `docs/architecture.md`).
-
-use std::ops::RangeInclusive;
-
 use serde_json::Value;
 use sqlx::PgPool;
+use std::ops::RangeInclusive;
 use uuid::Uuid;
 
 use crate::Result;
 
 /// The default CPU type for new Virtual Machines when no admin setting exists.
 pub const DEFAULT_CPU_TYPE: &str = "x86-64-v3";
-
 /// Setting key for the default VM CPU type.
 pub const DEFAULT_CPU_TYPE_KEY: &str = "compute.default_cpu_type";
-
 /// Setting key for the quota every new project gets (ACC-04).
 pub const DEFAULT_PROJECT_QUOTA_KEY: &str = "quota.default";
-
 /// Setting key for the most live projects one user may have created.
 pub const MAX_PROJECTS_PER_USER_KEY: &str = "projects.max_per_user";
-
 /// Setting key for who may create projects (ACC-05).
 pub const PROJECTS_CREATION_KEY: &str = "projects.creation";
 
@@ -63,21 +57,18 @@ pub const GATEWAY_MEMORY_MIB_KEY: &str = "network.gateway_memory_mib";
 
 /// Default CPU weight (`cpuunits`) of a VPC gateway; VMs use Proxmox's 100.
 pub const DEFAULT_GATEWAY_CPUUNITS: u32 = 50;
-
 /// Setting key for the gateway CPU weight.
 pub const GATEWAY_CPUUNITS_KEY: &str = "network.gateway_cpuunits";
-
 /// Default swap of a VPC gateway, MiB.
 pub const DEFAULT_GATEWAY_SWAP_MIB: u32 = 128;
-
 /// Setting key for gateway swap, MiB.
 pub const GATEWAY_SWAP_MIB_KEY: &str = "network.gateway_swap_mib";
-
 /// Default per-VM memory overhead counted in host capacity, MiB (CAP-11).
 pub const DEFAULT_VM_MEMORY_OVERHEAD_MIB: u32 = 64;
-
 /// Setting key for the per-VM memory overhead counted in host capacity.
 pub const VM_MEMORY_OVERHEAD_MIB_KEY: &str = "capacity.vm_memory_overhead_mib";
+/// Setting key for the cluster-wide totals Nephos may use (CAP-10).
+pub const CLUSTER_LIMITS_KEY: &str = "capacity.cluster_limits";
 
 // Share integer bounds with the runtime readers below.
 const GATEWAY_MEMORY_RANGE: RangeInclusive<u32> = 64..=65536;
@@ -94,7 +85,6 @@ const QUOTA_FIELDS: [&str; 6] = [
     "max_vpcs",
     "max_subnets_per_vpc",
 ];
-
 /// Validates an allow-listed setting value; JSON null is handled by the setter.
 pub fn validate_admin_setting(key: &str, value: &Value) -> std::result::Result<(), &'static str> {
     let (range, rule) = match key {
@@ -145,6 +135,21 @@ pub fn validate_admin_setting(key: &str, value: &Value) -> std::result::Result<(
             VM_MEMORY_OVERHEAD_RANGE,
             "Virtual Machine memory overhead must be an integer from 0 through 1024",
         ),
+        CLUSTER_LIMITS_KEY => {
+            return value
+                .as_object()
+                .filter(|fields| {
+                    fields.iter().all(|(key, value)| {
+                        matches!(key.as_str(), "cpu_threads" | "memory_mib" | "disk_bytes")
+                            && value.as_u64().is_some()
+                    })
+                })
+                .and_then(|_| {
+                    serde_json::from_value::<nephos_sched::ClusterLimits>(value.clone()).ok()
+                })
+                .map(|_| ())
+                .ok_or("cluster limits must set only cpu_threads, memory_mib and disk_bytes to nonnegative integers")
+        },
         _ => return Err("setting is not editable"),
     };
     value
@@ -154,14 +159,12 @@ pub fn validate_admin_setting(key: &str, value: &Value) -> std::result::Result<(
         .map(|_| ())
         .ok_or(rule)
 }
-
 fn cpu_type(value: &Value) -> std::result::Result<&str, &'static str> {
     value
         .as_str()
         .filter(|cpu| matches!(*cpu, DEFAULT_CPU_TYPE | "host"))
         .ok_or("CPU type must be x86-64-v3 or host")
 }
-
 /// Stores a validated admin setting, or deletes the row to restore its default.
 pub async fn set_admin_setting(
     pool: &PgPool,
@@ -188,21 +191,18 @@ pub async fn set_admin_setting(
     }
     Ok(())
 }
-
 /// Reads a setting's JSON value as text.
 ///
 /// Returns `None` when the key is absent.
 pub async fn get_setting(pool: &PgPool, key: &str) -> Result<Option<String>> {
     Ok(setting_value(pool, key).await?)
 }
-
 async fn setting_value(pool: &PgPool, key: &str) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT value::text FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
         .await
 }
-
 /// Writes (inserts or replaces) a setting's JSON value as text.
 pub async fn set_setting(pool: &PgPool, key: &str, value: &str) -> Result<()> {
     sqlx::query(
@@ -215,7 +215,6 @@ pub async fn set_setting(pool: &PgPool, key: &str, value: &str) -> Result<()> {
     .await?;
     Ok(())
 }
-
 /// The default CPU type for new VMs, falling back to `x86-64-v3`.
 pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
     let Some(value) = get_setting(pool, DEFAULT_CPU_TYPE_KEY).await? else {
@@ -232,7 +231,6 @@ pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {
     );
     Ok(DEFAULT_CPU_TYPE.to_owned())
 }
-
 /// The most live projects one user may have created. `None` (unlimited) when
 /// the setting is absent or not a JSON integer >= 1 (invalid logs a warning).
 pub async fn max_projects_per_user(pool: &PgPool) -> Result<Option<u32>> {
@@ -250,7 +248,6 @@ pub async fn max_projects_per_user(pool: &PgPool) -> Result<Option<u32>> {
         }
     }
 }
-
 /// Reads the default quota. Missing or invalid settings fall back to unlimited.
 pub async fn default_project_quota(pool: &PgPool) -> Result<DefaultQuota> {
     Ok(read_default_project_quota(pool).await?)
@@ -284,7 +281,6 @@ pub async fn gateway_memory_mib(pool: &PgPool) -> Result<u32> {
     )
     .await
 }
-
 /// Gateway CPU weight: the admin's setting when present and a JSON integer
 /// in `1..=10000`, otherwise `50`.
 pub async fn gateway_cpuunits(pool: &PgPool) -> Result<u32> {
@@ -296,7 +292,6 @@ pub async fn gateway_cpuunits(pool: &PgPool) -> Result<u32> {
     )
     .await
 }
-
 /// Gateway swap: the admin's setting when present and a JSON integer in
 /// `0..=65536`, otherwise `128` MiB. A value of `0` disables swap.
 pub async fn gateway_swap_mib(pool: &PgPool) -> Result<u32> {
@@ -308,7 +303,6 @@ pub async fn gateway_swap_mib(pool: &PgPool) -> Result<u32> {
     )
     .await
 }
-
 /// Per-VM memory overhead in capacity: the setting in `0..=1024`, else `64`.
 pub async fn vm_memory_overhead_mib(pool: &PgPool) -> Result<u32> {
     integer_setting(
@@ -319,7 +313,13 @@ pub async fn vm_memory_overhead_mib(pool: &PgPool) -> Result<u32> {
     )
     .await
 }
-
+/// Cluster-wide totals Nephos may use; absent or invalid = no limit (CAP-10).
+pub async fn cluster_limits(pool: &PgPool) -> Result<nephos_sched::ClusterLimits> {
+    Ok(get_setting(pool, CLUSTER_LIMITS_KEY)
+        .await?
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
+}
 async fn integer_setting(
     pool: &PgPool,
     key: &str,
