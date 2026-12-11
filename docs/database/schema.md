@@ -49,7 +49,8 @@ One row per person. Username is unique and renameable; the UUID never changes (A
 | `is_admin` | `boolean` |  |  | `false` |  |
 | `timezone` | `text` | yes |  |  | IANA name; NULL = NEPHOS_DEFAULT_TZ (UX-09) |
 | `theme` | `theme_mode` |  |  | `'system'` | UX-07 |
-| `totp_secret_id` | `uuid` | yes | FK |  | AUTH-05 |
+| `totp_secret_id` | `uuid` | yes | FK |  | active TOTP secret; AUTH-05 |
+| `totp_last_used_step` | `bigint` | yes |  |  | last accepted TOTP step; NULL until the first TOTP sign-in (AUTH-05) |
 | `disabled_at` | `timestamptz` | yes |  |  |  |
 | `last_login_at` | `timestamptz` | yes |  |  |  |
 | `created_at` | `timestamptz` |  |  | `now()` |  |
@@ -57,8 +58,10 @@ One row per person. Username is unique and renameable; the UUID never changes (A
 
 - **PK** `(id)`
 - **Unique** `(username)`
-- **FK** `(totp_secret_id) -> secrets(id)` — on delete set null
+- **FK** `(totp_secret_id) -> secrets(id)` — on delete restrict: the secret of an account with TOTP on must not disappear (no accidental password-only fallback)
 - **Check** `username ~ '^[a-z][a-z0-9._-]{1,31}$'`
+- **Check** `totp_last_used_step >= 0`
+- **Check** `(totp_secret_id is null) = (totp_last_used_step is null)` — a secret without a step, or a step without a secret, is inconsistent
 - **Index** `(totp_secret_id)` — — FK: joins, and delete checks on secrets
 
 ### `password_credentials`
@@ -149,6 +152,7 @@ Browser sessions. Only a SHA-256 of the random 256-bit ID is stored.
 | `created_at` | `timestamptz` |  |  | `now()` |  |
 | `last_seen_at` | `timestamptz` |  |  | `now()` |  |
 | `expires_at` | `timestamptz` |  |  |  |  |
+| `totp_verified_at` | `timestamptz` | yes |  |  | when TOTP was verified in this session; only for password logins (AUTH-05) |
 
 - **PK** `(token_hash)`
 - **FK** `(user_id) -> users(id)` — on delete cascade
@@ -156,6 +160,7 @@ Browser sessions. Only a SHA-256 of the random 256-bit ID is stored.
 - **Check** `length(token_hash) = 32`
 - **Check** `expires_at > created_at` — (sessions_expiry)
 - **Check** `(method = 'oidc') = (identity_id is not null)` — (sessions_oidc_identity)
+- **Check** `totp_verified_at is null or method = 'password'` — OIDC sign-ins carry the factor at the IdP
 - **Index** `(expires_at)` — — hourly cleanup of expired sessions
 - **Index** `(user_id)` — — FK: joins, and delete checks on users
 - **Index** `(identity_id)` — — FK: joins, and delete checks on user_identities
@@ -199,6 +204,55 @@ Public keys saved on a user's profile (KEY-03).
 - **Unique** `(user_id, fingerprint)`
 - **FK** `(user_id) -> users(id)` — on delete cascade
 - **Check** `public_key ~ '^(ssh-|ecdsa-|sk-)'`
+
+### `totp_enrolments`
+
+A half-finished TOTP enrolment (AUTH-05, #586): the secret is generated but not active until the user proves it. One row per user; the secret stays `restrict`-linked so it cannot be dropped mid-enrolment.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `user_id` | `uuid` |  | PK, FK |  |  |
+| `session_hash` | `bytea` |  |  |  | SHA-256 of the enrolment session cookie |
+| `secret_id` | `uuid` |  | U, FK |  | the pending secret |
+| `expires_at` | `timestamptz` |  |  |  |  |
+| `failures` | `smallint` |  |  | `0` | wrong-code attempts so far |
+
+- **PK** `(user_id)`
+- **Unique** `(secret_id)`
+- **FK** `(user_id) -> users(id)` — on delete cascade
+- **FK** `(secret_id) -> secrets(id)` — on delete restrict
+- **Check** `length(session_hash) = 32`
+- **Check** `failures between 0 and 5`
+
+### `totp_login_challenges`
+
+A sign-in that passed the password and waits for the TOTP code (AUTH-05, #586). One row per user; short-lived.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `user_id` | `uuid` |  | PK, FK |  |  |
+| `token_hash` | `bytea` |  | U |  | SHA-256 of the challenge token |
+| `expires_at` | `timestamptz` |  |  |  |  |
+| `failures` | `smallint` |  |  | `0` | wrong-code attempts so far |
+
+- **PK** `(user_id)`
+- **Unique** `(token_hash)`
+- **FK** `(user_id) -> users(id)` — on delete cascade
+- **Check** `length(token_hash) = 32`
+- **Check** `failures between 0 and 5`
+
+### `totp_recovery_codes`
+
+Hashed one-time recovery codes for a TOTP account (AUTH-05, #586); no secret row is involved.
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `user_id` | `uuid` |  | PK, FK |  |  |
+| `code_hash` | `bytea` |  | PK |  | SHA-256 of the recovery code |
+
+- **PK** `(user_id, code_hash)`
+- **FK** `(user_id) -> users(id)` — on delete cascade
+- **Check** `length(code_hash) = 32`
 
 ### `projects`
 
