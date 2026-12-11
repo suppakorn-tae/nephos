@@ -129,6 +129,10 @@ export default function AdminPage() {
             Edit update rules, tracks and the default release of each source.
           </p>
         </Link>
+        <Link href="/admin/adoptions" className="group rounded-sm border border-border bg-layer p-6 transition-colors hover:border-accent-text focus-visible:outline-2 focus-visible:outline-focus">
+          <h2 className="font-semibold text-fg group-hover:text-accent-text">Virtual Machine adoption</h2>
+          <p className="text-sm text-fg-muted">Adopt Virtual Machines from Proxmox</p>
+        </Link>
         <Link href="/admin/connections" className="group rounded-sm border border-border bg-layer p-6 transition-colors hover:border-accent-text">
           <h2 className="font-semibold text-fg group-hover:text-accent-text">Connections</h2>
           <p className="text-sm text-fg-muted">Manage Cloudflare and Tailscale connections</p>
