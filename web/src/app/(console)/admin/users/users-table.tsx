@@ -1,4 +1,4 @@
-// Admin users table with create, edit, reset password actions.
+// Admin users table with create, edit, reset password and reset TOTP actions.
 
 'use client';
 
@@ -9,10 +9,11 @@ import { Dialog, Modal } from '@/components/ui/dialog';
 import { TextField } from '@/components/ui/text-field';
 import { Select, SelectItem } from '@/components/ui/select';
 import { ConfirmDialog } from '@/components/ui/dialog';
-import { PlusIcon, KeyIcon, UserIcon } from '@/components/ui/icons';
+import { PlusIcon, KeyIcon, LockIcon, UserIcon } from '@/components/ui/icons';
 import { createNephosClient } from '@/api/client';
 import { toast } from '@/components/ui/toast';
 import type { components } from '@/api/schema';
+import { ResetTotpDialog } from './reset-totp-dialog';
 
 type UserView = components['schemas']['UserView'];
 
@@ -20,7 +21,11 @@ export interface UsersTableProps {
   initialUsers: UserView[];
 }
 
-function userColumns(onEdit: (user: UserView) => void, onResetPassword: (user: UserView) => void): DataTableColumn<UserView>[] {
+function userColumns(
+  onEdit: (user: UserView) => void,
+  onResetPassword: (user: UserView) => void,
+  onResetTotp: (user: UserView) => void,
+): DataTableColumn<UserView>[] {
   return [
     {
       id: 'username',
@@ -76,10 +81,21 @@ function userColumns(onEdit: (user: UserView) => void, onResetPassword: (user: U
             <KeyIcon className="size-4" />
             <span className="hidden sm:inline">Reset</span>
           </Button>
+          {row.has_password && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onPress={() => onResetTotp(row)}
+              aria-label="Reset TOTP"
+            >
+              <LockIcon className="size-4" />
+              <span className="hidden sm:inline">Reset TOTP</span>
+            </Button>
+          )}
         </div>
       ),
       align: 'end',
-      width: 150,
+      width: 320,
     },
   ];
 }
@@ -88,6 +104,7 @@ export function UsersTable({ initialUsers }: UsersTableProps) {
   const [users, setUsers] = useState<UserView[]>(initialUsers);
   const [editUser, setEditUser] = useState<UserView | null>(null);
   const [resetUser, setResetUser] = useState<UserView | null>(null);
+  const [resetTotpUser, setResetTotpUser] = useState<UserView | null>(null);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
 
   // Form state for create/edit
@@ -202,6 +219,7 @@ export function UsersTable({ initialUsers }: UsersTableProps) {
     setShowCreateDialog(false);
     setEditUser(null);
     setResetUser(null);
+    setResetTotpUser(null);
     setResetPasswordResult(null);
   }
 
@@ -228,7 +246,7 @@ export function UsersTable({ initialUsers }: UsersTableProps) {
 
       <DataTable
         aria-label="Users"
-        columns={userColumns(openEditDialog, handleResetPassword)}
+        columns={userColumns(openEditDialog, handleResetPassword, setResetTotpUser)}
         rows={users}
         emptyState={emptyState}
       />
@@ -340,6 +358,12 @@ export function UsersTable({ initialUsers }: UsersTableProps) {
         confirmLabel="Reset password"
         tone="default"
         onConfirm={() => { if (resetUser) handleResetPassword(resetUser); }}
+      />
+
+      {/* Reset TOTP Confirmation */}
+      <ResetTotpDialog
+        user={resetTotpUser}
+        onOpenChange={(open) => !open && setResetTotpUser(null)}
       />
     </div>
   );
