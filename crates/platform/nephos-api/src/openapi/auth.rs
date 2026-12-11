@@ -17,6 +17,7 @@ use utoipa::OpenApi;
         crate::auth::create_user,
         crate::auth::update_user,
         crate::auth::reset_password,
+        crate::auth::reset_totp,
         crate::auth::oidc::list_providers,
         crate::auth::oidc::create_provider,
         crate::auth::oidc::update_provider,
