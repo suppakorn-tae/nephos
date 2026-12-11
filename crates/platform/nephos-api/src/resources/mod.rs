@@ -21,6 +21,7 @@ mod spec;
 mod subnet;
 mod subnet_parse;
 mod vm;
+mod volume;
 mod vpc;
 pub(crate) mod vpc_firewall;
 pub(crate) mod vpc_read;
@@ -46,6 +47,7 @@ pub use handlers::{
 pub use spec::{KindSpecStore, KindSpecs, SpecError};
 pub use subnet::SubnetSpecStore;
 pub use vm::VmSpecStore;
+pub use volume::VolumeSpecStore;
 pub use vpc::VpcSpecStore;
 
 /// Builds the generic resource sub-router; every route needs a signed-in caller.

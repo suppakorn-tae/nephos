@@ -17,7 +17,7 @@ use uuid::Uuid;
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool};
 
-use super::{KindSpecStore, KindSpecs, SpecError, VmSpecStore};
+use super::{KindSpecStore, KindSpecs, SpecError, VmSpecStore, VolumeSpecStore};
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 mod subnet;
@@ -627,4 +627,159 @@ async fn admin_on_a_missing_project_gets_404() {
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+}
+
+async fn seed_volume_storage(pool: &PgPool) -> Uuid {
+    let class: Uuid = sqlx::query_scalar(
+        "insert into storage_classes (name, is_default) values ('fast', true) returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("storage class");
+    sqlx::query(
+        "with host as (
+            insert into hosts (name, pve_node, cpu_threads, memory_mib)
+            values ('node-1', 'node-1', 8, 8192) returning id
+         )
+         insert into host_storages (host_id, pve_storage, storage_class_id, total_bytes, used_bytes, observed_at)
+         select id, 'local-lvm', $1, 100::bigint << 30, 70::bigint << 30, now() from host",
+    )
+    .bind(class)
+    .execute(pool)
+    .await
+    .expect("storage inventory");
+    class
+}
+
+#[tokio::test]
+async fn volume_create_at_capacity_limit_returns_an_independent_volume() {
+    let Some(server) = TestServer::start_with(|_| Arc::new(VolumeSpecStore)).await else {
+        return;
+    };
+    let class = seed_volume_storage(server.pool()).await;
+    let (_, token) = signed_in(&server, "tae", false).await;
+    let project = project(&server, &token).await;
+    let path = format!("/api/projects/{project}/volume");
+    let response = post_json(
+        &server,
+        &path,
+        json!({"spec": {"size_gib": 10}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
+    let id = uuid_of(&response.json(), "resource_id");
+    let operation = uuid_of(&response.json(), "operation_id");
+    let detail = format!("{path}/{id}");
+    let response = get_json(&server, &detail, Some(&token)).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    assert_eq!(
+        response.json()["spec"],
+        json!({"size_gib": 10, "storage_class_id": class})
+    );
+    assert_eq!(response.json()["current_operation_id"], json!(operation));
+    let (serial, independent): (String, bool) = sqlx::query_as(
+        "select serial, storage_id is null and vm_id is null and scsi_slot is null
+             and not delete_with_vm from volumes where id = $1",
+    )
+    .bind(id)
+    .fetch_one(server.pool())
+    .await
+    .expect("volume row");
+    assert_eq!(serial, format!("nephos-vol-{id}"));
+    assert!(independent);
+
+    let patch = patch_json(
+        &server,
+        &detail,
+        json!({"spec": {"size_gib": 9}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(patch.status, StatusCode::CONFLICT, "{}", patch.text);
+    let response = get_json(&server, &detail, Some(&token)).await;
+    assert_eq!(response.json()["spec"]["size_gib"], 10);
+    assert_eq!(response.json()["generation"], 1);
+
+    let explicit = post_json(
+        &server,
+        &path,
+        json!({"spec": {"size_gib": 1, "storage_class_id": class}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(explicit.status, StatusCode::ACCEPTED, "{}", explicit.text);
+}
+
+#[tokio::test]
+async fn volume_create_refuses_invalid_specs_and_unusable_storage() {
+    let Some(server) = TestServer::start_with(|_| Arc::new(VolumeSpecStore)).await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "tae", false).await;
+    let project = project(&server, &token).await;
+    let path = format!("/api/projects/{project}/volume");
+    let missing = post_json(
+        &server,
+        &path,
+        json!({"spec": {"size_gib": 1}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(
+        missing.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        missing.text
+    );
+    assert!(missing.text.contains("no default storage class"));
+
+    seed_volume_storage(server.pool()).await;
+    let parent = vpc::bare_resource(server.pool(), project, "vm", "guest").await;
+    for body in [
+        json!({"spec": {"size_gib": 0}}),
+        json!({"spec": {"size_gib": -1}}),
+        json!({"spec": {"size_gib": 1.5}}),
+        json!({"spec": {"size_gib": 2147483648_i64}}),
+        json!({"spec": {"size_gib": 1, "storage_class_id": Uuid::now_v7()}}),
+        json!({"spec": {"size_gib": 1, "vm_id": parent}}),
+        json!({"spec": {"size_gib": 11}}),
+        json!({"spec": {"size_gib": 1}, "parent_id": parent}),
+    ] {
+        let response = post_json(&server, &path, body.clone(), Some(&token)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            response.text
+        );
+    }
+
+    for query in [
+        "update hosts set maintenance = true",
+        "update hosts set maintenance = false; update host_storages set used_bytes = null",
+        "update host_storages set used_bytes = 0, total_bytes = 0",
+    ] {
+        sqlx::raw_sql(query)
+            .execute(server.pool())
+            .await
+            .expect("inventory change");
+        let response = post_json(
+            &server,
+            &path,
+            json!({"spec": {"size_gib": 1}}),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{query}: {}",
+            response.text
+        );
+        assert!(response.text.contains("enough free space"));
+    }
+    let response = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!([]), "refusals must leave no volumes");
 }
