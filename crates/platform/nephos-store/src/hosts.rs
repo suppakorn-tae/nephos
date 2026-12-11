@@ -221,8 +221,12 @@ struct StorageRow {
     used_bytes: Option<i64>,
 }
 
-const SELECT_STORAGE: &str =
-    "SELECT id, host_id, storage_class_id, total_bytes, used_bytes FROM host_storages";
+const SELECT_STORAGE: &str = "SELECT s.id, s.host_id, s.storage_class_id, s.total_bytes, \
+    (s.used_bytes::numeric + coalesce((SELECT sum(v.size_gib::numeric) * 1073741824 \
+        FROM volumes v JOIN resources r ON r.id = v.id WHERE v.storage_id = s.id \
+        AND (s.observed_at IS NULL OR r.status->>'disk_created_at' IS NULL \
+             OR (r.status->>'disk_created_at')::timestamptz >= s.observed_at)), 0))::bigint \
+        AS used_bytes FROM host_storages s";
 
 impl StorageRow {
     fn candidate(&self) -> StorageCandidate {
@@ -275,7 +279,7 @@ pub async fn lock_storage_candidate(
     storage_id: Uuid,
 ) -> Result<Option<StorageCandidate>> {
     let storage: Option<StorageRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "{SELECT_STORAGE} WHERE host_id = $1 AND id = $2 FOR UPDATE"
+        "{SELECT_STORAGE} WHERE s.host_id = $1 AND s.id = $2 FOR UPDATE OF s"
     )))
     .bind(host_id)
     .bind(storage_id)
@@ -323,7 +327,7 @@ async fn read_candidates(
     .fetch_all(&mut *db)
     .await?;
     let storages: Vec<StorageRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "{SELECT_STORAGE} WHERE $1::uuid IS NULL OR host_id = $1 ORDER BY id"
+        "{SELECT_STORAGE} WHERE $1::uuid IS NULL OR s.host_id = $1 ORDER BY s.id"
     )))
     .bind(host_id)
     .fetch_all(db)
