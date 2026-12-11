@@ -173,3 +173,123 @@ async fn vm_create_never_places_a_key_with_a_newline() {
     .expect("count");
     assert_eq!(bad, 0, "no stored key line holds a control character");
 }
+
+/// Links an OIDC identity to `user` and grants it `role` in `project`,
+/// without any manual `project_members` row (issue #574).
+async fn add_oidc_grant(pool: &sqlx::PgPool, user: Uuid, project: Uuid, role: &str) {
+    let tag = format!("provider-{user}");
+    sqlx::query(
+        "with secret as (
+             insert into secrets (purpose, key_id, nonce, ciphertext)
+             values ('oidc', 'test', repeat('a', 24)::bytea, ''::bytea) returning id
+         ), provider as (
+             insert into identity_providers (name, issuer_url, client_id, client_secret_id)
+             select $2, format('https://%s.example.com', $3), 'test', id from secret returning id
+         ), ident as (
+             insert into user_identities (user_id, provider_id, subject)
+             select $1, id, concat('subject-', $2) from provider returning id
+         )
+         insert into oidc_project_grants (identity_id, project_id, role)
+         select id, $4, $5::project_role from ident",
+    )
+    .bind(user)
+    .bind(&tag)
+    .bind(&tag)
+    .bind(project)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("add oidc grant");
+}
+
+#[tokio::test]
+async fn vm_create_accepts_oidc_only_member_as_login_user() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let (member, _) = signed_in(&server, "member", false).await;
+    let p = project(&server, &token).await;
+    add_oidc_grant(server.pool(), member.id, p, "member").await;
+    let world = seed_vm_world(server.pool(), p).await;
+    save_key(
+        server.pool(),
+        member.id,
+        "laptop",
+        KEY_MEMBER,
+        "SHA256:3ZYTnWxgnnQ2AKtQHIyf+3jvdM0GjQ5vciVNRHoDXYc",
+    )
+    .await;
+    let base = format!("/api/projects/{p}/vm");
+    let mut body = vm_body(&world);
+    body["spec"]["member_key_user_ids"] = json!([member.id]);
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+}
+
+#[tokio::test]
+async fn vm_create_counts_overlapping_oidc_and_manual_member_once() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let (member, _) = signed_in(&server, "member", false).await;
+    let p = project(&server, &token).await;
+    add_member(server.pool(), p, member.id, "member").await;
+    add_oidc_grant(server.pool(), member.id, p, "owner").await;
+    let world = seed_vm_world(server.pool(), p).await;
+    save_key(
+        server.pool(),
+        member.id,
+        "laptop",
+        KEY_MEMBER,
+        "SHA256:3ZYTnWxgnnQ2AKtQHIyf+3jvdM0GjQ5vciVNRHoDXYc",
+    )
+    .await;
+    let base = format!("/api/projects/{p}/vm");
+    let mut body = vm_body(&world);
+    // The same user is a manual member and an OIDC grant holder; they still
+    // count as a single eligible user even when named twice.
+    body["spec"]["member_key_user_ids"] = json!([member.id, member.id]);
+    let r = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+}
+
+#[tokio::test]
+async fn vm_create_refuses_when_oidc_grant_removed() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_owner, token) = signed_in(&server, "tae", false).await;
+    let (member, _) = signed_in(&server, "member", false).await;
+    let p = project(&server, &token).await;
+    add_oidc_grant(server.pool(), member.id, p, "member").await;
+    sqlx::query(
+        "delete from oidc_project_grants where project_id = $1 and identity_id in \
+         (select id from user_identities where user_id = $2)",
+    )
+    .bind(p)
+    .bind(member.id)
+    .execute(server.pool())
+    .await
+    .expect("remove grant");
+    let (stranger, _) = signed_in(&server, "stranger", false).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let base = format!("/api/projects/{p}/vm");
+    for user in [member.id, stranger.id] {
+        let mut body = vm_body(&world);
+        body["spec"]["member_key_user_ids"] = json!([user]);
+        let r = post_json(&server, &base, body, Some(&token)).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+        assert!(
+            r.text.contains("not a member of this project"),
+            "{}",
+            r.text
+        );
+    }
+    let n: i64 = sqlx::query_scalar("select count(*) from virtual_machines")
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(n, 0);
+}
