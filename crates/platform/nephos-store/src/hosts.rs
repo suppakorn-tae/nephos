@@ -219,9 +219,11 @@ struct StorageRow {
     storage_class_id: Option<Uuid>,
     total_bytes: Option<i64>,
     used_bytes: Option<i64>,
+    disk_limit_gib: Option<i32>,
 }
 
 const SELECT_STORAGE: &str = "SELECT s.id, s.host_id, s.storage_class_id, s.total_bytes, \
+    s.disk_limit_gib, \
     (s.used_bytes::numeric + coalesce((SELECT sum(v.size_gib::numeric) * 1073741824 \
         FROM volumes v JOIN resources r ON r.id = v.id WHERE v.storage_id = s.id \
         AND (s.observed_at IS NULL OR r.status->>'disk_created_at' IS NULL \
@@ -235,6 +237,7 @@ impl StorageRow {
             class_id: self.storage_class_id,
             total_bytes: self.total_bytes,
             used_bytes: self.used_bytes,
+            disk_limit_gib: self.disk_limit_gib,
         }
     }
 }

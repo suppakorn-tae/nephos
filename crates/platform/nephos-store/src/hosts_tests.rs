@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{Database, TestDatabase};
-use nephos_sched::{Request, Thresholds, place};
+use nephos_sched::{PlacementError, Reason, Request, Thresholds, place};
 
 async fn db() -> Option<(TestDatabase, Database)> {
     let test = match TestDatabase::new().await {
@@ -235,4 +235,50 @@ async fn a_tiny_host_defaults_to_zero_memory() {
     assert_eq!(c.cpu_thread_limit, 4);
     assert_eq!(c.memory_limit_mib, 0);
     assert_eq!(c.free_memory_mib(), 0);
+}
+
+#[tokio::test]
+async fn disk_limit_refuses_a_placement_that_would_pass_it() {
+    let Some((_t, db)) = db().await else { return };
+    let pool = db.pool();
+    let now = OffsetDateTime::now_utc();
+    let class: (Uuid,) =
+        sqlx::query_as("INSERT INTO storage_classes (name) VALUES ('fast') RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let h = upsert_host(pool, &inv("node-1", 16)).await.unwrap();
+    let s = upsert_storage(pool, h, &st("local-lvm", 100), now)
+        .await
+        .unwrap();
+    set_storage_class(pool, s, Some(class.0)).await.unwrap();
+    // 100 GiB used + 20 GiB disk = 120 GiB, past the 100 GiB disk limit.
+    assert_eq!(
+        sqlx::query("UPDATE host_storages SET disk_limit_gib = 100 WHERE id = $1")
+            .bind(s)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let cands = candidates(pool, 0).await.unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].storages[0].disk_limit_gib, Some(100));
+    let req = Request {
+        vcpu: 2,
+        memory_mib: 4096,
+        disk_bytes: 20 << 30,
+        storage_class: class.0,
+        pinned_host: None,
+    };
+    assert_eq!(
+        place(&cands, &req, Thresholds::default()),
+        Err(PlacementError::NoCapacity(vec![(
+            cands[0].id,
+            Reason::StorageOverDiskLimit {
+                disk_limit_gib: 100
+            }
+        )]))
+    );
 }
