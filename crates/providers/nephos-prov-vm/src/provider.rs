@@ -25,6 +25,8 @@ use crate::row::{self, VmRow};
 use crate::spec::{VmPowerState, VmSpec, VmStatus};
 use crate::{VmCtx, VmProvider};
 
+pub(crate) mod adoption_spec;
+
 /// One GiB in bytes.
 const GIB: i64 = 1 << 30;
 /// How long one reconcile call may block on a Proxmox task before it
