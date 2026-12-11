@@ -200,6 +200,29 @@ impl PveClient {
         .await
     }
 
+    /// Delete a stopped adoption copy with the exact marker and recorded identities.
+    pub async fn delete_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+    ) -> Result<Upid> {
+        let (vm, current) = self.read_copy_configuration(req, upid).await?;
+        let marker = format!("nephos-adoption:{}", req.adoption_id);
+        if &current != identity
+            || vm.config.get("description").and_then(Value::as_str) != Some(&marker)
+        {
+            return Err(refuse_copy(vm.vmid, "copy marker or identifiers changed"));
+        }
+        if !matches!(
+            self.adoption_power(&vm.node, vm.vmid).await?,
+            retire::AdoptionPower::Stopped
+        ) {
+            return Err(refuse_copy(vm.vmid, "copy is not stopped"));
+        }
+        self.purge_adoption_guest(&vm.node, vm.vmid).await
+    }
+
     async fn read_adoption_copy(
         &self,
         req: &AdoptionCloneRequest,

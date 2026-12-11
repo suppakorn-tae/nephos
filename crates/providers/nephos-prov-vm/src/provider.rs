@@ -25,6 +25,9 @@ use crate::row::{self, VmRow};
 use crate::spec::{VmPowerState, VmSpec, VmStatus};
 use crate::{VmCtx, VmProvider};
 
+mod adoption_finish;
+#[cfg(test)]
+mod adoption_finish_tests;
 mod adoption_prepare;
 #[cfg(test)]
 mod adoption_prepare_tests;
