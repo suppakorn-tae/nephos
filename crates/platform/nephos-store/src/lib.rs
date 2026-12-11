@@ -20,6 +20,7 @@ pub mod hosts;
 pub mod identity_providers;
 pub mod ip_pools;
 pub mod oidc_group_mappings;
+pub mod oidc_project_grants;
 pub mod projects;
 pub mod sdn_apply;
 pub mod secrets;
