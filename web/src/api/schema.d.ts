@@ -1743,6 +1743,21 @@ export interface components {
         /** @description One host's capacity and use. */
         HostCapacityView: {
             /**
+             * Format: double
+             * @description Configured CPU overcommit ratio.
+             */
+            readonly cpu_overcommit_ratio: number;
+            /**
+             * Format: int32
+             * @description Hardware threads available to Nephos, defaulting to all threads.
+             */
+            readonly cpu_thread_limit: number;
+            /**
+             * Format: int32
+             * @description Total hardware threads.
+             */
+            readonly cpu_threads: number;
+            /**
              * Format: uuid
              * @description Host id.
              */
@@ -1754,6 +1769,11 @@ export interface components {
              * @description Memory Nephos may use on the host, MiB.
              */
             memory_capacity_mib: number;
+            /**
+             * Format: int64
+             * @description Total physical memory, MiB.
+             */
+            readonly memory_mib: number;
             /**
              * Format: int64
              * @description Memory placed on the host, MiB.

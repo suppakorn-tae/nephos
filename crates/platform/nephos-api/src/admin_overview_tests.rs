@@ -268,7 +268,7 @@ async fn subnet_slots_follow_the_vpc_range() {
 }
 
 #[tokio::test]
-async fn host_capacity_uses_ratio_and_reserve() {
+async fn hosts_expose_capacity_settings_and_defaults() {
     let Some(server) = start().await else { return };
     exec(
         &server.pool,
@@ -276,14 +276,33 @@ async fn host_capacity_uses_ratio_and_reserve() {
          values ('node-1', 'node-1', 32, 131072)",
     )
     .await;
+    exec(
+        &server.pool,
+        "insert into hosts (name, pve_node, cpu_threads, memory_mib, \
+                            cpu_overcommit_ratio, cpu_thread_limit, memory_limit_mib) \
+         values ('node-2', 'node-2', 16, 65536, 1.75, 12, 49152)",
+    )
+    .await;
     let body = get_as_admin(&server, OVERVIEW_PATH).await;
     let host = &body["hosts"][0];
     assert_eq!(host["name"], "node-1");
     assert_eq!(host["maintenance"], false);
+    assert_eq!(host["cpu_overcommit_ratio"], 1.5);
+    assert_eq!(host["cpu_thread_limit"], 32);
+    assert_eq!(host["cpu_threads"], 32);
+    assert_eq!(host["memory_mib"], 131072);
     assert_eq!(host["vcpu_capacity"], 48);
     assert_eq!(host["vcpu_used"], 0);
     assert_eq!(host["memory_capacity_mib"], 128 * 1024 - 4 * 1024);
     assert_eq!(host["memory_used_mib"], 0);
+    let configured = &body["hosts"][1];
+    assert_eq!(configured["name"], "node-2");
+    assert_eq!(configured["cpu_overcommit_ratio"], 1.75);
+    assert_eq!(configured["cpu_thread_limit"], 12);
+    assert_eq!(configured["cpu_threads"], 16);
+    assert_eq!(configured["memory_mib"], 65536);
+    assert_eq!(configured["vcpu_capacity"], 21);
+    assert_eq!(configured["memory_capacity_mib"], 49152);
 }
 
 #[tokio::test]

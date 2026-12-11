@@ -59,6 +59,18 @@ pub struct HostCapacityView {
     pub name: String,
     /// The host takes no new Virtual Machines.
     pub maintenance: bool,
+    /// Configured CPU overcommit ratio.
+    #[schema(read_only)]
+    pub cpu_overcommit_ratio: f64,
+    /// Hardware threads available to Nephos, defaulting to all threads.
+    #[schema(read_only)]
+    pub cpu_thread_limit: u32,
+    /// Total hardware threads.
+    #[schema(read_only)]
+    pub cpu_threads: u32,
+    /// Total physical memory, MiB.
+    #[schema(read_only)]
+    pub memory_mib: i64,
     /// `floor(thread limit * overcommit ratio)`.
     pub vcpu_capacity: i64,
     /// vCPUs placed on the host (gateways count one each).
@@ -202,6 +214,10 @@ pub async fn admin_overview(
                 .map(|(_, n)| n.clone())
                 .unwrap_or_default(),
             maintenance: c.maintenance,
+            cpu_overcommit_ratio: c.cpu_overcommit_ratio,
+            cpu_thread_limit: c.cpu_thread_limit,
+            cpu_threads: c.cpu_threads,
+            memory_mib: c.memory_mib,
             vcpu_capacity: c.vcpu_capacity(),
             vcpu_used: c.used_vcpu,
             memory_capacity_mib: c.memory_limit_mib,

@@ -63,6 +63,13 @@ export default function AdminPage() {
       </Suspense>
       <div className="grid gap-4 sm:grid-cols-2">
         <Link
+          href="/admin/hosts"
+          className="group rounded-sm border border-border bg-layer p-6 transition-colors hover:border-accent-text"
+        >
+          <h2 className="font-semibold text-fg transition-colors group-hover:text-accent-text">Hosts</h2>
+          <p className="text-sm text-fg-muted">Manage host capacity and maintenance</p>
+        </Link>
+        <Link
           href="/admin/users"
           className="group flex flex-col gap-3 rounded-sm border border-border bg-layer p-6 hover:border-accent-text transition-colors"
         >
