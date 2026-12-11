@@ -19,6 +19,35 @@ use tracing::{info, warn};
 
 use crate::{Engine, shutdown_signal};
 
+/// Enable volume intake only when a guarded Proxmox client can be built.
+pub(crate) fn volume_specs(
+    specs: nephos_api::resources::KindSpecs,
+) -> nephos_api::resources::KindSpecs {
+    specs.with(Arc::new(nephos_api::resources::VolumeSpecStore))
+}
+
+pub(crate) fn enable_volume(state: nephos_api::AppState) -> nephos_api::AppState {
+    let specs = volume_specs(state.kind_specs().clone());
+    state.with_kind_specs(specs)
+}
+
+/// Register the volume provider with the same guarded client as the VM provider.
+pub(crate) fn register_volume(
+    registry: &mut nephos_engine::operations::Registry,
+    vm: &nephos_prov_vm::VmCtx,
+) {
+    let ctx = nephos_prov_volume::VolumeCtx {
+        pool: vm.pool.clone(),
+        pve: vm.pve.clone(),
+    };
+    registry.register(Box::new(
+        nephos_engine::operations::adapter::TypedProvider::new(
+            nephos_prov_volume::VolumeProvider,
+            ctx,
+        ),
+    ));
+}
+
 /// How long a worker waits for a queue wake-up before polling again. An idle
 /// tick is not an error and does not trigger backoff.
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -162,6 +191,26 @@ fn next_backoff(prev: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn volume_registration_matches_intake_availability() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nephos")
+            .expect("lazy pool");
+        let config = pve_client::Config::new("http://127.0.0.1:8006", "test@pve!test", "secret")
+            .expect("config");
+        let vm = nephos_prov_vm::VmCtx {
+            pool,
+            pve: pve_client::PveClient::new(config).expect("client"),
+            ready_timeout: Duration::from_secs(1),
+        };
+        let mut registry = nephos_engine::operations::Registry::new();
+        register_volume(&mut registry, &vm);
+        assert!(registry.get("volume").is_some());
+        let specs = nephos_api::resources::KindSpecs::new();
+        assert!(specs.get("volume").is_none());
+        assert!(volume_specs(specs).get("volume").is_some());
+    }
 
     #[test]
     fn backoff_doubles_to_30s_and_resets() {

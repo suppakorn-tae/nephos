@@ -17,12 +17,16 @@ nephos-engine = { workspace = true }
 nephos-prov-gateway = { workspace = true }
 nephos-prov-subnet = { workspace = true }
 nephos-prov-vm = { workspace = true }
+nephos-prov-volume = { path = "../../providers/nephos-prov-volume" }
 nephos-prov-vpc = { workspace = true }
 nephos-store = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+pve-client = { workspace = true }
 
 [lints]
 workspace = true
