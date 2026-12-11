@@ -39,7 +39,10 @@ Tae on a disposable or nested-Proxmox installation.
         keyring, configuration, and previous image are available. Stop if any check
         fails or the restore cannot be validated.
 
-## Upgrade
+## Manual upgrade
+
+The update wizard is planned in [#437](https://github.com/suppakorn-tae/nephos/issues/437).
+Until it is available, update the Compose stack and each applicable host manually.
 
 1. Set `NEPHOS_VERSION` in `deploy/.env` to the target image tag. The same tag
     selects the `nephos` and `nephos-web` images; the default is `latest`.
@@ -56,20 +59,29 @@ Tae on a disposable or nested-Proxmox installation.
     pulling or startup fails, or if migration errors appear. Starting the server
     can change the database before the rest of the stack is ready.
 
-3. For applicable hosts, follow the release guidance for the `nephos-node`
-    agent. With the downloaded agent and its `.minisig` together, verify it
-    before installing:
+3. On each applicable x86_64 host, download these three assets from the target
+    GitHub release into the same directory: `nephos-node-x86_64-linux`,
+    `nephos-node-x86_64-linux.sha256`, and `nephos-node-x86_64-linux.minisig`.
+    Copy the trusted `deploy/nephos-release.pub` from the Nephos deployment to
+    that directory. Verify both the checksum and the signature:
 
     ```sh
-    minisign -V -p nephos-release.pub -m nephos-node-x86_64-linux
+    sha256sum -c nephos-node-x86_64-linux.sha256
+    minisign -Vm nephos-node-x86_64-linux -p nephos-release.pub
     ```
 
-    Expected result: signature verification succeeds before installation. Stop
-    if it fails.
+    Expected result: both checks succeed. Stop if either fails; do not install
+    the downloaded binary.
 
-    !!! warning
-        The agent runs separately from Compose as a systemd service;
-        an automated agent upgrade is **not available yet**.
+4. Replace the agent and restart its systemd service on each applicable host:
+
+    ```sh
+    sudo install -m 755 nephos-node-x86_64-linux /usr/local/bin/nephos-node
+    sudo systemctl restart nephos-node
+    ```
+
+    Expected result: the agent runs separately from Compose at the new version.
+    Stop and recover if the service fails to start.
 
 ## Verify
 
@@ -100,6 +112,10 @@ Tae on a disposable or nested-Proxmox installation.
     Stop and recover if an agent fails or the host state is unexpected.
 
 ## Recover
+
+If an update wizard run stops, use its pre-flight database backup for the
+following recovery procedure and pin `NEPHOS_VERSION` in `deploy/.env` to the
+previous image tag. The wizard is planned in #437.
 
 1. Stop the upgrade when a preceding check fails. Prevent workers and agents
     from acting on inconsistent state while investigating. If migration may have
