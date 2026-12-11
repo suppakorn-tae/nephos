@@ -15,7 +15,16 @@ pub(crate) struct FakePveInner {
     routes: HashMap<(String, String), VecDeque<(u16, Value)>>,
     /// A guest that ignores ACPI: `status/shutdown` does not flip the power state.
     hold_shutdown: bool,
+    volume_storage: Option<MockVolumeStorage>,
 }
+
+#[derive(Clone)]
+struct MockVolumeStorage {
+    disks: Vec<Value>,
+    lose_on_destroy: Option<u32>,
+}
+
+const CONTENT: &str = "/nodes/node-1/storage/local-lvm/content";
 
 #[derive(Clone)]
 pub(crate) struct Req {
@@ -65,7 +74,7 @@ impl FakePve {
         state.lock().unwrap().log.push(Req {
             method: method.clone(),
             path: path.clone(),
-            body,
+            body: body.clone(),
         });
         let mut guard = state.lock().unwrap();
         // Model Proxmox: a power POST flips what `status/current` reports.
@@ -100,14 +109,53 @@ impl FakePve {
                 .routes
                 .insert(("GET".to_owned(), cur), VecDeque::from([(200, body)]));
         }
+        let mut key = (method.to_string(), path.clone());
+        if let Some(query) = uri.query() {
+            let with_query = (method.to_string(), format!("{path}?{query}"));
+            if guard.routes.contains_key(&with_query) {
+                key = with_query;
+            }
+        }
+        let accepted = guard
+            .routes
+            .get(&key)
+            .and_then(VecDeque::front)
+            .is_some_and(|(status, _)| *status == 200);
         // Model Proxmox: once the VM is deleted it is no longer in the pool.
-        if method == Method::DELETE && path.contains("/qemu/") {
+        if accepted && method == Method::DELETE && path.contains("/qemu/") {
             guard.routes.insert(
                 ("GET".to_owned(), "/pools/nephos".to_owned()),
                 VecDeque::from([(200, json!({"data": {"members": []}}))]),
             );
+            if let Some(storage) = &mut guard.volume_storage {
+                let vmid = path.rsplit('/').next().and_then(|id| id.parse().ok());
+                storage.disks.retain(|disk| {
+                    let owner = disk["vmid"].as_u64().map(|id| id as u32);
+                    owner != vmid && owner != storage.lose_on_destroy
+                });
+            }
         }
-        let key = (method.to_string(), path.clone());
+        if let Some(storage) = &guard.volume_storage
+            && method == Method::GET
+            && path == CONTENT
+        {
+            return axum::Json(json!({"data": storage.disks})).into_response();
+        }
+        if guard.volume_storage.is_some()
+            && accepted
+            && method == Method::PUT
+            && let Some(slot) = body
+                .split('&')
+                .find_map(|part| part.strip_prefix("delete=scsi"))
+            && let Some((_, config)) = guard
+                .routes
+                .get_mut(&("GET".to_owned(), path.clone()))
+                .and_then(VecDeque::front_mut)
+            && let Some(config) = config["data"].as_object_mut()
+            && let Some(disk) = config.remove(&format!("scsi{slot}"))
+        {
+            config.insert(format!("unused{slot}"), disk);
+        }
         match guard.routes.get_mut(&key) {
             Some(answers) => {
                 let (status, body) = if answers.len() > 1 {
@@ -123,6 +171,13 @@ impl FakePve {
             )
                 .into_response(),
         }
+    }
+
+    pub(super) fn volume_storage(&self, disks: Vec<Value>, lose_on_destroy: Option<u32>) {
+        self.inner.lock().unwrap().volume_storage = Some(MockVolumeStorage {
+            disks,
+            lose_on_destroy,
+        });
     }
 
     pub(super) fn hold_shutdown(&self) -> &Self {

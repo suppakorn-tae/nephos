@@ -254,8 +254,7 @@ async fn delete_retry_never_touches_a_vm_that_reused_the_vmid() {
     let (id, _) = seed_vm(pool).await;
     pool_member(&f, vmid);
     vm_config(&f, vmid);
-    f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
-    task_ok(&f);
+    destroy_task_ok(&f, vmid);
     VmProvider.delete_inner(&ctx, id).await.expect("delete");
 
     // The VMID is free, so a new VM gets it, in the database and in

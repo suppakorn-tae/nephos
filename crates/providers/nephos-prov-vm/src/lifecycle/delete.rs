@@ -1,101 +1,121 @@
-//! Deleting a VM and releasing its VMID, address and volumes.
+//! Delete a VM while preserving independently owned data disks.
 
 use super::*;
 
 impl VmProvider {
-    // ---- delete -----------------------------------------------------------
-
-    /// Removes the VM from Proxmox, then in one transaction frees what the
-    /// resource holds in the database. Retry-safe at every point:
-    ///
-    /// - the Proxmox phase re-reads the world (a missing VM is done);
-    /// - the database phase is one transaction, so a failure leaves nothing
-    ///   half-done and the retry (which still finds the row) repeats it;
-    /// - the row is removed last inside that transaction, together with the
-    ///   `delete_with_vm` volumes (through their `resources` rows), the
-    ///   detached kept volumes and the VMID.
-    ///
-    /// Data volumes are kept unless `delete_with_vm` is set. Deleting the VM
-    /// in Proxmox purges every disk in its config, so a kept volume that is
-    /// still attached there makes the delete fail closed
-    /// ([`Error::KeptVolumeAttached`]); there is no detach code yet (#69).
-    /// The VMID comes from the row. A missing row means an earlier call
-    /// finished (the Proxmox phase ran first and the VMID was released in the
-    /// same transaction as the row), so there is nothing to do, and nothing
-    /// may be touched: the VMID may already belong to another VM.
-    pub(crate) async fn delete_inner(&self, ctx: &VmCtx, id: uuid::Uuid) -> Result<()> {
-        let Some(row) = row::load(&ctx.pool, id).await? else {
-            return Ok(());
-        };
-        let vmid = row.status.vmid;
-
-        // Proxmox phase. A VM that was never cloned, or is already gone, is
-        // skipped: delete works from every state.
-        if let Some(vm) = ctx.pve.find_vm(vmid).await? {
-            let kept: Vec<(uuid::Uuid, i16)> = sqlx::query_as(
-                "select id, scsi_slot from volumes \
-                 where vm_id = $1 and not delete_with_vm and scsi_slot is not null",
-            )
-            .bind(id)
-            .fetch_all(&ctx.pool)
-            .await?;
-            for (volume, slot) in kept {
-                let key = format!("scsi{slot}");
-                if vm.config.contains_key(&key) {
-                    return Err(Error::KeptVolumeAttached {
-                        vmid,
-                        volume,
-                        slot: key,
-                    });
+    pub(crate) async fn delete_outcome(&self, ctx: &VmCtx, id: uuid::Uuid) -> Outcome {
+        match self.delete_inner(ctx, id).await {
+            Ok(()) => Outcome::Done,
+            Err(Error::Volume(error @ nephos_prov_volume::Error::AttachmentDeletePending(_))) => {
+                Outcome::Wait(WaitReason::new(error.to_string()), Duration::from_secs(5))
+            }
+            Err(Error::Pve(pve_client::Error::TaskTimeout { .. })) => Outcome::Wait(
+                WaitReason::new("waiting for the Proxmox task"),
+                TASK_WAIT_AFTER,
+            ),
+            Err(error @ Error::ActiveDeleteTask(_)) => {
+                Outcome::Wait(WaitReason::new(error.to_string()), TASK_WAIT_AFTER)
+            }
+            Err(e) => {
+                if crate::provider::transient(&e) {
+                    return Outcome::Wait(
+                        WaitReason::new("Proxmox is unreachable; retrying"),
+                        Duration::from_secs(30),
+                    );
                 }
-            }
-            let status = ctx.pve.vm_status(vmid).await?;
-            if status.power() == PowerState::Running
-                && let Some(upid) = ctx.pve.stop_vm(vmid).await?
-            {
-                ctx.pve.wait_task(&upid, TASK_WAIT).await?;
-            }
-            if let Some(upid) = ctx.pve.delete_vm(vmid).await? {
-                ctx.pve.wait_task(&upid, TASK_WAIT).await?;
+                let (reason, hint) = crate::provider::user_message(&e);
+                Outcome::Failed(nephos_core::provider::UserError::new(reason, hint))
             }
         }
+    }
 
-        // Database phase: all or nothing.
-        let mut tx = ctx.pool.begin().await?;
-        // Volumes flagged `delete_with_vm` go with the VM: delete their
-        // `resources` rows, which cascades to the `volumes` subtype rows.
-        sqlx::query(
-            "delete from resources where id in \
-             (select id from volumes where vm_id = $1 and delete_with_vm)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        // Kept volumes survive as detached volumes; `vm_id` and `scsi_slot`
-        // must be null together (volumes_slot_iff_attached).
-        sqlx::query("update volumes set vm_id = null, scsi_slot = null where vm_id = $1")
+    /// Remove the guest, then commit volume state and VM allocation cleanup
+    /// together. A retry rechecks the guest and the backing disks.
+    pub(crate) async fn delete_inner(&self, ctx: &VmCtx, id: uuid::Uuid) -> Result<()> {
+        loop {
+            let mut tx = ctx.pool.begin().await?;
+            // Serialize submissions and prevent new attachment references
+            // while the volume provider verifies and detaches the current set.
+            let vm: Option<(i32, Option<String>, Option<String>)> = sqlx::query_as(
+                "select v.vmid, v.pve_task_upid, h.pve_node
+                 from virtual_machines v left join hosts h on h.id = v.host_id
+                 where v.id = $1 for update of v",
+            )
             .bind(id)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-        // The row last. Removing it frees the reserved address (a column of
-        // this row) and the VMID reference, so the VMID can be released.
-        sqlx::query("delete from virtual_machines where id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        // The VMID goes back to IPAM inside this transaction, so the release
-        // commits or rolls back with the rest.
-        nephos_ipam::release_vmid_in(
-            &mut tx,
-            i32::try_from(vmid).map_err(|_| Error::BadRowValue {
+            let Some((vmid, checkpoint, placed_node)) = vm else {
+                return Ok(());
+            };
+            let guest_vmid = u32::try_from(vmid).map_err(|_| Error::BadRowValue {
                 column: "vmid",
                 value: vmid.to_string(),
-            })?,
-        )
-        .await?;
-        tx.commit().await?;
+            })?;
 
-        debug!(%id, vmid, "deleted the VM and released its VMID and address");
-        Ok(())
+            let volumes = if let Some(checkpoint) =
+                checkpoint.filter(|upid| task_kind(upid) == Some("qmdestroy"))
+            {
+                let upid = Upid::parse(&checkpoint)?;
+                match ctx.pve.wait_task(&upid, TASK_WAIT).await {
+                    Ok(()) => {}
+                    Err(error @ pve_client::Error::TaskFailed { .. }) => {
+                        row::set_task_upid(&mut *tx, id, None).await?;
+                        tx.commit().await?;
+                        return Err(error.into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                nephos_prov_volume::VmDeleteVolumes::load(&mut tx, id, guest_vmid).await?
+            } else {
+                let guest = ctx.pve.find_vm(guest_vmid).await?;
+                let node = guest
+                    .as_ref()
+                    .map(|vm| vm.node.as_str())
+                    .or(placed_node.as_deref());
+                if let Some(node) = node
+                    && ctx.pve.node_has_active_tasks(node, guest_vmid).await?
+                {
+                    return Err(Error::ActiveDeleteTask(guest_vmid));
+                }
+
+                let volumes = super::delete_volumes::detach_data_volumes(
+                    ctx,
+                    &mut tx,
+                    id,
+                    guest_vmid,
+                    guest.is_some(),
+                )
+                .await?;
+                if guest.is_some()
+                    && let Some(upid) = ctx.pve.delete_vm(guest_vmid).await?
+                {
+                    if task_kind(upid.as_str()) != Some("qmdestroy") {
+                        return Err(pve_client::Error::InvalidUpid(upid.to_string()).into());
+                    }
+                    row::set_task_upid(&mut *tx, id, Some(upid.as_str())).await?;
+                    // Commit before polling so a polling error or worker restart
+                    // resumes this exact task. The next pass re-locks the VM.
+                    tx.commit().await?;
+                    continue;
+                }
+                if !volumes.is_empty()
+                    && ctx.pve.vmid_occupancy(guest_vmid).await? != pve_client::VmidOccupancy::Free
+                {
+                    return Err(Error::UnconfirmedDestroy(guest_vmid));
+                }
+                volumes
+            };
+            volumes.finish(&mut tx, &ctx.pve).await?;
+
+            sqlx::query("delete from virtual_machines where id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            nephos_ipam::release_vmid_in(&mut tx, vmid).await?;
+            tx.commit().await?;
+
+            debug!(%id, vmid, "deleted the VM and released its VMID and address");
+            return Ok(());
+        }
     }
 }

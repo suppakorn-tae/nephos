@@ -59,6 +59,24 @@ impl fmt::Display for Upid {
     }
 }
 
+impl crate::PveClient {
+    /// Check whether Proxmox reports active tasks for a managed-range VMID
+    /// on the given node.
+    pub async fn node_has_active_tasks(&self, node: &str, vmid: u32) -> Result<bool> {
+        self.guard().check_vmid(vmid)?;
+        if !valid_name(node) || matches!(node, "." | "..") {
+            return Err(Error::Config("invalid task node".into()));
+        }
+        let tasks: Vec<serde_json::Value> = self
+            .get(
+                &["nodes", node, "tasks"],
+                &[("vmid", vmid.to_string()), ("source", "active".into())],
+            )
+            .await?;
+        Ok(!tasks.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

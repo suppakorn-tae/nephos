@@ -151,3 +151,44 @@ async fn ownership_references_and_pending_changes_refuse_writes() {
     );
     assert!(f.mutations().is_empty());
 }
+
+#[tokio::test]
+async fn only_vm_delete_detach_accepts_one_unused_reference_on_the_target() {
+    let f = fixture().await;
+    let c = f.client();
+    f.on(
+        "GET",
+        CONFIG,
+        json!({"tags":"nephos-managed","digest":"abcd","unused0":VOL}),
+    );
+    c.detach_volume_disk_for_vm_delete(&owner(), 10002, 1)
+        .await
+        .unwrap();
+    c.detach_volume_disk(&owner(), 10002, 1).await.unwrap_err();
+    c.attach_volume_disk(&owner(), 10002, 1, "vol-123")
+        .await
+        .unwrap_err();
+    f.on(
+        "GET",
+        CONFIG,
+        json!({"tags":"nephos-managed","digest":"abcd","scsi1":VOL,"unused0":VOL}),
+    );
+    c.detach_volume_disk_for_vm_delete(&owner(), 10002, 1)
+        .await
+        .unwrap_err();
+    config(&f, Some(VOL));
+    f.on(
+        "GET",
+        "/cluster/resources",
+        json!([{"type":"qemu","node":"node-1","vmid":10002},{"type":"qemu","node":"node-1","vmid":10003}]),
+    );
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10003/config",
+        json!({"unused0":VOL}),
+    );
+    c.detach_volume_disk_for_vm_delete(&owner(), 10002, 1)
+        .await
+        .unwrap_err();
+    assert!(f.mutations().is_empty());
+}

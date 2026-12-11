@@ -70,17 +70,7 @@ impl PveClient {
     /// Check for active node tasks associated with a reserved volume VMID.
     /// A read failure must prevent releasing the reservation.
     pub async fn volume_has_active_tasks(&self, owner: &VolumeOwner) -> Result<bool> {
-        self.guard().check_vmid(owner.vmid)?;
-        let tasks: Vec<serde_json::Value> = self
-            .get(
-                &["nodes", &owner.node, "tasks"],
-                &[
-                    ("vmid", owner.vmid.to_string()),
-                    ("source", "active".into()),
-                ],
-            )
-            .await?;
-        Ok(!tasks.is_empty())
+        self.node_has_active_tasks(&owner.node, owner.vmid).await
     }
 
     /// Allocate one disk for a VMID reserved exclusively for this volume.

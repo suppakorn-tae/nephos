@@ -28,6 +28,30 @@ pub(super) const TAG: &str = "nephos-managed";
 pub(super) const NODE: &str = "node-1";
 pub(super) const UPID: &str =
     "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmstart:10001:nephos@pve!panel:";
+const DESTROY_UPID: &str =
+    "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmdestroy:10001:nephos@pve!panel:";
+
+fn active_tasks(f: &FakePve, vmid: u32, tasks: Value) -> &FakePve {
+    f.on(
+        "GET",
+        &format!("/nodes/{NODE}/tasks?vmid={vmid}&source=active"),
+        tasks,
+    )
+}
+
+fn destroy_task_ok(f: &FakePve, vmid: u32) -> &FakePve {
+    active_tasks(f, vmid, json!([]))
+        .on(
+            "DELETE",
+            &format!("/nodes/{NODE}/qemu/{vmid}"),
+            json!(DESTROY_UPID),
+        )
+        .on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{DESTROY_UPID}/status"),
+            json!({"status":"stopped","exitstatus":"OK"}),
+        )
+}
 
 /// A test database, or `None` when no test Postgres is reachable.
 pub(super) async fn test_db() -> Option<(TestDatabase, Database)> {

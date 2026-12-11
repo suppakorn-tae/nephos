@@ -2267,6 +2267,7 @@ dependencies = [
  "ipnet",
  "nephos-core",
  "nephos-ipam",
+ "nephos-prov-volume",
  "nephos-sched",
  "nephos-store",
  "pve-client",
@@ -2288,6 +2289,7 @@ dependencies = [
  "async-trait",
  "axum",
  "nephos-core",
+ "nephos-engine",
  "nephos-ipam",
  "nephos-store",
  "pve-client",
@@ -2297,6 +2299,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tracing",
  "utoipa",
  "uuid",
 ]

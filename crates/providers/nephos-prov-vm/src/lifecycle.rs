@@ -23,6 +23,7 @@ use crate::spec::{DesiredPower, VmPowerState, VmSpec, VmStatus};
 use crate::{VmCtx, VmProvider};
 
 mod delete;
+mod delete_volumes;
 mod stop;
 
 /// How long one reconcile call may block on a Proxmox task before it

@@ -83,9 +83,12 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
             "the panel cannot talk to Proxmox".to_owned(),
             Some("check the Proxmox connection settings".to_owned()),
         ),
-        Error::KeptVolumeAttached { .. } => (
-            "a data volume is still attached to this virtual machine in Proxmox".to_owned(),
-            Some("detach the volume first, deleting now would destroy its disk".to_owned()),
+        Error::ActiveDeleteTask(_) => (e.to_string(), None),
+        Error::Volume(_) | Error::UnconfirmedDestroy(_) => (
+            e.to_string(),
+            Some(
+                "ask an administrator to check the virtual machine and its data volumes".to_owned(),
+            ),
         ),
         Error::AgentNotReady(_) => ("the guest agent is not answering yet".to_owned(), None),
     }
@@ -94,8 +97,12 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
 /// Whether the error is worth a pause and retry rather than a failure.
 pub(crate) fn transient(e: &Error) -> bool {
     match e {
-        Error::Pve(pve_client::Error::Transport(_)) => true,
-        Error::Pve(pve_client::Error::Api { status, .. }) => *status >= 500,
+        Error::Pve(pve_client::Error::Transport(_))
+        | Error::Volume(nephos_prov_volume::Error::Pve(pve_client::Error::Transport(_))) => true,
+        Error::Pve(pve_client::Error::Api { status, .. })
+        | Error::Volume(nephos_prov_volume::Error::Pve(pve_client::Error::Api {
+            status, ..
+        })) => *status >= 500,
         Error::Store(_) | Error::AgentNotReady(_) => true,
         _ => false,
     }
