@@ -1,0 +1,355 @@
+{
+  "advisories": [
+    {
+      "type": "TYPE_SECURITY",
+      "shortCode": "RL",
+      "name": "RLSA-2026:113232",
+      "synopsis": "Critical: httpd and mod_http2 security update",
+      "severity": "SEVERITY_CRITICAL",
+      "topic": "An update is available for httpd, mod_http2.\nThis update affects Rocky Linux 9.\nA Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability from ...",
+      "description": "The httpd packages provide the Apache HTTP Server, a powerful, efficient, and extensible web server.\n\nSecurity Fix(es):\n\n* mod_http2: mod_http2: race condition in host name lookups can lead to heap corruption and possible RCE (CVE-2026-137827)\n\n* mod_http2: mod_http2 assertion in stream setup ...",
+      "solution": null,
+      "affectedProducts": [
+        "Rocky Linux 9"
+      ],
+      "fixes": [
+        {
+          "ticket": "2594191",
+          "sourceBy": "Red Hat",
+          "sourceLink": "https://bugzilla.redhat.com/show_bug.cgi?id=2594191",
+          "description": ""
+        }
+      ],
+      "cves": [
+        {
+          "name": "CVE-2026-137827",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2026-137827",
+          "cvss3ScoringVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+          "cvss3BaseScore": "9.8",
+          "cwe": "CWE-820"
+        },
+        {
+          "name": "CVE-2026-137884",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2026-137884",
+          "cvss3ScoringVector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+          "cvss3BaseScore": "5.9",
+          "cwe": "CWE-416"
+        }
+      ],
+      "references": [],
+      "publishedAt": "2026-12-11T12:13:49.968445Z",
+      "rockyPublishedAt": "2026-12-11T02:59:58.070384Z",
+      "rpms": {
+        "Rocky Linux 9": {
+          "nvras": [
+            "httpd-0:2.4.62-13.el9_9.10.x86_64.rpm",
+            "httpd-0:2.4.62-13.el9_9.10.aarch64.rpm",
+            "httpd-0:2.4.62-13.el9_9.10.src.rpm",
+            "httpd-tools-0:2.4.62-13.el9_9.10.x86_64.rpm",
+            "mod_http2-0:2.0.26-7.el9_9.2.x86_64.rpm",
+            "httpd-filesystem-0:2.4.62-13.el9_9.10.noarch.rpm"
+          ],
+          "repositories": [
+            "AppStream"
+          ]
+        }
+      },
+      "rebootSuggested": false,
+      "restartSuggested": false,
+      "buildReferences": [],
+      "source": {
+        "name": "RHSA-2026:113232",
+        "url": "https://access.redhat.com/errata/RHSA-2026:113232",
+        "vendor": "Red Hat",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    },
+    {
+      "type": "TYPE_SECURITY",
+      "shortCode": "RL",
+      "name": "RLSA-2026:112866",
+      "synopsis": "Important: gdm security, bug fix, and enhancement update",
+      "severity": "SEVERITY_IMPORTANT",
+      "topic": "An update is available for gdm.\nThis update affects Rocky Linux 9.\nA Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability from the CVE list",
+      "description": "The GNOME Display Manager (GDM) provides the graphical login screen. The screen is shown shortly after boot, after log out, and when switching the current user.\n\nSecurity Fix(es):\n\n* gdm: gdm: Local privilege escalation via crafted environment variable during session reauthentication ...",
+      "solution": null,
+      "affectedProducts": [
+        "Rocky Linux 9"
+      ],
+      "fixes": [
+        {
+          "ticket": "2584516",
+          "sourceBy": "Red Hat",
+          "sourceLink": "https://bugzilla.redhat.com/show_bug.cgi?id=2584516",
+          "description": ""
+        }
+      ],
+      "cves": [
+        {
+          "name": "CVE-2026-133445",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2026-133445",
+          "cvss3ScoringVector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+          "cvss3BaseScore": "7.8",
+          "cwe": "CWE-270"
+        }
+      ],
+      "references": [],
+      "publishedAt": "2026-12-11T12:13:49.968445Z",
+      "rockyPublishedAt": "2026-12-10T22:04:09.399766Z",
+      "rpms": {
+        "Rocky Linux 9": {
+          "nvras": [
+            "gdm-1:40.1-55.el9_9.x86_64.rpm",
+            "gdm-1:40.1-55.el9_9.aarch64.rpm",
+            "gdm-1:40.1-55.el9_9.src.rpm",
+            "gdm-devel-1:40.1-55.el9_9.x86_64.rpm"
+          ],
+          "repositories": [
+            "AppStream",
+            "CRB"
+          ]
+        }
+      },
+      "rebootSuggested": false,
+      "restartSuggested": false,
+      "buildReferences": [],
+      "source": {
+        "name": "RHSA-2026:112866",
+        "url": "https://access.redhat.com/errata/RHSA-2026:112866",
+        "vendor": "Red Hat",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    },
+    {
+      "type": "TYPE_SECURITY",
+      "shortCode": "RL",
+      "name": "RLSA-2023:6632",
+      "synopsis": "Low: shadow-utils security and bug fix update",
+      "severity": "SEVERITY_LOW",
+      "topic": "An update is available for shadow-utils.\nThis update affects Rocky Linux 9.\nA Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability from the ...",
+      "description": "The shadow-utils packages include programs for converting UNIX password files to the shadow password format, as well as utilities for managing user and group accounts. \n\nSecurity Fix(es):\n\n* shadow-utils: possible password leak during passwd(1) change (CVE-2023-4641)\n\nFor more details about the ...",
+      "solution": null,
+      "affectedProducts": [
+        "Rocky Linux 9"
+      ],
+      "fixes": [
+        {
+          "ticket": "2215945",
+          "sourceBy": "Red Hat",
+          "sourceLink": "https://bugzilla.redhat.com/show_bug.cgi?id=2215945",
+          "description": ""
+        }
+      ],
+      "cves": [
+        {
+          "name": "CVE-2023-4641",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-4641",
+          "cvss3ScoringVector": "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:N/A:N",
+          "cvss3BaseScore": "4.7",
+          "cwe": "CWE-303"
+        }
+      ],
+      "references": [],
+      "publishedAt": "2026-12-04T18:51:08.052732Z",
+      "rockyPublishedAt": "2026-09-12T17:13:35.421315Z",
+      "rpms": {
+        "Rocky Linux 9": {
+          "nvras": [
+            "shadow-utils-2:4.9-17.el9.x86_64.rpm",
+            "shadow-utils-2:4.9-17.el9.aarch64.rpm",
+            "shadow-utils-2:4.9-17.el9.src.rpm",
+            "shadow-utils-subid-2:4.9-17.el9.x86_64.rpm"
+          ],
+          "repositories": [
+            "BaseOS",
+            "CRB"
+          ]
+        }
+      },
+      "rebootSuggested": false,
+      "restartSuggested": false,
+      "buildReferences": [],
+      "source": {
+        "name": "RHSA-2023:6632",
+        "url": "https://access.redhat.com/errata/RHSA-2023:6632",
+        "vendor": "Red Hat",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    },
+    {
+      "type": "TYPE_SECURITY",
+      "shortCode": "RL",
+      "name": "RLSA-2026:112781",
+      "synopsis": "Moderate: rpm security update",
+      "severity": "SEVERITY_MODERATE",
+      "topic": "An update is available for rpm.\nThis update affects Rocky Linux 10.\nA Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability from the CVE list",
+      "description": "The RPM Package Manager (RPM) is a command-line driven package management system capable of installing, uninstalling, verifying, querying, and updating software packages.\n\nSecurity Fix(es):\n\n* rpm: Code Execution via Macro Expansion of Manifest Entries in `rpmgi` (`-q -p` / verify manifest flows) ...",
+      "solution": null,
+      "affectedProducts": [
+        "Rocky Linux 10"
+      ],
+      "fixes": [
+        {
+          "ticket": "2470977",
+          "sourceBy": "Red Hat",
+          "sourceLink": "https://bugzilla.redhat.com/show_bug.cgi?id=2470977",
+          "description": ""
+        }
+      ],
+      "cves": [
+        {
+          "name": "CVE-2026-103242",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2026-103242",
+          "cvss3ScoringVector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:H/A:H",
+          "cvss3BaseScore": "7.1",
+          "cwe": "CWE-122"
+        },
+        {
+          "name": "CVE-2026-95519",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2026-95519",
+          "cvss3ScoringVector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+          "cvss3BaseScore": "7.8",
+          "cwe": "CWE-78"
+        }
+      ],
+      "references": [],
+      "publishedAt": "2026-12-11T06:15:09.496144Z",
+      "rockyPublishedAt": "2026-12-10T22:14:31.528565Z",
+      "rpms": {
+        "Rocky Linux 10": {
+          "nvras": [
+            "rpm-0:4.19.1.1-31.el10_3.x86_64.rpm",
+            "rpm-0:4.19.1.1-31.el10_3.aarch64.rpm",
+            "rpm-0:4.19.1.1-31.el10_3.src.rpm",
+            "rpm-libs-0:4.19.1.1-31.el10_3.x86_64.rpm"
+          ],
+          "repositories": [
+            "AppStream",
+            "BaseOS"
+          ]
+        }
+      },
+      "rebootSuggested": false,
+      "restartSuggested": false,
+      "buildReferences": [],
+      "source": {
+        "name": "RHSA-2026:112781",
+        "url": "https://access.redhat.com/errata/RHSA-2026:112781",
+        "vendor": "Red Hat",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    },
+    {
+      "type": "TYPE_SECURITY",
+      "shortCode": "RL",
+      "name": "RLSA-2026:113680",
+      "synopsis": "Critical: httpd:2.4 security update",
+      "severity": "SEVERITY_CRITICAL",
+      "topic": "An update is available for mod_md, module.mod_md.\nThis update affects Rocky Linux 8.\nA Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability ...",
+      "description": "The httpd packages provide the Apache HTTP Server, a powerful, efficient, and extensible web server.\n\nSecurity Fix(es):\n\n* mod_http2: mod_http2: race condition in host name lookups can lead to heap corruption and possible RCE (CVE-2026-137827)\n\nFor more details about the security issue(s) ...",
+      "solution": null,
+      "affectedProducts": [
+        "Rocky Linux 8"
+      ],
+      "fixes": [
+        {
+          "ticket": "2594191",
+          "sourceBy": "Red Hat",
+          "sourceLink": "https://bugzilla.redhat.com/show_bug.cgi?id=2594191",
+          "description": ""
+        }
+      ],
+      "cves": [
+        {
+          "name": "CVE-2026-137827",
+          "sourceBy": "MITRE",
+          "sourceLink": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2026-137827",
+          "cvss3ScoringVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+          "cvss3BaseScore": "9.8",
+          "cwe": "CWE-820"
+        }
+      ],
+      "references": [],
+      "publishedAt": "2026-12-11T12:10:47.835873Z",
+      "rockyPublishedAt": "2026-10-02T01:20:43.158679Z",
+      "rpms": {
+        "Rocky Linux 8": {
+          "nvras": [
+            "mod_md-1:2.0.8-8.module+el8.10.0+40369+03c444c1.4.x86_64.rpm",
+            "mod_md-1:2.0.8-8.module+el8.10.0+40369+03c444c1.4.aarch64.rpm",
+            "mod_md-1:2.0.8-8.module+el8.10.0+40369+03c444c1.4.src.rpm",
+            "mod_md-debuginfo-1:2.0.8-8.module+el8.10.0+40369+03c444c1.4.x86_64.rpm"
+          ],
+          "repositories": [
+            "AppStream"
+          ]
+        }
+      },
+      "rebootSuggested": false,
+      "restartSuggested": false,
+      "buildReferences": [],
+      "source": {
+        "name": "RHSA-2026:113680",
+        "url": "https://access.redhat.com/errata/RHSA-2026:113680",
+        "vendor": "Red Hat",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    },
+    {
+      "type": "TYPE_BUGFIX",
+      "shortCode": "RL",
+      "name": "RLBA-2026:112910",
+      "synopsis": "virt-v2v bug fix and enhancement update",
+      "severity": "SEVERITY_UNKNOWN",
+      "topic": "An update is available for virt-v2v.\nThis update affects Rocky Linux 10.\nA Common Vulnerability Scoring System (CVSS) base score, which gives a detailed severity rating, is available for each vulnerability from the CVE ...",
+      "description": "The virt-v2v package provides a tool for converting virtual machines to use the KVM (Kernel-based Virtual Machine) hypervisor or Rocky Enterprise Software Foundation Enterprise Virtualization. The tool modifies both the virtual machine image and its associated libvirt metadata. Also, virt-v2v can ...",
+      "solution": null,
+      "affectedProducts": [
+        "Rocky Linux 10"
+      ],
+      "fixes": [],
+      "cves": [],
+      "references": [],
+      "publishedAt": "2026-12-11T06:15:49.953237Z",
+      "rockyPublishedAt": "2026-12-10T22:07:57.691019Z",
+      "rpms": {
+        "Rocky Linux 10": {
+          "nvras": [
+            "virt-v2v-1:2.12.0-7.el10_3.x86_64.rpm",
+            "virt-v2v-1:2.12.0-7.el10_3.src.rpm",
+            "virt-v2v-bash-completion-1:2.12.0-7.el10_3.noarch.rpm"
+          ],
+          "repositories": [
+            "AppStream",
+            "CRB"
+          ]
+        }
+      },
+      "rebootSuggested": false,
+      "restartSuggested": false,
+      "buildReferences": [],
+      "source": {
+        "name": "RHBA-2026:112910",
+        "url": "https://access.redhat.com/errata/RHBA-2026:112910",
+        "vendor": "Red Hat",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    }
+  ],
+  "total": 14022,
+  "lastUpdated": "2026-12-11T12:06:35.188882Z",
+  "page": 0,
+  "size": 6
+}
