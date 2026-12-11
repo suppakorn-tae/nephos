@@ -3,7 +3,8 @@
 use pve_client::{
     AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionNetwork, AdoptionSourceIdentity,
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
+use std::ops::ControlFlow;
 
 use super::*;
 
@@ -28,6 +29,28 @@ struct PendingCopy {
 }
 
 impl VmProvider {
+    /// Drive the selected adoption path without running ordinary VM cleanup on failure.
+    pub async fn adoption_step(
+        ctx: &VmCtx,
+        id: Uuid,
+        finish: bool,
+    ) -> ControlFlow<Transaction<'static, Postgres>, Outcome> {
+        let result = if finish {
+            Self::finish_adoption_step(ctx, id).await
+        } else {
+            Self::prepare_adoption(ctx, id)
+                .await
+                .map(ControlFlow::Continue)
+        };
+        result.unwrap_or_else(|error| {
+            tracing::warn!(adoption_id = %id, %error, "adoption step failed");
+            let (reason, hint) = user_message(&error);
+            ControlFlow::Continue(Outcome::Failed(nephos_core::provider::UserError::new(
+                reason, hint,
+            )))
+        })
+    }
+
     /// Advance one checkpoint of an admitted full-clone adoption.
     pub async fn prepare_adoption(ctx: &VmCtx, adoption_id: Uuid) -> Result<Outcome> {
         let mut tx = ctx.pool.begin().await?;

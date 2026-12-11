@@ -10,6 +10,8 @@
 //! `EngineResource` so the engine can persist them after every step
 //! (ARC-03) and rehydrate them on resume.
 
+use std::{future::Future, ops::ControlFlow, pin::Pin};
+
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -20,13 +22,26 @@ use nephos_core::operation::StepOutcome;
 use nephos_core::provider::{Outcome as CoreOutcome, Provider as CoreProvider};
 use nephos_core::resource::Resource;
 
-use super::{EngineResource, Step, StepOutcome as EngineStepOutcome};
+use super::{AdoptionStep, EngineResource, Step, StepOutcome as EngineStepOutcome};
+
+type AdoptionHook<C> = for<'a> fn(
+    &'a C,
+    uuid::Uuid,
+    bool,
+) -> Pin<
+    Box<
+        dyn Future<Output = ControlFlow<sqlx::Transaction<'static, sqlx::Postgres>, CoreOutcome>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// Wraps a typed [`CoreProvider`] together with the context `ctx` it needs on
 /// every call, presenting it as the engine's object-safe [`Provider`].
 pub struct TypedProvider<P: CoreProvider> {
     provider: P,
     ctx: P::Ctx,
+    adoption: Option<AdoptionHook<P::Ctx>>,
 }
 
 impl<P> TypedProvider<P>
@@ -35,7 +50,17 @@ where
 {
     /// Wraps `provider` with the context `ctx` it needs on every call.
     pub fn new(provider: P, ctx: P::Ctx) -> Self {
-        Self { provider, ctx }
+        Self {
+            provider,
+            ctx,
+            adoption: None,
+        }
+    }
+
+    /// Registers the typed provider's adoption service alongside its ordinary lifecycle.
+    pub fn with_adoption(mut self, hook: AdoptionHook<P::Ctx>) -> Self {
+        self.adoption = Some(hook);
+        self
     }
 }
 
@@ -59,6 +84,13 @@ where
         let outcome = self.provider.reconcile(&self.ctx, &mut res).await;
         resource_from::<P>(&res, resource);
         map_outcome(outcome)
+    }
+
+    async fn adoption_step(&self, id: uuid::Uuid, finish: bool) -> AdoptionStep {
+        match self.adoption {
+            Some(hook) => hook(&self.ctx, id, finish).await.map_continue(map_outcome),
+            None => ControlFlow::Continue(Step::Error("provider does not support adoption".into())),
+        }
     }
 
     async fn delete(&self, resource: &mut EngineResource) -> Step {

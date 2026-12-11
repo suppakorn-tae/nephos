@@ -40,7 +40,7 @@ async fn an_error_run_that_dies_before_settle_is_not_run_again() {
             .expect("claim")
             .expect("job");
         let run = reconciler
-            .reconcile(id, job.operation_id)
+            .run_renewing(&job, &worker, id)
             .await
             .expect("run");
         assert!(matches!(run.outcome, ReconcileOutcome::Errored { .. }));

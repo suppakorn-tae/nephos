@@ -26,7 +26,7 @@ use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
-use nephos_prov_vm::{VmCtx, VmProvider};
+use nephos_prov_vm::VmCtx;
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
 use nephos_store::Database;
 use nephos_store::secrets::SecretStore;
@@ -297,7 +297,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
             },
         )));
         worker::register_volume(&mut r, &vm_ctx);
-        r.register(Box::new(TypedProvider::new(VmProvider, vm_ctx)));
+        worker::register_vm(&mut r, vm_ctx);
         r
     };
     let gate = ClusterGate::new();

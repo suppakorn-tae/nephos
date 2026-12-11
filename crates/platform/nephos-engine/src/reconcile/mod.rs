@@ -56,6 +56,8 @@ use super::queue::{DEFAULT_CHANNEL, Job, Queue, RetryPolicy, Settle, WorkerId};
 use nephos_core::condition::{ConditionStatus, ConditionType};
 use nephos_core::resource::Phase;
 
+mod adoption_dispatch;
+use self::adoption_dispatch::adoption_pending;
 mod delete;
 mod error;
 mod finalize;
@@ -174,7 +176,10 @@ impl Reconciler {
         resource_id: Uuid,
         operation_id: Option<Uuid>,
     ) -> Result<ReconcileOutcome> {
-        Ok(self.reconcile(resource_id, operation_id).await?.outcome)
+        Ok(self
+            .reconcile(resource_id, operation_id, false)
+            .await?
+            .outcome)
     }
 
     /// Claims the next due reconcile job and reconciles it, completing or

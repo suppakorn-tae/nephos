@@ -370,3 +370,37 @@ pub(super) fn scripted(step: Step) -> (Scripted, std::sync::Arc<std::sync::atomi
         calls,
     )
 }
+
+pub(super) async fn adoption_fixture(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
+    let vm = insert_resource(pool, "vm", 1, 0, None).await;
+    let id = sqlx::query_scalar(
+        "with vpc as (
+             insert into resources (project_id, kind, name)
+             select project_id, 'vpc', 'adoption-vpc' from resources where id = $1 returning id, project_id
+         ), v as (
+             insert into vpcs (id, vrf_vni, sdn_zone) select id, 1, 'zone1' from vpc returning id
+         ), subnet as (
+             insert into resources (project_id, kind, name)
+             select project_id, 'subnet', 'adoption-subnet' from vpc returning id
+         ), s as (
+             insert into subnets (id, vpc_id, cidr, vni, vnet_id)
+             select subnet.id, v.id, '10.10.40.0/24', 101, 'vnet1' from subnet, v returning id
+         ), storage as (
+             insert into storage_classes (name) values ('fast') returning id
+         ), allocation as (
+             insert into vmids (vmid, purpose) values (10001, 'vm') returning vmid
+         ), vm as (
+             insert into virtual_machines (id, vmid, subnet_id, boot_storage_class_id,
+                 vcpu, memory_mib, boot_disk_gib, mac_address, login_user, desired_power)
+             select $1, allocation.vmid, s.id, storage.id, 2, 4096, 20, '02:00:00:00:00:0a', 'ubuntu', 'stopped'
+             from allocation, s, storage returning id
+         )
+         insert into adoptions (project_id, source_vmid, source_node, method, vm_id)
+         select vpc.project_id, 9001, 'node-1', 'full_clone', vm.id from vm, vpc returning id",
+    )
+    .bind(vm)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (vm, id)
+}

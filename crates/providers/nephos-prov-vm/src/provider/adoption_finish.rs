@@ -1,5 +1,7 @@
 //! Apply the committed adoption decision and settle the pending VM.
 
+use std::ops::ControlFlow;
+
 use pve_client::{AdoptionCloneRequest, ConfirmedAdoptionSource, VmidOccupancy};
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -47,11 +49,26 @@ enum Write {
 impl VmProvider {
     /// Advance confirm or rollback after admission has recorded the decision.
     pub async fn finish_adoption(ctx: &VmCtx, id: Uuid) -> Result<Outcome> {
+        match Self::finish_adoption_step(ctx, id).await? {
+            ControlFlow::Continue(outcome) => Ok(outcome),
+            ControlFlow::Break(tx) => {
+                tx.commit().await?;
+                Ok(Outcome::Done)
+            }
+        }
+    }
+
+    /// Advance the decision, handing terminal changes to the caller to commit
+    /// together with its operation record.
+    pub async fn finish_adoption_step(
+        ctx: &VmCtx,
+        id: Uuid,
+    ) -> Result<ControlFlow<Transaction<'static, Postgres>, Outcome>> {
         let mut tx = ctx.pool.begin().await?;
         let adoption = Adoption::load(&mut tx, id).await?;
         match (adoption.decision.as_deref(), adoption.status.as_str()) {
             (Some("confirm"), "confirmed") | (Some("rollback"), "rolled_back") => {
-                return Ok(Outcome::Done);
+                return Ok(ControlFlow::Continue(Outcome::Done));
             }
             (Some("confirm"), "awaiting_confirm") => {}
             (Some("rollback"), "copying" | "awaiting_confirm" | "failed")
@@ -85,7 +102,9 @@ impl VmProvider {
                 && identity.is_none()
                 && adoption.copy_delete_task_upid.is_none()
             {
-                return release(ctx, tx, id, &vm, vmid).await;
+                return release(ctx, tx, id, &vm, vmid)
+                    .await
+                    .map(ControlFlow::Break);
             }
             return Err(invalid("adoption is missing its clone checkpoint"));
         };
@@ -94,7 +113,10 @@ impl VmProvider {
         }
         let clone = checked_upid(task, "qmclone", source_vmid)?;
         if rollback && adoption.copy_delete_task_upid.is_none() && !task_done(ctx, &clone).await? {
-            return Ok(wait("the adoption clone is still running", TASK_WAIT_AFTER));
+            return Ok(ControlFlow::Continue(wait(
+                "the adoption clone is still running",
+                TASK_WAIT_AFTER,
+            )));
         }
         let identity =
             identity.ok_or_else(|| invalid("adoption is missing recorded copy identity"))?;
@@ -115,12 +137,14 @@ impl VmProvider {
         let action = if rollback {
             if let Some(task) = &adoption.copy_delete_task_upid {
                 if !task_done(ctx, &checked_upid(task, "qmdestroy", vmid)?).await? {
-                    return Ok(wait(
+                    return Ok(ControlFlow::Continue(wait(
                         "the adoption copy delete is still running",
                         TASK_WAIT_AFTER,
-                    ));
+                    )));
                 }
-                return release(ctx, tx, id, &vm, vmid).await;
+                return release(ctx, tx, id, &vm, vmid)
+                    .await
+                    .map(ControlFlow::Break);
             }
             Write::DeleteCopy
         } else if !vm.reserved || adoption.copy_delete_task_upid.is_some() {
@@ -137,20 +161,20 @@ impl VmProvider {
         } else if let Some(stop) = adoption.source_stop_task_upid.as_deref() {
             if let Some(task) = &adoption.source_delete_task_upid {
                 if !task_done(ctx, &checked_upid(task, "qmdestroy", source_vmid)?).await? {
-                    return Ok(wait(
+                    return Ok(ControlFlow::Continue(wait(
                         "the adoption source delete is still running",
                         TASK_WAIT_AFTER,
-                    ));
+                    )));
                 }
-                return publish(tx, id, &vm).await;
+                return publish(tx, id, &vm).await.map(ControlFlow::Break);
             }
             if stop != ALREADY_STOPPED
                 && !task_done(ctx, &checked_upid(stop, "qmstop", source_vmid)?).await?
             {
-                return Ok(wait(
+                return Ok(ControlFlow::Continue(wait(
                     "the adoption source stop is still running",
                     TASK_WAIT_AFTER,
-                ));
+                )));
             }
             Write::DeleteSource
         } else if adoption.source_delete_task_upid.is_some() {
@@ -190,10 +214,10 @@ impl VmProvider {
             Ok(value) => {
                 action.set(&mut tx, id, Some(&value)).await?;
                 tx.commit().await?;
-                Ok(wait(
+                Ok(ControlFlow::Continue(wait(
                     "the adoption advanced to its next checkpoint",
                     TASK_WAIT_AFTER,
-                ))
+                )))
             }
             Err(error) => {
                 // These errors come from local checks before the write request.
@@ -323,7 +347,11 @@ async fn task_done(ctx: &VmCtx, upid: &Upid) -> Result<bool> {
     }
 }
 
-async fn publish(mut tx: Transaction<'_, Postgres>, id: Uuid, vm: &PendingVm) -> Result<Outcome> {
+async fn publish(
+    mut tx: Transaction<'static, Postgres>,
+    id: Uuid,
+    vm: &PendingVm,
+) -> Result<Transaction<'static, Postgres>> {
     sqlx::query(
         "update resources set phase = 'ready', observed_generation = generation,
                     error_reason = null, error_hint = null, updated_at = now() where id = $1",
@@ -339,17 +367,16 @@ async fn publish(mut tx: Transaction<'_, Postgres>, id: Uuid, vm: &PendingVm) ->
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(Outcome::Done)
+    Ok(tx)
 }
 
 async fn release(
     ctx: &VmCtx,
-    mut tx: Transaction<'_, Postgres>,
+    mut tx: Transaction<'static, Postgres>,
     id: Uuid,
     vm: &PendingVm,
     vmid: u32,
-) -> Result<Outcome> {
+) -> Result<Transaction<'static, Postgres>> {
     if ctx.pve.vmid_occupancy(vmid).await? != VmidOccupancy::Free {
         return Err(invalid("copy VMID is still occupied"));
     }
@@ -365,6 +392,5 @@ async fn release(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(Outcome::Done)
+    Ok(tx)
 }
