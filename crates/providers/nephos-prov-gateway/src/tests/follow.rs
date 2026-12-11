@@ -299,6 +299,97 @@ async fn a_new_gateway_skips_a_host_in_maintenance() {
 }
 
 #[tokio::test]
+async fn gateway_placement_and_vm_dhcp_allocation_finish_on_the_same_host() {
+    let Some((f, host, mut r)) = built(running(false)).await else {
+        return;
+    };
+    let vm: uuid::Uuid = sqlx::query_scalar(
+        "with subnet as (
+             select s.id, r.project_id from subnets s join resources r on r.id = s.id
+         ), resource as (
+             insert into resources (project_id, kind, name)
+             select project_id, 'vm', 'test-vm' from subnet returning id
+         ), release as (
+             insert into image_releases (distro, release, display_name)
+             values ('ubuntu', '24.04', 'Ubuntu') returning id
+         ), build as (
+             insert into image_builds (release_id, serial, reason)
+             select id, '1', 'new_release' from release returning id
+         ), vmid as (
+             insert into vmids (vmid, purpose) values ($2, 'vm') returning vmid
+         )
+         insert into virtual_machines (id, vmid, subnet_id, host_id, image_build_id,
+             vcpu, memory_mib, boot_disk_gib, boot_storage_class_id, mac_address, login_user)
+         select resource.id, vmid.vmid, subnet.id, $1, build.id, 2, 1024, 10, sc.id,
+             'aa:bb:cc:dd:ee:ff', 'ubuntu'
+         from resource, vmid, subnet, build, storage_classes sc where sc.is_default
+         returning id",
+    )
+    .bind(host)
+    .bind(DEFAULT_VMID_MIN + 1)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut dhcp = f.pool.begin().await.unwrap();
+    // Pause the DHCP transaction after locking the host and before sharing
+    // the gateway row, as in nephos-prov-vm's allocate_and_bump.
+    sqlx::query("select id from hosts where id = $1 for no key update")
+        .bind(host)
+        .execute(&mut *dhcp)
+        .await
+        .unwrap();
+
+    let reconcile = f.reconcile(&mut r);
+    tokio::pin!(reconcile);
+    let timeout = Duration::from_secs(5);
+    let wait_for_lock = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_locks
+                 where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *dhcp)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        outcome = &mut reconcile => panic!("gateway placement bypassed the host lock: {outcome:?}"),
+        blocked = tokio::time::timeout(timeout, wait_for_lock) => blocked.expect("placement waits for DHCP's host lock"),
+    }
+    let finish_dhcp = async {
+        sqlx::query("select host_id from vpc_gateways where id = $1 for share")
+            .bind(f.id)
+            .execute(&mut *dhcp)
+            .await
+            .unwrap();
+        let address = nephos_ipam::allocate_vm_address_in(&mut dhcp, vm)
+            .await
+            .unwrap();
+        nephos_store::gateways::bump_host_config(&mut *dhcp, host)
+            .await
+            .unwrap();
+        dhcp.commit().await.unwrap();
+        address
+    };
+    let (outcome, address) =
+        tokio::time::timeout(timeout, async { tokio::join!(reconcile, finish_dhcp) })
+            .await
+            .expect("placement and DHCP both finish");
+    assert_eq!(address, std::net::Ipv4Addr::new(10, 10, 40, 3));
+    assert_eq!(outcome, watching());
+    assert_eq!(
+        f.placement().await,
+        Some((Some(DEFAULT_VMID_MIN), Some(host)))
+    );
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
 async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     let Some((f, host1, mut r)) = built([
         Call::Ensure("node-2", false),

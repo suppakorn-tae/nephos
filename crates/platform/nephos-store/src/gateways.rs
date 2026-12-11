@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use sqlx::PgExecutor;
+use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::Result;
@@ -23,14 +23,43 @@ pub const GATEWAY_VCPU: i64 = 1;
 /// The caller must keep the transaction open until it records the placement
 /// so the chosen host stays locked against concurrent updates.
 pub async fn pick_host(
-    db: impl PgExecutor<'_>,
+    db: &mut PgConnection,
     need_memory_mib: u32,
     overhead_mib: u32,
 ) -> Result<Option<(Uuid, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT h.id, h.pve_node FROM hosts h
+    let Some(id) = eligible_host(db, need_memory_mib, overhead_mib, None).await? else {
+        return Ok(None);
+    };
+    let Some(node) = lock_host(db, id).await? else {
+        return Ok(None);
+    };
+    // Read Committed gets a new snapshot after any lock wait, including
+    // reservations committed by the preceding holder of the host lock.
+    let eligible = eligible_host(db, need_memory_mib, overhead_mib, Some(id)).await?;
+    Ok(eligible.map(|id| (id, node)))
+}
+
+/// Locks the host before a caller locks its gateway row. Returns the Proxmox node.
+pub async fn lock_host(db: &mut PgConnection, host_id: Uuid) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT pve_node FROM hosts WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(host_id)
+            .fetch_optional(db)
+            .await?,
+    )
+}
+
+async fn eligible_host(
+    db: &mut PgConnection,
+    need_memory_mib: u32,
+    overhead_mib: u32,
+    host_id: Option<Uuid>,
+) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT h.id FROM hosts h
          WHERE NOT h.maintenance AND h.agent_cert_fingerprint IS NOT NULL
-           AND h.agent_seen_at > now() - make_interval(secs => $1)
+           AND h.agent_seen_at > statement_timestamp() - make_interval(secs => $1)
+           AND ($5::uuid IS NULL OR h.id = $5)
            AND EXISTS (SELECT 1 FROM host_storages hs
                        JOIN storage_classes sc ON sc.id = hs.storage_class_id
                        WHERE hs.host_id = h.id AND sc.is_default)
@@ -39,12 +68,13 @@ pub async fn pick_host(
                - COALESCE((SELECT sum(memory_mib) FROM vpc_gateways WHERE host_id = h.id), 0)
                - COALESCE((SELECT count(*) FROM virtual_machines WHERE host_id = h.id) * $4, 0) >= $2
          ORDER BY (SELECT count(*) FROM vpc_gateways g WHERE g.host_id = h.id), h.name
-         LIMIT 1 FOR UPDATE OF h",
+         LIMIT 1",
     )
     .bind(HEALTHY_WITHIN.as_secs_f64())
     .bind(i64::from(need_memory_mib))
     .bind(DEFAULT_MEMORY_HEADROOM_MIB)
     .bind(i64::from(overhead_mib))
+    .bind(host_id)
     .fetch_optional(db)
     .await?)
 }
@@ -68,7 +98,7 @@ async fn check_host(
         "SELECT EXISTS (
              SELECT 1 FROM hosts
              WHERE id = $1 AND agent_cert_fingerprint IS NOT NULL
-               AND agent_seen_at > now() - make_interval(secs => $2)
+               AND agent_seen_at > statement_timestamp() - make_interval(secs => $2)
                AND (NOT $3 OR NOT maintenance)
          )",
     )

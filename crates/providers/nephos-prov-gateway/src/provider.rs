@@ -16,6 +16,9 @@ use crate::teardown::{self, Target};
 use crate::{GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus};
 use crate::{creation, quarantine, steps};
 
+mod placement;
+use placement::{Placement, place};
+
 #[async_trait]
 impl Provider for GatewayProvider {
     const KIND: &'static str = "gateway";
@@ -230,124 +233,7 @@ async fn await_provisioning(
     }
 }
 
-enum Placement {
-    Deleting,
-    NoHealthyHost(u32),
-    Placed(String, Uuid),
-}
-
 type PlacementRow = (Option<i32>, Option<Uuid>, Option<i32>);
-
-async fn place(
-    pool: &PgPool,
-    id: Uuid,
-    status: &mut GatewayStatus,
-) -> Result<(Placement, Option<u32>), UserError> {
-    let need_memory_mib = nephos_store::gateway_memory_mib(pool)
-        .await
-        .map_err(database_error)?;
-    let overhead_mib = nephos_store::vm_memory_overhead_mib(pool)
-        .await
-        .map_err(database_error)?;
-    let mut tx = pool.begin().await.map_err(database_error)?;
-    if lock_project_for_vmid(&mut tx, id).await? {
-        tx.commit().await.map_err(database_error)?;
-        return Ok((Placement::Deleting, None));
-    }
-
-    // Serialize allocation and placement for this gateway. Do not hold this
-    // lock while calling Proxmox.
-    let (mut vmid, host_id, mut stale_vmid): PlacementRow = sqlx::query_as(
-        "select ct_vmid, host_id, stale_ct_vmid from vpc_gateways where id = $1 for update",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(database_error)?;
-
-    // Read the resource in a fresh snapshot after taking the subtype lock.
-    // A concurrent recursive delete can commit its marker while we wait for it.
-    let deleting: bool =
-        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(database_error)?;
-    if deleting {
-        tx.commit().await.map_err(database_error)?;
-        return Ok((Placement::Deleting, None));
-    }
-
-    let (placed, reassigned) = if let Some(host_id) = host_id
-        && gateways::host_is_alive(&mut *tx, host_id)
-            .await
-            .map_err(database_error)?
-    {
-        let node: String = sqlx::query_scalar("select pve_node from hosts where id = $1")
-            .bind(host_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        (Some((node, host_id)), false)
-    } else if let Some((picked_host, node)) =
-        gateways::pick_host(&mut *tx, need_memory_mib, overhead_mib)
-            .await
-            .map_err(database_error)?
-    {
-        let change = sqlx::query(
-            "update vpc_gateways set host_id = $2 where id = $1 and host_id is distinct from $2",
-        )
-        .bind(id)
-        .bind(picked_host)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-        let reassigned = change.rows_affected() > 0;
-        if let Some(old_host) = host_id
-            && let Some(old_vmid) = vmid
-            && reassigned
-        {
-            if stale::retire_active_vmid(&mut tx, id, old_host, old_vmid as u32).await? {
-                (vmid, stale_vmid) = (None, Some(old_vmid));
-            } else {
-                teardown::mark_fallback(&mut *tx, id, old_vmid as u32)
-                    .await
-                    .map_err(database_error)?;
-                status.fallback_vmid = Some(old_vmid as u32);
-            }
-        }
-        (Some((node, picked_host)), reassigned)
-    } else {
-        (None, false)
-    };
-
-    tx.commit().await.map_err(database_error)?;
-    stale::transfer_task(status, stale_vmid);
-    let previous_vmid = status.ct_vmid;
-    status.ct_vmid = vmid.map(|vmid| vmid as u32);
-    if let Some((node, _)) = &placed
-        && (reassigned || status.node.as_ref() != Some(node) || previous_vmid != status.ct_vmid)
-    {
-        // Reset the node-local state even when replaying a committed move.
-        status.node = Some(node.clone());
-        status.template = None;
-        status.template_task = None;
-        if previous_vmid != status.ct_vmid
-            || status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download)
-        {
-            status.task = None;
-        }
-        status.config_bumped_generation = None;
-        status.created = false;
-    }
-    Ok((
-        placed.map_or(
-            Placement::NoHealthyHost(need_memory_mib),
-            |(node, host_id)| Placement::Placed(node, host_id),
-        ),
-        stale_vmid.map(|vmid| vmid as u32),
-    ))
-}
 
 /// Persists the deletion marker before waiting for placement to settle.
 async fn mark_deleting(pool: &PgPool, id: Uuid) -> Result<(), UserError> {

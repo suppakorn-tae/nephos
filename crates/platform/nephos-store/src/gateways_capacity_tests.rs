@@ -1,7 +1,9 @@
 //! Capacity tests for placement: gateway memory, per-VM memory overhead and
 //! one core per gateway (`gateways::pick_host`, `hosts::candidates`).
 
-use super::tests::{db, healthy_host, subnet_with_gateway};
+use super::tests::{
+    db, healthy_host, pick_host_in_tx, pick_while_host_locked, subnet_with_gateway,
+};
 use super::*;
 use crate::hosts::{candidates, set_memory_limit_mib};
 use sqlx::PgPool;
@@ -31,7 +33,7 @@ async fn another_gateway(pool: &PgPool, host: Option<Uuid>, memory_mib: Option<i
     .expect("insert another gateway");
 }
 
-async fn vm_on_host(pool: &PgPool, host: Uuid, subnet: Uuid) {
+async fn vm_on_host(db: impl PgExecutor<'_>, host: Uuid, subnet: Uuid) {
     sqlx::query(
         "WITH vm_resource AS (
              INSERT INTO resources (project_id, kind, name)
@@ -56,9 +58,33 @@ async fn vm_on_host(pool: &PgPool, host: Uuid, subnet: Uuid) {
     )
     .bind(host)
     .bind(subnet)
-    .execute(pool)
+    .execute(db)
     .await
     .expect("insert VM");
+}
+
+#[tokio::test]
+async fn pick_host_rechecks_memory_after_concurrent_vm_placement() {
+    let Some((_test, db)) = db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let host = healthy_host(pool, "a", "node-1").await;
+    let subnet = subnet_with_gateway(pool, host).await;
+    set_memory_limit_mib(pool, host, Some(1024)).await.unwrap();
+    assert_eq!(
+        pick_host_in_tx(pool, 128, 0).await.unwrap().unwrap().0,
+        host
+    );
+
+    let mut vm_placement = pool.begin().await.unwrap();
+    crate::hosts::lock_candidate(&mut vm_placement, host, 0)
+        .await
+        .unwrap()
+        .expect("host is available for VM placement");
+    vm_on_host(&mut *vm_placement, host, subnet).await;
+
+    assert_eq!(pick_while_host_locked(pool, vm_placement).await, None);
 }
 
 /// A second Virtual Machine of 1024 MiB and 2 vCPUs on the host, reusing the
@@ -194,9 +220,15 @@ async fn pick_host_skips_a_host_without_room_for_a_gateway() {
     .await
     .expect("set host capacity");
 
-    assert_eq!(pick_host(pool, 64, 0).await.unwrap().unwrap().0, first);
-    assert_eq!(pick_host(pool, 128, 0).await.unwrap().unwrap().0, second);
-    assert_eq!(pick_host(pool, 129, 0).await.unwrap(), None);
+    assert_eq!(
+        pick_host_in_tx(pool, 64, 0).await.unwrap().unwrap().0,
+        first
+    );
+    assert_eq!(
+        pick_host_in_tx(pool, 128, 0).await.unwrap().unwrap().0,
+        second
+    );
+    assert_eq!(pick_host_in_tx(pool, 129, 0).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -211,11 +243,11 @@ async fn pick_host_counts_the_vm_overhead() {
     assert!(set_memory_limit_mib(pool, host, Some(2048)).await.unwrap());
 
     // With the 64 MiB overhead the host has 2048 - 1024 - 64 = 960 free.
-    assert!(pick_host(pool, 960, 64).await.unwrap().is_some());
-    assert_eq!(pick_host(pool, 961, 64).await.unwrap(), None);
+    assert!(pick_host_in_tx(pool, 960, 64).await.unwrap().is_some());
+    assert_eq!(pick_host_in_tx(pool, 961, 64).await.unwrap(), None);
     // Without the overhead it has 1024 free.
-    assert!(pick_host(pool, 1024, 0).await.unwrap().is_some());
-    assert_eq!(pick_host(pool, 1025, 0).await.unwrap(), None);
+    assert!(pick_host_in_tx(pool, 1024, 0).await.unwrap().is_some());
+    assert_eq!(pick_host_in_tx(pool, 1025, 0).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -225,12 +257,12 @@ async fn pick_host_respects_the_memory_limit() {
     };
     let pool = db.pool();
     let host = healthy_host(pool, "a", "node-1").await; // 32 GiB, default limit 28 GiB
-    assert!(pick_host(pool, 28672, 0).await.unwrap().is_some());
-    assert_eq!(pick_host(pool, 28673, 0).await.unwrap(), None);
+    assert!(pick_host_in_tx(pool, 28672, 0).await.unwrap().is_some());
+    assert_eq!(pick_host_in_tx(pool, 28673, 0).await.unwrap(), None);
     // The set limit replaces the default; NULL goes back to it.
     assert!(set_memory_limit_mib(pool, host, Some(1024)).await.unwrap());
-    assert!(pick_host(pool, 1024, 0).await.unwrap().is_some());
-    assert_eq!(pick_host(pool, 1025, 0).await.unwrap(), None);
+    assert!(pick_host_in_tx(pool, 1024, 0).await.unwrap().is_some());
+    assert_eq!(pick_host_in_tx(pool, 1025, 0).await.unwrap(), None);
     assert!(set_memory_limit_mib(pool, host, None).await.unwrap());
-    assert!(pick_host(pool, 28672, 0).await.unwrap().is_some());
+    assert!(pick_host_in_tx(pool, 28672, 0).await.unwrap().is_some());
 }
