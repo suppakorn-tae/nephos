@@ -103,6 +103,7 @@ describe('Administration overview', () => {
     expect(page.getByRole('link', { name: /^Users/ }).getAttribute('href')).toBe('/admin/users');
     expect(page.getByRole('link', { name: /^Sign-in providers/ }).getAttribute('href')).toBe('/admin/sign-in');
     expect(page.getByRole('link', { name: /^Image sources/ }).getAttribute('href')).toBe('/admin/images');
+    expect(page.getByRole('link', { name: /^Shapes/ }).getAttribute('href')).toBe('/admin/shapes');
     expect(page.getByRole('link', { name: /^IP pools/ }).getAttribute('href')).toBe('/admin/ip-pools');
   });
 

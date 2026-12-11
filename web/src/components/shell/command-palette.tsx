@@ -18,6 +18,7 @@ const ADMIN_PAGES = [
   { id: 'admin-users', label: 'Users', href: '/admin/users' },
   { id: 'admin-sign-in', label: 'Sign-in providers', href: '/admin/sign-in' },
   { id: 'admin-settings', label: 'Administration settings', href: '/admin/settings' },
+  { id: 'admin-shapes', label: 'Shapes', href: '/admin/shapes' },
   { id: 'admin-images', label: 'Image sources', href: '/admin/images' },
   { id: 'admin-provisioning', label: 'Provisioning statistics', href: '/admin/provisioning' },
 ];
