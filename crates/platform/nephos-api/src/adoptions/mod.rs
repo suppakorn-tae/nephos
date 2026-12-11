@@ -111,6 +111,8 @@ pub enum AdoptionError {
     Missing(&'static str),
     #[error("the Proxmox connection is unavailable")]
     Unavailable,
+    #[error("private address allocation is contended")]
+    AddressContended,
 }
 
 impl IntoResponse for AdoptionError {
@@ -120,6 +122,7 @@ impl IntoResponse for AdoptionError {
             Self::Sql(error) => return Error::from(error).into_response(),
             Self::Missing(_) => StatusCode::NOT_FOUND,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AddressContended => StatusCode::SERVICE_UNAVAILABLE,
         };
         (
             status,
@@ -215,13 +218,23 @@ pub async fn start(
         .ok_or(AdoptionError::Missing(
             "adoption source not found in the pool",
         ))?;
-    let mut tx = state.db().pool().begin().await?;
-    let (adoption, vm) =
-        admission::reserve(&mut tx, &body, &source, reader.vmid_min(), caller.id()).await?;
-    let operation = Uuid::now_v7();
-    enqueue(&mut tx, vm, operation, PREPARE_ACTION, caller.id()).await?;
-    tx.commit().await?;
-    Ok(accepted(adoption, operation))
+    for _ in 0..512 {
+        let mut tx = state.db().pool().begin().await?;
+        let (adoption, vm) =
+            match admission::reserve(&mut tx, &body, &source, reader.vmid_min(), caller.id()).await
+            {
+                Err(AdoptionError::AddressContended) => {
+                    tx.rollback().await?;
+                    continue;
+                }
+                result => result?,
+            };
+        let operation = Uuid::now_v7();
+        enqueue(&mut tx, vm, operation, PREPARE_ACTION, caller.id()).await?;
+        tx.commit().await?;
+        return Ok(accepted(adoption, operation));
+    }
+    Err(AdoptionError::AddressContended)
 }
 
 async fn ensure_available(

@@ -1,6 +1,6 @@
 //! Reserve the pending Virtual Machine and source slot in the admission transaction.
 
-use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in};
+use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vm_address_in, allocate_vmid_in};
 use nephos_prov_vm::MacAddress;
 use pve_client::AdoptionCandidate;
 use sqlx::PgConnection;
@@ -131,6 +131,16 @@ pub(super) async fn reserve(
          values ($1, $2, $3, $4, $5, $6, $7, $8::macaddr, 'root', 'stopped', 'stopped', false, false)",
     ).bind(vm).bind(vmid).bind(body.subnet_id).bind(storage).bind(vcpu).bind(memory).bind(disk)
         .bind(MacAddress::from_uuid(vm).as_str()).execute(&mut *conn).await?;
+    allocate_vm_address_in(conn, vm)
+        .await
+        .map_err(|error| match error {
+            nephos_ipam::Error::Exhausted(_) => {
+                Error::Conflict("destination subnet has no free private addresses").into()
+            }
+            nephos_ipam::Error::Contended(_) => AdoptionError::AddressContended,
+            nephos_ipam::Error::Sql(error) => AdoptionError::Sql(error),
+            other => Error::Internal(other.to_string()).into(),
+        })?;
     sqlx::query("update adoptions set vm_id = $2 where id = $1")
         .bind(adoption)
         .bind(vm)
@@ -140,12 +150,10 @@ pub(super) async fn reserve(
 }
 
 async fn check_subnet(conn: &mut PgConnection, body: &StartAdoption) -> Result<(), AdoptionError> {
-    let (project, ready, has_address): (Uuid, bool, bool) = sqlx::query_as(
+    let (project, ready): (Uuid, bool) = sqlx::query_as(
         "select r.project_id,
                 r.phase = 'ready' and r.deleting_at is null and
-                v.phase = 'ready' and v.deleting_at is null and v.project_id = r.project_id,
-                (select count(*) from virtual_machines m
-                 where m.subnet_id = s.id and m.private_ip is not null) < 252
+                v.phase = 'ready' and v.deleting_at is null and v.project_id = r.project_id
          from subnets s join resources r on r.id = s.id
          join resources v on v.id = s.vpc_id where s.id = $1 for share of r, v",
     )
@@ -153,7 +161,7 @@ async fn check_subnet(conn: &mut PgConnection, body: &StartAdoption) -> Result<(
     .fetch_optional(conn)
     .await?
     .ok_or(AdoptionError::Missing("destination subnet not found"))?;
-    if project != body.project_id || !ready || !has_address {
+    if project != body.project_id || !ready {
         return Err(
             Error::Conflict("destination subnet is outside the project or unavailable").into(),
         );

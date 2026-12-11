@@ -40,7 +40,7 @@ impl AdoptionReader for Reader {
 
     async fn candidate(&self, vmid: u32) -> nephos_prov_vm::Result<Option<AdoptionCandidate>> {
         self.check_adoption_ready().await?;
-        Ok((vmid == 9001).then(|| AdoptionCandidate {
+        Ok((vmid == 9001 || vmid == 9002).then(|| AdoptionCandidate {
             vmid,
             name: None,
             node: "node-1".into(),
@@ -379,7 +379,7 @@ async fn admission_reserves_a_stopped_vm_and_one_prepare_job() {
     let adoption = uuid(&accepted, "adoption_id");
     let reserved: (Uuid, i32, String, bool) = sqlx::query_as(
         "select r.id, v.vmid, a.source_node, v.image_build_id is null and v.desired_power = 'stopped'
-                and r.phase = 'pending'
+                and r.phase = 'pending' and host(v.private_ip) = '10.10.40.3'
          from jobs j join resources r on r.id = j.resource_id join operations o on o.id = j.operation_id
          join virtual_machines v on v.id = r.id join adoptions a on a.vm_id = v.id
          where o.id = $1 and a.id = $2 and o.action = 'adoption_prepare'",
@@ -421,6 +421,64 @@ async fn admission_reserves_a_stopped_vm_and_one_prepare_job() {
 }
 
 #[tokio::test]
+async fn concurrent_admissions_reserve_the_last_address_without_leaks() {
+    let Some(server) = Server::new(true, true).await else {
+        return;
+    };
+    let first = server.fixture().await;
+    let project = uuid(&first, "project_id");
+    let subnet = uuid(&first, "subnet_id");
+    sqlx::query(
+        "with ids as (select n, gen_random_uuid() as id from generate_series(3, 253) n),
+         resources_inserted as (
+           insert into resources (id, project_id, kind, name)
+           select id, $1, 'vm', 'occupied-' || n from ids returning id
+         ), vmids_inserted as (
+           insert into vmids (vmid, purpose) select 30000 + n, 'vm' from ids returning vmid
+         )
+         insert into virtual_machines (id, vmid, subnet_id, boot_storage_class_id,
+             vcpu, memory_mib, boot_disk_gib, mac_address, login_user, private_ip)
+         select ids.id, 30000 + ids.n, $2, (select id from storage_classes limit 1),
+             1, 256, 1, ('02:00:00:00:01:' || lpad(to_hex(ids.n), 2, '0'))::macaddr,
+             'root', ('10.10.40.' || ids.n)::inet
+         from ids join resources_inserted r on r.id = ids.id
+         join vmids_inserted v on v.vmid = 30000 + ids.n",
+    )
+    .bind(project)
+    .bind(subnet)
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let mut second = first.clone();
+    second["source_vmid"] = json!(9002);
+    second["name"] = json!("adopted-two");
+    let (a, b) = tokio::join!(server.start(first), server.start(second));
+    let (winner, loser) = if a.0 == StatusCode::ACCEPTED {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.0, StatusCode::ACCEPTED, "{:?}", winner.1);
+    assert_eq!(loser.0, StatusCode::CONFLICT, "{:?}", loser.1);
+    assert_eq!(
+        loser.1["error"],
+        "destination subnet has no free private addresses"
+    );
+    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from adoptions), (select count(*) from jobs),
+         (select count(*) from operations), (select count(*) from vmids),
+         (select count(*) from virtual_machines where private_ip is not null)",
+    )
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1, 252, 252));
+    let ip: String = sqlx::query_scalar("select host(v.private_ip) from adoptions a join virtual_machines v on v.id = a.vm_id where a.id = $1")
+        .bind(uuid(&winner.1, "adoption_id")).fetch_one(server.pool()).await.unwrap();
+    assert_eq!(ip, "10.10.40.254");
+}
+
+#[tokio::test]
 async fn refuses_missing_or_unverified_admission_inputs() {
     let Some(server) = Server::new(true, true).await else {
         return;
@@ -428,7 +486,7 @@ async fn refuses_missing_or_unverified_admission_inputs() {
     let body = server.fixture().await;
     for (field, value, status) in [
         ("source_vmid", json!(99), StatusCode::BAD_REQUEST),
-        ("source_vmid", json!(9002), StatusCode::NOT_FOUND),
+        ("source_vmid", json!(9003), StatusCode::NOT_FOUND),
         ("project_id", json!(Uuid::now_v7()), StatusCode::NOT_FOUND),
         ("subnet_id", json!(Uuid::now_v7()), StatusCode::NOT_FOUND),
     ] {
