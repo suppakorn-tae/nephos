@@ -42,6 +42,7 @@ mod sdn;
 mod storage;
 mod task;
 mod types;
+mod volume_storage;
 
 pub use adoption::AdoptionCandidate;
 pub use agent::{
