@@ -61,6 +61,7 @@ mod test_support;
 mod tests;
 pub(crate) mod tokens;
 pub mod totp;
+pub(crate) mod totp_login;
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use admin::{__path_create_user, __path_list_users, __path_reset_password, __path_update_user};
@@ -90,6 +91,9 @@ pub use shapes::{
     create_shape_or_series, delete_shape_or_series, list_shapes, set_default_shape,
     update_shape_or_series,
 };
+#[allow(unused_imports)] // the utoipa path item, registered in `crate::openapi`
+pub use totp_login::__path_login_totp;
+pub use totp_login::{TotpLoginRequest, TotpRequired, login_totp};
 
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};
@@ -115,6 +119,7 @@ use crate::sse::Visibility;
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(login::LOGIN_PATH, post(login::login))
+        .route(totp_login::LOGIN_TOTP_PATH, post(totp_login::login_totp))
         .route(login::LOGOUT_PATH, post(login::logout))
         .route(login::ME_PATH, get(login::me))
         .route(login::PASSWORD_PATH, post(login::change_password))

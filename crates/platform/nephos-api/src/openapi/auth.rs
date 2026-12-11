@@ -6,6 +6,7 @@ use utoipa::OpenApi;
 #[openapi(
     paths(
         crate::auth::login,
+        crate::auth::login_totp,
         crate::auth::logout,
         crate::auth::me,
         crate::auth::change_password,
@@ -29,6 +30,8 @@ use utoipa::OpenApi;
         crate::profile::update_profile,
     ),
     components(schemas(
+        crate::auth::TotpLoginRequest,
+        crate::auth::TotpRequired,
         crate::auth::tokens::ApiTokenView,
         crate::auth::tokens::CreateTokenRequest,
         crate::auth::tokens::CreateTokenResponse,

@@ -2250,7 +2250,7 @@
           "auth"
         ],
         "summary": "`POST /api/auth/login` — sign in with a local password.",
-        "description": "On success the answer sets the `__Host-nephos` session cookie (host-only,\n`Secure`, `HttpOnly`, `SameSite=Strict`, EP-08) with a fresh random token\nand returns the user. A session cookie the request already carried is\nreplaced, so a token planted before sign-in is useless (session fixation).\n\nFailed attempts are rate limited per username and per (username, client\naddress); over the limit the answer is `429` with `Retry-After`.",
+        "description": "An **unenrolled** account gets the existing answer: the `__Host-nephos`\nsession cookie (host-only, `Secure`, `HttpOnly`, `SameSite=Strict`,\nEP-08) with a fresh random token and the user. A session cookie the\nrequest already carried is replaced, so a token planted before sign-in\nis useless (session fixation), and any pending challenge cookie is\ncleared — a password-only `200` never leaves one behind.\n\nAn **enrolled** account (#594) gets `202` and only the pending\n`__Host-nephos-totp` cookie after the password verified: the sign-in\nfinishes at `POST /api/auth/login/totp`. Both answers carry\n`Cache-Control: no-store`.\n\nFailed attempts are rate limited per username and per (username, client\naddress); over the limit the answer is `429` with `Retry-After`.",
         "operationId": "login",
         "requestBody": {
           "content": {
@@ -2269,6 +2269,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Second factor required; the answer sets the pending cookie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpRequired"
                 }
               }
             }
@@ -2306,13 +2316,95 @@
         }
       }
     },
+    "/api/auth/login/totp": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/auth/login/totp` — complete a pending password sign-in.",
+        "description": "The pending cookie is the credential: without it a request answers\n`401`, and a request that carries only a bearer API token answers\n`403` — a bearer alone never completes a sign-in. The body must carry\nexactly one factor; malformed, mixed or unknown input answers `400`\n(auth routes take no credentials in URLs). A wrong or replayed factor\nanswers `401`, a limited one `429` with `Retry-After`, and a stale\nchallenge `401` with the pending cookie cleared.",
+        "operationId": "login_totp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TotpLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in; the answer sets the session cookie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The pending sign-in is missing, stale, or the factor is wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only a bearer token cannot complete a sign-in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed attempts; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The sign-in could not be completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/logout": {
       "post": {
         "tags": [
           "auth"
         ],
         "summary": "`POST /api/auth/logout` — end the session and clear the cookie.",
-        "description": "Anonymous requests also receive `204`, so signing out twice is harmless.",
+        "description": "Any pending challenge (#594) is invalidated too: the store's\n`cancel_totp_login` deletes exactly its digest without authenticating\nit, repeatably and without error when it is already absent, and the\npending cookie is cleared. Anonymous requests also receive `204`, so\nsigning out twice is harmless.",
         "operationId": "logout",
         "responses": {
           "204": {
@@ -7886,6 +7978,47 @@
           "light",
           "dark"
         ]
+      },
+      "TotpLoginRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/auth/login/totp`: exactly one of the two fields.",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The six-digit TOTP code, when the authenticator factor is used."
+          },
+          "recovery_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A recovery code, when the recovery factor is used."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TotpRequired": {
+        "type": "object",
+        "description": "Body of the `202` challenge answer of `POST /api/auth/login`.",
+        "required": [
+          "totp_required",
+          "expires_in"
+        ],
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How long the pending challenge stays valid, in seconds.",
+            "minimum": 0
+          },
+          "totp_required": {
+            "type": "boolean",
+            "description": "Always `true`: the password checked out, the factor is next."
+          }
+        }
       },
       "UpdateHostRequest": {
         "type": "object",
