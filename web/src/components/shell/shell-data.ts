@@ -29,7 +29,15 @@ export async function loadCurrentUser(): Promise<ShellUser> {
     const client = createNephosClient({
       baseUrl: DEFAULT_API_URL,
       fetch: async (input, init) => {
-        const headers = new Headers(init?.headers);
+        // openapi-fetch calls this wrapper as fetch(request, undefined): the
+        // real headers (Content-Type, Accept, …) live on the Request object.
+        // Per the fetch spec, init.headers REPLACES that list, so building the
+        // headers from init alone would strip them (axum's Json extractor
+        // answers 415 without Content-Type). Source the effective headers from
+        // the Request when the input is one.
+        const headers = new Headers(
+          input instanceof Request ? input.headers : init?.headers,
+        );
         if (session) {
           headers.set('Cookie', `${SESSION_COOKIE}=${session.value}`);
         }
