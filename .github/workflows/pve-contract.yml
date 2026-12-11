@@ -109,9 +109,26 @@ jobs:
         run: |
           ci/pve/boot.sh
           ci/pve/provision.sh
+      - name: Grant nested volume contract permissions
+        run: |
+          . ci/pve/lib.sh
+          # The volume guard audits every guest, but only the disposable volume
+          # test guest needs command execution through its agent.
+          pve_ssh 'set -eu
+            test "$(hostname -s)" = pve-contract
+            pveum role add ContractVolumeAudit --privs VM.Audit
+            pveum role add ContractVolumeAgent --privs VM.GuestAgent.Unrestricted
+            for principal in --users --tokens; do
+              id=nephos@pve
+              if [ "$principal" = --tokens ]; then id="$id!panel"; fi
+              pveum acl modify /vms --roles ContractVolumeAudit "$principal" "$id"
+              pveum acl modify /vms/19023 --roles ContractVolumeAgent "$principal" "$id"
+            done'
       - name: Contract tests
         run: |
-          cargo test -p pve-client --features contract --test contract --locked -- --nocapture
+          # The volume guard scans every guest config. Keep that scan from
+          # racing guest creation and destroy in other contract tests.
+          cargo test -p pve-client --features contract --test contract --locked -- --nocapture --test-threads=1
           cargo test -p nephos-prov-image --features contract --test contract --locked -- --nocapture
 
       - name: Smoke test nephos-node unit sandbox

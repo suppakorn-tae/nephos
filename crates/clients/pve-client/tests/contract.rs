@@ -35,6 +35,8 @@ use pve_client::{
 
 #[path = "contract/adoption_cases.rs"]
 mod adoption_cases;
+#[path = "contract_volume.rs"]
+mod contract_volume;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("contract tests need {name}"))
