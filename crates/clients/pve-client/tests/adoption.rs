@@ -228,6 +228,89 @@ async fn selected_candidate_propagates_upstream_errors() {
 const SOURCE_UUID: &str = "12345678-1234-4234-8234-123456789abc";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
 
+#[tokio::test]
+async fn retirement_refuses_writes_even_for_verified_guests() {
+    let f = clone_fake().await;
+    f.pool(&[9001, 10001]).vm(9001, None, false)
+        .on("GET", "/nodes/node-1/qemu/9001/config?current=1", json!({"smbios1":format!("uuid={SOURCE_UUID}"),"digest":DIGEST}))
+        .on("GET", "/nodes/node-1/qemu/10001/config?current=1", json!({"smbios1":format!("uuid={COPY_UUID}"),"vmgenid":COPY_GENID,"tags":"nephos-managed"}));
+    let req = pve_client::ConfirmedAdoptionSource {
+        source_vmid: 9001,
+        source_identity: clone_request().source_identity,
+        copy_vmid: 10001,
+        copy_identity: copy_identity(),
+    };
+    let client = f.client();
+    assert!(client.stop_adoption_source(&req).await.unwrap().is_none());
+    assert!(client.stop_adoption_source(&req).await.unwrap().is_none());
+    assert!(client.delete_adoption_source(&req).await.is_err());
+    f.vm(9001, None, true);
+    assert!(client.stop_adoption_source(&req).await.is_err());
+    assert!(client.delete_adoption_source(&req).await.is_err());
+    assert!(f.mutations().is_empty());
+    assert!(
+        f.requests()
+            .iter()
+            .any(|r| r.path.ends_with("/9001/config") && r.query == "current=1")
+    );
+    assert!(
+        f.requests()
+            .iter()
+            .any(|r| r.path.ends_with("/10001/config") && r.query == "current=1")
+    );
+}
+
+#[tokio::test]
+async fn retirement_refuses_missing_or_changed_evidence_without_writes() {
+    for scenario in [
+        "source_missing",
+        "copy_missing",
+        "source_changed",
+        "copy_changed",
+        "source_tagged",
+        "same_guest",
+    ] {
+        let f = clone_fake().await;
+        f.pool(&[9001, 10001]).vm(9001, None, false)
+            .on("GET", "/nodes/node-1/qemu/9001/config?current=1", json!({"smbios1":format!("uuid={SOURCE_UUID}"),"digest":DIGEST}))
+            .on("GET", "/nodes/node-1/qemu/10001/config?current=1", json!({"smbios1":format!("uuid={COPY_UUID}"),"vmgenid":COPY_GENID,"tags":"nephos-managed"}));
+        let mut req = pve_client::ConfirmedAdoptionSource {
+            source_vmid: 9001,
+            source_identity: clone_request().source_identity,
+            copy_vmid: 10001,
+            copy_identity: copy_identity(),
+        };
+        match scenario {
+            "source_missing" => {
+                f.pool(&[10001]);
+            }
+            "copy_missing" => {
+                f.pool(&[9001]);
+            }
+            "source_changed" => req.source_identity.config_digest = "0".repeat(40),
+            "copy_changed" => req.copy_identity.vmgenid = SOURCE_UUID.parse().unwrap(),
+            "source_tagged" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/9001/config?current=1",
+                    json!({"tags":"nephos-managed"}),
+                );
+            }
+            "same_guest" => req.copy_vmid = req.source_vmid,
+            _ => unreachable!(),
+        }
+        assert!(
+            f.client().stop_adoption_source(&req).await.is_err(),
+            "{scenario}"
+        );
+        assert!(
+            f.client().delete_adoption_source(&req).await.is_err(),
+            "{scenario}"
+        );
+        assert!(f.mutations().is_empty(), "{scenario}");
+    }
+}
+
 fn clone_request() -> pve_client::AdoptionCloneRequest {
     pve_client::AdoptionCloneRequest {
         adoption_id: "0190e0a0-0000-7000-8000-000000000001".parse().unwrap(),

@@ -11,6 +11,9 @@ use crate::types::Vm;
 use crate::{Error, GuardViolation, PveClient, Result, Upid, VmidOccupancy};
 use reqwest::Method;
 
+mod retire;
+pub use retire::ConfirmedAdoptionSource;
+
 const SOURCE_VMIDS: std::ops::RangeInclusive<u32> = 100..=999_999_999;
 
 /// A source VM made available for adoption by moving it into the Nephos pool.
