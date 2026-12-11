@@ -6,7 +6,7 @@ use crate::spec::DesiredPower;
 use nephos_core::condition::Condition;
 use nephos_core::ids::{ProjectId, ResourceId};
 use nephos_core::kinds::Kind;
-use nephos_sched::{Placement, PlacementError, Reason, Thresholds};
+use nephos_sched::{ClusterLimits, Placement, PlacementError, Reason, Thresholds};
 use nephos_store::{DEFAULT_VM_MEMORY_OVERHEAD_MIB, hosts};
 use nephos_store::{Database, TestDatabase};
 use time::OffsetDateTime;
@@ -569,9 +569,9 @@ async fn choose_placement(pool: &sqlx::PgPool, vm: &VmRow) -> Placement {
     let candidates = hosts::candidates(pool, DEFAULT_VM_MEMORY_OVERHEAD_MIB)
         .await
         .unwrap();
-    nephos_sched::place(&candidates, &request, Thresholds::default()).unwrap()
+    let limits = ClusterLimits::default();
+    nephos_sched::place(&candidates, &request, Thresholds::default(), limits).unwrap()
 }
-
 async fn record_placement(pool: &sqlx::PgPool, id: Uuid, placement: &Placement) -> row::Placed {
     let mut vm = row::load(pool, id).await.unwrap().unwrap();
     row::set_placement(

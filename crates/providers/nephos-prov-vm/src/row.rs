@@ -4,7 +4,7 @@
 //! guarded, idempotent statement, so a retry after a crash sees the same
 //! values and applies nothing twice.
 
-use nephos_sched::{Placement, PlacementError, Thresholds};
+use nephos_sched::{ClusterLimits, Placement, PlacementError, Thresholds};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
@@ -150,7 +150,12 @@ pub async fn set_placement(
                 .await?
                 .into_iter()
                 .collect();
-        nephos_sched::place(&[host], &request, Thresholds::default())
+        nephos_sched::place(
+            &[host],
+            &request,
+            Thresholds::default(),
+            ClusterLimits::default(),
+        )
     } else {
         Err(PlacementError::UnknownHost)
     };

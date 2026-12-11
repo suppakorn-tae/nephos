@@ -49,7 +49,15 @@ fn req() -> Request {
 }
 
 fn run(hosts: &[Candidate], r: &Request) -> Result<Placement, PlacementError> {
-    place(hosts, r, Thresholds::default())
+    place(hosts, r, Thresholds::default(), ClusterLimits::default())
+}
+
+fn run_with_limits(
+    hosts: &[Candidate],
+    r: &Request,
+    limits: ClusterLimits,
+) -> Result<Placement, PlacementError> {
+    place(hosts, r, Thresholds::default(), limits)
 }
 
 fn reason_of(res: Result<Placement, PlacementError>) -> Reason {
@@ -392,8 +400,16 @@ fn thresholds_are_settings() {
         refuse_percent: 50,
         warn_percent: 60,
     };
-    assert!(place(&[h.clone()], &req(), strict).is_err());
-    assert!(place(&[h], &req(), Thresholds::default()).is_ok());
+    assert!(place(&[h.clone()], &req(), strict, ClusterLimits::default()).is_err());
+    assert!(
+        place(
+            &[h],
+            &req(),
+            Thresholds::default(),
+            ClusterLimits::default()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -424,4 +440,152 @@ fn storage_level_against_thresholds() {
         disk_limit_gib: None,
     };
     assert_eq!(storage_level(&unseen, t), StorageLevel::Refusing);
+}
+
+#[test]
+fn cluster_cpu_thread_limit_refuses_when_exceeded() {
+    // Cluster-wide used vCPU is 0, the new VM needs 2, the cap is 1 thread.
+    let h = host(1);
+    assert_eq!(
+        reason_of(run_with_limits(
+            &[h],
+            &req(),
+            ClusterLimits {
+                cpu_threads: Some(1),
+                ..ClusterLimits::default()
+            }
+        )),
+        Reason::ClusterOverLimit {
+            kind: "cpu threads",
+            used: 0,
+            requested: 2,
+            limit: 1,
+        }
+    );
+}
+
+#[test]
+fn cluster_cpu_thread_limit_at_the_limit_passes() {
+    // Exactly at the cap is fine: strict "greater than" only.
+    let h = host(1);
+    assert!(
+        run_with_limits(
+            &[h],
+            &req(),
+            ClusterLimits {
+                cpu_threads: Some(2),
+                ..ClusterLimits::default()
+            }
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn cluster_limit_unset_keeps_old_behaviour() {
+    // No cluster limit: placement behaves as before.
+    let h = host(1);
+    assert!(run_with_limits(&[h], &req(), ClusterLimits::default()).is_ok());
+}
+
+#[test]
+fn cluster_memory_limit_refuses_when_exceeded() {
+    // Two hosts with 20 GiB used each: 40000 + 2000 MiB > 41000 MiB cap,
+    // even though both hosts have free memory per-host.
+    let mut a = host(1);
+    a.used_memory_mib = 20000;
+    let mut b = host(2);
+    b.used_memory_mib = 20000;
+    let mut r = req();
+    r.memory_mib = 2000;
+    match run_with_limits(
+        &[a, b],
+        &r,
+        ClusterLimits {
+            memory_mib: Some(41000),
+            ..ClusterLimits::default()
+        },
+    ) {
+        Err(PlacementError::NoCapacity(v)) => {
+            assert_eq!(v.len(), 2);
+            let want = Reason::ClusterOverLimit {
+                kind: "memory",
+                used: 40000,
+                requested: 2000,
+                limit: 41000,
+            };
+            assert_eq!(v[0], (id(1), want.clone()));
+            assert_eq!(v[1], (id(2), want));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn cluster_disk_limit_refuses_when_exceeded() {
+    // host(1)'s storage has 100 GiB used; the 20 GiB disk would take the
+    // cluster to 120 GiB, past the 110 GiB cap.
+    let h = host(1);
+    assert_eq!(
+        reason_of(run_with_limits(
+            &[h],
+            &req(),
+            ClusterLimits {
+                disk_bytes: Some(110 * GIB),
+                ..ClusterLimits::default()
+            }
+        )),
+        Reason::ClusterOverLimit {
+            kind: "disk",
+            used: 100 * GIB,
+            requested: 20 * GIB,
+            limit: 110 * GIB,
+        }
+    );
+}
+
+#[test]
+fn cluster_disk_limit_at_the_limit_passes() {
+    let h = host(1);
+    assert!(
+        run_with_limits(
+            &[h],
+            &req(),
+            ClusterLimits {
+                disk_bytes: Some(120 * GIB),
+                ..ClusterLimits::default()
+            }
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn cluster_limit_refuses_every_host() {
+    // Each host fits per-host, but the cluster CPU thread cap is 1 and the
+    // VM needs 2 vCPUs: every host is refused with the cluster reason.
+    match run_with_limits(
+        &[host(1), host(2)],
+        &req(),
+        ClusterLimits {
+            cpu_threads: Some(1),
+            ..ClusterLimits::default()
+        },
+    ) {
+        Err(PlacementError::NoCapacity(v)) => {
+            assert_eq!(v.len(), 2);
+            let want = (
+                id(1),
+                Reason::ClusterOverLimit {
+                    kind: "cpu threads",
+                    used: 0,
+                    requested: 2,
+                    limit: 1,
+                },
+            );
+            assert_eq!(v[0], want);
+            assert_eq!(v[1], (id(2), want.1));
+        }
+        other => panic!("{other:?}"),
+    }
 }
