@@ -25,6 +25,16 @@ async fn test_db() -> Option<(TestDatabase, PgPool)> {
     Some((test, pool))
 }
 
+/// A mutating call the fake received: (method, vmid). Repairs must never
+/// ask the fake to mutate Proxmox for report-only kinds -- and the read-only
+/// `ProxmoxSource` cannot ask it to mutate at all (ISO-01); executing
+/// recreate/re-apply on Proxmox awaits a write-capable source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MutatingCall {
+    method: String,
+    vmid: u32,
+}
+
 /// A fake Proxmox source: models `PveClient::list_vms`, which already filters
 /// to Nephos-managed VMs (pool member, tag, in-range VMID). The fake records
 /// every call so tests can assert the detector only ever reads the Nephos set
@@ -33,6 +43,7 @@ async fn test_db() -> Option<(TestDatabase, PgPool)> {
 struct FakeProxmox {
     vms: Arc<Mutex<Vec<VmSummary>>>,
     calls: Arc<Mutex<Vec<String>>>,
+    mutating: Arc<Mutex<Vec<MutatingCall>>>,
 }
 
 impl FakeProxmox {
@@ -46,6 +57,42 @@ impl FakeProxmox {
 
     fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("fake lock").clone()
+    }
+
+    #[expect(dead_code)]
+    fn record_mutating(&self, method: &str, vmid: u32) {
+        self.mutating.lock().expect("fake lock").push(MutatingCall {
+            method: method.into(),
+            vmid,
+        });
+    }
+
+    /// Mutating calls recorded so far, in order. Tests assert this stays
+    /// empty: report-only kinds never write, and repair itself drives
+    /// Proxmox only through the read-only `ProxmoxSource`.
+    fn mutating_calls(&self) -> Vec<MutatingCall> {
+        self.mutating.lock().expect("fake lock").clone()
+    }
+
+    // Async recording methods mirroring the guarded pve-client calls a repair
+    // would make (create, re-configure, delete, stop). The read-only
+    // `ProxmoxSource` trait does not expose them; they exist so the fake can
+    // prove it was never asked to mutate.
+    #[expect(dead_code)]
+    async fn create_vm(&self, vmid: u32, _name: &str) {
+        self.record_mutating("create_vm", vmid);
+    }
+    #[expect(dead_code)]
+    async fn set_vm_config(&self, vmid: u32, _key: &str) {
+        self.record_mutating("set_vm_config", vmid);
+    }
+    #[expect(dead_code)]
+    async fn delete_vm(&self, vmid: u32) {
+        self.record_mutating("delete_vm", vmid);
+    }
+    #[expect(dead_code)]
+    async fn stop_vm(&self, vmid: u32) {
+        self.record_mutating("stop_vm", vmid);
     }
 }
 
@@ -260,4 +307,121 @@ async fn non_nephos_guest_is_never_flagged() {
     assert!(drift_kinds(&pool).await.is_empty());
     // The detector reads the Nephos set once; it never probes individual guests.
     assert_eq!(fake.calls(), vec!["list_vms"]);
+}
+
+/// The repairs recorded in the audit log, in order: (`drift_kind`, `repair`).
+async fn repaired_rows(pool: &PgPool) -> Vec<(String, String)> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select detail->>'drift_kind', detail->>'repair'
+         from audit_log
+         where action = 'drift.repaired'
+         order by id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read audit log");
+    rows
+}
+
+/// Total rows currently in the audit log.
+async fn audit_count(pool: &PgPool) -> i64 {
+    let (count,): (i64,) = sqlx::query_as("select count(*) from audit_log")
+        .fetch_one(pool)
+        .await
+        .expect("count audit log");
+    count
+}
+
+#[tokio::test]
+async fn missing_drift_is_recreated_once() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let (id, project_id) = insert_vm_resource(&pool, 10_001, "vm-one").await;
+
+    // The database knows the VM but Proxmox does not: recreate is the rule.
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![]);
+
+    let n = repair_once(&pool, &fake).await.expect("repair pass");
+    assert_eq!(n, 1, "the missing VM is repaired once");
+
+    let rows = repaired_rows(&pool).await;
+    assert_eq!(rows, vec![("missing".into(), "recreate".into())]);
+
+    // The recreated record targets the DB resource and carries its project.
+    let target: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select target_id, project_id from audit_log where action = 'drift.repaired'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read audit log");
+    assert_eq!(target, Some((Some(id), Some(project_id))));
+
+    // Acting twice on the same drift is a no-op: the rule acted once.
+    let n = repair_once(&pool, &fake).await.expect("second repair pass");
+    assert_eq!(n, 0, "recreate does not repeat");
+    assert_eq!(
+        repaired_rows(&pool).await.len(),
+        1,
+        "no duplicate repair row"
+    );
+
+    // No Proxmox mutation through the read-only source.
+    assert!(fake.mutating_calls().is_empty());
+}
+
+#[tokio::test]
+async fn changed_drift_is_reapplied_once() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    insert_vm_resource(&pool, 10_003, "vm-three-old").await;
+
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![vm_summary(10_003, "vm-three-new")]);
+
+    let n = repair_once(&pool, &fake).await.expect("repair pass");
+    assert_eq!(n, 1, "the changed VM is re-applied once");
+
+    assert_eq!(
+        repaired_rows(&pool).await,
+        vec![("changed".into(), "re-apply".into())]
+    );
+
+    // Acting twice on the same drift is a no-op: the rule acted once.
+    let n = repair_once(&pool, &fake).await.expect("second repair pass");
+    assert_eq!(n, 0, "re-apply does not repeat");
+    assert_eq!(
+        repaired_rows(&pool).await.len(),
+        1,
+        "no duplicate repair row"
+    );
+    assert!(fake.mutating_calls().is_empty());
+}
+
+#[tokio::test]
+async fn extra_drift_is_report_only() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    // The database knows nothing; Proxmox has a Nephos-managed VM. Deleting
+    // it is destructive and the `extra` kind does not mark deletion safe:
+    // report-only, nothing is written.
+
+    let before = audit_count(&pool).await;
+
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![vm_summary(10_002, "vm-two")]);
+
+    let n = repair_once(&pool, &fake).await.expect("repair pass");
+    assert_eq!(n, 0, "extra is report-only: nothing repaired");
+    let n = repair_once(&pool, &fake).await.expect("second repair pass");
+    assert_eq!(n, 0, "still nothing on a second pass");
+
+    // Report-only kinds never write: the audit log is unchanged and the fake
+    // Proxmox source records no mutating calls.
+    assert_eq!(audit_count(&pool).await, before, "audit log unchanged");
+    assert!(repaired_rows(&pool).await.is_empty());
+    assert!(fake.mutating_calls().is_empty());
 }

@@ -46,6 +46,12 @@ impl DriftKind {
     }
 }
 
+/// Drift repair: one repair rule per drift kind (`recreate`, `re-apply`,
+/// report-only). [`repair_once`] applies each rule once per finding and lets
+/// report-only kinds never write.
+mod repair;
+pub use repair::{RepairRule, repair_once};
+
 /// A VM as known to the database.
 #[derive(Debug, sqlx::FromRow)]
 struct DbVm {
