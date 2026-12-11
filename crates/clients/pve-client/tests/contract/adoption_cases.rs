@@ -20,11 +20,13 @@ struct Fixture {
     client: PveClient,
     source: u32,
     copy: u32,
+    bridge: &'static str,
+    bridge_created: bool,
     task: Option<Upid>,
 }
 
 impl Fixture {
-    fn new(source: u32, copy: u32) -> Self {
+    fn new(source: u32, copy: u32, bridge: &'static str) -> Self {
         let url = url::Url::parse(&env("PVE_CONTRACT_URL")).unwrap();
         assert_eq!(url.host_str(), Some("127.0.0.1"));
         assert_eq!(env("PVE_CONTRACT_NODE"), "pve-contract");
@@ -32,6 +34,8 @@ impl Fixture {
             client: client(),
             source,
             copy,
+            bridge,
+            bridge_created: false,
             task: None,
         };
         for vmid in [source, copy] {
@@ -106,14 +110,21 @@ impl Fixture {
         }
         let copy = self.cleanup_guest(self.copy);
         let source = self.cleanup_guest(self.source);
+        let bridge = if self.bridge_created {
+            self.ssh(&format!("ip link delete dev {}", self.bridge))
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
         if let Err(panic) = outcome {
-            for error in [copy, source].into_iter().filter_map(Result::err) {
+            for error in [copy, source, bridge].into_iter().filter_map(Result::err) {
                 eprintln!("adoption fixture cleanup: {error}");
             }
             std::panic::resume_unwind(panic);
         }
         copy.unwrap();
         source.unwrap();
+        bridge.unwrap();
     }
 
     fn disk_command(
@@ -141,7 +152,7 @@ impl Fixture {
              --smbios1 uuid={uuid} --vmgenid {uuid} --memory 128 --cores 1 --cpu qemu64 \
              --kvm 0 --ostype l26 --scsihw virtio-scsi-single --serial0 socket \
              --scsi0 {STORAGE}:1 --scsi1 {STORAGE}:1 \
-             --net0 virtio=02:00:00:00:00:10,link_down=1 \
+             --net0 virtio=02:00:00:00:00:10,bridge=vmbr0,link_down=1 \
              --net1 e1000=02:00:00:00:00:11,bridge=vmbr0,link_down=1"
         ))
         .unwrap();
@@ -193,6 +204,14 @@ impl Fixture {
         &mut self,
         source: &AdoptionCandidate,
     ) -> (AdoptionCloneRequest, Upid, AdoptionCopyIdentity) {
+        // Live cloning warns if the original tap has no bridge. Keep both
+        // original NICs attached with links down and rewire only the copy.
+        self.ssh(&format!("ip link add {} type bridge", self.bridge))
+            .unwrap();
+        self.bridge_created = true;
+        self.ssh(&format!("ip link set dev {} up", self.bridge))
+            .unwrap();
+        let network = self.network();
         let adoption_id = Uuid::now_v7();
         let req = AdoptionCloneRequest {
             adoption_id,
@@ -217,7 +236,7 @@ impl Fixture {
 
         for _ in 0..2 {
             assert!(
-                c.configure_adoption_copy(&req, &task, &identity, &NETWORK)
+                c.configure_adoption_copy(&req, &task, &identity, &network)
                     .await
                     .unwrap(),
                 "preparation keeps the copy fenced by its adoption marker"
@@ -225,7 +244,7 @@ impl Fixture {
         }
         let copy = self.candidate(self.copy).await;
         assert_eq!(copy.status, "stopped");
-        assert_eq!(copy.name.as_deref(), Some(NETWORK.name));
+        assert_eq!(copy.name.as_deref(), Some(network.name));
         assert_eq!(copy.disks.len(), 2);
         for (slot, disk) in &copy.disks {
             let volume = disk.split(',').next().unwrap();
@@ -241,8 +260,12 @@ impl Fixture {
         assert_eq!(data, PAYLOAD);
         assert_eq!(copy.nics.len(), 2);
         let primary = &copy.nics["net0"];
-        assert!(primary.starts_with(&format!("virtio={}", NETWORK.mac)));
-        assert!(primary.split(',').any(|part| part == "bridge=vmbr0"));
+        assert!(primary.starts_with(&format!("virtio={}", network.mac)));
+        assert!(
+            primary
+                .split(',')
+                .any(|part| part == format!("bridge={}", network.vnet))
+        );
         assert!(primary.split(',').any(|part| part == "link_down=1"));
         let secondary = &copy.nics["net1"];
         assert!(secondary.starts_with("e1000="));
@@ -251,15 +274,14 @@ impl Fixture {
         assert_eq!(self.candidate(self.source).await, *source);
         (req, task, identity)
     }
+    fn network(&self) -> AdoptionNetwork<'static> {
+        AdoptionNetwork {
+            name: "adopted-contract",
+            vnet: self.bridge,
+            mac: "02:00:00:00:00:20",
+        }
+    }
 }
-
-// The single-node fixture's existing bridge serves as the destination network.
-// The primary starts unbridged and both NICs stay disconnected throughout.
-const NETWORK: AdoptionNetwork<'static> = AdoptionNetwork {
-    name: "adopted-contract",
-    vnet: "vmbr0",
-    mac: "02:00:00:00:00:20",
-};
 
 fn assert_refused<T: Debug>(result: pve_client::Result<T>, vmid: u32) {
     let error = result.expect_err("adoption request should fail closed");
@@ -272,7 +294,7 @@ fn assert_refused<T: Debug>(result: pve_client::Result<T>, vmid: u32) {
 
 #[tokio::test]
 async fn adoption_full_clone_rollback() {
-    let mut fixture = Fixture::new(9800, 19020);
+    let mut fixture = Fixture::new(9800, 19020, "adopt20");
     let c = fixture.client.clone();
     let outcome = AssertUnwindSafe(async {
         fixture.create_source(false);
@@ -312,7 +334,7 @@ async fn adoption_full_clone_rollback() {
 
 #[tokio::test]
 async fn adoption_confirm_retires_source() {
-    let mut fixture = Fixture::new(9801, 19021);
+    let mut fixture = Fixture::new(9801, 19021, "adopt21");
     let c = fixture.client.clone();
     let outcome = AssertUnwindSafe(async {
         fixture.create_source(true);
@@ -328,11 +350,12 @@ async fn adoption_confirm_retires_source() {
         assert_refused(c.stop_adoption_source(&retire).await, fixture.source);
 
         // Confirm uses the prepared VM's final name and then retires the source.
-        req.name = NETWORK.name.into();
+        let network = fixture.network();
+        req.name = network.name.into();
         c.finish_adoption_clone(&req, &clone, &identity)
             .await
             .unwrap();
-        c.verify_prepared_adoption_copy(&req, &clone, &identity, &NETWORK)
+        c.verify_prepared_adoption_copy(&req, &clone, &identity, &network)
             .await
             .unwrap();
         let copy = c.find_vm(fixture.copy).await.unwrap().unwrap();
