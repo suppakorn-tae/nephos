@@ -60,6 +60,8 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tokens;
+#[allow(dead_code)] // The login and enrolment handlers land in follow-up issues.
+pub(crate) mod totp;
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use admin::{__path_create_user, __path_list_users, __path_reset_password, __path_update_user};
