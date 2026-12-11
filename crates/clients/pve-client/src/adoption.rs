@@ -1,13 +1,14 @@
-//! Read-only discovery of QEMU adoption candidates in the Nephos pool.
+//! Discovery and guarded full cloning of QEMU adoption candidates.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::client::GuestKind;
+use crate::client::{GuestKind, upid_from};
 use crate::guard::valid_name;
-use crate::{Error, PveClient, Result};
+use crate::{Error, GuardViolation, PveClient, Result, Upid, VmidOccupancy};
+use reqwest::Method;
 
 const SOURCE_VMIDS: std::ops::RangeInclusive<u32> = 100..=999_999_999;
 
@@ -28,6 +29,25 @@ pub struct AdoptionCandidate {
     pub disks: BTreeMap<String, String>,
     /// Configured NIC slots and their raw Proxmox values.
     pub nics: BTreeMap<String, String>,
+    /// Stable SMBIOS UUID and reviewed configuration digest, when available.
+    pub identity: Option<AdoptionSourceIdentity>,
+}
+
+/// Identity recorded from a candidate before admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionSourceIdentity {
+    pub smbios_uuid: uuid::Uuid,
+    pub config_digest: String,
+}
+
+/// A reserved destination and the identity reviewed when adopting a source.
+#[derive(Debug, Clone)]
+pub struct AdoptionCloneRequest {
+    pub source_vmid: u32,
+    pub source_identity: AdoptionSourceIdentity,
+    pub new_vmid: u32,
+    /// Unique temporary name derived from the adoption operation.
+    pub name: String,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +56,8 @@ struct CandidateConfig {
     name: Option<String>,
     cores: Option<u32>,
     memory: Option<Memory>,
+    smbios1: Option<String>,
+    digest: Option<String>,
     #[serde(flatten)]
     devices: BTreeMap<String, Value>,
 }
@@ -61,6 +83,61 @@ impl Memory {
 }
 
 impl PveClient {
+    /// Submit a full copy only after fresh eligibility, identity and vacancy checks.
+    /// An uncertain submission must be resolved using task provenance, not retried blindly.
+    pub async fn clone_adoption_source(&self, req: &AdoptionCloneRequest) -> Result<Upid> {
+        self.guard().check_vmid(req.new_vmid)?;
+        if !SOURCE_VMIDS.contains(&req.new_vmid) || !valid_name(&req.name) {
+            return Err(Error::Config("invalid adoption destination or name".into()));
+        }
+        let refuse = |vmid: u32, why: &str| GuardViolation::NotOwned {
+            kind: "adoption VM",
+            id: vmid.to_string(),
+            why: why.into(),
+        };
+        let candidate = self
+            .get_adoption_candidate(req.source_vmid)
+            .await?
+            .ok_or_else(|| {
+                refuse(
+                    req.source_vmid,
+                    "source is missing, tagged, or outside the pool",
+                )
+            })?;
+        if candidate.identity.as_ref() != Some(&req.source_identity) {
+            return Err(refuse(req.source_vmid, "source identity or configuration changed").into());
+        }
+        if self
+            .vmid_occupancy(req.new_vmid)
+            .await
+            .map_err(|_| refuse(req.new_vmid, "destination occupancy is unknown"))?
+            != VmidOccupancy::Free
+        {
+            return Err(refuse(req.new_vmid, "destination VMID is occupied").into());
+        }
+        let form = [
+            ("newid", req.new_vmid.to_string()),
+            ("full", "1".into()),
+            ("pool", self.guard().pool().to_owned()),
+            ("name", req.name.clone()),
+        ];
+        let result = self
+            .send(
+                Method::POST,
+                &[
+                    "nodes",
+                    &candidate.node,
+                    "qemu",
+                    &req.source_vmid.to_string(),
+                    "clone",
+                ],
+                &[],
+                &form,
+            )
+            .await?;
+        upid_from(&result)
+    }
+
     /// List QEMU members of the configured pool that lack the Nephos tag.
     ///
     /// The fresh pool response scopes every guest read. This ISO-01
@@ -112,6 +189,7 @@ impl PveClient {
         if self.guard().has_tag(config.tags.as_deref().unwrap_or("")) {
             return Ok(None);
         }
+        let identity = source_identity(config.smbios1.as_deref(), config.digest.as_deref());
         let status = self.guest_status(GuestKind::Vm, &node, vmid).await?;
         let mut disks = BTreeMap::new();
         let mut nics = BTreeMap::new();
@@ -140,8 +218,27 @@ impl PveClient {
             memory_mib: config.memory.map(Memory::mib).transpose()?,
             disks,
             nics,
+            identity,
         }))
     }
+}
+
+fn source_identity(smbios: Option<&str>, digest: Option<&str>) -> Option<AdoptionSourceIdentity> {
+    let mut uuids = smbios?
+        .split(',')
+        .filter_map(|part| part.strip_prefix("uuid="));
+    let smbios_uuid = uuid::Uuid::parse_str(uuids.next()?).ok()?;
+    if smbios_uuid.is_nil() || uuids.next().is_some() {
+        return None;
+    }
+    let digest = digest?;
+    if digest.len() != 40 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(AdoptionSourceIdentity {
+        smbios_uuid,
+        config_digest: digest.to_ascii_lowercase(),
+    })
 }
 
 fn numbered_slot(key: &str, prefix: &str) -> bool {
