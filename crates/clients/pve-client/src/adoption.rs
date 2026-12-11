@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::{GuestKind, upid_from};
-use crate::guard::valid_name;
+use crate::guard::{parse_tags, valid_name};
 use crate::{Error, GuardViolation, PveClient, Result, Upid, VmidOccupancy};
 use reqwest::Method;
 
@@ -43,6 +43,8 @@ pub struct AdoptionSourceIdentity {
 /// A reserved destination and the identity reviewed when adopting a source.
 #[derive(Debug, Clone)]
 pub struct AdoptionCloneRequest {
+    /// Persisted unique identifier of this adoption.
+    pub adoption_id: uuid::Uuid,
     pub source_vmid: u32,
     pub source_identity: AdoptionSourceIdentity,
     pub new_vmid: u32,
@@ -87,7 +89,11 @@ impl PveClient {
     /// An uncertain submission must be resolved using task provenance, not retried blindly.
     pub async fn clone_adoption_source(&self, req: &AdoptionCloneRequest) -> Result<Upid> {
         self.guard().check_vmid(req.new_vmid)?;
-        if !SOURCE_VMIDS.contains(&req.new_vmid) || !valid_name(&req.name) {
+        if !SOURCE_VMIDS.contains(&req.new_vmid)
+            || !valid_name(&req.name)
+            || req.adoption_id.is_nil()
+            || req.source_vmid == req.new_vmid
+        {
             return Err(Error::Config("invalid adoption destination or name".into()));
         }
         let refuse = |vmid: u32, why: &str| GuardViolation::NotOwned {
@@ -120,6 +126,10 @@ impl PveClient {
             ("full", "1".into()),
             ("pool", self.guard().pool().to_owned()),
             ("name", req.name.clone()),
+            (
+                "description",
+                format!("nephos-adoption:{}", req.adoption_id),
+            ),
         ];
         let result = self
             .send(
@@ -136,6 +146,87 @@ impl PveClient {
             )
             .await?;
         upid_from(&result)
+    }
+
+    /// Finalize only a copy identified by its completed clone task and marker.
+    pub async fn finish_adoption_clone(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+    ) -> Result<()> {
+        let vmid = req.new_vmid;
+        self.guard().check_vmid(vmid)?;
+        let refuse = |why: &str| {
+            Error::Guard(GuardViolation::NotOwned {
+                kind: "adoption VM",
+                id: vmid.to_string(),
+                why: why.into(),
+            })
+        };
+        if !SOURCE_VMIDS.contains(&vmid)
+            || req.source_vmid == vmid
+            || req.adoption_id.is_nil()
+            || !valid_name(&req.name)
+        {
+            return Err(refuse("invalid destination identity"));
+        }
+        let parts: Vec<_> = upid.as_str().split(':').collect();
+        if parts.get(5) != Some(&"qmclone")
+            || parts.get(6) != Some(&req.source_vmid.to_string().as_str())
+        {
+            return Err(refuse("task is not a clone of the source"));
+        }
+        let task = self.task_status(upid).await?;
+        if task.status != "stopped" || task.exitstatus.as_deref() != Some("OK") {
+            return Err(refuse("clone task did not finish successfully"));
+        }
+        let node = self
+            .pool_member_node(GuestKind::Vm, vmid)
+            .await?
+            .ok_or_else(|| refuse("destination is not in the pool"))?;
+        let config: BTreeMap<String, Value> = self
+            .get(
+                &["nodes", &node, "qemu", &vmid.to_string(), "config"],
+                &[("current", "1".into())],
+            )
+            .await?;
+        let text = |key: &str| config.get(key).and_then(Value::as_str).unwrap_or("");
+        if text("description") != format!("nephos-adoption:{}", req.adoption_id)
+            || text("name") != req.name
+        {
+            return Err(refuse("destination identity does not match"));
+        }
+        let digest = text("digest");
+        if digest.len() != 40
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || config.contains_key("lock")
+        {
+            return Err(refuse(
+                "destination digest is missing or destination is locked",
+            ));
+        }
+        let tags = text("tags");
+        let merged = if self.guard().has_tag(tags) {
+            tags.to_owned()
+        } else {
+            parse_tags(tags)
+                .chain([self.guard().tag()])
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let vm = crate::types::Vm {
+            vmid,
+            node,
+            tags: tags.to_owned(),
+            config,
+        };
+        self.put_config(
+            &vm,
+            &crate::client::VmConfigUpdate::new()
+                .set("tags", merged)
+                .set("description", ""),
+        )
+        .await
     }
 
     /// List QEMU members of the configured pool that lack the Nephos tag.
