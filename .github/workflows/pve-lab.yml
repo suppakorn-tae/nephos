@@ -95,17 +95,17 @@ jobs:
       # every VPC its FW-01 defaults; check-firewall.sh judges the six assertions.
       # docs/firewall-reference.md is written from these runs.
       #
-      # NON-BLOCKING (Tae's call, 2026-12-11, #373): this step used to cite a
-      # "nested-PVE build anomaly" — wrong (#563): guest enforcement needs a
-      # per-interface firewall=1 flag, which the lab never set, so pve-firewall
-      # silently skipped the guest chains (standard PVE behavior since 7.x); the
-      # old evidence (`nft list ruleset`, PVE-FORWARD) was blind to the
-      # iptables-legacy backend the stock pve-firewall uses. #566 sets the flag,
-      # restarts the CTs and verifies via iptables-save. The step stays wired but
-      # non-blocking until a green run proves enforcement; the lead/Tae then decide
-      # the flip. See #563 and #566.
+      # BLOCKING (flipped per #570): guest enforcement needs a per-interface
+      # firewall=1 flag, which the lab never set, so pve-firewall silently
+      # skipped the guest chains (standard PVE behavior since 7.x); the old
+      # "nested-PVE build anomaly" evidence (`nft list ruleset`, PVE-FORWARD)
+      # was wrong (#563) and blind to the iptables-legacy backend the stock
+      # pve-firewall uses. #566 sets the flag, restarts the CTs and verifies via
+      # iptables-save; two consecutive green runs (48622788700 and nightly
+      # 48633054957, both passing all six assertions on their own) proved the
+      # fix, so `continue-on-error` is removed and an enforcement regression
+      # now fails this workflow. See #563, #566 and #570.
       - name: Build the second VPC, set the firewall and prove the six assertions
-        continue-on-error: true
         run: ci/lab/firewall.sh && ci/lab/check-firewall.sh
 
       - name: Show the cluster status
