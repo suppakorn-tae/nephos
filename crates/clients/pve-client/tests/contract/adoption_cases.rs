@@ -1,6 +1,6 @@
 //! Adoption contract cases on disposable guests in the nested Proxmox fixture.
 
-use std::{fmt::Debug, panic::AssertUnwindSafe, process::Command};
+use std::{fmt::Debug, panic::AssertUnwindSafe, process::Command, time::Duration};
 
 use futures::FutureExt;
 use pve_client::{
@@ -102,12 +102,49 @@ impl Fixture {
         }
     }
 
+    async fn stop_cleanup_task(&self, task: &Upid) -> Result<(), String> {
+        let wait = Duration::from_secs(30);
+        if matches!(
+            tokio::time::timeout(wait, self.client.task_status(task)).await,
+            Ok(Ok(status)) if status.status == "stopped"
+        ) {
+            return Ok(());
+        }
+
+        // UPIDs come from the API. Restrict shell arguments to fixture task IDs.
+        if task.node() != "pve-contract"
+            || !task
+                .as_str()
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b":-_.@!".contains(&byte))
+        {
+            return Err(format!("unexpected adoption fixture task: {task}"));
+        }
+        let stop = self.ssh(&format!(
+            "timeout 10s pvesh delete '/nodes/pve-contract/tasks/{task}'"
+        ));
+        // The task may have exited before DELETE arrived. Require a terminal
+        // state even if cancellation failed, and accept the canceled exit code.
+        match tokio::time::timeout(wait, self.client.wait_task(task, wait)).await {
+            Ok(Ok(()) | Err(Error::TaskFailed { .. })) => Ok(()),
+            result => Err(format!(
+                "could not settle adoption task {task}: {result:?}; stop: {stop:?}"
+            )),
+        }
+    }
+
     async fn finish(self, outcome: std::thread::Result<()>) {
         if let Some(task) = &self.task
-            && let Err(error) = self.client.wait_task(task, WAIT).await
+            && let Err(error) = self.stop_cleanup_task(task).await
         {
-            eprintln!("adoption task {task} during cleanup: {error}");
+            // A still-active worker can create the target after a vacancy check.
+            eprintln!("adoption fixture cleanup: {error}");
+            match outcome {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => panic!("{error}"),
+            }
         }
+        // Recheck through qm after the worker stops, including late-created VMs.
         let copy = self.cleanup_guest(self.copy);
         let source = self.cleanup_guest(self.source);
         let bridge = if self.bridge_created {
