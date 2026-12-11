@@ -33,6 +33,9 @@ use pve_client::{
     VmFirewallOptions, VnetFirewallOptions, VnetSpec, ZoneSpec,
 };
 
+#[path = "contract/adoption_cases.rs"]
+mod adoption_cases;
+
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("contract tests need {name}"))
 }
