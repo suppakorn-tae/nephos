@@ -2773,7 +2773,10 @@ export interface components {
             client_secret?: string | null;
             /** @description New enabled flag. */
             enabled?: boolean | null;
-            /** @description New groups claim. */
+            /**
+             * @description New groups claim: omitted keeps the stored claim, JSON `null` clears
+             *     it, and a string sets it. Omission and null are distinct.
+             */
             groups_claim?: string | null;
             /** @description New issuer URL. */
             issuer_url?: string | null;
