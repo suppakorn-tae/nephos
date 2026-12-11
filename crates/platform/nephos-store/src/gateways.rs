@@ -27,16 +27,25 @@ pub async fn pick_host(
     need_memory_mib: u32,
     overhead_mib: u32,
 ) -> Result<Option<(Uuid, String)>> {
-    let Some(id) = eligible_host(db, need_memory_mib, overhead_mib, None).await? else {
-        return Ok(None);
-    };
-    let Some(node) = lock_host(db, id).await? else {
-        return Ok(None);
-    };
-    // Read Committed gets a new snapshot after any lock wait, including
-    // reservations committed by the preceding holder of the host lock.
-    let eligible = eligible_host(db, need_memory_mib, overhead_mib, Some(id)).await?;
-    Ok(eligible.map(|id| (id, node)))
+    let mut rejected = Vec::new();
+    for _ in 0..3 {
+        let Some(id) = eligible_host(db, need_memory_mib, overhead_mib, None, &rejected).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(node) = lock_host(db, id).await? {
+            // Read Committed gets a new snapshot after any lock wait, including
+            // reservations committed by the preceding holder of the host lock.
+            if eligible_host(db, need_memory_mib, overhead_mib, Some(id), &[])
+                .await?
+                .is_some()
+            {
+                return Ok(Some((id, node)));
+            }
+        }
+        rejected.push(id);
+    }
+    Ok(None)
 }
 
 /// Locks the host before a caller locks its gateway row. Returns the Proxmox node.
@@ -54,12 +63,14 @@ async fn eligible_host(
     need_memory_mib: u32,
     overhead_mib: u32,
     host_id: Option<Uuid>,
+    rejected: &[Uuid],
 ) -> Result<Option<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT h.id FROM hosts h
          WHERE NOT h.maintenance AND h.agent_cert_fingerprint IS NOT NULL
            AND h.agent_seen_at > statement_timestamp() - make_interval(secs => $1)
            AND ($5::uuid IS NULL OR h.id = $5)
+           AND NOT (h.id = ANY($6::uuid[]))
            AND EXISTS (SELECT 1 FROM host_storages hs
                        JOIN storage_classes sc ON sc.id = hs.storage_class_id
                        WHERE hs.host_id = h.id AND sc.is_default)
@@ -75,6 +86,7 @@ async fn eligible_host(
     .bind(DEFAULT_MEMORY_HEADROOM_MIB)
     .bind(i64::from(overhead_mib))
     .bind(host_id)
+    .bind(rejected)
     .fetch_optional(db)
     .await?)
 }

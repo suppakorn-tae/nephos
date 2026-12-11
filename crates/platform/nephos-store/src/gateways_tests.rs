@@ -153,9 +153,8 @@ async fn pick_host_skips_a_host_put_in_maintenance_concurrently() {
         .execute(&mut *patch)
         .await
         .unwrap();
-    assert_eq!(pick_while_host_locked(pool, patch).await, None);
     assert_eq!(
-        pick_host_in_tx(pool, 128, 0).await.unwrap(),
+        pick_while_host_locked(pool, patch).await,
         Some((second, "node-2".into()))
     );
 }
