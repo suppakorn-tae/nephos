@@ -5,7 +5,10 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Autocomplete, Button, Dialog, Input, ListBox, ListBoxItem, SearchField, useFilter } from 'react-aria-components';
 import { Modal } from '@/components/ui/dialog';
+import { useTheme } from '@/components/theme-provider';
+import { signOut } from '@/app/(auth)/sign-in/actions';
 import { ADMIN_ITEM, DASHBOARD_ITEM, type NavGroup } from './nav';
+import { useProject } from './project-provider';
 import { TOP_BAR_FOCUS } from './styles';
 
 const ADMIN_PAGES = [
@@ -21,8 +24,17 @@ const ADMIN_PAGES = [
 export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGroup[]; showAdmin: boolean }) {
   const [isOpen, setOpen] = useState(false);
   const router = useRouter();
+  const { projects, setProject } = useProject();
+  const { resolvedTheme, setPreference } = useTheme();
   const { contains } = useFilter({ sensitivity: 'base' });
-  const items = [DASHBOARD_ITEM, ...groups.flatMap((group) => group.items), ...(showAdmin ? ADMIN_PAGES : [])];
+  const items = [
+    ...[DASHBOARD_ITEM, ...groups.flatMap((group) => group.items), ...(showAdmin ? ADMIN_PAGES : [])]
+      .map((item) => ({ id: `page:${item.id}`, label: item.label, run: () => router.push(item.href) })),
+    { id: 'action:create', label: 'Create Virtual Machine', run: () => router.push('/compute/virtual-machines/new') },
+    ...projects.map((project) => ({ id: `project:${project.id}`, label: `Switch project: ${project.name}`, run: () => setProject(project.id) })),
+    { id: 'action:theme', label: 'Toggle theme', run: () => setPreference(resolvedTheme === 'dark' ? 'light' : 'dark') },
+    { id: 'action:sign-out', label: 'Sign out', run: () => { void signOut(); } },
+  ];
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -52,7 +64,7 @@ export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGrou
             </SearchField>
             <ListBox aria-label="Navigation results" items={items} onAction={(key) => {
               const item = items.find((entry) => entry.id === key);
-              if (item) { setOpen(false); router.push(item.href); }
+              if (item) { setOpen(false); item.run(); }
             }} className="max-h-80 overflow-auto p-2 outline-none" renderEmptyState={() => <div className="px-3 py-2 text-sm text-fg-muted">No matching pages.</div>}>
               {(item) => <ListBoxItem id={item.id} textValue={item.label} className="cursor-pointer rounded-sm px-3 py-2 text-sm text-fg outline-none data-[focused]:bg-hover data-[focus-visible]:outline-2 data-[focus-visible]:outline-focus">{item.label}</ListBoxItem>}
             </ListBox>
