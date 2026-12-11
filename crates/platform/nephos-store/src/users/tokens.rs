@@ -36,6 +36,9 @@ pub async fn create_api_token(
     // Recheck after taking the lock so a reset or disable cannot leave a
     // token minted by a session it just ended.
     require_live_session(&mut tx, user_id, session_hash).await?;
+    // AUTH-05/AUTH-06 (#596): also recheck the enrolment proof under the
+    // lock, so a mint queued behind an enrolment activation sees it.
+    require_authenticator_proof(&mut tx, user_id, session_hash).await?;
     let token = sqlx::query_as(
         "insert into api_tokens (user_id, name, token_hash, expires_at) \
          values ($1, $2, $3, now() + make_interval(days => $4)) \
@@ -219,6 +222,37 @@ async fn require_live_session(
     .await?;
     if !session_live {
         return Err(Error::NotFound(user_id));
+    }
+    Ok(())
+}
+
+/// AUTH-05/AUTH-06 (#596): an enrolled owner (`users.totp_secret_id` set)
+/// may only mint from a session that proved the authenticator. Per
+/// migration 0017, `totp_verified_at` is set at enrolment confirmation or
+/// OTP sign-in only, and only on `password` sessions, so OIDC and
+/// recovery-code sessions lack it and get [`Error::TotpProofRequired`].
+/// Unenrolled owners keep the #560 behaviour: any live session may mint.
+/// Runs under the per-user lock, so a state change committed while a mint
+/// waits is reflected here.
+async fn require_authenticator_proof(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    session_hash: &[u8],
+) -> Result<()> {
+    // `require_live_session` just proved the session row exists, so this
+    // join always answers exactly one row.
+    let proof: bool = sqlx::query_scalar(
+        "select u.totp_secret_id is null \
+         or (s.method = 'password' and s.totp_verified_at is not null) \
+         from sessions s join users u on u.id = s.user_id \
+         where s.user_id = $1 and s.token_hash = $2",
+    )
+    .bind(user_id)
+    .bind(session_hash)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !proof {
+        return Err(Error::TotpProofRequired);
     }
     Ok(())
 }

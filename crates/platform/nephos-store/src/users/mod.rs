@@ -142,6 +142,10 @@ pub enum Error {
     /// A session token hash must be exactly [`TOKEN_HASH_LEN`] bytes.
     #[error("a session token hash must be {TOKEN_HASH_LEN} bytes, got {0}")]
     TokenHashLength(usize),
+    /// AUTH-05/AUTH-06 (#596): an enrolled owner may only mint a personal
+    /// API token from a session that proved the authenticator.
+    #[error("minting a token needs an authenticator-verified session")]
+    TotpProofRequired,
 }
 
 /// `Result` with the users error attached.

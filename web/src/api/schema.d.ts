@@ -5804,7 +5804,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description This action needs a browser session */
+            /** @description This action needs a browser session; an enrolled owner also needs an authenticator-verified session */
             403: {
                 headers: {
                     [name: string]: unknown;
