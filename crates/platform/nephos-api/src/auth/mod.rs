@@ -63,6 +63,7 @@ pub(crate) mod tokens;
 pub mod totp;
 mod totp_admin;
 pub(crate) mod totp_login;
+pub(crate) mod totp_profile;
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
 pub use admin::{__path_create_user, __path_list_users, __path_reset_password, __path_update_user};
@@ -152,6 +153,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(shapes::SHAPES_DEFAULT_PATH, post(shapes::set_default_shape))
         .merge(oidc::router(state.clone()))
+        .merge(totp_profile::router())
         .route_layer(middleware::from_fn(tokens::guard_browser_entry))
         .layer(middleware::from_fn_with_state(state, resolve_caller))
 }
