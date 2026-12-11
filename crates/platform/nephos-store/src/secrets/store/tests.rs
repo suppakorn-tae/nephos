@@ -410,3 +410,161 @@ async fn debug_output_never_contains_plaintext_or_key_material() {
     assert!(!debug.contains("the-plaintext-must-never-be-logged"));
     assert!(!debug.contains(&key_base64));
 }
+
+#[tokio::test]
+async fn transactional_secret_round_trip() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let store = sample_store();
+    let plaintext = b"otpauth://totp/Nephos:alice?secret=JBSWY3DPEHPK3PXP";
+    let mut tx = db.pool().begin().await.expect("begin");
+
+    // Uncommitted: readable through the same transaction …
+    let id = store
+        .put_in_tx(&mut tx, "totp", plaintext)
+        .await
+        .expect("put_in_tx");
+    let got = store.get_in_tx(&mut tx, id).await.expect("get_in_tx");
+    assert_eq!(got.expose(), plaintext);
+
+    // … but invisible to the pool, whose convention for an absent row is
+    // `Error::NotFound`.
+    assert!(
+        row(db.pool(), id).await.is_none(),
+        "invisible before commit"
+    );
+    assert!(matches!(
+        store.get(db.pool(), id).await,
+        Err(Error::NotFound(missing)) if missing == id
+    ));
+
+    // Ciphertext at rest inside the transaction (schema columns: purpose,
+    // key_id, nonce, ciphertext): the encrypted form only, never plaintext.
+    let raw: (String, String, Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT purpose, key_id, nonce, ciphertext FROM secrets WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("raw row inside the tx");
+    let (purpose, key_id, nonce, ciphertext) = raw;
+    assert_eq!(purpose, "totp");
+    assert_eq!(key_id, "k1", "the write used the active key");
+    assert_eq!(nonce.len(), NONCE_LEN);
+    assert!(
+        !ciphertext.windows(plaintext.len()).any(|w| w == plaintext),
+        "the plaintext does not appear inside the ciphertext"
+    );
+
+    // A second write of the same plaintext: a fresh id and a fresh nonce.
+    let id2 = store
+        .put_in_tx(&mut tx, "totp", plaintext)
+        .await
+        .expect("second put_in_tx");
+    let raw2: (String, String, Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT purpose, key_id, nonce, ciphertext FROM secrets WHERE id = $1")
+            .bind(id2.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("second raw row");
+    assert_ne!(id2, id);
+    assert_ne!(raw2.2, nonce, "every write draws a fresh nonce");
+    assert_ne!(raw2.3, ciphertext, "every write re-encrypts");
+
+    // Commit: both rows decrypt through the pool.
+    tx.commit().await.expect("commit");
+    for id in [id, id2] {
+        let got = store.get(db.pool(), id).await.expect("get after commit");
+        assert_eq!(got.expose(), plaintext);
+    }
+
+    // Rollback: a later transaction's write leaves no trace.
+    let mut tx2 = db.pool().begin().await.expect("begin tx2");
+    let id3 = store
+        .put_in_tx(&mut tx2, "totp", plaintext)
+        .await
+        .expect("put_in_tx in tx2");
+    assert!(
+        row(db.pool(), id3).await.is_none(),
+        "invisible before rollback"
+    );
+    tx2.rollback().await.expect("rollback");
+    assert!(
+        row(db.pool(), id3).await.is_none(),
+        "rollback removed the row"
+    );
+    assert!(matches!(
+        store.get(db.pool(), id3).await,
+        Err(Error::NotFound(missing)) if missing == id3
+    ));
+}
+
+#[tokio::test]
+async fn transactional_secret_fails_closed() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let store = sample_store();
+    let plaintext = b"otpauth://totp/Nephos:alice?secret=JBSWY3DPEHPK3PXP";
+    let mut tx = db.pool().begin().await.expect("begin");
+    let id = store
+        .put_in_tx(&mut tx, "totp", plaintext)
+        .await
+        .expect("put_in_tx");
+
+    // Missing key: the row names `k1`, but the reader's key file does not
+    // contain it. A key file cannot load without its active key, so this is
+    // the faithful in-process simulation of a missing master key: the row's
+    // key lookup fails — with the store's existing variant — before any
+    // decryption is attempted.
+    let without_k1 = SecretStore::from_json(key_file("k2", &[("k2", [0x11; 32])]).as_bytes())
+        .expect("key file without k1");
+    let err = without_k1
+        .get_in_tx(&mut tx, id)
+        .await
+        .expect_err("a missing key must fail closed");
+    match &err {
+        Error::UnknownKeyId(key_id) => assert_eq!(key_id, "k1"),
+        other => panic!("expected UnknownKeyId, got {other:?}"),
+    }
+    let rendered = format!("{err:?} {err}");
+    assert!(
+        !rendered.contains("otpauth"),
+        "no plaintext in the error: {rendered}"
+    );
+
+    // Damaged ciphertext: tamper with the row inside the same transaction
+    // (the uncommitted row is visible only to this transaction), then read
+    // it back through the transaction.
+    let raw: (Vec<u8>,) = sqlx::query_as("SELECT ciphertext FROM secrets WHERE id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .expect("raw ciphertext");
+    let mut damaged = raw.0;
+    damaged[0] ^= 0xFF;
+    sqlx::query("UPDATE secrets SET ciphertext = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(&damaged)
+        .execute(&mut *tx)
+        .await
+        .expect("tamper");
+    let err = store
+        .get_in_tx(&mut tx, id)
+        .await
+        .expect_err("a damaged ciphertext must fail closed");
+    assert!(
+        matches!(err, Error::DecryptFailed),
+        "expected DecryptFailed, got {err:?}"
+    );
+    let rendered = format!("{err:?} {err}");
+    assert!(
+        !rendered.contains("otpauth"),
+        "no plaintext in the error: {rendered}"
+    );
+
+    // The failed reads left the transaction usable; roll it back so the
+    // damaged row never lands.
+    tx.rollback().await.expect("rollback");
+    assert!(row(db.pool(), id).await.is_none());
+}
