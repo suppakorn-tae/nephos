@@ -17,6 +17,7 @@ use nephos_api::agents::mtls::serve_agent_tls;
 use nephos_api::console::PveConsole;
 use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
+use nephos_engine::alerts::{ALERT_INTERVAL, MetricsSource, run_alert_checks};
 use nephos_engine::drift::{DRIFT_INTERVAL, ProxmoxSource, run_drift_detector};
 use nephos_engine::gate::{ClusterGate, POLL_INTERVAL, QuorumSource};
 use nephos_engine::maintenance::{VMID_REAP_INTERVAL, run_vmid_reaper};
@@ -114,7 +115,6 @@ async fn serve() -> anyhow::Result<()> {
                      unset NEPHOS_BOOTSTRAP_ADMIN now."
                 );
             }
-
             let listener = TcpListener::bind(config.listen)
                 .await
                 .with_context(|| format!("bind {} (from NEPHOS_LISTEN)", config.listen))?;
@@ -174,7 +174,6 @@ async fn serve() -> anyhow::Result<()> {
                     state
                 }
             };
-
             // Shared shutdown signal for the HTTP API and the agent mTLS listener.
             // Both receivers subscribe before the watcher spawns (#329 class:
             // a broadcast only reaches receivers already subscribed at send).
@@ -240,9 +239,6 @@ async fn serve() -> anyhow::Result<()> {
             info!("HTTP API drained; exiting");
         }
         Role::Worker => {
-            // Wire the typed providers (VPC, subnet, VM) into the engine,
-            // registered by kind, and run the worker loop until
-            // SIGINT/SIGTERM, then shut down gracefully.
             let secrets = SecretStore::from_file(&config.master_key_file).with_context(|| {
                 format!(
                     "load the master keys from {}",
@@ -258,10 +254,8 @@ async fn serve() -> anyhow::Result<()> {
             worker::run_worker(engine, config.workers).await?;
         }
     }
-
     Ok(())
 }
-
 /// Builds the provider registry and starts the cluster-gate poll task (NFR-06).
 ///
 /// The guarded Proxmox client comes from the `proxmox_connections` row and
@@ -306,6 +300,12 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     // Periodic drift detection: read-only compare of Nephos-managed Proxmox
     // VMs with the database; records findings in the audit log (ISO-01).
     let drift_source = Arc::new(pve.clone()) as Arc<dyn ProxmoxSource>;
+    // Periodic alert checks: raises and resolves alerts from read-only
+    // monitoring data (ISO-01); safe to run twice.
+    let alert_source = Arc::new(pve.clone()) as Arc<dyn MetricsSource>;
+    tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
+    // The one batched SDN applier (AD-05): applies staged SDN edits once for
+    // everything requested and records how far it got.
     tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
     tokio::spawn(run_drift_detector(
         pool.clone(),
