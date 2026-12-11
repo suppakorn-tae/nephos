@@ -27,12 +27,16 @@ impl VmDeleteVolumes {
     /// and hold the same transaction through detach and finalization.
     pub async fn load(tx: &mut PgConnection, vm_id: Uuid, vmid: u32) -> Result<Self> {
         let rows: Vec<Attachment> = sqlx::query_as(
-            "select v.id, v.scsi_slot, v.delete_with_vm, v.storage_id, r.status,
+            "select v.id, coalesce(v.scsi_slot,
+                           (r.status #>> '{attachment,pending,scsi_slot}')::smallint) as scsi_slot,
+                    v.delete_with_vm, v.storage_id, r.status,
                     r.project_id = vm.project_id as same_project,
                     r.deleting_at is not null as deleting
              from volumes v join resources r on r.id = v.id
-             join resources vm on vm.id = v.vm_id
-             where v.vm_id = $1 order by v.id for no key update of r, v",
+             join resources vm on vm.id = $1
+             where v.vm_id = $1 or (v.vm_id is null
+                 and r.status #>> '{attachment,pending,vm_id}' = $1::uuid::text)
+             order by v.id for no key update of r, v",
         )
         .bind(vm_id)
         .fetch_all(&mut *tx)
@@ -85,6 +89,10 @@ impl VmDeleteVolumes {
         for (volume, owner) in self.0 {
             let exists = pve.volume_disk_exists(&owner).await?;
             sqlx::query("update volumes set vm_id = null, scsi_slot = null where id = $1")
+                .bind(volume.id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("update resources set status = status - 'attachment' where id = $1")
                 .bind(volume.id)
                 .execute(&mut *tx)
                 .await?;

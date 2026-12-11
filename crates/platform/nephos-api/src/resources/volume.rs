@@ -11,7 +11,6 @@ use super::spec::{KindSpecStore, SpecError, invalid};
 const BYTES_PER_GIB: i64 = 1 << 30;
 // Match the scheduler's CAP-07 default. Placement rechecks the selected storage.
 const STORAGE_REFUSE_PERCENT: i32 = 80;
-const SPEC_UPDATE_DISABLED: &str = "volume spec updates are not supported yet";
 
 /// Validates and stores the create spec for an independent block volume.
 pub struct VolumeSpecStore;
@@ -78,6 +77,22 @@ impl VolumeInput {
     }
 }
 
+fn attachment_patch(spec: &Value) -> Result<Option<Uuid>, SpecError> {
+    let patch = super::spec::object(spec)?;
+    if patch.keys().any(|key| key != "vm_id") {
+        return Err(SpecError::Conflict("only the desired vm_id can be changed"));
+    }
+    match patch.get("vm_id") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => Uuid::parse_str(id)
+            .map(Some)
+            .map_err(|_| invalid("invalid vm_id", "send a VM UUID or null")),
+        _ => Err(invalid("vm_id is required", "send a VM UUID or null")),
+    }
+}
+
+const INVALID_VM: &str = "the Virtual Machine is not available in this project";
+
 #[async_trait]
 impl KindSpecStore for VolumeSpecStore {
     fn kind(&self) -> &str {
@@ -92,7 +107,8 @@ impl KindSpecStore for VolumeSpecStore {
         old: Option<&Value>,
     ) -> Result<(), SpecError> {
         if old.is_some() {
-            return Err(SpecError::Conflict(SPEC_UPDATE_DISABLED));
+            attachment_patch(new)?;
+            return Ok(());
         }
         VolumeInput::parse(new)?.preflight(pool).await?;
         Ok(())
@@ -131,21 +147,65 @@ impl KindSpecStore for VolumeSpecStore {
 
     async fn update(
         &self,
-        _conn: &mut PgConnection,
-        _resource_id: Uuid,
-        _spec: &Value,
+        conn: &mut PgConnection,
+        resource_id: Uuid,
+        spec: &Value,
     ) -> Result<(), SpecError> {
-        Err(SpecError::Conflict(SPEC_UPDATE_DISABLED))
+        let desired = attachment_patch(spec)?;
+        if let Some(vm) = desired {
+            let hosts: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+                "select vm.host_id, s.host_id
+                 from volumes v join resources r on r.id = v.id
+                 join resources target on target.id = $2 and target.project_id = r.project_id
+                 join virtual_machines vm on vm.id = target.id
+                 left join host_storages s on s.id = v.storage_id
+                 where r.id = $1 and target.deleting_at is null
+                 for key share of vm nowait",
+            )
+            .bind(resource_id)
+            .bind(vm)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|err| {
+                if err.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03") {
+                    SpecError::Conflict("the Virtual Machine is busy; retry the attachment")
+                } else {
+                    err.into()
+                }
+            })?;
+            let (vm_host, volume_host) = hosts
+                .ok_or_else(|| invalid(INVALID_VM, "choose a Virtual Machine in this project"))?;
+            match (vm_host, volume_host) {
+                (Some(vm), Some(volume)) if vm == volume => {}
+                (Some(_), Some(_)) => {
+                    return Err(SpecError::Conflict(
+                        "the volume and Virtual Machine are on different hosts; move required",
+                    ));
+                }
+                _ => {
+                    return Err(SpecError::Conflict(
+                        "the volume and Virtual Machine must be placed",
+                    ));
+                }
+            }
+        }
+        sqlx::query("update volumes set desired_vm_id = $2 where id = $1")
+            .bind(resource_id)
+            .bind(desired)
+            .execute(conn)
+            .await?;
+        Ok(())
     }
 
     async fn read(&self, pool: &PgPool, resource_id: Uuid) -> Result<Option<Value>, SpecError> {
-        let row: Option<(i32, Uuid)> =
-            sqlx::query_as("select size_gib, storage_class_id from volumes where id = $1")
-                .bind(resource_id)
-                .fetch_optional(pool)
-                .await?;
-        Ok(row.map(|(size_gib, storage_class_id)| {
-            json!({ "size_gib": size_gib, "storage_class_id": storage_class_id })
+        let row: Option<(i32, Uuid, Option<Uuid>)> = sqlx::query_as(
+            "select size_gib, storage_class_id, desired_vm_id from volumes where id = $1",
+        )
+        .bind(resource_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|(size_gib, storage_class_id, vm_id)| {
+            json!({ "size_gib": size_gib, "storage_class_id": storage_class_id, "vm_id": vm_id })
         }))
     }
 }

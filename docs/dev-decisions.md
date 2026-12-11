@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-12 — Same-host block volume attachment (#664)
+
+- `spec.vm_id` is PATCH-only and nullable. `volumes.desired_vm_id` is separate from observed `vm_id` and `scsi_slot`. Both resources must be placed and in the same project. A different host returns a move-required conflict. The provider rechecks placement under lock before using the Proxmox guard.
+- Checkpoint the intended slot and detach intent before writing Proxmox config. Only advance observed state after confirming the current disk config. If Proxmox leaves an unused reference, remove it only for the exact, independently owned disk and verify the backing disk is still present. Conflicting disk config or unverifiable ownership stops reconciliation. VM deletion includes in-flight attachments in its preservation checks.
+- A short SCSI serial identifies the disk in a supported Linux guest. The guarded QEMU guest agent installs a persistent udev rule and verifies `/dev/disk/by-id/nephos-vol-<id>`. The token needs `VM.GuestAgent.Unrestricted` scoped to the Nephos pool. Stopped guests can attach and detach disks. Alias installation waits for the guest to boot. Nested Proxmox verification is tracked in #666.
+
 ## 2026-12-11 — Real-host spikes R-01, R-02 and R-04 (issues #1, #2, #3)
 
 Tae ran these on the two real hosts (called `node-1` and `node-2` here) with a hand-made EVPN test zone (MTU 1450), one VNet, and one test Virtual Machine on each host. Claude guided each step and recorded the results.

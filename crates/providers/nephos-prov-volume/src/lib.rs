@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use attachment::VolumeRow;
 use nephos_core::operation::StepOutcome;
 use nephos_core::provider::{Outcome, Provider, Step, UserError, ValidationFailure};
 use nephos_core::resource::{Phase, Resource};
@@ -14,6 +15,7 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+mod attachment;
 mod vm_delete;
 pub use vm_delete::VmDeleteVolumes;
 
@@ -25,6 +27,7 @@ mod tests;
 pub struct VolumeSpec {
     pub size_gib: u32,
     pub storage_class_id: Option<Uuid>,
+    pub vm_id: Option<Uuid>,
 }
 
 /// Durable lifecycle state. Placement exists before the first Proxmox write.
@@ -35,6 +38,8 @@ pub struct VolumeStatus {
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub disk_created_at: Option<OffsetDateTime>,
     pub delete_task: Option<String>,
+    #[serde(skip_serializing_if = "attachment::State::is_empty")]
+    attachment: attachment::State,
 }
 
 /// The exact backing disk and the reservation that authorizes operations on it.
@@ -75,6 +80,10 @@ pub enum Error {
     Capacity,
     #[error("cannot verify the attachment of data volume {0}")]
     Attachment(Uuid),
+    #[error("cannot verify same-host project placement for Virtual Machine {0}")]
+    AttachmentTarget(Uuid),
+    #[error("the Virtual Machine has no free data disk slot")]
+    NoDataSlot,
     #[error("waiting for deletion of data volume {0} to finish")]
     AttachmentDeletePending(Uuid),
     #[error("{0}")]
@@ -97,9 +106,17 @@ impl Provider for VolumeProvider {
         if new.size_gib == 0 || new.size_gib > i32::MAX as u32 {
             return Err(ValidationFailure::new("volume size is out of range", None));
         }
-        if old.is_some_and(|old| old != new) {
+        if old.is_none() && new.vm_id.is_some() {
             return Err(ValidationFailure::new(
-                "volume spec updates are not supported yet",
+                "create the volume before attaching it",
+                None,
+            ));
+        }
+        if old.is_some_and(|old| {
+            old.size_gib != new.size_gib || old.storage_class_id != new.storage_class_id
+        }) {
+            return Err(ValidationFailure::new(
+                "volume size and storage class cannot be changed",
                 None,
             ));
         }
@@ -131,33 +148,11 @@ fn progress(seq: u32, name: &'static str) -> Outcome {
     })
 }
 
-#[derive(sqlx::FromRow)]
-struct VolumeRow {
-    status: Json<VolumeStatus>,
-    deleting: bool,
-    error_reason: Option<String>,
-    size_gib: i32,
-    storage_class_id: Uuid,
-    storage_id: Option<Uuid>,
-}
-
-/// Hold the volume and resource rows while using the owner so concurrent
-/// reconciles cannot free or replace its reservation. Placement commits in a
-/// separate step before any PVE write. Reload status even when the engine
-/// snapshot predates a provider commit.
+/// Reload the locked lifecycle state before making any Proxmox writes.
 async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome> {
     let id = r.id.as_uuid();
     let mut tx = ctx.pool.begin().await?;
-    let Some(row) = sqlx::query_as::<_, VolumeRow>(
-        "select r.status, r.deleting_at is not null as deleting,
-                r.error_reason, v.size_gib, v.storage_class_id, v.storage_id
-         from resources r join volumes v on v.id = r.id
-         where r.id = $1 for no key update of r, v",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
+    let Some(row) = VolumeRow::lock(&mut tx, id).await? else {
         if deleting {
             r.status = VolumeStatus::default();
             return Ok(Outcome::Done);
@@ -183,13 +178,7 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
     }
     let outcome = if let Some(placement) = &status.placement {
         let owner = verified_owner(&mut tx, placement).await?;
-        if deleting {
-            remove_disk(ctx, &mut tx, &mut status, &owner).await?
-        } else if status.disk_created_at.is_some() {
-            r.phase = Phase::Ready;
-            r.mark_observed();
-            Outcome::Done
-        } else {
+        if !deleting && status.disk_created_at.is_none() {
             match ctx
                 .pve
                 .create_volume_disk(&owner, row.size_gib as u32)
@@ -206,7 +195,20 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
                 Ok(_) => return Err(Error::Reservation),
                 Err(err) => retry_write(err)?,
             }
+        } else if let Some(outcome) =
+            attachment::reconcile(ctx, &mut tx, &row, &mut status.attachment, &owner, deleting)
+                .await?
+        {
+            outcome
+        } else if deleting {
+            remove_disk(ctx, &mut tx, &mut status, &owner).await?
+        } else {
+            r.phase = Phase::Ready;
+            r.mark_observed();
+            Outcome::Done
         }
+    } else if row.vm_id.is_some() || !status.attachment.is_empty() {
+        return Err(Error::Attachment(id));
     } else if deleting {
         Outcome::Done
     } else {

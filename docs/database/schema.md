@@ -1072,7 +1072,8 @@ Subtype volume: block disk on a host's local storage, independent of any VM (STO
 | `size_gib` | `integer` |  |  |  | grows, never shrinks |
 | `storage_class_id` | `uuid` |  | FK |  |  |
 | `storage_id` | `uuid` | yes | FK |  | NULL until placed |
-| `vm_id` | `uuid` | yes | FK |  |  |
+| `desired_vm_id` | `uuid` | yes | FK |  | requested attachment |
+| `vm_id` | `uuid` | yes | FK |  | observed attachment |
 | `scsi_slot` | `smallint` | yes |  |  | scsiN |
 | `serial` | `text` |  | U |  | nephos-vol-<id> (by-id) |
 | `delete_with_vm` | `boolean` |  |  | `false` | STO-04 |
@@ -1084,10 +1085,12 @@ Subtype volume: block disk on a host's local storage, independent of any VM (STO
 - **FK** `(storage_class_id) -> storage_classes(id)` — on delete restrict
 - **FK** `(storage_id) -> host_storages(id)` — on delete restrict
 - **FK** `(vm_id) -> virtual_machines(id)` — on delete set null
+- **FK** `(desired_vm_id) -> virtual_machines(id)` — on delete set null
 - **Check** `kind = 'volume'`
 - **Check** `size_gib > 0`
 - **Check** `scsi_slot between 1 and 30`
 - **Check** `(vm_id is null) = (scsi_slot is null)` — (volumes_slot_iff_attached)
+- **Index** `(desired_vm_id)` — FK: clear desired attachments on VM deletion
 - **Index** `(storage_class_id)` — — FK: joins, and delete checks on storage_classes
 - **Index** `(storage_id)` — — FK: joins, and delete checks on host_storages
 

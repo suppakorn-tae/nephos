@@ -2,6 +2,7 @@
 use super::*;
 use axum::{
     Router,
+    body::Bytes,
     extract::State,
     http::{Method, StatusCode, Uri},
     response::IntoResponse,
@@ -15,24 +16,32 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Mock {
-    disk: bool,
+pub(crate) struct Mock {
+    pub(crate) guest: Option<crate::attachment::tests::Guest>,
+    pub(crate) disk: bool,
     active: bool,
     task_error: bool,
     lose_create: bool,
     lose_delete: bool,
     posts: usize,
-    deletes: usize,
-    vmid: u32,
+    pub(crate) deletes: usize,
+    pub(crate) vmid: u32,
 }
 async fn handler(
     State(state): State<Arc<Mutex<Mock>>>,
     method: Method,
     uri: Uri,
+    body: Bytes,
 ) -> impl IntoResponse {
     let mut m = state.lock().unwrap();
     let p = uri.path();
-    let (code, value) = if p.ends_with("/cluster/resources") {
+    let (code, value) = if let Some(response) = m
+        .guest
+        .as_mut()
+        .and_then(|guest| guest.respond(p, &method, &body))
+    {
+        response
+    } else if p.ends_with("/cluster/resources") {
         (200, json!([]))
     } else if p.ends_with("/cluster/status") {
         (200, json!([{ "type": "cluster", "quorate": 1 }]))
@@ -94,7 +103,7 @@ async fn handler(
     )
 }
 
-async fn setup() -> (TestDatabase, VolumeCtx, Volume, Arc<Mutex<Mock>>) {
+pub(crate) async fn setup() -> (TestDatabase, VolumeCtx, Volume, Arc<Mutex<Mock>>) {
     let test = TestDatabase::new().await.unwrap();
     let db = Database::connect(test.url()).await.unwrap();
     let pool = db.pool();
@@ -152,6 +161,7 @@ async fn setup() -> (TestDatabase, VolumeCtx, Volume, Arc<Mutex<Mock>>) {
         VolumeSpec {
             size_gib: 10,
             storage_class_id: Some(class),
+            vm_id: None,
         },
         VolumeStatus::default(),
         None,

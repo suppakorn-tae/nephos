@@ -58,7 +58,7 @@ impl PveClient {
         vm: &Vm,
         slot: u8,
         allow_unused: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let path = ["nodes", &vm.node, "qemu", &vm.vmid.to_string(), "config"];
         let current: BTreeMap<String, Value> = self.get(&path, &[("current", "1".into())]).await?;
         let pending_disks: BTreeMap<_, _> =
@@ -86,7 +86,7 @@ impl PveClient {
                 return Err(owner.refuse("slot holds a different disk"));
             }
         }
-        Ok(reference == Some(&key))
+        Ok(reference.cloned())
     }
 
     /// Attach the reserved volume to a free SCSI slot. `serial` is the stable
@@ -118,7 +118,7 @@ impl PveClient {
                 return Err(owner.refuse("disk serial already used"));
             }
         }
-        if present {
+        if present.is_some() {
             let value = vm
                 .config
                 .get(&key)
@@ -145,7 +145,7 @@ impl PveClient {
         vmid: u32,
         slot: u8,
     ) -> Result<bool> {
-        self.detach_volume(owner, vmid, slot, false).await
+        self.detach_volume(owner, vmid, slot, true).await
     }
 
     /// Unplug a foreign-owned disk before destroying this VM. A single
@@ -156,12 +156,14 @@ impl PveClient {
         vmid: u32,
         slot: u8,
     ) -> Result<()> {
-        if owner.vmid == vmid {
-            return Err(owner.refuse("the disk must be owned independently of the guest"));
-        }
-        if self.detach_volume(owner, vmid, slot, true).await? {
+        if self.detach_volume(owner, vmid, slot, false).await? {
             let vm = self.require_vm(vmid).await?;
-            if vm.node != owner.node || self.checked_configs(owner, &vm, slot, true).await? {
+            if vm.node != owner.node
+                || self
+                    .checked_configs(owner, &vm, slot, true)
+                    .await?
+                    .is_some_and(|key| !key.starts_with("unused"))
+            {
                 return Err(owner.refuse("guest location or disk detach could not be confirmed"));
             }
         }
@@ -173,17 +175,22 @@ impl PveClient {
         owner: &VolumeOwner,
         vmid: u32,
         slot: u8,
-        allow_unused: bool,
+        clear_unused: bool,
     ) -> Result<bool> {
+        if owner.vmid == vmid {
+            return Err(owner.refuse("the disk must be owned independently of the guest"));
+        }
         let vm = self.volume_vm(owner, vmid, slot).await?;
-        if !self.checked_configs(owner, &vm, slot, allow_unused).await? {
+        let Some(key) = self.checked_configs(owner, &vm, slot, true).await? else {
+            return Ok(false);
+        };
+        // Proxmox removes only the config entry for an unused foreign-owned
+        // disk. The guard verified its sole reference and independent owner.
+        if !clear_unused && key.starts_with("unused") {
             return Ok(false);
         }
-        self.put_config(
-            &vm,
-            &crate::client::VmConfigUpdate::new().delete(&format!("scsi{slot}")),
-        )
-        .await?;
+        self.put_config(&vm, &crate::client::VmConfigUpdate::new().delete(&key))
+            .await?;
         Ok(true)
     }
 
@@ -208,7 +215,11 @@ impl PveClient {
             return Err(Error::Config("invalid volume size".into()));
         }
         let vm = self.volume_vm(owner, vmid, slot).await?;
-        if !self.checked_configs(owner, &vm, slot, false).await? {
+        if self
+            .checked_configs(owner, &vm, slot, false)
+            .await?
+            .is_none()
+        {
             return Err(owner.refuse("volume is not attached"));
         }
         let volumes = self
