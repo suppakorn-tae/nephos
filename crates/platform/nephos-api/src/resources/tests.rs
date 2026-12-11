@@ -43,10 +43,14 @@ impl TestServer {
     }
 
     async fn start_with(vm: impl FnOnce(&PgPool) -> Arc<dyn KindSpecStore>) -> Option<Self> {
+        Self::start_with_specs(|pool| KindSpecs::new().with(vm(pool))).await
+    }
+
+    async fn start_with_specs(specs: impl FnOnce(&PgPool) -> KindSpecs) -> Option<Self> {
         let database = TestDatabase::new().await.ok()?;
         let db = Database::connect(database.url()).await.ok()?;
-        let store = vm(db.pool());
-        let state = AppState::new(db).with_kind_specs(KindSpecs::new().with(store));
+        let specs = specs(db.pool());
+        let state = AppState::new(db).with_kind_specs(specs);
         let app = crate::router(state.clone());
         Some(Self {
             app,
@@ -675,7 +679,7 @@ async fn volume_create_at_capacity_limit_returns_an_independent_volume() {
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
     assert_eq!(
         response.json()["spec"],
-        json!({"size_gib": 10, "storage_class_id": class})
+        json!({"size_gib": 10, "storage_class_id": class, "vm_id": null})
     );
     assert_eq!(response.json()["current_operation_id"], json!(operation));
     let (serial, independent): (String, bool) = sqlx::query_as(

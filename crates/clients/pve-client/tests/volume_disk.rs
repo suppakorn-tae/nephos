@@ -153,7 +153,7 @@ async fn ownership_references_and_pending_changes_refuse_writes() {
 }
 
 #[tokio::test]
-async fn only_vm_delete_detach_accepts_one_unused_reference_on_the_target() {
+async fn detach_clears_single_unused_reference_and_vm_delete_leaves_it() {
     let f = fixture().await;
     let c = f.client();
     f.on(
@@ -164,7 +164,9 @@ async fn only_vm_delete_detach_accepts_one_unused_reference_on_the_target() {
     c.detach_volume_disk_for_vm_delete(&owner(), 10002, 1)
         .await
         .unwrap();
-    c.detach_volume_disk(&owner(), 10002, 1).await.unwrap_err();
+    assert!(f.mutations().is_empty());
+    assert!(c.detach_volume_disk(&owner(), 10002, 1).await.unwrap());
+    assert!(f.mutations()[0].body.contains("delete=unused0"));
     c.attach_volume_disk(&owner(), 10002, 1, "vol-123")
         .await
         .unwrap_err();
@@ -190,5 +192,5 @@ async fn only_vm_delete_detach_accepts_one_unused_reference_on_the_target() {
     c.detach_volume_disk_for_vm_delete(&owner(), 10002, 1)
         .await
         .unwrap_err();
-    assert!(f.mutations().is_empty());
+    assert_eq!(f.mutations().len(), 1);
 }
