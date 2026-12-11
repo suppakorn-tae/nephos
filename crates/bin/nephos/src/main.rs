@@ -27,6 +27,7 @@ use nephos_engine::queue::Queue;
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
+use nephos_prov_image::security::{SECURITY_PULL_INTERVAL, run_security_pull};
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::VmCtx;
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
@@ -38,7 +39,6 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod worker;
-
 /// Nephos: an on-premise cloud on Proxmox VE.
 #[derive(Debug, Parser)]
 #[command(name = "nephos", version, about, long_about = None)]
@@ -63,7 +63,6 @@ enum Command {
     /// Reads no configuration and needs no database.
     Openapi,
 }
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command.unwrap_or(Command::Serve) {
@@ -78,7 +77,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 }
-
 /// Starts the process for the configured role and runs until SIGINT or
 /// SIGTERM, then shuts down gracefully and exits 0.
 async fn serve() -> anyhow::Result<()> {
@@ -304,6 +302,9 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     // monitoring data (ISO-01); safe to run twice.
     let alert_source = Arc::new(pve.clone()) as Arc<dyn MetricsSource>;
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
+    // Periodic security build pull (IMG-04, AD-10): pulls a newer build of
+    // an offered release only when its manifest fixes an open major issue.
+    tokio::spawn(run_security_pull(pool.clone(), SECURITY_PULL_INTERVAL));
     // The one batched SDN applier (AD-05): applies staged SDN edits once for
     // everything requested and records how far it got.
     tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
@@ -320,7 +321,6 @@ struct Engine {
     queue: Queue,
     reconciler: Reconciler,
 }
-
 impl Engine {
     fn new(pool: PgPool, registry: Registry, gate: ClusterGate) -> Self {
         let queue = Queue::new(&pool);
