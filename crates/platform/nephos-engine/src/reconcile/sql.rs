@@ -286,10 +286,25 @@ pub(super) async fn finish_operations(
     finished_at: OffsetDateTime,
 ) -> Result<()> {
     sqlx::query(
-        "update operations set status = $3::op_status, finished_at = $4,
-                error_message = $5, error_hint = $6
-         where status in ('queued', 'running', 'waiting')
-           and (id = $2 or (resource_id = $1 and action <> 'delete' and target_generation <= $7))",
+        "with finished as (
+             update operations o set status = $3::op_status, finished_at = $4,
+                    error_message = $5, error_hint = $6,
+                    image_build_id = coalesce(o.image_build_id, vm.image_build_id),
+                    shape_id = coalesce(o.shape_id, vm.shape_id),
+                    host_id = coalesce(o.host_id, vm.host_id)
+               from operations candidate
+               left join virtual_machines vm on vm.id = candidate.resource_id
+                 and candidate.resource_kind = 'vm' and candidate.action = 'create'
+              where o.id = candidate.id and o.status in ('queued', 'running', 'waiting')
+                and (o.id = $2 or (o.resource_id = $1 and o.action <> 'delete'
+                                  and o.target_generation <= $7))
+              returning o.id, o.resource_id, o.resource_kind, o.action
+         )
+         insert into operation_addons (operation_id, addon_id, version)
+         select o.id, a.addon_id, a.version from finished o
+           join vm_addons a on a.vm_id = o.resource_id
+          where o.resource_kind = 'vm' and o.action = 'create'
+         on conflict (operation_id, addon_id) do nothing",
     )
     .bind(resource.id)
     .bind(operation_id)

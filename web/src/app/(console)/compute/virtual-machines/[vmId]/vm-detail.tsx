@@ -22,6 +22,7 @@ import {
 import { cn, focusRing } from '@/components/ui/cn';
 import {
   desiredPowerOf,
+  formatElapsed,
   isBusy,
   operationElapsed,
   specNumber,
@@ -276,6 +277,9 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
           />
           <p className="text-xs text-fg-muted">
             {operation.finished_at ? 'Took' : 'Elapsed'} {operationElapsed(operation, now)}
+            {!operation.finished_at && operation.typical_seconds != null
+              ? ` · Usually about ${formatElapsed(operation.typical_seconds * 1000)}`
+              : null}
           </p>
         </section>
       ) : vm && isBusy(phase) ? (

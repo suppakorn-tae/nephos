@@ -23,6 +23,7 @@ pub mod projects;
 pub mod resources;
 pub mod sse;
 pub mod ssh_keys;
+mod stats;
 
 use std::sync::Arc;
 
@@ -214,6 +215,7 @@ pub fn router(state: AppState) -> Router {
         .merge(address_map::router(state.clone()))
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
+        .merge(stats::router(state.clone()))
         .merge(agents::router(state.clone()))
         .merge(connections::router(state.clone()))
         .merge(console::router(state.clone()))
