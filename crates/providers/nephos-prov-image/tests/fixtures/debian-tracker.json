@@ -1,0 +1,229 @@
+{
+  "address-standardizer": {
+    "CVE-2026-90775": {
+      "description": "PostGIS address_standardizer through 3.7.0 fails to validate the Weight parameter from caller-supplied rules tables before using it in a SQL statement.",
+      "debianbug": 1147616,
+      "scope": "local",
+      "releases": {
+        "forky": {
+          "status": "open",
+          "repositories": {
+            "forky": "3.7.0-2"
+          },
+          "urgency": "not yet assigned"
+        },
+        "sid": {
+          "status": "open",
+          "repositories": {
+            "sid": "3.7.0-2"
+          },
+          "urgency": "not yet assigned"
+        }
+      }
+    }
+  },
+  "curl": {
+    "CVE-2007-3564": {
+      "description": "libcurl 7.14.0 through 7.16.3, when built with GnuTLS support, does not check SSL/TLS certificate expiration or activation dates, which allows remote attackers to spoof a server.",
+      "scope": "local",
+      "releases": {
+        "bookworm": {
+          "status": "resolved",
+          "repositories": {
+            "bookworm": "7.88.1-10+deb12u15",
+            "bookworm-security": "7.88.1-10+deb12u5"
+          },
+          "fixed_version": "7.16.4-1",
+          "urgency": "low"
+        },
+        "forky": {
+          "status": "resolved",
+          "repositories": {
+            "forky": "8.24.0~rc2-1"
+          },
+          "fixed_version": "7.16.4-1",
+          "urgency": "low"
+        },
+        "sid": {
+          "status": "resolved",
+          "repositories": {
+            "sid": "8.24.0-1"
+          },
+          "fixed_version": "7.16.4-1",
+          "urgency": "low"
+        },
+        "trixie": {
+          "status": "resolved",
+          "repositories": {
+            "trixie": "8.14.1-2+deb13u7",
+            "trixie-security": "8.14.1-2+deb13u7"
+          },
+          "fixed_version": "7.16.4-1",
+          "urgency": "low"
+        }
+      }
+    },
+    "CVE-2010-3842": {
+      "description": "Absolute path traversal vulnerability in curl 7.20.0 through 7.21.1, when the --remote-header-name or -J option is used, allows remote FTP and HTTP servers to write arbitrary files.",
+      "scope": "local",
+      "releases": {
+        "bookworm": {
+          "status": "resolved",
+          "repositories": {
+            "bookworm": "7.88.1-10+deb12u15",
+            "bookworm-security": "7.88.1-10+deb12u5"
+          },
+          "fixed_version": "0",
+          "urgency": "unimportant"
+        },
+        "forky": {
+          "status": "resolved",
+          "repositories": {
+            "forky": "8.24.0~rc2-1"
+          },
+          "fixed_version": "0",
+          "urgency": "unimportant"
+        },
+        "sid": {
+          "status": "resolved",
+          "repositories": {
+            "sid": "8.24.0-1"
+          },
+          "fixed_version": "0",
+          "urgency": "unimportant"
+        },
+        "trixie": {
+          "status": "resolved",
+          "repositories": {
+            "trixie": "8.14.1-2+deb13u7",
+            "trixie-security": "8.14.1-2+deb13u7"
+          },
+          "fixed_version": "0",
+          "urgency": "unimportant"
+        }
+      }
+    }
+  },
+  "openssl": {
+    "CVE-2008-0166": {
+      "description": "OpenSSL 0.9.8c-1 up to versions before 0.9.8g-9 on Debian-based operating systems uses a random number generator that generates only weak keys.",
+      "scope": "local",
+      "releases": {
+        "bookworm": {
+          "status": "resolved",
+          "repositories": {
+            "bookworm": "3.0.20-1~deb12u2",
+            "bookworm-security": "3.0.22-1~deb12u2"
+          },
+          "fixed_version": "0.9.8g-9",
+          "urgency": "high"
+        },
+        "forky": {
+          "status": "resolved",
+          "repositories": {
+            "forky": "3.6.5-2"
+          },
+          "fixed_version": "0.9.8g-9",
+          "urgency": "high"
+        },
+        "sid": {
+          "status": "resolved",
+          "repositories": {
+            "sid": "3.6.5-2"
+          },
+          "fixed_version": "0.9.8g-9",
+          "urgency": "high"
+        },
+        "trixie": {
+          "status": "resolved",
+          "repositories": {
+            "trixie": "3.5.9-1~deb13u1",
+            "trixie-security": "3.5.10-1~deb13u1"
+          },
+          "fixed_version": "0.9.8g-9",
+          "urgency": "high"
+        }
+      }
+    },
+    "CVE-2026-9076": {
+      "description": "Issue summary: When CMS password-based decryption (RFC 3211 / PWRI key unwrap) processes attacker-supplied CMS data, an attacker-chosen stream-mode KEK cipher can trigger a heap out-of-bounds read in kek_unwrap_key().",
+      "debianbug": 1139674,
+      "scope": "local",
+      "releases": {
+        "bookworm": {
+          "status": "resolved",
+          "repositories": {
+            "bookworm": "3.0.20-1~deb12u2",
+            "bookworm-security": "3.0.22-1~deb12u2"
+          },
+          "fixed_version": "3.0.20-1~deb12u2",
+          "urgency": "not yet assigned"
+        },
+        "forky": {
+          "status": "resolved",
+          "repositories": {
+            "forky": "3.6.5-2"
+          },
+          "fixed_version": "3.6.3-1",
+          "urgency": "not yet assigned"
+        },
+        "sid": {
+          "status": "resolved",
+          "repositories": {
+            "sid": "3.6.5-2"
+          },
+          "fixed_version": "3.6.3-1",
+          "urgency": "not yet assigned"
+        },
+        "trixie": {
+          "status": "resolved",
+          "repositories": {
+            "trixie": "3.5.9-1~deb13u1",
+            "trixie-security": "3.5.10-1~deb13u1"
+          },
+          "fixed_version": "3.5.6-1~deb13u2",
+          "urgency": "not yet assigned"
+        }
+      }
+    },
+    "CVE-2026-121481": {
+      "description": "Issue summary: Calling EVP_EncodeBlock() with an input length close to INT_MAX may overflow the calculation of the encoded output size and write past the end of the output buffer.",
+      "debianbug": 1156315,
+      "scope": "local",
+      "releases": {
+        "bookworm": {
+          "status": "open",
+          "repositories": {
+            "bookworm": "3.0.20-1~deb12u2",
+            "bookworm-security": "3.0.22-1~deb12u2"
+          },
+          "urgency": "not yet assigned"
+        },
+        "forky": {
+          "status": "open",
+          "repositories": {
+            "forky": "3.6.5-2"
+          },
+          "urgency": "not yet assigned"
+        },
+        "sid": {
+          "status": "open",
+          "repositories": {
+            "sid": "3.6.5-2"
+          },
+          "urgency": "not yet assigned"
+        },
+        "trixie": {
+          "status": "open",
+          "repositories": {
+            "trixie": "3.5.9-1~deb13u1",
+            "trixie-security": "3.5.10-1~deb13u1"
+          },
+          "urgency": "not yet assigned",
+          "nodsa": "Fix along with future update",
+          "nodsa_reason": "postponed"
+        }
+      }
+    }
+  }
+}
