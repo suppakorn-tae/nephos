@@ -279,7 +279,7 @@ async fn place(
     }
 
     let (placed, reassigned) = if let Some(host_id) = host_id
-        && gateways::host_is_healthy(&mut *tx, host_id)
+        && gateways::host_is_alive(&mut *tx, host_id)
             .await
             .map_err(database_error)?
     {

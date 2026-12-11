@@ -262,6 +262,43 @@ async fn a_pool_only_miss_rebuilds_with_a_fresh_vmid_and_retires_the_old_one() {
 }
 
 #[tokio::test]
+async fn a_placed_gateway_stays_when_its_host_enters_maintenance() {
+    let Some((f, host, mut r)) = built(running(false)).await else {
+        return;
+    };
+    let placement = f.placement().await;
+    f.host_with_storage("node-2").await;
+    f.put_in_maintenance(host).await;
+
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(f.placement().await, placement);
+    assert_eq!(r.status.node.as_deref(), Some("node-1"));
+    assert!(r.status.created);
+    assert_eq!(f.pve.created().len(), 1);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn a_new_gateway_skips_a_host_in_maintenance() {
+    let Some(f) = Fixture::new(create_and_start("node-2")).await else {
+        return;
+    };
+    let first = f.host_with_storage("node-1").await;
+    let second = f.host_with_storage("node-2").await;
+    f.put_in_maintenance(first).await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+
+    let mut r = f.resource().await;
+    assert_eq!(f.reconcile(&mut r).await, watching());
+    assert_eq!(
+        f.placement().await,
+        Some((Some(DEFAULT_VMID_MIN), Some(second)))
+    );
+    assert_eq!(r.status.node.as_deref(), Some("node-2"));
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
 async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     let Some((f, host1, mut r)) = built([
         Call::Ensure("node-2", false),
@@ -279,7 +316,7 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
         return;
     };
     let host2 = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(host1).await;
+    f.set_host_alive(host1, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.node.as_deref(), Some("node-2"));
     assert_eq!(r.status.ct_vmid, Some(DEFAULT_VMID_MIN as u32 + 1));

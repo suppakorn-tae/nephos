@@ -268,7 +268,7 @@ async fn regression_17_created_legacy_intent_starts_clock_before_first_read() {
         Outcome::Wait(reason, _) if reason.as_str().starts_with("R3' ")));
     assert_eq!(f.status().await.create_intent_since[&FIRST].0, now);
 
-    sqlx::query("update hosts set maintenance = true")
+    sqlx::query("update hosts set agent_seen_at = null")
         .execute(&f.pool)
         .await
         .unwrap();

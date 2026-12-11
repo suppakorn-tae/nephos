@@ -231,7 +231,7 @@ pub(crate) async fn node_is_healthy(
     let Some(host) = host else {
         return Ok(allow_unknown);
     };
-    gateways::host_is_healthy(pool, host)
+    gateways::host_is_alive(pool, host)
         .await
         .map_err(|error| Outcome::Failed(database_error(error)))
 }

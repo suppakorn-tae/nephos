@@ -123,6 +123,79 @@ async fn pick_host_skips_a_host_without_a_default_storage() {
 }
 
 #[tokio::test]
+async fn pick_host_skips_a_host_put_in_maintenance_concurrently() {
+    let Some((_test, db)) = db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let first = healthy_host(pool, "a", "node-1").await;
+    let second = healthy_host(pool, "b", "node-2").await;
+    let mut patch = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *patch)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE hosts SET maintenance = true WHERE id = $1")
+        .bind(first)
+        .execute(&mut *patch)
+        .await
+        .unwrap();
+
+    let mut placement = pool.begin().await.unwrap();
+    let pick = pick_host(&mut *placement, 128, 0);
+    tokio::pin!(pick);
+    let wait_for_lock = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let timeout = Duration::from_secs(5);
+    tokio::select! {
+        picked = &mut pick => panic!("placement finished before maintenance committed: {picked:?}"),
+        blocked = tokio::time::timeout(timeout, wait_for_lock) => blocked.expect("pick waits on the host lock"),
+    }
+    patch.commit().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(timeout, pick).await.unwrap().unwrap(),
+        Some((second, "node-2".into()))
+    );
+}
+
+#[tokio::test]
+async fn host_is_alive_ignores_maintenance() {
+    let Some((_test, db)) = db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let host = healthy_host(pool, "host", "node-1").await;
+    sqlx::query("UPDATE hosts SET maintenance = true WHERE id = $1")
+        .bind(host)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(host_is_alive(pool, host).await.unwrap());
+    assert!(!host_is_healthy(pool, host).await.unwrap());
+
+    sqlx::query("UPDATE hosts SET agent_seen_at = now() - interval '5 minutes' WHERE id = $1")
+        .bind(host)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!host_is_alive(pool, host).await.unwrap());
+}
+
+#[tokio::test]
 async fn host_is_healthy_turns_false_after_five_minutes_unseen() {
     let Some((_test, db)) = db().await else {
         return;

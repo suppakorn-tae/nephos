@@ -234,7 +234,7 @@ async fn after_a_move_an_absent_stale_intent_is_quarantined_and_delete_finishes(
     let first_intent = f.status().await.create_intent_since[&FIRST];
     let old_host = f.placement().await.unwrap().1.unwrap();
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert!(matches!(
         f.reconcile(&mut f.resource().await).await,
         Outcome::Wait(..)
@@ -529,6 +529,7 @@ async fn stale_create_is_polled_while_its_host_remains_in_maintenance() {
     let old = f.placement().await.unwrap().1.unwrap();
     f.host_with_storage("node-2").await;
     f.put_in_maintenance(old).await;
+    f.set_host_alive(old, false).await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     assert_eq!(super::stale::stored_pair(&f).await.0, Some(FIRST as i32));
     let since = f.status().await.create_intent_since[&FIRST].0;

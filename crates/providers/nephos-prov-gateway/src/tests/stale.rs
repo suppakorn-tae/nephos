@@ -76,7 +76,7 @@ async fn a_move_takes_a_new_vmid_and_remembers_the_old_one() {
         return;
     };
     let new_host = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
 
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     assert!(!r.status.created);
@@ -94,10 +94,7 @@ async fn a_move_takes_a_new_vmid_and_remembers_the_old_one() {
     );
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
     f.host_with_storage("node-3").await;
-    sqlx::query("update hosts set maintenance = pve_node <> 'node-3'")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(new_host, false).await;
     assert_eq!(f.reconcile(&mut r).await, old_host_unreachable());
     assert_eq!(r.status.ct_vmid, Some(STALE));
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
@@ -139,13 +136,11 @@ async fn the_stale_container_is_removed_once_its_host_is_healthy() {
     };
     seed_stale(&f).await;
     let old_host = f.host("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(clean(&f, &mut r.status).await, Ok(()));
     assert_eq!(stored_pair(&f).await.0, Some(STALE as i32));
-    sqlx::query("update hosts set maintenance = false")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, true).await;
     assert_eq!(clean(&f, &mut r.status).await, Ok(()));
     assert_eq!(stored_pair(&f).await, (None, None));
     assert_eq!(reserved(&f).await, [ACTIVE as i32]);
@@ -210,7 +205,7 @@ async fn delete_waits_while_the_stale_host_is_unhealthy() {
     };
     seed_stale(&f).await;
     let old_host = f.host("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(
         GatewayProvider.delete(&f.ctx(), &mut r).await,
         old_host_unreachable()
@@ -468,7 +463,7 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
     assert_eq!(f.reconcile(&mut r).await, creating);
     let previous_status = r.status.clone();
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
 
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.task, None);
@@ -478,10 +473,7 @@ async fn a_move_keeps_an_unresolved_create_reserved_when_the_container_is_absent
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert!(r.status.stale_task.is_some());
 
-    sqlx::query("update hosts set maintenance = false")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
     for _ in 0..2 {
         assert_eq!(f.reconcile(&mut r).await, watching());
         assert_eq!(r.status.stale_task, None);
@@ -535,16 +527,12 @@ async fn a_failed_outgoing_start_still_allows_stale_removal() {
         Outcome::Wait("gateway container start".into(), Duration::from_secs(5))
     );
     let new_host = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert!(r.status.stale_task.is_some());
     assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
 
-    sqlx::query("update hosts set maintenance = false where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(
         f.placement().await,
@@ -596,17 +584,13 @@ async fn a_move_quarantines_a_create_without_a_durable_upid() {
     assert_eq!(r.status.task, None);
     assert_eq!(r.status.ct_vmid, Some(ACTIVE));
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.ct_vmid, Some(STALE));
     assert_eq!(r.status.stale_task, None);
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
 
-    sqlx::query("update hosts set maintenance = false where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
     assert!(
         matches!(GatewayProvider.delete(&f.ctx(), &mut r).await, Outcome::Wait(reason, _) if reason.as_str().starts_with("R4\' settling until"))
     );
@@ -648,7 +632,7 @@ async fn a_move_quarantines_an_absent_vmid_from_before_create_tracking() {
     r.status = f.status().await;
 
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.ct_vmid, Some(STALE));
     assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
@@ -697,17 +681,19 @@ async fn stale_cleanup_uses_the_actual_holder_after_a_fallback_move() {
         return;
     };
     let host2 = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(host1).await;
+    f.set_host_alive(host1, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(
         stored_pair(&f).await,
         (Some(a as i32), Some("node-1".into()))
     );
-    f.put_in_maintenance(host2).await;
+    f.set_host_alive(host1, true).await;
+    f.set_host_alive(host2, false).await;
     assert_eq!(f.reconcile(&mut r).await, old_host_unreachable());
     assert_eq!(f.placement().await, Some((Some(b as i32), Some(host1))));
     assert_eq!(stored_pair(&f).await, (None, None));
-    f.put_in_maintenance(host1).await;
+    f.set_host_alive(host2, true).await;
+    f.set_host_alive(host1, false).await;
 
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.placement().await, Some((Some(a as i32), Some(host2))));

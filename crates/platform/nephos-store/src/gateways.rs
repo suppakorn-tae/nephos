@@ -20,6 +20,8 @@ pub const GATEWAY_VCPU: i64 = 1;
 /// and Proxmox node name, or `None` when no host qualifies. Placed Virtual
 /// Machines count their memory plus a per-VM overhead (`overhead_mib`,
 /// CAP-11), so the caller reads `settings::vm_memory_overhead_mib` first.
+/// The caller must keep the transaction open until it records the placement
+/// so the chosen host stays locked against concurrent updates.
 pub async fn pick_host(
     db: impl PgExecutor<'_>,
     need_memory_mib: u32,
@@ -37,7 +39,7 @@ pub async fn pick_host(
                - COALESCE((SELECT sum(memory_mib) FROM vpc_gateways WHERE host_id = h.id), 0)
                - COALESCE((SELECT count(*) FROM virtual_machines WHERE host_id = h.id) * $4, 0) >= $2
          ORDER BY (SELECT count(*) FROM vpc_gateways g WHERE g.host_id = h.id), h.name
-         LIMIT 1",
+         LIMIT 1 FOR UPDATE OF h",
     )
     .bind(HEALTHY_WITHIN.as_secs_f64())
     .bind(i64::from(need_memory_mib))
@@ -49,15 +51,30 @@ pub async fn pick_host(
 
 /// Checks whether this host still qualifies for gateway placement.
 pub async fn host_is_healthy(db: impl PgExecutor<'_>, host_id: Uuid) -> Result<bool> {
+    check_host(db, host_id, true).await
+}
+
+/// The host's agent is enrolled and was seen recently. Ignores maintenance for placed gateways.
+pub async fn host_is_alive(db: impl PgExecutor<'_>, host_id: Uuid) -> Result<bool> {
+    check_host(db, host_id, false).await
+}
+
+async fn check_host(
+    db: impl PgExecutor<'_>,
+    host_id: Uuid,
+    exclude_maintenance: bool,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM hosts
-             WHERE id = $1 AND NOT maintenance AND agent_cert_fingerprint IS NOT NULL
+             WHERE id = $1 AND agent_cert_fingerprint IS NOT NULL
                AND agent_seen_at > now() - make_interval(secs => $2)
+               AND (NOT $3 OR NOT maintenance)
          )",
     )
     .bind(host_id)
     .bind(HEALTHY_WITHIN.as_secs_f64())
+    .bind(exclude_maintenance)
     .fetch_one(db)
     .await?)
 }

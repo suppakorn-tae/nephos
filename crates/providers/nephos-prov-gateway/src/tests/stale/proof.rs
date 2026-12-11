@@ -14,14 +14,6 @@ fn replacement_checks() -> [Call; 4] {
     ]
 }
 
-async fn recover(f: &Fixture, host: uuid::Uuid) {
-    sqlx::query("update hosts set maintenance = false, agent_seen_at = now() where id = $1")
-        .bind(host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn failed_create_with_config_outside_pool_keeps_the_active_vmid() {
     let Some(f) = Fixture::new([
@@ -81,10 +73,10 @@ async fn failed_outgoing_create_with_config_outside_pool_stays_reserved() {
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old).await;
+    f.set_host_alive(old, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
 
-    recover(&f, old).await;
+    f.set_host_alive(old, true).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.pending_create_vmids, Some(vec![ACTIVE]));
     assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
@@ -236,11 +228,11 @@ async fn fallback_missing_destroy_log_never_creates_or_starts_on_the_outgoing_no
     };
     seed_stale(&f).await;
     let new = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old).await;
+    f.set_host_alive(old, false).await;
     assert_eq!(f.reconcile(&mut r).await, old_host_unreachable());
     assert_eq!(f.placement().await, Some((Some(ACTIVE as i32), Some(new))));
 
-    recover(&f, old).await;
+    f.set_host_alive(old, true).await;
     assert_eq!(f.reconcile(&mut r).await, awaiting_proof());
     assert_eq!(
         f.pve.find_lxc(ACTIVE).await.unwrap().unwrap().node,
@@ -297,10 +289,10 @@ async fn stale_status_404_keeps_replacement_ready_on_consecutive_watches() {
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old).await;
+    f.set_host_alive(old, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
 
-    recover(&f, old).await;
+    f.set_host_alive(old, true).await;
     for _ in 0..2 {
         f.pve.push(
             [
@@ -371,12 +363,12 @@ async fn failed_last_subnet_stop_is_rechecked_after_the_gateway_moves() {
 
     f.subnet("10.10.41.0/24", "vnetb", false).await;
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old).await;
+    f.set_host_alive(old, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert!(r.status.stale_task.is_some());
     assert_eq!(reserved(&f).await, [ACTIVE as i32, STALE as i32]);
 
-    recover(&f, old).await;
+    f.set_host_alive(old, true).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(stored_pair(&f).await, (None, None));
     assert_eq!(reserved(&f).await, [STALE as i32]);
