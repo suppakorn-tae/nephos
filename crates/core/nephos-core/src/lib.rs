@@ -14,6 +14,11 @@
 //! **No I/O in this crate**: no database, network or filesystem access.
 //! Timestamps are UTC everywhere (AD-11).
 
+pub mod addon;
+
+#[cfg(test)]
+mod addon_tests;
+
 pub mod condition;
 pub mod error;
 pub mod ids;
@@ -22,6 +27,7 @@ pub mod operation;
 pub mod provider;
 pub mod resource;
 
+pub use addon::{Device, Manifest, ManifestError, Require, Scripts, Version, VersionSource};
 pub use condition::{Condition, ConditionStatus, ConditionType};
 pub use error::{Error, Result};
 pub use ids::{ProjectId, ResourceId, UserId};
