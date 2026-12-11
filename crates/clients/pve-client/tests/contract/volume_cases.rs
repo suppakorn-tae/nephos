@@ -3,7 +3,7 @@
 use std::{panic::AssertUnwindSafe, process::Command, time::Duration};
 
 use futures::FutureExt;
-use pve_client::{AgentExec, Error, PveClient, Upid, VolumeOwner};
+use pve_client::{AgentExec, Error, PveClient, Upid, VmConfigUpdate, VolumeOwner};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -326,6 +326,19 @@ impl Fixture {
             .expect("detach for destroy");
         let guest = self.client.find_vm(GUEST).await.unwrap().unwrap();
         assert!(guest.config_str("scsi1").is_none());
+        if !guest.config.keys().any(|key| key.starts_with("unused")) {
+            // PVE may discard the foreign reference on unplug. Exercise the
+            // destroy ownership check with an explicit, detached reference.
+            self.client
+                .set_vm_config(GUEST, &VmConfigUpdate::new().set("unused0", &disk))
+                .await
+                .expect("seed a foreign unused reference on the stopped guest");
+            self.client
+                .detach_volume_disk_for_vm_delete(&self.owner, GUEST, SLOT)
+                .await
+                .expect("preserve the unused reference for destroy");
+        }
+        let guest = self.client.find_vm(GUEST).await.unwrap().unwrap();
         assert!(
             guest.config.iter().any(|(key, value)| {
                 key.starts_with("unused") && value.as_str() == Some(disk.as_str())
@@ -348,8 +361,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-async fn volume_survives_reattach() {
+pub(super) async fn run() {
     let mut fixture = Fixture::new();
     let outcome = AssertUnwindSafe(fixture.exercise()).catch_unwind().await;
     let cleanup = fixture.cleanup().await;
