@@ -178,11 +178,15 @@ pub async fn set_placement(
 }
 
 /// Checkpoints (or clears) the UPID of the task a step is waiting on.
-pub async fn set_task_upid(pool: &PgPool, id: Uuid, upid: Option<&str>) -> Result<()> {
+pub async fn set_task_upid<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+    upid: Option<&str>,
+) -> Result<()> {
     sqlx::query("update virtual_machines set pve_task_upid = $2 where id = $1")
         .bind(id)
         .bind(upid)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(())
 }

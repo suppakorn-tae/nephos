@@ -80,6 +80,9 @@ pub enum Error {
     /// The volume provider could not verify or detach an attached disk.
     #[error(transparent)]
     Volume(#[from] nephos_prov_volume::Error),
+    /// Proxmox still has work in flight for the guest.
+    #[error("waiting for Proxmox tasks on VM {0} before deleting")]
+    ActiveDeleteTask(u32),
     /// The guest is absent from the pool but its VMID is still occupied.
     #[error("VM {0} is outside the Nephos pool; cannot confirm destruction")]
     UnconfirmedDestroy(u32),

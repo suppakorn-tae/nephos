@@ -25,8 +25,7 @@ async fn delete_releases_vmid_and_address_and_is_idempotent() {
         json!(UPID),
     );
     task_ok(&f);
-    f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
-    task_ok(&f);
+    destroy_task_ok(&f, vmid);
 
     // Address held by this VM.
     let held: bool =
@@ -74,8 +73,9 @@ async fn delete_from_never_cloned_vm_is_a_noop() {
     let pool = db.pool();
     let (f, addr) = FakePve::start().await;
     let pve = client_for(addr);
-    let (id, _) = seed_vm(pool).await;
+    let (id, vmid) = seed_vm(pool).await;
     let ctx = VmCtx::new(pool.clone(), pve.clone());
+    active_tasks(&f, vmid, json!([]));
 
     // VM never existed in Proxmox: pool has no such member → find_vm returns None.
     f.on("GET", "/pools/nephos", json!({"members": []}));
@@ -94,6 +94,119 @@ async fn delete_from_never_cloned_vm_is_a_noop() {
             .await
             .expect("read vm row");
     assert!(!gone);
+}
+
+#[tokio::test]
+async fn delete_reuses_destroy_upid_when_polling_fails() {
+    let (_test, db) = test_db()
+        .await
+        .expect("destroy retry regression needs Postgres");
+    let pool = db.pool();
+    let (id, vmid) = seed_vm(pool).await;
+    let (f, addr) = FakePve::start().await;
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    pool_member(&f, vmid);
+    vm_config(&f, vmid);
+    destroy_task_ok(&f, vmid);
+    let task_path = format!("/nodes/{NODE}/tasks/{DESTROY_UPID}/status");
+    f.on_status(
+        "GET",
+        &task_path,
+        503,
+        json!({"message":"poll unavailable"}),
+    );
+
+    assert!(matches!(
+        VmProvider.delete_outcome(&ctx, id).await,
+        Outcome::Wait(..)
+    ));
+    let saved = row::load(pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .pve_task_upid;
+    assert_eq!(saved.as_deref(), Some(DESTROY_UPID));
+
+    // The destroy worker hasn't removed the VM from the pool yet.
+    pool_member(&f, vmid);
+    assert!(matches!(
+        VmProvider.delete_outcome(&ctx, id).await,
+        Outcome::Wait(..)
+    ));
+    assert_eq!(f.mutation_count(), 1);
+    assert_eq!(f.mutations()[0].method, Method::DELETE);
+    assert_eq!(
+        f.inner
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|r| r.path == task_path)
+            .count(),
+        2
+    );
+
+    f.on(
+        "GET",
+        &task_path,
+        json!({"status":"stopped","exitstatus":"OK"}),
+    );
+    f.on("GET", "/pools/nephos", json!({"members":[]}));
+    assert!(matches!(
+        VmProvider.delete_outcome(&ctx, id).await,
+        Outcome::Done
+    ));
+    assert!(row::load(pool, id).await.unwrap().is_none());
+    assert_eq!(f.mutation_count(), 1);
+}
+
+#[tokio::test]
+async fn delete_waits_for_active_node_task_when_submit_response_is_lost() {
+    let (_test, db) = test_db()
+        .await
+        .expect("destroy retry regression needs Postgres");
+    let pool = db.pool();
+    let (id, vmid) = seed_vm(pool).await;
+    let (f, addr) = FakePve::start().await;
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    pool_member(&f, vmid);
+    vm_config(&f, vmid);
+    active_tasks(&f, vmid, json!([]));
+    f.on_status(
+        "DELETE",
+        GUEST,
+        503,
+        json!({"message":"response unavailable"}),
+    );
+
+    assert!(matches!(
+        VmProvider.delete_outcome(&ctx, id).await,
+        Outcome::Wait(..)
+    ));
+    assert!(
+        row::load(pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .pve_task_upid
+            .is_none()
+    );
+    active_tasks(&f, vmid, json!([{"upid":DESTROY_UPID}]));
+    assert!(matches!(
+        VmProvider.delete_outcome(&ctx, id).await,
+        Outcome::Wait(..)
+    ));
+    assert_eq!(f.mutation_count(), 1);
+
+    f.on("GET", "/pools/nephos", json!({"members":[]}));
+    active_tasks(&f, vmid, json!([]));
+    assert!(matches!(
+        VmProvider.delete_outcome(&ctx, id).await,
+        Outcome::Done
+    ));
+    assert_eq!(f.mutation_count(), 1);
 }
 
 const BOOT: &str = "local-lvm:vm-10001-disk-0";
@@ -171,7 +284,7 @@ fn attached_disks(f: &FakePve, lose_on_destroy: Option<u32>) {
         json!({"status":"stopped"}),
     );
     f.on("PUT", CONFIG, json!(null));
-    f.on("DELETE", GUEST, json!(UPID));
+    destroy_task_ok(f, 10001);
     f.on(
         "GET",
         "/cluster/resources",
@@ -194,7 +307,6 @@ fn attached_disks(f: &FakePve, lose_on_destroy: Option<u32>) {
             .into(),
         lose_on_destroy,
     );
-    task_ok(f);
     // nextid verifies the volume owner each time; the fake ignores the query.
     // Use a route keyed by the full query so each reservation has its own reply.
     for vmid in [10001, 10002, 10003] {
