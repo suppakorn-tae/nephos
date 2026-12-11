@@ -53,6 +53,20 @@ pub struct DesiredHostConfig {
     pub gateways: Vec<GatewayConfig>,
     /// Pseudo-public addresses to probe for conflicts before use (IP-06).
     pub arp_probes: Vec<ArpProbeTarget>,
+    /// Agent release to install when an update is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_release: Option<AgentRelease>,
+}
+
+/// Signed release metadata for an agent binary served by the panel (UPD-02/03).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRelease {
+    /// Release version.
+    pub version: String,
+    /// SHA-256 digest of the agent binary.
+    pub sha256: String,
+    /// Minisign signature for the agent binary.
+    pub minisig: String,
 }
 
 impl DesiredHostConfig {
@@ -459,240 +473,5 @@ fn require_mac(value: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::version::PROTOCOL_VERSION;
-
-    /// A deterministic UUID for fixtures; the version bits do not matter to the
-    /// wire format (it is only ever a string).
-    fn id(n: u128) -> ResourceId {
-        format!("01936f8a-0000-7000-8000-{n:012}")
-            .parse()
-            .expect("fixture UUID")
-    }
-
-    fn one_to_one() -> OneToOneNat {
-        OneToOneNat {
-            ip_id: id(1),
-            vm_id: id(2),
-            vpc_id: id(3),
-            public_address: Ipv4Addr::new(10, 10, 40, 101),
-            private_address: Ipv4Addr::new(172, 16, 7, 5),
-            vrf_id: 7,
-            public_interface: "vmbr0.40".to_owned(),
-        }
-    }
-
-    fn keepalived(interface: &str, virtual_router_id: u8) -> KeepalivedInstance {
-        KeepalivedInstance {
-            name: "vrrp-pool".to_owned(),
-            virtual_router_id,
-            priority: 100,
-            interface: interface.to_owned(),
-            virtual_addresses: vec![Ipv4Addr::new(10, 10, 40, 101)],
-        }
-    }
-
-    #[test]
-    fn nat_rule_validation() {
-        assert!(NatRule::OneToOne(one_to_one()).validate().is_ok());
-
-        let mut rule = one_to_one();
-        rule.public_interface.clear();
-        assert!(matches!(
-            NatRule::OneToOne(rule).validate(),
-            Err(ProtocolError::Empty {
-                field: "public_interface"
-            })
-        ));
-
-        let mut rule = one_to_one();
-        rule.vrf_id = 0;
-        assert!(matches!(
-            NatRule::OneToOne(rule).validate(),
-            Err(ProtocolError::OutOfRange {
-                field: "vrf_id",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn keepalived_ranges_and_unique_vrid_per_interface() {
-        assert!(keepalived("vmbr0.40", 51).validate().is_ok());
-
-        let mut instance = keepalived("vmbr0.40", 51);
-        instance.priority = 0;
-        assert!(matches!(
-            instance.validate(),
-            Err(ProtocolError::OutOfRange {
-                field: "priority",
-                ..
-            })
-        ));
-
-        let mut instance = keepalived("vmbr0.40", 51);
-        instance.virtual_router_id = 0;
-        assert!(matches!(
-            instance.validate(),
-            Err(ProtocolError::OutOfRange {
-                field: "virtual_router_id",
-                ..
-            })
-        ));
-
-        let mut instance = keepalived("vmbr0.40", 51);
-        instance.virtual_addresses.clear();
-        assert!(matches!(
-            instance.validate(),
-            Err(ProtocolError::Empty {
-                field: "virtual_addresses"
-            })
-        ));
-    }
-
-    #[test]
-    fn duplicate_vrid_on_one_interface_is_refused() {
-        let config =
-            config_with_keepalived(vec![keepalived("vmbr0.40", 51), keepalived("vmbr0.40", 51)]);
-        assert!(matches!(
-            config.validate(),
-            Err(ProtocolError::Duplicate { .. })
-        ));
-
-        // The same id on another interface is fine: VRIDs are per interface.
-        let config =
-            config_with_keepalived(vec![keepalived("vmbr0.40", 51), keepalived("vmbr0.50", 51)]);
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn dhcp_reservations_must_not_repeat() {
-        let gateway = GatewayConfig {
-            gateway_id: id(5),
-            vpc_id: id(3),
-            ct_vmid: 10_500,
-            dns_domain: "example.internal".to_owned(),
-            dhcp_mtu: VPC_MTU,
-            reservations: vec![reservation(
-                "aa:bb:cc:dd:ee:ff",
-                Ipv4Addr::new(172, 16, 7, 10),
-            )],
-        };
-        assert!(gateway.validate().is_ok());
-
-        let mut crowded = gateway.clone();
-        crowded.reservations.push(reservation(
-            "aa:bb:cc:dd:ee:01",
-            Ipv4Addr::new(172, 16, 7, 10),
-        ));
-        assert!(matches!(
-            crowded.validate(),
-            Err(ProtocolError::Duplicate {
-                what: "DHCP reservation address",
-                ..
-            })
-        ));
-
-        let mut crowded = gateway.clone();
-        crowded.reservations.push(reservation(
-            "AA:BB:CC:DD:EE:FF",
-            Ipv4Addr::new(172, 16, 7, 11),
-        ));
-        assert!(matches!(
-            crowded.validate(),
-            Err(ProtocolError::Duplicate {
-                what: "DHCP reservation MAC",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn mac_and_mtu_and_interval_are_checked() {
-        let mut gateway = GatewayConfig {
-            gateway_id: id(5),
-            vpc_id: id(3),
-            ct_vmid: 10_500,
-            dns_domain: "example.internal".to_owned(),
-            dhcp_mtu: 0,
-            reservations: Vec::new(),
-        };
-        assert!(matches!(
-            gateway.validate(),
-            Err(ProtocolError::OutOfRange { field: "mtu", .. })
-        ));
-        gateway.dhcp_mtu = VPC_MTU;
-
-        gateway
-            .reservations
-            .push(reservation("not-a-mac", Ipv4Addr::new(172, 16, 7, 10)));
-        assert!(matches!(
-            gateway.validate(),
-            Err(ProtocolError::Invalid {
-                field: "mac_address",
-                ..
-            })
-        ));
-
-        let probe = ArpProbeTarget {
-            ip_id: id(1),
-            address: Ipv4Addr::new(10, 10, 40, 101),
-            interface: String::new(),
-            interval_seconds: 0,
-        };
-        assert!(matches!(probe.validate(), Err(ProtocolError::Empty { .. })));
-    }
-
-    #[test]
-    fn the_agent_refuses_a_config_that_asks_for_a_newer_minor() {
-        let mut config = config_with_keepalived(Vec::new());
-        config.protocol_version = ProtocolVersion::new(1, 2);
-
-        assert!(matches!(
-            config.check_supported_by(PROTOCOL_VERSION),
-            Err(ProtocolError::UnsupportedVersion { .. })
-        ));
-        // Same version, or a newer agent, is fine, and says how compatible it is.
-        assert_eq!(
-            config.check_supported_by(ProtocolVersion::new(1, 2)),
-            Ok(Compatibility::Exact)
-        );
-        assert_eq!(
-            config.check_supported_by(ProtocolVersion::new(1, 3)),
-            Ok(Compatibility::PeerOlder)
-        );
-        // An agent older than the config refuses it.
-        assert!(matches!(
-            config.check_supported_by(ProtocolVersion::new(1, 1)),
-            Err(ProtocolError::UnsupportedVersion { .. })
-        ));
-        // A different major is never interpreted.
-        assert!(matches!(
-            config.check_supported_by(ProtocolVersion::new(2, 0)),
-            Err(ProtocolError::MajorMismatch { .. })
-        ));
-    }
-
-    fn reservation(mac: &str, address: Ipv4Addr) -> DhcpReservation {
-        DhcpReservation {
-            vm_id: id(6),
-            mac_address: mac.to_owned(),
-            address,
-            hostname: "web-1".to_owned(),
-        }
-    }
-
-    fn config_with_keepalived(instances: Vec<KeepalivedInstance>) -> DesiredHostConfig {
-        DesiredHostConfig {
-            protocol_version: PROTOCOL_VERSION,
-            host_id: id(7),
-            version: 3,
-            nat_rules: Vec::new(),
-            vrf_routes: Vec::new(),
-            keepalived_instances: instances,
-            gateways: Vec::new(),
-            arp_probes: Vec::new(),
-        }
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

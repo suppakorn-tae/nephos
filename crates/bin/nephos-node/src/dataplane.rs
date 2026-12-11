@@ -155,6 +155,7 @@ pub(crate) mod testutil {
             keepalived_instances: Vec::new(),
             gateways: Vec::new(),
             arp_probes: Vec::new(),
+            agent_release: None,
         }
     }
 }

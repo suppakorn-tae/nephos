@@ -131,7 +131,7 @@ pub mod version;
 pub mod wire;
 
 pub use config::{
-    ArpProbeTarget, DesiredHostConfig, DhcpReservation, EgressSnat, GatewayConfig,
+    AgentRelease, ArpProbeTarget, DesiredHostConfig, DhcpReservation, EgressSnat, GatewayConfig,
     KeepalivedInstance, MTU_MAX, MTU_MIN, NatRule, OneToOneNat, VPC_MTU, VrfEgressRoute,
 };
 pub use enrolment::{EnrolmentRequest, EnrolmentResponse};
