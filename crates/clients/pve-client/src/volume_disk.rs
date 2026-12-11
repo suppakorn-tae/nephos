@@ -202,6 +202,35 @@ impl PveClient {
         self.find_volume_disk(owner, &owner.volume_id()).await
     }
 
+    /// Read the exact backing disk size in bytes under the owner and storage guards.
+    pub async fn volume_disk_size(&self, owner: &VolumeOwner) -> Result<u64> {
+        self.check_volume_owner(owner).await?;
+        self.check_volume_storage(&owner.node, &owner.storage)
+            .await?;
+        self.read_volume_disk_size(owner).await
+    }
+
+    async fn read_volume_disk_size(&self, owner: &VolumeOwner) -> Result<u64> {
+        let volumes = self
+            .storage_content(&owner.node, &owner.storage, None)
+            .await?;
+        let matches: Vec<_> = volumes
+            .iter()
+            .filter(|v| v.volid == owner.volume_id())
+            .collect();
+        match matches.as_slice() {
+            [volume]
+                if volume.vmid == Some(owner.vmid)
+                    && volume.content.as_deref().is_none_or(|c| c == "images") =>
+            {
+                volume.size
+            }
+            _ => None,
+        }
+        .filter(|&size| size > 0)
+        .ok_or_else(|| owner.refuse("volume size or owner is unverified"))
+    }
+
     /// Grow the exact attached disk to an absolute GiB size. The caller must
     /// store and wait for the returned task before performing another operation.
     pub async fn resize_volume_disk(
@@ -222,23 +251,7 @@ impl PveClient {
         {
             return Err(owner.refuse("volume is not attached"));
         }
-        let volumes = self
-            .storage_content(&owner.node, &owner.storage, None)
-            .await?;
-        let matches: Vec<_> = volumes
-            .iter()
-            .filter(|v| v.volid == owner.volume_id())
-            .collect();
-        let size = match matches.as_slice() {
-            [volume]
-                if volume.vmid == Some(owner.vmid)
-                    && volume.content.as_deref().is_none_or(|c| c == "images") =>
-            {
-                volume.size
-            }
-            _ => None,
-        }
-        .ok_or_else(|| owner.refuse("volume size or owner is unverified"))?;
+        let size = self.read_volume_disk_size(owner).await?;
         if u64::from(size_gib) * 1024 * 1024 * 1024 <= size {
             return Err(owner.refuse("resize must grow the volume"));
         }

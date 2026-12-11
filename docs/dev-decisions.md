@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-12 — Block volume growth (#665)
+
+- A size PATCH can only maintain or increase the locked desired size. The provider uses the exact backing disk size for the increment and checks that storage's CAP-07 threshold and CAP-09 limit. Pending growth counts against room until Proxmox confirms the size. The realized increment remains reserved until a newer inventory sample.
+- The provider uses the same-host QEMU slot, absolute GiB size and config digest. It checkpoints the resize task and uses the observed storage size to recover after a lost reply. Attachment changes reconcile before a new resize starts.
+- Proxmox VE's storage-content API has no detached resize endpoint. A detached volume can reconcile an already satisfied size and can grow at initial allocation if room allows. An existing detached disk requiring a physical resize fails closed until attached. [Proxmox storage-content API source](https://github.com/proxmox/pve-storage/blob/master/src/PVE/API2/Storage/Content.pm)
+
 ## 2026-12-12 — Same-host block volume attachment (#664)
 
 - `spec.vm_id` is PATCH-only and nullable. `volumes.desired_vm_id` is separate from observed `vm_id` and `scsi_slot`. Both resources must be placed and in the same project. A different host returns a move-required conflict. The provider rechecks placement under lock before using the Proxmox guard.

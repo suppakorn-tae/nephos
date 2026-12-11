@@ -77,17 +77,51 @@ impl VolumeInput {
     }
 }
 
-fn attachment_patch(spec: &Value) -> Result<Option<Uuid>, SpecError> {
-    let patch = super::spec::object(spec)?;
-    if patch.keys().any(|key| key != "vm_id") {
-        return Err(SpecError::Conflict("only the desired vm_id can be changed"));
-    }
-    match patch.get("vm_id") {
-        Some(Value::Null) => Ok(None),
-        Some(Value::String(id)) => Uuid::parse_str(id)
-            .map(Some)
-            .map_err(|_| invalid("invalid vm_id", "send a VM UUID or null")),
-        _ => Err(invalid("vm_id is required", "send a VM UUID or null")),
+struct VolumePatch {
+    size_gib: Option<i32>,
+    vm_id: Option<Option<Uuid>>,
+}
+
+impl VolumePatch {
+    fn parse(spec: &Value) -> Result<Self, SpecError> {
+        let patch = super::spec::object(spec)?;
+        if patch
+            .keys()
+            .any(|key| !matches!(key.as_str(), "size_gib" | "vm_id"))
+        {
+            return Err(SpecError::Conflict(
+                "only size_gib and the desired vm_id can be changed",
+            ));
+        }
+        if patch.is_empty() {
+            return Err(invalid("empty volume patch", "send size_gib or vm_id"));
+        }
+        let size_gib = patch
+            .get("size_gib")
+            .map(|value| {
+                value
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        invalid(
+                            "volume size is out of range",
+                            "send an integer size_gib from 1 to 2147483647",
+                        )
+                    })
+            })
+            .transpose()?;
+        let vm_id = patch
+            .get("vm_id")
+            .map(|value| match value {
+                Value::Null => Ok(None),
+                Value::String(id) => Uuid::parse_str(id)
+                    .map(Some)
+                    .map_err(|_| invalid("invalid vm_id", "send a VM UUID or null")),
+                _ => Err(invalid("invalid vm_id", "send a VM UUID or null")),
+            })
+            .transpose()?;
+        Ok(Self { size_gib, vm_id })
     }
 }
 
@@ -107,7 +141,7 @@ impl KindSpecStore for VolumeSpecStore {
         old: Option<&Value>,
     ) -> Result<(), SpecError> {
         if old.is_some() {
-            attachment_patch(new)?;
+            VolumePatch::parse(new)?;
             return Ok(());
         }
         VolumeInput::parse(new)?.preflight(pool).await?;
@@ -151,8 +185,18 @@ impl KindSpecStore for VolumeSpecStore {
         resource_id: Uuid,
         spec: &Value,
     ) -> Result<(), SpecError> {
-        let desired = attachment_patch(spec)?;
-        if let Some(vm) = desired {
+        let patch = VolumePatch::parse(spec)?;
+        if let Some(size) = patch.size_gib {
+            let current: i32 =
+                sqlx::query_scalar("select size_gib from volumes where id = $1 for no key update")
+                    .bind(resource_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if size < current {
+                return Err(SpecError::Conflict("volume size cannot be reduced"));
+            }
+        }
+        if let Some(Some(vm)) = patch.vm_id {
             let hosts: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
                 "select vm.host_id, s.host_id
                  from volumes v join resources r on r.id = v.id
@@ -189,11 +233,17 @@ impl KindSpecStore for VolumeSpecStore {
                 }
             }
         }
-        sqlx::query("update volumes set desired_vm_id = $2 where id = $1")
-            .bind(resource_id)
-            .bind(desired)
-            .execute(conn)
-            .await?;
+        sqlx::query(
+            "update volumes set desired_vm_id = case when $2 then $3 else desired_vm_id end,
+                                size_gib = coalesce($4, size_gib)
+             where id = $1",
+        )
+        .bind(resource_id)
+        .bind(patch.vm_id.is_some())
+        .bind(patch.vm_id.flatten())
+        .bind(patch.size_gib)
+        .execute(conn)
+        .await?;
         Ok(())
     }
 

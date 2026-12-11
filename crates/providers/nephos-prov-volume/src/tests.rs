@@ -19,6 +19,10 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct Mock {
     pub(crate) guest: Option<crate::attachment::tests::Guest>,
     pub(crate) disk: bool,
+    pub(crate) size_gib: u64,
+    pub(crate) resizes: usize,
+    pub(crate) lose_resize_reply: bool,
+    pub(crate) resize_running: bool,
     active: bool,
     task_error: bool,
     lose_create: bool,
@@ -35,7 +39,28 @@ async fn handler(
 ) -> impl IntoResponse {
     let mut m = state.lock().unwrap();
     let p = uri.path();
-    let (code, value) = if let Some(response) = m
+    let (code, value) = if p.ends_with("/qemu/10010/resize") && method == Method::PUT {
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "disk=scsi2&size=12G&digest=abcd"
+        );
+        m.resizes += 1;
+        m.size_gib = 12;
+        if std::mem::take(&mut m.lose_resize_reply) {
+            (500, json!({}))
+        } else {
+            (
+                200,
+                json!("UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:resize:10010:nephos@pve!panel:"),
+            )
+        }
+    } else if p.contains(":resize:") && p.ends_with("/status") {
+        if m.resize_running {
+            (200, json!({"status":"running"}))
+        } else {
+            (200, json!({"status":"stopped","exitstatus":"OK"}))
+        }
+    } else if let Some(response) = m
         .guest
         .as_mut()
         .and_then(|guest| guest.respond(p, &method, &body))
@@ -57,7 +82,7 @@ async fn handler(
         } else {
             (
                 200,
-                if m.active {
+                if m.active || m.resize_running {
                     json!([{"upid":"active"}])
                 } else {
                     json!([])
@@ -68,12 +93,19 @@ async fn handler(
         (
             200,
             if m.disk {
-                json!([{"volid":format!("local-lvm:vm-{}-disk-0",m.vmid),"vmid":m.vmid,"content":"images"}])
+                json!([{"volid":format!("local-lvm:vm-{}-disk-0",m.vmid),"vmid":m.vmid,"content":"images","size":m.size_gib << 30}])
             } else {
                 json!([])
             },
         )
     } else if p.ends_with("/content") && method == Method::POST {
+        m.size_gib = std::str::from_utf8(&body)
+            .unwrap()
+            .split('&')
+            .find_map(|field| field.strip_prefix("size=")?.strip_suffix('G'))
+            .unwrap()
+            .parse()
+            .unwrap();
         m.posts += 1;
         m.disk = true;
         if m.lose_create {
@@ -136,6 +168,7 @@ pub(crate) async fn setup() -> (TestDatabase, VolumeCtx, Volume, Arc<Mutex<Mock>
     .unwrap();
     let state = Arc::new(Mutex::new(Mock {
         vmid: 10000,
+        size_gib: 10,
         ..Default::default()
     }));
     let app = Router::new().fallback(handler).with_state(state.clone());
@@ -268,4 +301,40 @@ async fn lost_delete_response_never_releases_until_absent_and_no_active_task() {
         Outcome::Done
     ));
     assert_eq!(mock.lock().unwrap().deletes, 1);
+}
+
+#[tokio::test]
+async fn detached_volume_can_grow_before_allocation_with_room_for_the_new_size() {
+    let (_db, ctx, mut r, mock) = setup().await;
+    assert!(matches!(
+        VolumeProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Progress(_)
+    ));
+    sqlx::query("update volumes set size_gib = 12")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query("update host_storages set disk_limit_gib = 10")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        VolumeProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Failed(_)
+    ));
+    assert_eq!(mock.lock().unwrap().posts, 0);
+    sqlx::query("update host_storages set disk_limit_gib = 12")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        VolumeProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Progress(_)
+    ));
+    assert!(matches!(
+        VolumeProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Done
+    ));
+    assert_eq!(r.status.observed_size_bytes, Some(12 << 30));
+    assert_eq!(mock.lock().unwrap().posts, 1);
 }

@@ -39,7 +39,7 @@ enum Alias {
 
 #[derive(sqlx::FromRow)]
 pub(super) struct VolumeRow {
-    id: Uuid,
+    pub(super) id: Uuid,
     pub(super) status: Json<VolumeStatus>,
     pub(super) deleting: bool,
     pub(super) error_reason: Option<String>,
@@ -49,7 +49,7 @@ pub(super) struct VolumeRow {
     project_id: Uuid,
     desired_vm_id: Option<Uuid>,
     pub(super) vm_id: Option<Uuid>,
-    scsi_slot: Option<i16>,
+    pub(super) scsi_slot: Option<i16>,
 }
 
 impl VolumeRow {
@@ -68,13 +68,17 @@ impl VolumeRow {
 }
 
 #[derive(sqlx::FromRow)]
-struct Target {
-    vmid: i32,
+pub(super) struct Target {
+    pub(super) vmid: i32,
     same_host: bool,
-    deleting: bool,
+    pub(super) deleting: bool,
 }
 
-async fn target(tx: &mut PgConnection, row: &VolumeRow, vm_id: Uuid) -> Result<Option<Target>> {
+pub(super) async fn target(
+    tx: &mut PgConnection,
+    row: &VolumeRow,
+    vm_id: Uuid,
+) -> Result<Option<Target>> {
     // VM deletion locks the VM before loading volumes. NOWAIT lets that
     // transaction proceed when it already holds the VM and needs this volume.
     let mut lock = tx.begin().await?;
