@@ -116,7 +116,7 @@ pub async fn address_map(
     } else {
         sqlx::query_scalar(
             "select p.name from projects p \
-               join project_members m on m.project_id = p.id where m.user_id = $1",
+               join project_effective_members e on e.project_id = p.id where e.user_id = $1",
         )
         .bind(caller.id())
         .fetch_all(pool)

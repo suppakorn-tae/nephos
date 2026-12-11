@@ -166,9 +166,9 @@ pub async fn project_member(
         (ProjectRole::Owner, deleting.unwrap_or(false))
     } else {
         let (role, deleting): (String, bool) = sqlx::query_as(
-            "select m.role::text, p.deleting_at is not null from project_members m \
-             join projects p on p.id = m.project_id \
-             where m.project_id = $1 and m.user_id = $2",
+            "select e.role::text, p.deleting_at is not null from project_effective_members e \
+             join projects p on p.id = e.project_id \
+             where e.project_id = $1 and e.user_id = $2",
         )
         .bind(project_id)
         .bind(caller.id())

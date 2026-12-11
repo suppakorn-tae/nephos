@@ -395,3 +395,78 @@ async fn no_limit_is_unlimited() {
             .expect("unlimited");
     }
 }
+
+/// Seeds an OIDC identity provider, links `user` to it and grants `role` on
+/// `project`, without any manual `project_members` row.
+async fn add_oidc_grant(pool: &PgPool, user: Uuid, project: Uuid, role: &str) {
+    let provider = format!("provider-{}", Uuid::now_v7());
+    sqlx::query(
+        "with secret as (
+             insert into secrets (purpose, key_id, nonce, ciphertext)
+             values ('oidc', 'test', repeat('a', 24)::bytea, ''::bytea) returning id
+         ), prov as (
+             insert into identity_providers (name, issuer_url, client_id, client_secret_id, enabled)
+             select $2, 'https://oidc.example.com', 'test-client', id, true from secret returning id
+         ), ident as (
+             insert into user_identities (user_id, provider_id, subject)
+             select $1, id, 'subject-test' from prov returning id
+         )
+         insert into oidc_project_grants (identity_id, project_id, role)
+         select id, $3, $4::project_role from ident",
+    )
+    .bind(user)
+    .bind(&provider)
+    .bind(project)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed oidc grant");
+}
+
+fn role_of(members: &[MemberView], user_id: Uuid) -> Option<String> {
+    members
+        .iter()
+        .find(|m| m.user_id == user_id)
+        .map(|m| m.role.clone())
+}
+
+#[tokio::test]
+async fn list_members_resolves_effective_roles() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let pool = db.pool();
+    let owner = new_user(&db, "owner", false).await;
+    let mapped = new_user(&db, "mapped", false).await;
+    let project = make_project(&db, &owner, "demo").await;
+
+    // An OIDC-only grant resolves to a member row for a user without any
+    // manual membership.
+    add_oidc_grant(pool, mapped.id, project.id, "owner").await;
+    let members = list_members(pool, project.id).await.expect("list members");
+    assert_eq!(members.len(), 2);
+    assert_eq!(role_of(&members, mapped.id).as_deref(), Some("owner"));
+
+    // Disagreeing sources: the strongest role wins (manual viewer vs OIDC owner).
+    add_member(pool, project.id, mapped.id, "viewer", owner.id)
+        .await
+        .expect("add manual viewer");
+    let members = list_members(pool, project.id).await.expect("list members");
+    assert_eq!(members.len(), 2); // one row per user: the view dedupes
+    assert_eq!(role_of(&members, mapped.id).as_deref(), Some("owner"));
+
+    // Removing the manual grant leaves the OIDC grant in effect.
+    remove_member(pool, project.id, mapped.id)
+        .await
+        .expect("remove manual grant");
+    let members = list_members(pool, project.id).await.expect("list members");
+    assert_eq!(members.len(), 2);
+    assert_eq!(role_of(&members, mapped.id).as_deref(), Some("owner"));
+
+    // The project list for the mapped user picks the grant up.
+    let list = list_projects_for_user(pool, mapped.id)
+        .await
+        .expect("list projects");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, project.id);
+}
