@@ -23,6 +23,7 @@ mod subnet_parse;
 mod vm;
 mod vpc;
 pub(crate) mod vpc_firewall;
+pub(crate) mod vpc_read;
 
 #[cfg(test)]
 mod detail_tests;
@@ -61,6 +62,8 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .patch(handlers::update_resource)
                 .delete(handlers::delete_resource),
         )
+        .route(vpc_read::LIST_PATH, get(vpc_read::list_vpcs))
+        .route(vpc_read::DETAIL_PATH, get(vpc_read::get_vpc))
         .route(handlers::OPERATION_PATH, get(handlers::get_operation))
         .layer(middleware::from_fn_with_state(
             state,

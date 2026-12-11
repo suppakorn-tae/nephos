@@ -1149,6 +1149,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vpcs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the project's VPCs. */
+        get: operations["list_vpcs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/vpcs/{vpc_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a VPC with its subnets and gateway placement. */
+        get: operations["get_vpc"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vpcs/{vpc_id}/firewall": {
         parameters: {
             query?: never;
@@ -2752,6 +2786,13 @@ export interface components {
              */
             total: number;
         };
+        VpcDetailView: components["schemas"]["VpcView"] & {
+            /** @description Name of the gateway's assigned host, when placed. */
+            gateway_host?: string | null;
+            /** @description Stored lifecycle phase of the live gateway resource, when present. */
+            gateway_status?: string | null;
+            subnets: components["schemas"]["VpcSubnetView"][];
+        };
         /**
          * @description Both directions in evaluation order, plus the policy an empty direction
          *     falls back to.
@@ -2760,6 +2801,31 @@ export interface components {
             defaults: string;
             inbound: components["schemas"]["RuleView"][];
             outbound: components["schemas"]["RuleView"][];
+        };
+        VpcSubnetView: {
+            cidr: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Reserved gateway address when the gateway has a host assignment. */
+            gateway_ip?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            snat: boolean;
+        };
+        VpcView: {
+            /** @description Configured allocation range shared by VPCs. Each subnet has its own CIDR. */
+            cidr: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /**
+             * Format: int64
+             * @description Number of live subnets in the VPC.
+             */
+            subnet_count: number;
         };
         /** @description Body of `POST` and `PATCH` on a resource. */
         WriteResourceRequest: {
@@ -6660,6 +6726,90 @@ export interface operations {
                 };
             };
             /** @description Not a member of the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_vpcs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The project's VPCs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VpcView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member of the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_vpc: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The VPC's id */
+                vpc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The VPC and its subnets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VpcDetailView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or the VPC is not in the project */
             404: {
                 headers: {
                     [name: string]: unknown;
