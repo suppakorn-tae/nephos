@@ -3,6 +3,36 @@
 use super::*;
 
 #[tokio::test]
+async fn recorded_step_duration_includes_provider_execution() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let id = insert_resource(pool, "fake", 1, 0, None).await;
+    let (mut provider, _) = scripted(Step::Done);
+    provider.sleep = StdDuration::from_millis(250);
+    let mut registry = Registry::new();
+    registry.register(Box::new(provider));
+    let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+
+    reconciler.reconcile_resource(id).await.expect("reconcile");
+
+    let (started_at, finished_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "select started_at, finished_at from operation_steps
+         where operation_id = (select id from operations where resource_id = $1) and name = 'ready'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("read ready step");
+    let elapsed = finished_at - started_at;
+    assert!(
+        elapsed >= time::Duration::milliseconds(250),
+        "recorded step duration {elapsed} must include the provider's 250 ms delay"
+    );
+}
+
+#[tokio::test]
 async fn idempotent_provider_runs_steps_once_each() {
     let Some((_test, db)) = test_db().await else {
         return;
