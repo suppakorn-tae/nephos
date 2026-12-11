@@ -1723,3 +1723,34 @@ Admin settings without their own table: VPC range, reserved /24s, disk threshold
 - **FK** `(updated_by) -> users(id)` — on delete set null
 - **Check** `key ~ '^[a-z][a-z0-9_.]+$'`
 - **Index** `(updated_by)` — — FK: joins, and delete checks on users
+
+## Updates
+
+### `releases`
+
+Release metadata and the locally verified agent artifact (UPD-01, UPD-02).
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `version` | `text` | | PK | | Release version |
+| `notes` | `text` | | | | Release notes |
+| `published_at` | `timestamptz` | | | | Publication time |
+| `agent_sha256` | `text` | | | | Agent checksum |
+| `agent_minisig` | `text` | | | | Agent signature |
+| `agent_path` | `text` | | | | Local artifact path |
+| `verified_at` | `timestamptz` | yes | | | Null until verified |
+
+### `update_runs`
+
+Administrator-initiated update progress (UPD-04).
+
+| Column | Type | Null | Key | Default | Notes |
+|---|---|---|---|---|---|
+| `id` | `uuid` | | PK | `uuidv7()` | |
+| `target_version` | `text` | | FK | | References `releases(version)`, delete restrict |
+| `state` | `text` | | | | Run state |
+| `steps` | `jsonb` | | | | Step progress |
+| `started_by` | `uuid` | | FK | | References `users(id)`, delete restrict |
+| `started_at` | `timestamptz` | | | `now()` | |
+| `updated_at` | `timestamptz` | | | `now()` | |
+| `finished_at` | `timestamptz` | yes | | | |
