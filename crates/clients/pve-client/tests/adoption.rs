@@ -224,3 +224,142 @@ async fn selected_candidate_propagates_upstream_errors() {
     assert_eq!(fake.requests().len(), 2);
     assert!(fake.mutations().is_empty());
 }
+
+const SOURCE_UUID: &str = "12345678-1234-4234-8234-123456789abc";
+const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn clone_request() -> pve_client::AdoptionCloneRequest {
+    pve_client::AdoptionCloneRequest {
+        source_vmid: 9001,
+        source_identity: pve_client::AdoptionSourceIdentity {
+            smbios_uuid: SOURCE_UUID.parse().unwrap(),
+            config_digest: DIGEST.into(),
+        },
+        new_vmid: 10001,
+        name: "adoption-operation-123".into(),
+    }
+}
+
+async fn clone_fake() -> Fake {
+    let f = Fake::start().await;
+    f.pool(&[9001])
+        .vm(9001, None, true)
+        .on(
+            "GET",
+            "/nodes/node-1/qemu/9001/config",
+            json!({
+                "smbios1": format!("uuid={SOURCE_UUID}"), "digest": DIGEST,
+                "scsi0": "local:disk", "net0": "virtio=02:00:00:00:00:01"
+            }),
+        )
+        .on(
+            "GET",
+            "/cluster/status",
+            json!([{"type":"cluster", "quorate":1}]),
+        )
+        .on("GET", "/cluster/nextid", json!(10001))
+        .on("POST", "/nodes/node-1/qemu/9001/clone", json!(common::UPID));
+    f
+}
+
+#[tokio::test]
+async fn clones_opted_in_source_with_full_clone_and_reserved_destination() {
+    let f = clone_fake().await;
+    let client = f.client();
+    let candidate = client.get_adoption_candidate(9001).await.unwrap().unwrap();
+    assert_eq!(
+        candidate.identity,
+        Some(clone_request().source_identity.clone())
+    );
+    client
+        .clone_adoption_source(&clone_request())
+        .await
+        .unwrap();
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].path, "/nodes/node-1/qemu/9001/clone");
+    let form: std::collections::HashMap<_, _> =
+        url::form_urlencoded::parse(writes[0].body.as_bytes())
+            .into_owned()
+            .collect();
+    assert_eq!(form.get("newid").unwrap(), "10001");
+    assert_eq!(form.get("full").unwrap(), "1");
+    assert_eq!(form.get("pool").unwrap(), "nephos");
+    assert_eq!(form.get("name").unwrap(), "adoption-operation-123");
+}
+
+#[tokio::test]
+async fn clone_refuses_a_pending_only_source_uuid_without_writes() {
+    let f = clone_fake().await;
+    // The default response includes the pending UUID, but the applied config has none.
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/9001/config?current=1",
+        json!({"digest": DIGEST}),
+    );
+
+    let result = f.client().clone_adoption_source(&clone_request()).await;
+    assert!(matches!(result, Err(Error::Guard(_))), "{result:?}");
+    assert!(f.mutations().is_empty(), "{:?}", f.requests());
+}
+
+#[tokio::test]
+async fn clone_refusals_never_write_source_or_submit_clone() {
+    for case in [
+        "tagged",
+        "missing",
+        "replaced",
+        "no_identity",
+        "changed_config",
+        "occupied",
+        "ambiguous",
+        "low",
+        "high",
+    ] {
+        let f = clone_fake().await;
+        let mut req = clone_request();
+        match case {
+            "tagged" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/9001/config",
+                    json!({"tags":"nephos-managed"}),
+                );
+            }
+            "missing" => {
+                f.pool(&[]);
+            }
+            "replaced" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/9001/config",
+                    json!({"smbios1":"uuid=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "digest":DIGEST}),
+                );
+            }
+            "no_identity" => {
+                f.on(
+                    "GET",
+                    "/nodes/node-1/qemu/9001/config",
+                    json!({"digest":DIGEST}),
+                );
+            }
+            "changed_config" => {
+                f.on("GET", "/nodes/node-1/qemu/9001/config", json!({"smbios1":format!("uuid={SOURCE_UUID}"), "digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}));
+            }
+            "occupied" => {
+                f.on_status("GET", "/cluster/nextid", 400, json!({"data":null,"message":"Parameter verification failed.","errors":{"vmid":"VM 10001 already exists"}}));
+            }
+            "ambiguous" => {
+                f.on("GET", "/cluster/nextid", json!(10002));
+            }
+            "low" => req.new_vmid = 9999,
+            "high" => req.new_vmid = 1_000_000_000,
+            _ => unreachable!(),
+        }
+        assert!(
+            f.client().clone_adoption_source(&req).await.is_err(),
+            "{case}"
+        );
+        assert!(f.mutations().is_empty(), "{case}: {:?}", f.requests());
+    }
+}
