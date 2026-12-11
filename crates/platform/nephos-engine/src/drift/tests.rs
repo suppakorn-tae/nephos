@@ -1,0 +1,263 @@
+use std::sync::{Arc, Mutex};
+
+use nephos_store::{Database, TestDatabase};
+use pve_client::VmSummary;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::*;
+
+/// A fresh migrated test database and a pool to it. The `TestDatabase`
+/// handle must stay alive (bound to `_test`) for the whole test, otherwise
+/// the database is dropped out from under the pool.
+async fn test_db() -> Option<(TestDatabase, PgPool)> {
+    let test = match TestDatabase::new().await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("nephos-engine drift: no test Postgres (set NEPHOS_TEST_ADMIN_URL): {e}");
+            return None;
+        }
+    };
+    let db = Database::connect(test.url())
+        .await
+        .expect("connect and migrate");
+    let pool = db.pool().clone();
+    Some((test, pool))
+}
+
+/// A fake Proxmox source: models `PveClient::list_vms`, which already filters
+/// to Nephos-managed VMs (pool member, tag, in-range VMID). The fake records
+/// every call so tests can assert the detector only ever reads the Nephos set
+/// and never reaches out to individual (possibly non-Nephos) guests.
+#[derive(Debug, Clone, Default)]
+struct FakeProxmox {
+    vms: Arc<Mutex<Vec<VmSummary>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeProxmox {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn set_vms(&self, vms: Vec<VmSummary>) {
+        *self.vms.lock().expect("fake lock") = vms;
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake lock").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxmoxSource for FakeProxmox {
+    async fn list_vms(&self) -> Result<Vec<VmSummary>> {
+        self.calls
+            .lock()
+            .expect("fake lock")
+            .push("list_vms".into());
+        Ok(self.vms.lock().expect("fake lock").clone())
+    }
+}
+
+fn vm_summary(vmid: u32, name: impl Into<String>) -> VmSummary {
+    VmSummary {
+        vmid,
+        node: "node-1".into(),
+        name: Some(name.into()),
+        status: Some("running".into()),
+        pool: Some("nephos".into()),
+        tags: Some("nephos-managed".into()),
+    }
+}
+
+/// Inserts one Nephos VM resource (`resources` + `virtual_machines`) and
+/// returns its `(id, project_id)`. Follows the same full insert chain the
+/// engine's own tests use (project -> vpc -> subnet -> vm -> virtual_machines,
+/// plus a vmids allocation).
+async fn insert_vm_resource(pool: &PgPool, vmid: i32, name: &str) -> (Uuid, Uuid) {
+    // Allocate the VMID first (foreign key into virtual_machines.vmid).
+    sqlx::query("insert into vmids (vmid, purpose) values ($1, 'vm')")
+        .bind(vmid)
+        .execute(pool)
+        .await
+        .expect("insert VMID allocation");
+    // Insert the full resource chain (project -> vpc -> subnet -> vm) plus the
+    // virtual_machines row, mirroring the engine's own test inserts.
+    sqlx::query(
+        "with project as (
+             insert into projects (name) values ('test-project') returning id
+         ), vpc_resource as (
+             insert into resources (project_id, kind, name)
+             select id, 'vpc', 'test-vpc' from project returning id, project_id
+         ), vpc as (
+             insert into vpcs (id, vrf_vni, sdn_zone)
+             select id, 1000, 'nxa1b2c3' from vpc_resource returning id
+         ), subnet_resource as (
+             insert into resources (project_id, kind, name, parent_id)
+             select project_id, 'subnet', 'test-subnet', id from vpc_resource
+             returning id, project_id, parent_id
+         ), subnet as (
+             insert into subnets (id, vpc_id, cidr, vni, vnet_id)
+             select id, parent_id, '10.10.40.0/24', 1000, 'nxa1b2c3'
+             from subnet_resource returning id
+         ), release as (
+             insert into image_releases (project_id, distro, release, display_name)
+             select id, 'debian', '12', 'Debian 12' from project returning id
+         ), build as (
+             insert into image_builds (release_id, serial, reason)
+             select id, '1', 'manual' from release returning id
+         ), storage as (
+             insert into storage_classes (name) values ('test-storage') returning id
+         ), vm_resource as (
+             insert into resources (project_id, kind, name, parent_id)
+             select project_id, 'vm', $2, id from subnet_resource
+             returning id, project_id
+         )
+         insert into virtual_machines
+             (id, vmid, subnet_id, image_build_id, boot_storage_class_id, vcpu,
+              memory_mib, boot_disk_gib, mac_address, login_user, power_state,
+              desired_power)
+         select vm_resource.id, $1, subnet.id, build.id, storage.id, 1, 1024,
+                20, '02:00:00:00:00:01', 'nephos', 'provisioning', 'running'
+         from vm_resource, subnet, build, storage",
+    )
+    .bind(vmid)
+    .bind(name)
+    .execute(pool)
+    .await
+    .expect("insert VM resource");
+    // Read back the inserted resource's identity.
+    let (id, project_id): (Uuid, Uuid) = sqlx::query_as(
+        "select r.id, r.project_id
+         from resources r
+         where r.kind = 'vm' and r.name = $1",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("read back VM resource");
+    (id, project_id)
+}
+
+/// The drift kinds recorded in the audit log, in order.
+async fn drift_kinds(pool: &PgPool) -> Vec<String> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "select detail->>'drift_kind'
+         from audit_log
+         where action = 'drift.detected'
+         order by id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read audit log");
+    rows.into_iter().map(|(kind,)| kind).collect()
+}
+
+#[tokio::test]
+async fn finds_missing_vm() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let (id, project_id) = insert_vm_resource(&pool, 10_001, "vm-one").await;
+
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![]); // Proxmox no longer has this VM
+
+    let n = drift_once(&pool, &fake).await.expect("drift pass");
+    assert_eq!(n, 1, "one missing VM is reported");
+
+    assert_eq!(drift_kinds(&pool).await, vec!["missing"]);
+
+    // The missing record targets the DB resource and carries its project.
+    let target: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select target_id, project_id from audit_log where action = 'drift.detected'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read audit log");
+    assert_eq!(target, Some((Some(id), Some(project_id))));
+    // ISO-01: the detector read only the Nephos list, no per-guest lookups.
+    assert_eq!(fake.calls(), vec!["list_vms"]);
+}
+
+#[tokio::test]
+async fn finds_extra_vm() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    // The database knows nothing; Proxmox has a Nephos-managed VM.
+
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![vm_summary(10_002, "vm-two")]);
+
+    let n = drift_once(&pool, &fake).await.expect("drift pass");
+    assert_eq!(n, 1, "one extra VM is reported");
+
+    assert_eq!(drift_kinds(&pool).await, vec!["extra"]);
+
+    // An extra object has no DB resource: no target, no project.
+    let target: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select target_id, project_id from audit_log where action = 'drift.detected'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read audit log");
+    assert_eq!(target, Some((None, None)));
+    assert_eq!(fake.calls(), vec!["list_vms"]);
+}
+
+#[tokio::test]
+async fn finds_changed_vm() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    insert_vm_resource(&pool, 10_003, "vm-three-old").await;
+
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![vm_summary(10_003, "vm-three-new")]);
+
+    let n = drift_once(&pool, &fake).await.expect("drift pass");
+    assert_eq!(n, 1, "one changed VM is reported");
+
+    assert_eq!(drift_kinds(&pool).await, vec!["changed"]);
+    assert_eq!(fake.calls(), vec!["list_vms"]);
+}
+
+#[tokio::test]
+async fn in_sync_means_no_findings() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    insert_vm_resource(&pool, 10_001, "vm-one").await;
+
+    let fake = FakeProxmox::new();
+    fake.set_vms(vec![vm_summary(10_001, "vm-one")]);
+
+    let n = drift_once(&pool, &fake).await.expect("drift pass");
+    assert_eq!(n, 0, "in-sync objects are not drift");
+    assert!(drift_kinds(&pool).await.is_empty());
+    assert_eq!(fake.calls(), vec!["list_vms"]);
+}
+
+#[tokio::test]
+async fn non_nephos_guest_is_never_flagged() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    // The database tracks one Nephos VM, in sync with Proxmox. Proxmox also
+    // "has" a raw guest (out of range, no tag) that list_vms filters out: it
+    // must never appear as an extra or missing object.
+    insert_vm_resource(&pool, 10_001, "vm-one").await;
+
+    let fake = FakeProxmox::new();
+    // Only the Nephos-managed VM is returned: the raw guest is excluded here
+    // exactly as `PveClient::list_vms` excludes non-Nephos guests (ISO-01).
+    fake.set_vms(vec![vm_summary(10_001, "vm-one")]);
+
+    let n = drift_once(&pool, &fake).await.expect("drift pass");
+    assert_eq!(n, 0, "non-Nephos guests are ignored");
+    assert!(drift_kinds(&pool).await.is_empty());
+    // The detector reads the Nephos set once; it never probes individual guests.
+    assert_eq!(fake.calls(), vec!["list_vms"]);
+}

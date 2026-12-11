@@ -17,6 +17,7 @@ use nephos_api::agents::mtls::serve_agent_tls;
 use nephos_api::console::PveConsole;
 use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
+use nephos_engine::drift::{DRIFT_INTERVAL, ProxmoxSource, run_drift_detector};
 use nephos_engine::gate::{ClusterGate, POLL_INTERVAL, QuorumSource};
 use nephos_engine::maintenance::{VMID_REAP_INTERVAL, run_vmid_reaper};
 use nephos_engine::operations::Registry;
@@ -82,21 +83,18 @@ async fn main() -> anyhow::Result<()> {
 async fn serve() -> anyhow::Result<()> {
     init_tracing()?;
     let config = Config::from_env()?;
-
     info!(
         version = env!("CARGO_PKG_VERSION"),
         role = config.role.as_str(),
         workers = config.workers,
         "starting nephos"
     );
-
     let db = Database::connect(&config.database_url)
         .await
         .context("connect to PostgreSQL; check NEPHOS_DATABASE_URL")?;
     if matches!(config.role, Role::All | Role::Worker) {
         tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
     }
-
     match config.role {
         Role::All | Role::Api => {
             // AUTH-01: bootstrap the first administrator from NEPHOS_BOOTSTRAP_ADMIN.
@@ -205,7 +203,6 @@ async fn serve() -> anyhow::Result<()> {
                 tokio::select! { () = interrupt => {} () = terminate => {} }
                 let _ = signal_tx.send(());
             });
-
             // Agent mTLS listener: when a CA is installed, bind NEPHOS_AGENT_LISTEN
             // and serve the agent routes over mutual TLS. Without a CA, the agent
             // listener stays off.
@@ -306,12 +303,17 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     tokio::spawn(async move {
         gate_poller.run(quorum_source, POLL_INTERVAL).await;
     });
-    // The one batched SDN applier (AD-05): applies staged SDN edits once for
-    // everything requested and records how far it got.
+    // Periodic drift detection: read-only compare of Nephos-managed Proxmox
+    // VMs with the database; records findings in the audit log (ISO-01).
+    let drift_source = Arc::new(pve.clone()) as Arc<dyn ProxmoxSource>;
     tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
+    tokio::spawn(run_drift_detector(
+        pool.clone(),
+        drift_source,
+        DRIFT_INTERVAL,
+    ));
     Ok(Engine::new(pool, registry, gate))
 }
-
 /// The engine the worker role runs: queue, reconciler (with the cluster
 /// gate), registry.
 struct Engine {
@@ -344,14 +346,12 @@ impl Engine {
         self.reconciler.registry()
     }
 }
-
 /// The default VPC /16 subnets are allocated from (NET-02).
 fn default_vpc_range() -> Ipv4Net {
     "172.16.0.0/16"
         .parse()
         .expect("default VPC range is a valid /16")
 }
-
 /// Installs the JSON logger on stdout: UTC timestamps (AD-11) and an
 /// `RUST_LOG` filter, defaulting to `info`.
 fn init_tracing() -> anyhow::Result<()> {
