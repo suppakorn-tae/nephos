@@ -141,8 +141,8 @@ pub async fn list_projects_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<
         " from projects p \
          where p.deleting_at is null \
            and exists ( \
-             select 1 from project_members m \
-             where m.project_id = p.id and m.user_id = $1 \
+             select 1 from project_effective_members e \
+             where e.project_id = p.id and e.user_id = $1 \
            ) \
          order by p.name"
     );
@@ -293,10 +293,10 @@ pub async fn create_project(
 
 /// Every member of the project, ordered by username.
 pub async fn list_members(pool: &PgPool, project_id: Uuid) -> Result<Vec<MemberView>> {
-    let sql = "select u.id as user_id, u.username, m.role::text as role \
-               from project_members m \
-               join users u on u.id = m.user_id \
-               where m.project_id = $1 \
+    let sql = "select u.id as user_id, u.username, e.role::text as role \
+               from project_effective_members e \
+               join users u on u.id = e.user_id \
+               where e.project_id = $1 \
                order by u.username";
     let members = sqlx::query_as::<_, MemberView>(sql)
         .bind(project_id)

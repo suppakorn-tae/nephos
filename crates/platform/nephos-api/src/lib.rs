@@ -26,6 +26,9 @@ pub mod sse;
 pub mod ssh_keys;
 mod stats;
 
+#[cfg(test)]
+mod effective_members_tests;
+
 use std::sync::Arc;
 
 use axum::Router;

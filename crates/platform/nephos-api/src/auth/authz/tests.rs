@@ -12,6 +12,7 @@ use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use nephos_store::users::{NewUser, ThemeMode, User, create};
 use nephos_store::{Database, TestDatabase};
+use sqlx::PgPool;
 use time::OffsetDateTime;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -351,6 +352,66 @@ async fn guard_lets_reads_and_open_writes_through() {
     // through, the route's `Caller` extractor answers 401.
     let status = guarded_request(&state, Method::POST, None).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// Seeds an OIDC identity provider, links `user` to it and grants `role` on
+/// `project`, without any manual `project_members` row.
+async fn add_oidc_grant(pool: &PgPool, user: Uuid, project: Uuid, role: &str) {
+    let provider = format!("provider-{}", Uuid::now_v7());
+    sqlx::query(
+        "with secret as (
+             insert into secrets (purpose, key_id, nonce, ciphertext)
+             values ('oidc', 'test', repeat('a', 24)::bytea, ''::bytea) returning id
+         ), prov as (
+             insert into identity_providers (name, issuer_url, client_id, client_secret_id, enabled)
+             select $2, 'https://oidc.example.com', 'test-client', id, true from secret returning id
+         ), ident as (
+             insert into user_identities (user_id, provider_id, subject)
+             select $1, id, 'subject-test' from prov returning id
+         )
+         insert into oidc_project_grants (identity_id, project_id, role)
+         select id, $3, $4::project_role from ident",
+    )
+    .bind(user)
+    .bind(&provider)
+    .bind(project)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed oidc grant");
+}
+
+#[tokio::test]
+async fn oidc_grant_resolves_as_effective_membership() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let owner = make_user(&db, "owner", false).await;
+    let mapped = make_user(&db, "mapped", false).await;
+    let project = make_project(&db, "demo").await;
+    make_member(&db, project, owner.id, ProjectRole::Owner).await;
+    make_member(&db, project, mapped.id, ProjectRole::Viewer).await;
+    add_oidc_grant(db.pool(), mapped.id, project, "owner").await;
+
+    // Manual viewer + OIDC owner: the stronger role wins.
+    let m = project_member(db.pool(), &caller_for(&mapped), project)
+        .await
+        .expect("mapped member");
+    assert_eq!(m.role, ProjectRole::Owner);
+    assert!(m.require_owner().is_ok());
+
+    // With the manual row gone, the OIDC grant alone still resolves.
+    sqlx::query("delete from project_members where project_id = $1 and user_id = $2")
+        .bind(project)
+        .bind(mapped.id)
+        .execute(db.pool())
+        .await
+        .expect("delete manual row");
+    let m = project_member(db.pool(), &caller_for(&mapped), project)
+        .await
+        .expect("oidc-only member");
+    assert_eq!(m.role, ProjectRole::Owner);
+    assert!(m.require_write().is_ok());
 }
 
 #[tokio::test]
