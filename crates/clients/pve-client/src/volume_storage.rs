@@ -67,6 +67,22 @@ impl VolumeOwner {
 }
 
 impl PveClient {
+    /// Check for active node tasks associated with a reserved volume VMID.
+    /// A read failure must prevent releasing the reservation.
+    pub async fn volume_has_active_tasks(&self, owner: &VolumeOwner) -> Result<bool> {
+        self.guard().check_vmid(owner.vmid)?;
+        let tasks: Vec<serde_json::Value> = self
+            .get(
+                &["nodes", &owner.node, "tasks"],
+                &[
+                    ("vmid", owner.vmid.to_string()),
+                    ("source", "active".into()),
+                ],
+            )
+            .await?;
+        Ok(!tasks.is_empty())
+    }
+
     /// Allocate one disk for a VMID reserved exclusively for this volume.
     /// The caller must retain that reservation until the disk is freed and its
     /// deletion task completes. Returns the exact volume ID to persist.
@@ -191,6 +207,22 @@ impl PveClient {
     }
 
     pub(crate) async fn check_volume_storage(&self, node: &str, storage: &str) -> Result<()> {
+        if self.supports_volume_storage(node, storage).await? {
+            return Ok(());
+        }
+        Err(Error::Config(format!(
+            "storage `{storage}` is not local LVM-thin or ZFS"
+        )))
+    }
+
+    /// Whether this inventory entry can back an independent local volume.
+    pub async fn supports_volume_storage(&self, node: &str, storage: &str) -> Result<bool> {
+        if [node, storage]
+            .iter()
+            .any(|name| !valid_name(name) || matches!(*name, "." | ".."))
+        {
+            return Err(Error::Config("invalid volume storage location".into()));
+        }
         let status: Value = self
             .get(&["nodes", node, "storage", storage, "status"], &[])
             .await?;
@@ -203,12 +235,7 @@ impl PveClient {
             status.get("type").and_then(Value::as_str),
             Some("lvmthin" | "zfspool")
         );
-        if !local || !supported {
-            return Err(Error::Config(format!(
-                "storage `{storage}` is not local LVM-thin or ZFS"
-            )));
-        }
-        Ok(())
+        Ok(local && supported)
     }
 
     pub(crate) async fn find_volume_disk(&self, owner: &VolumeOwner, volid: &str) -> Result<bool> {

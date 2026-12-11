@@ -66,6 +66,21 @@ async fn create_and_free_are_retry_safe() {
 }
 
 #[tokio::test]
+async fn active_volume_tasks_are_checked_with_owner_and_errors_propagate() {
+    let f = storage().await;
+    let path = "/nodes/node-1/tasks";
+    f.on("GET", path, json!([]));
+    assert!(!f.client().volume_has_active_tasks(&owner()).await.unwrap());
+    let req = f.requests().last().unwrap().clone();
+    assert!(req.query.contains("vmid=10001"));
+    assert!(req.query.contains("source=active"));
+    f.on("GET", path, json!([{"upid": UPID}]));
+    assert!(f.client().volume_has_active_tasks(&owner()).await.unwrap());
+    f.on_status("GET", path, 500, json!({"message":"unavailable"}));
+    assert!(f.client().volume_has_active_tasks(&owner()).await.is_err());
+}
+
+#[tokio::test]
 async fn never_deletes_a_different_name_or_storage() {
     let f = storage().await;
     f.on(
