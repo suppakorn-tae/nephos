@@ -246,7 +246,7 @@ export function UsersTable({ initialUsers }: UsersTableProps) {
 
       <DataTable
         aria-label="Users"
-        columns={userColumns(openEditDialog, handleResetPassword, setResetTotpUser)}
+        columns={userColumns(openEditDialog, setResetUser, setResetTotpUser)}
         rows={users}
         emptyState={emptyState}
       />

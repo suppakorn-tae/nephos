@@ -188,19 +188,8 @@ describe('Reset TOTP action (#602)', () => {
     expect(screen.getByRole('dialog', { name: 'Reset TOTP' })).toBeTruthy();
   });
 
-  it('keeps the password reset a separate, untouched action', async () => {
-    const requests: { method: string; url: string }[] = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: Request | string, init?: RequestInit) => {
-        const request = input instanceof Request ? input : new Request(input, init);
-        requests.push({ method: request.method, url: request.url });
-        if (new URL(request.url).pathname.endsWith('/password')) {
-          return Response.json({ password: 'one-time-password' }, { status: 200 });
-        }
-        return new Response(null, { status: 204 });
-      }),
-    );
+  it('keeps the password reset a separate action from TOTP reset, opened via confirmation', async () => {
+    const requests = stubReset();
     const user = userEvent.setup();
     render(
       <>
@@ -209,18 +198,22 @@ describe('Reset TOTP action (#602)', () => {
       </>,
     );
 
-    // The password action resets directly (its existing flow) and never opens
-    // the TOTP confirmation or touches its endpoint.
+    // Clicking Reset opens its own confirmation instead of resetting
+    // directly, and never touches the TOTP endpoint.
     await user.click(screen.getByRole('button', { name: 'Reset' }));
-    await waitFor(() => expect(requests).toHaveLength(1));
-    expect(requests[0]!.method).toBe('POST');
-    expect(requests[0]!.url).toBe(`http://api.test/api/admin/users/${LOCAL_ID}/password`);
-    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: 'Reset password' })).toBeTruthy(),
+    );
+    const passwordDialog = screen.getByRole('dialog', { name: 'Reset password' });
+    expect(passwordDialog.textContent).toContain('jane.doe');
+    expect(requests).toHaveLength(0);
+    await user.click(within(passwordDialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // The TOTP action remains available and opens its own confirmation,
     // which makes no request until it is confirmed.
     const dialog = await clickOpen(user);
     expect(within(dialog).getByText('jane.doe')).toBeTruthy();
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(0);
   });
 });
