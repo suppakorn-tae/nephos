@@ -36,7 +36,7 @@ pub const VMID_REAPER_GRACE_MINUTES: i32 = 10;
 /// Retries after losing a race. 20 writers need at most 19; this leaves room.
 pub(crate) const MAX_ATTEMPTS: usize = 512;
 
-/// What a VMID is for; the VMs, gateways, templates and caches share one ID
+/// What a VMID is for; VMs, gateways, templates, caches and volumes share one ID
 /// space (ISO-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmidPurpose {
@@ -44,6 +44,7 @@ pub enum VmidPurpose {
     Gateway,
     Template,
     Cache,
+    Volume,
 }
 
 impl VmidPurpose {
@@ -53,10 +54,10 @@ impl VmidPurpose {
             Self::Gateway => "gateway",
             Self::Template => "template",
             Self::Cache => "cache",
+            Self::Volume => "volume",
         }
     }
 }
-
 /// The new subnet's identity; its /24 is chosen by [`allocate_subnet`].
 #[derive(Debug, Clone)]
 pub struct NewSubnet<'a> {

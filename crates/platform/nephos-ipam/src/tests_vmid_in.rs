@@ -100,3 +100,19 @@ async fn allocate_in_refuses_min_below_default() {
     // Nothing touched the transaction: it still commits.
     tx.commit().await.expect("commit");
 }
+
+#[tokio::test]
+async fn volume_vmid_records_its_purpose() {
+    let Some((_test, pool)) = setup().await else {
+        return;
+    };
+    let vmid = allocate_vmid(&pool, VmidPurpose::Volume, DEFAULT_VMID_MIN)
+        .await
+        .expect("allocate volume VMID");
+    let purpose: String = sqlx::query_scalar("select purpose::text from vmids where vmid = $1")
+        .bind(vmid)
+        .fetch_one(&pool)
+        .await
+        .expect("read purpose");
+    assert_eq!(purpose, "volume");
+}
