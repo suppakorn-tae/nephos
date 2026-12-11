@@ -43,7 +43,9 @@ mod storage;
 mod task;
 mod types;
 
-pub use adoption::{AdoptionCandidate, AdoptionCloneRequest, AdoptionSourceIdentity};
+pub use adoption::{
+    AdoptionCandidate, AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionSourceIdentity,
+};
 pub use agent::{
     AgentExec, AgentExecStatus, AgentFilesystem, AgentInterface, AgentIpAddress, AgentOsInfo,
 };

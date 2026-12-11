@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::client::{GuestKind, upid_from};
 use crate::guard::{parse_tags, valid_name};
+use crate::types::Vm;
 use crate::{Error, GuardViolation, PveClient, Result, Upid, VmidOccupancy};
 use reqwest::Method;
 
@@ -38,6 +39,13 @@ pub struct AdoptionCandidate {
 pub struct AdoptionSourceIdentity {
     pub smbios_uuid: uuid::Uuid,
     pub config_digest: String,
+}
+
+/// Destination identifiers to record immediately after the clone task succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionCopyIdentity {
+    pub smbios_uuid: uuid::Uuid,
+    pub vmgenid: uuid::Uuid,
 }
 
 /// A reserved destination and the identity reviewed when adopting a source.
@@ -148,21 +156,53 @@ impl PveClient {
         upid_from(&result)
     }
 
-    /// Finalize only a copy identified by its completed clone task and marker.
+    /// Observe the destination as soon as the clone task finishes successfully.
+    /// Persist this identity before finalizing and reuse it on every retry.
+    pub async fn observe_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+    ) -> Result<AdoptionCopyIdentity> {
+        let (_, identity) = self.read_adoption_copy(req, upid).await?;
+        Ok(identity)
+    }
+
+    /// Finalize only the copy with the identity recorded after the clone task.
     pub async fn finish_adoption_clone(
         &self,
         req: &AdoptionCloneRequest,
         upid: &Upid,
+        identity: &AdoptionCopyIdentity,
     ) -> Result<()> {
+        let (vm, current) = self.read_adoption_copy(req, upid).await?;
+        if &current != identity {
+            return Err(refuse_copy(vm.vmid, "destination identifiers changed"));
+        }
+        let merged = if self.guard().has_tag(&vm.tags) {
+            vm.tags.clone()
+        } else {
+            parse_tags(&vm.tags)
+                .chain([self.guard().tag()])
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        self.put_config(
+            &vm,
+            &crate::client::VmConfigUpdate::new()
+                .set("tags", merged)
+                .set("description", ""),
+        )
+        .await
+    }
+
+    async fn read_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+    ) -> Result<(Vm, AdoptionCopyIdentity)> {
         let vmid = req.new_vmid;
         self.guard().check_vmid(vmid)?;
-        let refuse = |why: &str| {
-            Error::Guard(GuardViolation::NotOwned {
-                kind: "adoption VM",
-                id: vmid.to_string(),
-                why: why.into(),
-            })
-        };
+        let refuse = |why: &str| refuse_copy(vmid, why);
         if !SOURCE_VMIDS.contains(&vmid)
             || req.source_vmid == vmid
             || req.adoption_id.is_nil()
@@ -205,28 +245,21 @@ impl PveClient {
                 "destination digest is missing or destination is locked",
             ));
         }
-        let tags = text("tags");
-        let merged = if self.guard().has_tag(tags) {
-            tags.to_owned()
-        } else {
-            parse_tags(tags)
-                .chain([self.guard().tag()])
-                .collect::<Vec<_>>()
-                .join(";")
+        let identity = AdoptionCopyIdentity {
+            smbios_uuid: smbios_uuid(text("smbios1"))
+                .ok_or_else(|| refuse("destination SMBIOS UUID is missing or invalid"))?,
+            vmgenid: uuid::Uuid::parse_str(text("vmgenid"))
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| refuse("destination vmgenid is missing or invalid"))?,
         };
-        let vm = crate::types::Vm {
+        let vm = Vm {
             vmid,
             node,
-            tags: tags.to_owned(),
+            tags: text("tags").to_owned(),
             config,
         };
-        self.put_config(
-            &vm,
-            &crate::client::VmConfigUpdate::new()
-                .set("tags", merged)
-                .set("description", ""),
-        )
-        .await
+        Ok((vm, identity))
     }
 
     /// List QEMU members of the configured pool that lack the Nephos tag.
@@ -317,14 +350,25 @@ impl PveClient {
     }
 }
 
-fn source_identity(smbios: Option<&str>, digest: Option<&str>) -> Option<AdoptionSourceIdentity> {
-    let mut uuids = smbios?
+fn refuse_copy(vmid: u32, why: &str) -> Error {
+    GuardViolation::NotOwned {
+        kind: "adoption VM",
+        id: vmid.to_string(),
+        why: why.into(),
+    }
+    .into()
+}
+
+fn smbios_uuid(smbios: &str) -> Option<uuid::Uuid> {
+    let mut uuids = smbios
         .split(',')
         .filter_map(|part| part.strip_prefix("uuid="));
-    let smbios_uuid = uuid::Uuid::parse_str(uuids.next()?).ok()?;
-    if smbios_uuid.is_nil() || uuids.next().is_some() {
-        return None;
-    }
+    let id = uuid::Uuid::parse_str(uuids.next()?).ok()?;
+    (!id.is_nil() && uuids.next().is_none()).then_some(id)
+}
+
+fn source_identity(smbios: Option<&str>, digest: Option<&str>) -> Option<AdoptionSourceIdentity> {
+    let smbios_uuid = smbios_uuid(smbios?)?;
     let digest = digest?;
     if digest.len() != 40 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
