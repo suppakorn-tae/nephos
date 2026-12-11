@@ -54,7 +54,8 @@ const MAX_USER_AGENT: usize = 512;
 pub(super) const TOKEN_BYTES: usize = 32;
 
 /// A fresh session token: the value for the cookie and its hash for the row.
-fn new_token() -> (String, Vec<u8>) {
+/// Shared with [`super::totp_login`] for completed two-phase sign-ins.
+pub(super) fn new_token() -> (String, Vec<u8>) {
     let mut bytes = [0u8; TOKEN_BYTES];
     rand::fill(&mut bytes[..]);
     let token = URL_SAFE_NO_PAD.encode(bytes);
@@ -68,7 +69,7 @@ pub(crate) fn token_hash(token: &str) -> Vec<u8> {
 }
 
 /// The cookie that starts a session.
-fn cookie(token: String) -> Cookie<'static> {
+pub(super) fn cookie(token: String) -> Cookie<'static> {
     Cookie::build((COOKIE_NAME, token))
         .path("/")
         .secure(true)
@@ -79,7 +80,7 @@ fn cookie(token: String) -> Cookie<'static> {
 }
 
 /// The cookie that ends one.
-fn cleared_cookie() -> Cookie<'static> {
+pub(super) fn cleared_cookie() -> Cookie<'static> {
     Cookie::build(COOKIE_NAME)
         .path("/")
         .secure(true)
@@ -129,7 +130,9 @@ fn user_agent(headers: &HeaderMap) -> Option<&str> {
     Some(trim_user_agent(trimmed))
 }
 
-fn new_session<'a>(
+/// The session row a sign-in is about to insert; shared with
+/// [`super::totp_login`], which inserts it in the completion transaction.
+pub(super) fn new_session<'a>(
     user_id: uuid::Uuid,
     headers: &'a HeaderMap,
     token_hash: &'a [u8],
@@ -165,30 +168,43 @@ pub async fn start_oidc(
     Ok(cookie(token))
 }
 
-/// Starts a session for the credential that was checked during sign-in.
-pub(super) async fn start_password(
+/// What phase one of the password sign-in decided (#594).
+pub(super) enum PasswordStart {
+    /// Unenrolled: the session cookie the answer sets.
+    Started(Cookie<'static>),
+    /// Enrolled: a pending challenge waits for the second factor.
+    Challenge,
+    /// The recheck under the lock failed; nothing was written.
+    Rejected,
+}
+
+/// Phase one of the password sign-in (AUTH-05): the store rechecks the
+/// verified hash and the enabled account under #560's lock, then starts the
+/// normal session (unenrolled) or upserts the pending challenge keyed by
+/// `pending_digest` (enrolled). Phase two lives in [`super::totp_login`].
+pub(super) async fn begin_password(
     state: &AppState,
     user_id: uuid::Uuid,
     headers: &HeaderMap,
     replace: Option<&[u8]>,
     verified_hash: &str,
-) -> Result<Cookie<'static>, Error> {
+    pending_digest: &[u8; users::totp::DIGEST_LEN],
+) -> Result<PasswordStart, Error> {
     let (token, hash) = new_token();
-    let created = users::create_password_session(
+    let outcome = users::totp::begin_password_login(
         state.db().pool(),
         &new_session(user_id, headers, &hash),
         verified_hash,
+        pending_digest,
         replace,
     )
     .await
-    .map_err(|error| match error {
-        users::Error::NotFound(_) => Error::InvalidCredentials,
-        other => other.into(),
-    })?;
-    if !created {
-        return Err(Error::InvalidCredentials);
-    }
-    Ok(cookie(token))
+    .map_err(|error| Error::Internal(error.to_string()))?;
+    Ok(match outcome {
+        users::totp::BeginOutcome::SessionStarted => PasswordStart::Started(cookie(token)),
+        users::totp::BeginOutcome::ChallengeRequired => PasswordStart::Challenge,
+        users::totp::BeginOutcome::Rejected => PasswordStart::Rejected,
+    })
 }
 
 /// Ends the session named by the request's cookie and returns the cookie that

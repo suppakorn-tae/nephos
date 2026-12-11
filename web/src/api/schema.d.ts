@@ -546,15 +546,48 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/auth/login` — sign in with a local password.
-         * @description On success the answer sets the `__Host-nephos` session cookie (host-only,
-         *     `Secure`, `HttpOnly`, `SameSite=Strict`, EP-08) with a fresh random token
-         *     and returns the user. A session cookie the request already carried is
-         *     replaced, so a token planted before sign-in is useless (session fixation).
+         * @description An **unenrolled** account gets the existing answer: the `__Host-nephos`
+         *     session cookie (host-only, `Secure`, `HttpOnly`, `SameSite=Strict`,
+         *     EP-08) with a fresh random token and the user. A session cookie the
+         *     request already carried is replaced, so a token planted before sign-in
+         *     is useless (session fixation), and any pending challenge cookie is
+         *     cleared — a password-only `200` never leaves one behind.
+         *
+         *     An **enrolled** account (#594) gets `202` and only the pending
+         *     `__Host-nephos-totp` cookie after the password verified: the sign-in
+         *     finishes at `POST /api/auth/login/totp`. Both answers carry
+         *     `Cache-Control: no-store`.
          *
          *     Failed attempts are rate limited per username and per (username, client
          *     address); over the limit the answer is `429` with `Retry-After`.
          */
         post: operations["login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/login/totp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/auth/login/totp` — complete a pending password sign-in.
+         * @description The pending cookie is the credential: without it a request answers
+         *     `401`, and a request that carries only a bearer API token answers
+         *     `403` — a bearer alone never completes a sign-in. The body must carry
+         *     exactly one factor; malformed, mixed or unknown input answers `400`
+         *     (auth routes take no credentials in URLs). A wrong or replayed factor
+         *     answers `401`, a limited one `429` with `Retry-After`, and a stale
+         *     challenge `401` with the pending cookie cleared.
+         */
+        post: operations["login_totp"];
         delete?: never;
         options?: never;
         head?: never;
@@ -572,7 +605,11 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/auth/logout` — end the session and clear the cookie.
-         * @description Anonymous requests also receive `204`, so signing out twice is harmless.
+         * @description Any pending challenge (#594) is invalidated too: the store's
+         *     `cancel_totp_login` deletes exactly its digest without authenticating
+         *     it, repeatably and without error when it is already absent, and the
+         *     pending cookie is cleared. Anonymous requests also receive `204`, so
+         *     signing out twice is harmless.
          */
         post: operations["logout"];
         delete?: never;
@@ -2508,6 +2545,23 @@ export interface components {
          * @enum {string}
          */
         ThemeMode: "system" | "light" | "dark";
+        /** @description Body of `POST /api/auth/login/totp`: exactly one of the two fields. */
+        TotpLoginRequest: {
+            /** @description The six-digit TOTP code, when the authenticator factor is used. */
+            code?: string | null;
+            /** @description A recovery code, when the recovery factor is used. */
+            recovery_code?: string | null;
+        };
+        /** @description Body of the `202` challenge answer of `POST /api/auth/login`. */
+        TotpRequired: {
+            /**
+             * Format: int32
+             * @description How long the pending challenge stays valid, in seconds.
+             */
+            expires_in: number;
+            /** @description Always `true`: the password checked out, the factor is next. */
+            totp_required: boolean;
+        };
         /** @description Host settings to change. Omitted or null fields keep their current value. */
         UpdateHostRequest: {
             /**
@@ -4633,6 +4687,15 @@ export interface operations {
                     "application/json": components["schemas"]["UserView"];
                 };
             };
+            /** @description Second factor required; the answer sets the pending cookie */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TotpRequired"];
+                };
+            };
             /** @description The username or password is wrong */
             401: {
                 headers: {
@@ -4653,6 +4716,75 @@ export interface operations {
             };
             /** @description Too many failed attempts; see Retry-After */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    login_totp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TotpLoginRequest"];
+            };
+        };
+        responses: {
+            /** @description Signed in; the answer sets the session cookie */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The pending sign-in is missing, stale, or the factor is wrong */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only a bearer token cannot complete a sign-in */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Too many failed attempts; see Retry-After */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The sign-in could not be completed */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

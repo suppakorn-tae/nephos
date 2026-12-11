@@ -9,7 +9,8 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use nephos_store::users;
 use serde::Deserialize;
@@ -17,7 +18,7 @@ use utoipa::ToSchema;
 
 use super::error::ErrorView;
 use super::tokens::BrowserSession;
-use super::{Caller, Error, UserView, password, session};
+use super::{Caller, Error, UserView, password, session, totp_login};
 use crate::AppState;
 
 /// Path of `POST /api/auth/login`.
@@ -49,10 +50,17 @@ pub struct ChangePasswordRequest {
 
 /// `POST /api/auth/login` — sign in with a local password.
 ///
-/// On success the answer sets the `__Host-nephos` session cookie (host-only,
-/// `Secure`, `HttpOnly`, `SameSite=Strict`, EP-08) with a fresh random token
-/// and returns the user. A session cookie the request already carried is
-/// replaced, so a token planted before sign-in is useless (session fixation).
+/// An **unenrolled** account gets the existing answer: the `__Host-nephos`
+/// session cookie (host-only, `Secure`, `HttpOnly`, `SameSite=Strict`,
+/// EP-08) with a fresh random token and the user. A session cookie the
+/// request already carried is replaced, so a token planted before sign-in
+/// is useless (session fixation), and any pending challenge cookie is
+/// cleared — a password-only `200` never leaves one behind.
+///
+/// An **enrolled** account (#594) gets `202` and only the pending
+/// `__Host-nephos-totp` cookie after the password verified: the sign-in
+/// finishes at `POST /api/auth/login/totp`. Both answers carry
+/// `Cache-Control: no-store`.
 ///
 /// Failed attempts are rate limited per username and per (username, client
 /// address); over the limit the answer is `429` with `Retry-After`.
@@ -63,6 +71,7 @@ pub struct ChangePasswordRequest {
     request_body = LoginRequest,
     responses(
         (status = 200, description = "Signed in; the answer sets the session cookie", body = UserView),
+        (status = 202, description = "Second factor required; the answer sets the pending cookie", body = totp_login::TotpRequired),
         (status = 401, description = "The username or password is wrong", body = ErrorView),
         (status = 403, description = "The account is disabled", body = ErrorView),
         (status = 429, description = "Too many failed attempts; see Retry-After", body = ErrorView)
@@ -73,7 +82,7 @@ pub async fn login(
     headers: HeaderMap,
     jar: CookieJar,
     Json(body): Json<LoginRequest>,
-) -> Result<(CookieJar, Json<UserView>), Error> {
+) -> Result<Response, Error> {
     let username = users::normalize_username(&body.username);
     if username.is_empty() || body.password.is_empty() {
         return Err(Error::InvalidCredentials);
@@ -107,24 +116,68 @@ pub async fn login(
         return Err(Error::AccountDisabled);
     }
 
-    let replace = session::cookie_hash(&jar);
-    let cookie = session::start_password(
+    // The challenge key is minted for every attempt; an unenrolled account
+    // simply discards it (and the 200 below clears any pending cookie).
+    let Some((pending_token, pending_digest)) = totp_login::new_pending_token() else {
+        return Err(Error::Internal("the pending token is malformed".to_owned()));
+    };
+    let start = session::begin_password(
         &state,
         user.id,
         &headers,
-        replace.as_deref(),
+        session::cookie_hash(&jar).as_deref(),
         &verified.hash,
+        &pending_digest,
     )
     .await?;
-    limiter.record_success(&username, address);
-    users::record_login(pool, user.id).await?;
-    let user = users::get(pool, user.id).await?;
-    Ok((jar.add(cookie), Json(UserView::from(&user))))
+    match start {
+        session::PasswordStart::Started(cookie) => {
+            // #560's opportunistic sweep of expired sessions: the store's
+            // sign-in transaction no longer performs it on this path, so
+            // the handler owns it (rev-614).
+            users::delete_expired_sessions(pool).await?;
+            limiter.record_success(&username, address);
+            let user = users::get(pool, user.id).await?;
+            // A password-only 200 never leaves a pending challenge behind:
+            // clear one when the request carried it (a retry after a 202),
+            // and send no second cookie when it did not.
+            let jar = if jar.get(totp_login::PENDING_COOKIE_NAME).is_some() {
+                jar.add(totp_login::cleared_pending_cookie())
+            } else {
+                jar
+            };
+            Ok((
+                jar.add(cookie),
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(UserView::from(&user)),
+            )
+                .into_response())
+        }
+        // No session and no last-login change: the factor comes next. The
+        // limiter clears only after a completed sign-in, not here.
+        session::PasswordStart::Challenge => Ok((
+            StatusCode::ACCEPTED,
+            [(header::CACHE_CONTROL, "no-store")],
+            jar.add(totp_login::pending_cookie(pending_token)),
+            Json(totp_login::TotpRequired {
+                totp_required: true,
+                expires_in: totp_login::PENDING_TTL_SECS as u16,
+            }),
+        )
+            .into_response()),
+        // The recheck under the lock failed (the credential changed while
+        // the sign-in waited); nothing was written.
+        session::PasswordStart::Rejected => Err(Error::InvalidCredentials),
+    }
 }
 
 /// `POST /api/auth/logout` — end the session and clear the cookie.
 ///
-/// Anonymous requests also receive `204`, so signing out twice is harmless.
+/// Any pending challenge (#594) is invalidated too: the store's
+/// `cancel_totp_login` deletes exactly its digest without authenticating
+/// it, repeatably and without error when it is already absent, and the
+/// pending cookie is cleared. Anonymous requests also receive `204`, so
+/// signing out twice is harmless.
 #[utoipa::path(
     post,
     path = "/api/auth/logout",
@@ -140,7 +193,18 @@ pub async fn logout(
     jar: CookieJar,
 ) -> Result<(CookieJar, StatusCode), Error> {
     let cleared = session::end(&state, &jar).await?;
-    Ok((jar.add(cleared), StatusCode::NO_CONTENT))
+    let jar = jar.add(cleared);
+    // The pending challenge is invalidated only when one was carried: the
+    // store's cancel deletes exactly its digest without authenticating it,
+    // repeatably and without error when it is already absent.
+    if let Some(digest) = totp_login::pending_digest(&jar) {
+        users::totp::cancel_totp_login(state.db().pool(), &digest)
+            .await
+            .map_err(|error| Error::Internal(error.to_string()))?;
+        let jar = jar.add(totp_login::cleared_pending_cookie());
+        return Ok((jar, StatusCode::NO_CONTENT));
+    }
+    Ok((jar, StatusCode::NO_CONTENT))
 }
 
 /// `GET /api/auth/me` — the signed-in user.
