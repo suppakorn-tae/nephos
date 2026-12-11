@@ -66,7 +66,13 @@ async fn handler(
             .to_owned(),
     });
     let mut routes = s.routes.lock().unwrap();
-    let mut key = (method.to_string(), path.clone());
+    let mut key = (
+        method.to_string(),
+        format!("{path}?{}", uri.query().unwrap_or_default()),
+    );
+    if !routes.contains_key(&key) {
+        key.1 = path.clone();
+    }
     if !routes.contains_key(&key) {
         key.1 = decoded;
     }

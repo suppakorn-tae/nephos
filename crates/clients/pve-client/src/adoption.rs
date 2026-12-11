@@ -184,7 +184,10 @@ impl PveClient {
     ) -> Result<Option<AdoptionCandidate>> {
         let vmid_path = vmid.to_string();
         let config: CandidateConfig = self
-            .get(&["nodes", &node, "qemu", &vmid_path, "config"], &[])
+            .get(
+                &["nodes", &node, "qemu", &vmid_path, "config"],
+                &[("current", "1".into())],
+            )
             .await?;
         if self.guard().has_tag(config.tags.as_deref().unwrap_or("")) {
             return Ok(None);

@@ -289,6 +289,21 @@ async fn clones_opted_in_source_with_full_clone_and_reserved_destination() {
 }
 
 #[tokio::test]
+async fn clone_refuses_a_pending_only_source_uuid_without_writes() {
+    let f = clone_fake().await;
+    // The default response includes the pending UUID, but the applied config has none.
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/9001/config?current=1",
+        json!({"digest": DIGEST}),
+    );
+
+    let result = f.client().clone_adoption_source(&clone_request()).await;
+    assert!(matches!(result, Err(Error::Guard(_))), "{result:?}");
+    assert!(f.mutations().is_empty(), "{:?}", f.requests());
+}
+
+#[tokio::test]
 async fn clone_refusals_never_write_source_or_submit_clone() {
     for case in [
         "tagged",
