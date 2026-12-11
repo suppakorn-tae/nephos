@@ -1,21 +1,16 @@
-//! Local TOTP two-factor sign-in: persisted password sign-in challenges
-//! (AUTH-05, AUTH-06, EP-08, NFR-02). [`begin_password_login`] rechecks
-//! the verified password hash and the enabled account under #560's
-//! per-user lock, then starts the normal password session (unenrolled) or
-//! upserts the single per-user challenge, keyed by the SHA-256 digest of
-//! the pending token — only the digest is stored (NFR-02).
-//! [`complete_totp_login`] resolves it by that digest, takes the same lock
-//! and consumes challenge and factor in the one transaction that replaces
-//! the prior session and records the login. [`cancel_totp_login`] deletes
-//! exactly one pending digest, repeatably.
-//!
-//! This crate never imports `nephos-api`, so the factor check stays there:
-//! [`complete_totp_login`] takes a caller-supplied verifier callback that
-//! judges the submitted factor and rechecks the shared limiter under the
-//! lock ([`Attempt`] in, [`Verdict`] out). A wrong factor commits only the
-//! failure count (five admitted; `failures` is bounded `0..=5`), then
-//! answers are [`CompleteOutcome::Throttled`]. Key errors fail closed;
-//! the begin upsert retires any prior challenge.
+//! Local TOTP two-factor sign-in and enrolment (AUTH-05, AUTH-06, EP-08,
+//! NFR-02). [`begin_password_login`] rechecks the verified password hash
+//! and the enabled account under #560's per-user lock, then starts the
+//! normal password session (unenrolled) or upserts the single per-user
+//! challenge, keyed by the SHA-256 digest of the pending token — only the
+//! digest is stored (NFR-02). [`complete_totp_login`] resolves it by that
+//! digest, takes the same lock and consumes challenge and factor in the
+//! one transaction that replaces the prior session and records the login.
+//! [`cancel_totp_login`] deletes exactly one pending digest, repeatably.
+//! The crate never imports `nephos-api`: the verifier callback ([`Attempt`]
+//! in, [`Verdict`] out) judges the factor and rechecks the shared limiter
+//! under the lock; a wrong factor commits only the failure count (five
+//! admitted), then [`CompleteOutcome::Throttled`]. Key errors fail closed.
 
 use sqlx::PgPool;
 use thiserror::Error;
@@ -24,6 +19,12 @@ use uuid::Uuid;
 use crate::secrets::{Error as SecretError, SecretId, SecretStore};
 
 use super::{NewSession, User};
+
+pub mod enrolment;
+pub use enrolment::{
+    BeginEnrolmentOutcome, ConfirmEnrolmentOutcome, TotpStatus, begin_totp_enrolment,
+    confirm_totp_enrolment, totp_status,
+};
 
 /// The length of every digest here: the SHA-256 of a pending token.
 pub const DIGEST_LEN: usize = 32;
@@ -146,8 +147,7 @@ pub async fn begin_password_login(
 pub enum Factor<'a> {
     /// A six-digit TOTP code (RFC 6238).
     Otp(&'a str),
-    /// A recovery code (display or bare hex); the verifier turns it into
-    /// the stored digest.
+    /// A recovery code (display or bare hex); the verifier hashes it to a digest.
     Recovery(&'a str),
 }
 
@@ -176,8 +176,7 @@ pub enum Verdict {
     /// A recovery code accepted; the argument is the SHA-256 digest the
     /// store matches against `totp_recovery_codes` (deletes the row).
     Recovery([u8; DIGEST_LEN]),
-    /// The shared limiter says wait: the store persists nothing and
-    /// answers [`CompleteOutcome::Throttled`] with this duration.
+    /// The shared limiter says wait: persist nothing; answer Throttled with this.
     Throttled { retry_after: time::Duration },
 }
 
