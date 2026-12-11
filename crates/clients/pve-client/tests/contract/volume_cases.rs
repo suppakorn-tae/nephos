@@ -14,7 +14,7 @@ const STORAGE: &str = "local-lvm";
 const GUEST: u32 = 19023;
 const OWNER: u32 = 19024;
 const SLOT: u8 = 1;
-const SEED: &str = "/var/tmp/nephos-volume-contract-19023.iso";
+const SEED: &str = "local:iso/nephos-volume-contract-19023.iso";
 const LIB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ci/pve/lib.sh");
 const FEDORA: &str = "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2";
 const FEDORA_SHA256: &str = "28680fe5b371a5a82ebf43a31926e086a168e59949d03969c5093e7071f90b7f";
@@ -47,7 +47,10 @@ impl Fixture {
             task: None,
         };
         fixture.assert_clean();
-        Self::ssh(&format!("test ! -e {SEED} && test ! -L {SEED}")).unwrap();
+        Self::ssh(&format!(
+            r#"seed=$(pvesm path {SEED}); test ! -e "$seed" && test ! -L "$seed""#
+        ))
+        .unwrap();
         fixture
     }
 
@@ -115,7 +118,7 @@ impl Fixture {
                printf '%s  %s\n' '{FEDORA_SHA256}' "$image" | sha256sum -c -
                printf '%s\n' '#cloud-config' 'bootcmd:' '  - [setenforce, "0"]' > "$work/user-data"
                printf '%s\n' 'instance-id: nephos-volume-contract' > "$work/meta-data"
-               genisoimage -quiet -J -R -V cidata -o {SEED} "$work/user-data" "$work/meta-data"
+               genisoimage -quiet -J -R -V cidata -o "$(pvesm path {SEED})" "$work/user-data" "$work/meta-data"
                qm create {GUEST} --name contract-volume --pool nephos --tags nephos-managed \
                    --cores 2 --memory 1024 --cpu max --kvm 0 --ostype l26 --agent 1 \
                    --scsihw virtio-scsi-single --hotplug disk --serial0 socket \
@@ -233,7 +236,7 @@ impl Fixture {
                  if qm status {GUEST} | grep -qx 'status: running'; then qm stop {GUEST}; fi
                  qm destroy {GUEST} --purge 1 --destroy-unreferenced-disks 1
              fi
-             rm -f {SEED}"
+             seed=$(pvesm path {SEED}); rm -f \"$seed\""
         ))?;
         for vmid in [GUEST, OWNER] {
             Self::ssh(&format!("pvesh get /cluster/nextid --vmid {vmid}"))?;
