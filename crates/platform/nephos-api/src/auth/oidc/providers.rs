@@ -66,8 +66,10 @@ pub struct UpdateProviderRequest {
     /// New scopes.
     #[serde(default)]
     pub scopes: Option<String>,
-    /// New groups claim.
+    /// New groups claim: omitted keeps the stored claim, JSON `null` clears
+    /// it, and a string sets it. Omission and null are distinct.
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_groups_claim")]
     pub groups_claim: Option<Option<String>>,
     /// New auto-create-users flag.
     #[serde(default)]
@@ -297,3 +299,38 @@ fn default_scopes() -> String {
 fn default_true() -> bool {
     true
 }
+
+/// Decodes `groups_claim` so omission, explicit null and a string are
+/// distinct: omission keeps the stored claim, JSON `null` clears it, and a
+/// string sets it. Any other type is rejected.
+fn deserialize_groups_claim<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct GroupsClaimVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for GroupsClaimVisitor {
+        type Value = Option<Option<String>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            // JSON `null`: an explicit clear of the stored claim.
+            Ok(Some(None))
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Ok(Some(Some(String::deserialize(deserializer)?)))
+        }
+    }
+
+    deserializer.deserialize_option(GroupsClaimVisitor)
+}
+
+#[cfg(test)]
+mod providers_tests;
