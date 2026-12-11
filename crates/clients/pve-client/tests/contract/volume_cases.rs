@@ -14,12 +14,14 @@ const STORAGE: &str = "local-lvm";
 const GUEST: u32 = 19023;
 const OWNER: u32 = 19024;
 const SLOT: u8 = 1;
+const SEED: &str = "/var/tmp/nephos-volume-contract-19023.iso";
 const LIB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ci/pve/lib.sh");
 const FEDORA: &str = "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2";
 const FEDORA_SHA256: &str = "28680fe5b371a5a82ebf43a31926e086a168e59949d03969c5093e7071f90b7f";
 
 // Match the provider's udev rule for the 20-byte SCSI serial and full UUID alias.
 const INSTALL_ALIAS: &str = r#"
+while [ "$(getenforce)" != Permissive ]; do sleep 1; done
 rule="/etc/udev/rules.d/99-nephos-volume-$1.rules"
 printf 'SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_SCSI_SERIAL}=="%s", SYMLINK+="disk/by-id/%s"\n' "$1" "$2" > "$rule"
 printf 'SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_SCSI_SERIAL}!="?*", ENV{ID_SERIAL_SHORT}=="%s", SYMLINK+="disk/by-id/%s"\n' "$1" "$2" >> "$rule"
@@ -45,6 +47,7 @@ impl Fixture {
             task: None,
         };
         fixture.assert_clean();
+        Self::ssh(&format!("test ! -e {SEED} && test ! -L {SEED}")).unwrap();
         fixture
     }
 
@@ -101,17 +104,22 @@ impl Fixture {
     }
 
     fn create_guest() {
-        // The boot image includes qemu-guest-agent. Keep it off the network and
-        // use software emulation, as with the other nested fixture VMs.
+        // Fedora's SELinux policy restricts guest-agent commands. Set
+        // permissive mode in this disposable, network-isolated guest so it
+        // can run Nephos's udev rule and access the raw disk via the alias.
         Self::ssh(&format!(
-            r#"image=$(mktemp --suffix=.qcow2)
-               trap 'rm -f "$image"' EXIT
+            r#"work=$(mktemp -d)
+               trap 'rm -rf "$work"' EXIT
+               image="$work/fedora.qcow2"
                curl -fsSL --retry 2 --max-time 180 -o "$image" '{FEDORA}'
                printf '%s  %s\n' '{FEDORA_SHA256}' "$image" | sha256sum -c -
+               printf '%s\n' '#cloud-config' 'bootcmd:' '  - [setenforce, "0"]' > "$work/user-data"
+               printf '%s\n' 'instance-id: nephos-volume-contract' > "$work/meta-data"
+               genisoimage -quiet -J -R -V cidata -o {SEED} "$work/user-data" "$work/meta-data"
                qm create {GUEST} --name contract-volume --pool nephos --tags nephos-managed \
                    --cores 2 --memory 1024 --cpu max --kvm 0 --ostype l26 --agent 1 \
                    --scsihw virtio-scsi-single --hotplug disk --serial0 socket \
-                   --ide2 {STORAGE}:cloudinit
+                   --ide2 {SEED},media=cdrom
                qm set {GUEST} --scsi0 "{STORAGE}:0,import-from=$image" --boot order=scsi0"#
         ))
         .expect("provision the Fedora volume guest");
@@ -224,7 +232,8 @@ impl Fixture {
             "if qm status {GUEST} >/dev/null 2>&1; then
                  if qm status {GUEST} | grep -qx 'status: running'; then qm stop {GUEST}; fi
                  qm destroy {GUEST} --purge 1 --destroy-unreferenced-disks 1
-             fi"
+             fi
+             rm -f {SEED}"
         ))?;
         for vmid in [GUEST, OWNER] {
             Self::ssh(&format!("pvesh get /cluster/nextid --vmid {vmid}"))?;
