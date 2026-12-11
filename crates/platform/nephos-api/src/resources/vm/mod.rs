@@ -225,6 +225,9 @@ impl KindSpecStore for VmSpecStore {
             .and_then(|v| v.as_str().map(str::to_owned));
         // `project_id` is not a column; the nil id only satisfies the typed parse.
         let spec = parse(with_defaults(map), Uuid::nil())?;
+        let image_build_id = spec
+            .image_build_id
+            .ok_or_else(|| invalid("an image build is required", "choose an image"))?;
         let vmid_min: Option<i32> =
             sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
                 .fetch_optional(&mut *conn)
@@ -255,7 +258,7 @@ impl KindSpecStore for VmSpecStore {
         .bind(vmid)
         .bind(spec.subnet_id)
         .bind(spec.pinned_host_id)
-        .bind(spec.image_build_id)
+        .bind(image_build_id)
         .bind(spec.shape_id)
         .bind(i16::try_from(spec.vcpu).map_err(|_| too_large("the vCPU count"))?)
         .bind(i32::try_from(spec.memory_mib).map_err(|_| too_large("the memory"))?)

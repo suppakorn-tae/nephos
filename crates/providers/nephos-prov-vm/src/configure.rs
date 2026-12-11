@@ -135,7 +135,7 @@ mod tests {
     fn spec() -> VmSpec {
         VmSpec {
             project_id: nephos_core::ids::ProjectId::new(),
-            image_build_id: uuid::Uuid::now_v7(),
+            image_build_id: Some(uuid::Uuid::now_v7()),
             subnet_id: uuid::Uuid::now_v7(),
             shape_id: None,
             vcpu: 2,

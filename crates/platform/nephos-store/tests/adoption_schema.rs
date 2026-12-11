@@ -35,10 +35,12 @@ async fn check_reservations(pool: &PgPool, project: Uuid) {
             let error = insert_adoption(pool, project, vmid, "node-2", other)
                 .await
                 .expect_err("duplicate reservation");
+            let db_error = error.as_database_error().expect("unique index violation");
             assert_eq!(
-                error.as_database_error().and_then(|e| e.code()).as_deref(),
-                Some("23505")
+                db_error.constraint(),
+                Some("adoptions_active_source_vmid_idx")
             );
+            assert_eq!(db_error.code().as_deref(), Some("23505"));
         }
     }
     for (offset, status) in ["confirmed", "rolled_back"].iter().enumerate() {
@@ -111,21 +113,53 @@ async fn upgrade_from_0019_preserves_legacy_rows() {
             .unwrap_or_else(|error| panic!("{name}: {error}"));
     }
     let project = project(&pool).await;
-    insert_adoption(&pool, project, 100, "node-1", "copying")
+    sqlx::query(
+        "insert into adoptions (project_id, source_vmid, source_node, method, status, created_at) values
+         ($1, 100, 'node-1', 'full_clone', 'copying', '2026-01-01 00:00:00+00'),
+         ($1, 100, 'node-2', 'full_clone', 'awaiting_confirm', '2026-01-02 00:00:00+00'),
+         ($1, 100, 'node-2', 'full_clone', 'failed', '2026-01-03 00:00:00+00'),
+         ($1, 101, 'node-1', 'full_clone', 'failed', '2026-01-01 00:00:00+00'),
+         ($1, 101, 'node-1', 'full_clone', 'failed', '2026-01-02 00:00:00+00'),
+         ($1, 101, 'node-1', 'full_clone', 'confirmed', '2026-01-03 00:00:00+00')",
+    )
+        .bind(project)
+        .execute(&pool)
         .await
-        .expect("legacy adoption");
+        .expect("seed cross-node and failed duplicates allowed by 0019");
+    let legacy_ids: Vec<Uuid> = sqlx::query_scalar("select id from adoptions order by id")
+        .fetch_all(&pool)
+        .await
+        .expect("legacy adoption ids");
     let sql = std::fs::read_to_string(format!("{MIGRATIONS_DIR}/0020_adoption_lifecycle.sql"))
         .expect("read 0020");
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(&pool)
         .await
         .expect("upgrade to 0020");
-    let legacy: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "select source_identity, source_task_upid, decision from adoptions where source_vmid = 100",
+    let legacy: Vec<Uuid> = sqlx::query_scalar(
+        "select id from adoptions
+         where source_identity is null and source_task_upid is null and decision is null
+         order by id",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
-    .expect("legacy adoption survives");
-    assert_eq!(legacy, (None, None, None));
+    .expect("legacy adoptions survive");
+    assert_eq!(legacy, legacy_ids);
+    let statuses: Vec<String> =
+        sqlx::query_scalar("select status::text from adoptions order by source_vmid, created_at")
+            .fetch_all(&pool)
+            .await
+            .expect("resolved legacy statuses");
+    assert_eq!(
+        statuses,
+        [
+            "rolled_back",
+            "awaiting_confirm",
+            "rolled_back",
+            "rolled_back",
+            "failed",
+            "confirmed"
+        ]
+    );
     check_reservations(&pool, project).await;
 }

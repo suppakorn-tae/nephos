@@ -25,7 +25,7 @@ fn at(s: &str) -> OffsetDateTime {
 fn spec() -> VmSpec {
     VmSpec {
         project_id: ProjectId::new(),
-        image_build_id: Uuid::now_v7(),
+        image_build_id: Some(Uuid::now_v7()),
         subnet_id: Uuid::now_v7(),
         shape_id: None,
         vcpu: 2,
@@ -259,7 +259,7 @@ async fn seed_unplaced_vm(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
         pool,
         project.0,
         subnet_id,
-        image_build_id,
+        Some(image_build_id),
         storage_class_id,
         "web-1",
         10001,
@@ -272,7 +272,7 @@ async fn insert_unplaced_vm(
     pool: &sqlx::PgPool,
     project_id: Uuid,
     subnet_id: Uuid,
-    image_build_id: Uuid,
+    image_build_id: Option<Uuid>,
     storage_class_id: Uuid,
     name: &str,
     vmid: i32,
@@ -306,6 +306,22 @@ async fn insert_unplaced_vm(
     .expect("insert virtual machine");
 
     id
+}
+
+#[tokio::test]
+async fn load_adopted_vm_without_an_image_build() {
+    let Some((_test, db)) = bump_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, _, _) = seed_unplaced_vm(pool).await;
+    sqlx::query("update virtual_machines set image_build_id = null where id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let row = row::load(pool, id).await.unwrap().unwrap();
+    assert_eq!(row.spec.image_build_id, None);
 }
 
 /// Places the seeded subnet's VPC gateway on the seeded host.

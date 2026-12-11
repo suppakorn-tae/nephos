@@ -10,7 +10,7 @@ use uuid::Uuid;
 fn spec(memory_mib: u64, boot_disk_gib: u64) -> VmSpec {
     VmSpec {
         project_id: ProjectId::new(),
-        image_build_id: Uuid::now_v7(),
+        image_build_id: Some(Uuid::now_v7()),
         subnet_id: Uuid::now_v7(),
         shape_id: None,
         vcpu: 2,

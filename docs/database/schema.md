@@ -1178,6 +1178,8 @@ Moving an outside VM into a project; original stays until confirmed (UC-19, ADP-
 - **Index** `(project_id)` — — FK: joins, and delete checks on projects
 - **Index** `(requested_by)` — — FK: joins, and delete checks on users
 
+Migration 0020 keeps the newest live adoption for each source VMID, or the newest failed adoption if none is live. Ties use the higher row ID. Other conflicting rows are retained as `rolled_back`.
+
 
 ## Images and add-ons
 

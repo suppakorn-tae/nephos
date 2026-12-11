@@ -32,7 +32,7 @@ pub(super) fn immutable_change(
         let changed = match *key {
             "image_build_id" | "subnet_id" | "boot_storage_class_id" | "pinned_host_id" => {
                 let now = match *key {
-                    "image_build_id" => Some(current.image_build_id),
+                    "image_build_id" => current.image_build_id,
                     "subnet_id" => Some(current.subnet_id),
                     "boot_storage_class_id" => Some(current.boot_storage_class_id),
                     _ => current.pinned_host_id,

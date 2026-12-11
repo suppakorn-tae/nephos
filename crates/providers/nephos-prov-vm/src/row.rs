@@ -64,7 +64,7 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
         name: r.get("name"),
         spec: VmSpec {
             project_id: ProjectId::from_uuid(r.get("project_id")),
-            image_build_id: r.get("image_build_id"),
+            image_build_id: r.try_get("image_build_id")?,
             subnet_id: r.get("subnet_id"),
             shape_id: r.get("shape_id"),
             vcpu,
