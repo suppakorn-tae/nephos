@@ -155,8 +155,8 @@ pub struct VmSpec {
     /// The project that owns the VM; set by the API before `validate` (the
     /// quota check needs it). Not user input.
     pub project_id: ProjectId,
-    /// The image build the VM is cloned from (IMG-09/10).
-    pub image_build_id: Uuid,
+    /// The image build the VM is cloned from (IMG-09/10), or `None` for adoption.
+    pub image_build_id: Option<Uuid>,
     /// The subnet the VM's NIC sits on; its VPC follows (VM-01).
     pub subnet_id: Uuid,
     /// The preset that filled the size fields; `None` for fully custom

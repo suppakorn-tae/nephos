@@ -186,6 +186,9 @@ impl VmProvider {
     /// local), then the NAS template. The boot disk always goes on the
     /// selected host's storage.
     async fn template_for(&self, ctx: &VmCtx, row: &VmRow) -> Result<Option<(u32, String)>> {
+        let Some(build) = row.spec.image_build_id else {
+            return Ok(None);
+        };
         let host_storage: Option<String> =
             sqlx::query_scalar("select pve_storage from host_storages where id = $1")
                 .bind(row.status.boot_storage_id)
@@ -195,7 +198,7 @@ impl VmProvider {
             "select template_vmid from host_image_cache where host_id = $1 and build_id = $2",
         )
         .bind(row.status.host_id)
-        .bind(row.spec.image_build_id)
+        .bind(build)
         .fetch_optional(&ctx.pool)
         .await?;
         if let Some(template_vmid) = cached {
@@ -203,7 +206,7 @@ impl VmProvider {
         }
         let nas: Option<i32> =
             sqlx::query_scalar("select template_vmid from image_builds where id = $1")
-                .bind(row.spec.image_build_id)
+                .bind(build)
                 .fetch_optional(&ctx.pool)
                 .await?;
         Ok(nas.and_then(|template_vmid| {

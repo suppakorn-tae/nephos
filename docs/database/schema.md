@@ -949,7 +949,7 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `subnet_id` | `uuid` |  | FK |  |  |
 | `host_id` | `uuid` | yes | FK |  | NULL until placed |
 | `pinned_host_id` | `uuid` | yes | FK |  | Advanced override (VM-10) |
-| `image_build_id` | `uuid` |  | FK |  | exact build (IMG-01) |
+| `image_build_id` | `uuid` | yes | FK |  | exact build for image-based creates; NULL for adopted VMs (IMG-01) |
 | `shape_id` | `uuid` | yes | FK |  | note only |
 | `vcpu` | `smallint` |  |  |  |  |
 | `memory_mib` | `integer` |  |  |  |  |
@@ -1176,6 +1176,9 @@ Moving an outside VM into a project; original stays until confirmed (UC-19, ADP-
 | `project_id` | `uuid` |  | FK |  |  |
 | `source_vmid` | `integer` |  |  |  |  |
 | `source_node` | `text` |  |  |  |  |
+| `source_identity` | `text` | yes |  |  | validated source identity; NULL for legacy rows |
+| `source_task_upid` | `text` | yes |  |  | source task identifier |
+| `decision` | `text` | yes |  |  | confirm or rollback decision |
 | `method` | `text` |  |  |  |  |
 | `vm_id` | `uuid` | yes | FK U |  |  |
 | `status` | `adoption_status` |  |  | `'copying'` |  |
@@ -1190,9 +1193,12 @@ Moving an outside VM into a project; original stays until confirmed (UC-19, ADP-
 - **FK** `(requested_by) -> users(id)` — on delete set null
 - **Check** `source_vmid >= 100`
 - **Check** `method in ('backup_restore', 'full_clone')`
-- **Unique index** `(source_node, source_vmid) where status in ('copying', 'awaiting_confirm')` — — one open adoption per source VM
+- **Check** `decision in ('confirm', 'rollback')`
+- **Unique index** `(source_vmid) where status in ('copying', 'awaiting_confirm', 'failed')` — — one live or unresolved adoption per cluster-wide source VMID
 - **Index** `(project_id)` — — FK: joins, and delete checks on projects
 - **Index** `(requested_by)` — — FK: joins, and delete checks on users
+
+Migration 0020 keeps the newest live adoption for each source VMID, or the newest failed adoption if none is live. Ties use the higher row ID. Other conflicting rows are retained as `rolled_back`.
 
 
 ## Images and add-ons

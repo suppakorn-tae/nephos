@@ -256,14 +256,15 @@ impl VmProvider {
 
     /// Whether the build is a *Basic* image without a guest agent (IMG-09).
     async fn build_is_basic(&self, ctx: &VmCtx, row: &VmRow) -> Result<bool> {
+        let Some(build) = row.spec.image_build_id else {
+            return Ok(false);
+        };
         let kind: String =
             sqlx::query_scalar("select test_result::text from image_builds where id = $1")
-                .bind(row.spec.image_build_id)
+                .bind(build)
                 .fetch_one(&ctx.pool)
                 .await
-                .map_err(|_| Error::BuildGone {
-                    build: row.spec.image_build_id,
-                })?;
+                .map_err(|_| Error::BuildGone { build })?;
         Ok(kind == "basic")
     }
 
