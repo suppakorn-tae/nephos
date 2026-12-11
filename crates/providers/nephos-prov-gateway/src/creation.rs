@@ -11,8 +11,11 @@ use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::provider::{database_error, lock_project_for_vmid};
-use crate::quarantine::IntentSince;
-use crate::task::{Completion, TaskKind, poll_checkpoint, preflight_failed, pve_call_failed};
+use crate::quarantine::{self, IntentSince};
+use crate::task::{
+    Completion, TaskKind, named_wait, poll_checkpoint, preflight_failed, submission_wait,
+    task_recovery_wait,
+};
 use crate::teardown::Target;
 use crate::{GatewayCtx, GatewayStatus, stale, steps};
 
@@ -201,7 +204,7 @@ pub(crate) async fn submit(
     }
     let task = post
         .await
-        .map_err(|error| pve_call_failed("create the gateway container", error))?
+        .map_err(|error| submission_wait("create", error))?
         .to_string();
     sqlx::query(
         "update resources set status = jsonb_set(status, '{task}', $2)
@@ -215,7 +218,7 @@ pub(crate) async fn submit(
     .map_err(failed)?;
     status.task = Some(task);
     match await_active(ctx, id, status, deadline).await? {
-        Some(error) => Err(Outcome::Failed(error)),
+        Some(error) => Err(task_recovery_wait(error)),
         None => Ok((vmid, true)),
     }
 }
@@ -229,15 +232,38 @@ pub(crate) async fn await_active(
 ) -> Result<Option<UserError>, Outcome> {
     let is_create = create_task(status);
     let completion = poll_checkpoint(ctx.pve.as_ref(), &mut status.task, deadline).await?;
+    if let Completion::Unavailable(outcome) = completion {
+        let (Some(vmid), Some(task)) = (status.ct_vmid, status.task.clone()) else {
+            return Err(outcome);
+        };
+        if ctx
+            .pve
+            .find_lxc(vmid)
+            .await
+            .map_err(|error| {
+                preflight_failed(
+                    "find the gateway container after an unavailable task",
+                    error,
+                )
+            })?
+            .is_none()
+        {
+            quarantine::settle_absent(ctx, id, status, vmid, Target::Active, Some(&task)).await?;
+        }
+        return Err(named_wait(
+            format!("R7 waiting for gateway task {task} or guarded absence"),
+            std::time::Duration::from_secs(5),
+        ));
+    }
     if is_create && let Some(vmid) = status.ct_vmid {
         forget_create_task(ctx, id, status, vmid, Target::Active).await?;
     } else {
         status.task = None;
     }
-    match completion {
-        Completion::Finished(error) => Ok(error),
-        Completion::Missing => Ok(None),
-    }
+    Ok(match completion {
+        Completion::Finished(error) => error,
+        _ => None,
+    })
 }
 
 /// A terminal or lost checkpoint leaves an unresolved create intent.

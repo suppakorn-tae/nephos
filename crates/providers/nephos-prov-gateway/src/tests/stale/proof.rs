@@ -38,7 +38,8 @@ async fn failed_create_with_config_outside_pool_keeps_the_active_vmid() {
     let host = f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
-    assert!(matches!(f.reconcile(&mut r).await, Outcome::Failed(_)));
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 ")));
 
     let mut deleting = f.resource().await;
     assert!(
@@ -57,10 +58,10 @@ async fn failed_outgoing_create_with_config_outside_pool_stays_reserved() {
             Call::Ensure("node-1", false),
             Call::Create("node-1"),
             Call::Task("vzcreate", None),
+            Call::Task("vzcreate", None),
             Call::Ensure("node-2", false),
             Call::Create("node-2"),
             Call::Task("vzcreate", Some("OK")),
-            Call::Task("vzcreate", None),
             Call::FindVmid(STALE, Some("node-2")),
             Call::State("running", None),
             Call::FindVmid(STALE, Some("node-2")),
@@ -217,16 +218,17 @@ async fn fallback_missing_destroy_log_never_creates_or_starts_on_the_outgoing_no
         Call::Ensure("node-2", false),
         Call::FindVmid(STALE, None),
         Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
         Call::FindVmid(STALE, None),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(ACTIVE),
         Call::TaskError("vzdestroy", 400, MISSING_TASK),
         Call::FindVmid(ACTIVE, Some("node-1")),
-        Call::Ensure("node-2", false),
-        Call::FindVmid(STALE, None),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", Some("destroyed")),
+        Call::Ensure("node-2", false),
+        Call::FindVmid(STALE, None),
     ])
     .await
     else {
@@ -261,6 +263,7 @@ async fn wrong_node_after_create_never_starts_or_reports_ready() {
         // The request encountered a container that became visible on the wrong node.
         Call::CreateAlreadyExists("node-1"),
         Call::FindVmid(ACTIVE, Some("node-2")),
+        Call::State("stopped", None),
     ])
     .await
     else {
@@ -331,6 +334,7 @@ async fn failed_last_subnet_stop_is_rechecked_after_the_gateway_moves() {
             Call::State("running", None),
             Call::SetNets(true),
             Call::Stop(true),
+            Call::Task("vzstop", None),
             Call::Task("vzstop", None),
             Call::Ensure("node-2", false),
             Call::Create("node-2"),

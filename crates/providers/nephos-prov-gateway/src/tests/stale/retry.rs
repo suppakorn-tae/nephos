@@ -8,6 +8,8 @@ async fn delete_during_a_replacement_download_only_destroys_the_old_gateway() {
         Call::Ensure("node-2", true),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
+        Call::FindVmid(ACTIVE, Some("node-1")),
+        Call::State("stopped", None),
         Call::DestroyVmid(ACTIVE),
         Call::Task("vzdestroy", Some("OK")),
         Call::Occupancy(ACTIVE, VmidOccupancy::Free),
@@ -45,13 +47,16 @@ async fn delete_during_a_replacement_download_only_destroys_the_old_gateway() {
 #[tokio::test]
 async fn fallback_retries_the_selected_nodes_download_without_losing_the_stop_task() {
     let Some((f, old_host, mut r)) = built([
+        Call::Task("vzstop", None),
         Call::Ensure("node-3", true),
+        Call::FindVmid(STALE, None),
+        Call::Task("vzstop", None),
         Call::Poll("node-3", None),
+        Call::FindVmid(STALE, None),
+        Call::Task("vzstop", None),
         Call::Poll("node-3", Some("OK")),
         Call::Ensure("node-3", false),
         Call::FindVmid(STALE, None),
-        Call::FindVmid(ACTIVE, Some("node-1")),
-        Call::Task("vzstop", None),
     ])
     .await
     else {
@@ -147,14 +152,17 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
         Call::Ensure("node-1", false),
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
+        Call::Task("vzcreate", None),
         Call::EnsureError("node-2", 503, "retry the template"),
-        Call::Ensure("node-2", false),
-        Call::CreateResponseLost,
         Call::Task("vzcreate", Some("OK")),
         Call::FindVmid(ACTIVE, Some("node-1")),
         Call::State("stopped", None),
         Call::DestroyVmid(ACTIVE),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(ACTIVE, VmidOccupancy::Free),
+        Call::FindVmid(ACTIVE, None),
+        Call::Ensure("node-2", false),
+        Call::CreateResponseLost,
         Call::Occupancy(ACTIVE, VmidOccupancy::Free),
         Call::FindVmid(ACTIVE, None),
         Call::FindVmid(STALE, None),

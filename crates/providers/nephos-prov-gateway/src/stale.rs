@@ -162,10 +162,7 @@ pub(crate) fn old_host_unreachable() -> Outcome {
 }
 
 pub(crate) async fn watch(ctx: &GatewayCtx, id: Uuid, status: &mut GatewayStatus) {
-    // Clean up after the replacement takes a distinct ID from the allocator.
-    if status.ct_vmid.is_some() {
-        let _ = clean_stale(ctx, id, status, Instant::now(), CleanupMode::Reconcile).await;
-    }
+    let _ = clean_stale(ctx, id, status, Instant::now(), CleanupMode::Reconcile).await;
 }
 
 /// Finds and removes only the stored stale container. Reconcile can proceed
@@ -177,7 +174,10 @@ pub(crate) async fn clean_stale(
     deadline: Instant,
     mode: CleanupMode,
 ) -> Result<(), Outcome> {
-    let result = clean(ctx, id, status, deadline).await;
+    // Keep the allocator from selecting the outgoing VMID for the replacement.
+    // A saved task and guarded absence can still be checked in this pass.
+    let defer_release = matches!(mode, CleanupMode::Reconcile) && status.ct_vmid.is_none();
+    let result = clean(ctx, id, status, deadline, defer_release).await;
     match (mode, result) {
         (CleanupMode::Reconcile, Err(outcome)) => {
             tracing::debug!(?outcome, "stale gateway VMID remains reserved");
@@ -192,6 +192,7 @@ async fn clean(
     id: Uuid,
     status: &mut GatewayStatus,
     deadline: Instant,
+    defer_release: bool,
 ) -> Result<(), Outcome> {
     let stale: Option<i32> = sqlx::query_scalar(
         "select stale_ct_vmid from vpc_gateways
@@ -205,7 +206,15 @@ async fn clean(
         status.stale_task = None;
         return Ok(());
     };
-    teardown::remove(ctx, id, status, vmid as u32, Target::Stale, deadline).await
+    teardown::remove(
+        ctx,
+        id,
+        status,
+        vmid as u32,
+        Target::Stale { defer_release },
+        deadline,
+    )
+    .await
 }
 
 pub(crate) async fn node_is_healthy(

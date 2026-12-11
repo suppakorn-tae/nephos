@@ -5,6 +5,8 @@ use nephos_ipam::{VmidPurpose, allocate_vmid};
 use super::*;
 use crate::quarantine::INTENT_SETTLE;
 
+mod mutation_gate;
+
 const FIRST: u32 = DEFAULT_VMID_MIN as u32;
 
 async fn fixture(calls: impl IntoIterator<Item = Call>) -> Option<Fixture> {
@@ -510,8 +512,9 @@ async fn stale_create_is_polled_while_its_host_remains_in_maintenance() {
         Call::Ensure("node-1", false),
         Call::Create("node-1"),
         Call::Task("vzcreate", None),
-        Call::Ensure("node-2", true),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(FIRST, None),
+        Call::Ensure("node-2", true),
         Call::FindVmid(FIRST, None),
         Call::Occupancy(FIRST, VmidOccupancy::Free),
         Call::FindVmid(FIRST, None),

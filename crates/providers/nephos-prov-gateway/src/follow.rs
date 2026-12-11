@@ -11,8 +11,44 @@ use pve_client::LxcNet;
 use uuid::Uuid;
 
 use crate::provider::database_error;
+use crate::task::{TaskKind, pve_error, task_wait, transient_pve_error};
 use crate::teardown::{self, Target};
-use crate::{GatewayCtx, GatewaySpec, GatewayStatus};
+use crate::{GatewayCtx, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE};
+
+pub(crate) async fn ensure_template(
+    ctx: &GatewayCtx,
+    status: &mut GatewayStatus,
+    node: &str,
+) -> Result<(), Outcome> {
+    if status.template.is_some() {
+        return Ok(());
+    }
+    match ctx
+        .pve
+        .ensure_appliance(node, TEMPLATE_STORAGE, TEMPLATE_PREFIX)
+        .await
+    {
+        Ok((_, Some(upid))) => {
+            status.template_task = Some(upid.to_string());
+            Err(task_wait(TaskKind::Download))
+        }
+        Ok((volid, None)) => {
+            status.template = Some(volid);
+            Ok(())
+        }
+        Err(error) if transient_pve_error(&error) => {
+            tracing::warn!(%error, %node, "temporarily unable to ensure gateway template");
+            Err(Outcome::Wait(
+                "waiting for Proxmox appliance storage".into(),
+                Duration::from_secs(30),
+            ))
+        }
+        Err(error) => Err(Outcome::Failed(pve_error(
+            "could not ensure the gateway template",
+            error,
+        ))),
+    }
+}
 
 /// How often a ready gateway checks its container and legs. The engine has no
 /// resync of its own, and a `Done` resource is not reconciled again until its
@@ -121,10 +157,6 @@ pub(crate) async fn stop_without_subnets(
     vmid: u32,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let upid = crate::task::send_power(
-        "stop the gateway container",
-        ctx.pve.prepare_lxc_stop(vmid).await,
-    )
-    .await?;
+    let upid = crate::task::send_power("stop", ctx.pve.prepare_lxc_stop(vmid).await).await?;
     crate::task::run_task(ctx.pve.as_ref(), &mut status.task, upid, deadline).await
 }

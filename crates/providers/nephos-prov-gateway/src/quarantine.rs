@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use nephos_core::provider::Outcome;
+use nephos_core::resource::Resource;
 use pve_client::{Lxc, VmidOccupancy};
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::provider::{database_error, lock_project_for_vmid};
 use crate::task::{named_wait, preflight_failed};
 use crate::teardown::Target;
-use crate::{GatewayCtx, GatewayStatus, creation, teardown};
+use crate::{GatewayCtx, GatewaySpec, GatewayStatus, creation, teardown};
 
 pub(crate) const INTENT_SETTLE: Duration = Duration::from_secs(600);
 const RECHECK: Duration = Duration::from_secs(30);
@@ -29,13 +30,14 @@ pub(crate) async fn observe_loaded(
     status: &mut GatewayStatus,
     stale: Option<u32>,
 ) -> Result<(), Outcome> {
-    let active = status.ct_vmid.filter(|_| {
+    let active = status.ct_vmid.filter(|&vmid| {
         !status.created
+            || creation::pending(status, vmid)
             || status.pending_create_vmids.is_none()
             || teardown::fallback_pending(status)
     });
     for vmid in [active, stale].into_iter().flatten() {
-        if !teardown::has_destroy_proof(status, vmid) {
+        if creation::pending(status, vmid) || !teardown::has_destroy_proof(status, vmid) {
             observe(ctx, id, status, vmid).await?;
         }
     }
@@ -85,6 +87,70 @@ pub(crate) async fn observe(
     Ok(since)
 }
 
+pub(crate) async fn inspect_active(
+    ctx: &GatewayCtx,
+    r: &mut Resource<GatewaySpec, GatewayStatus>,
+) -> Result<Option<Lxc>, Outcome> {
+    let Some(vmid) = r
+        .status
+        .ct_vmid
+        .filter(|&vmid| !teardown::has_destroy_proof(&r.status, vmid))
+    else {
+        return Ok(None);
+    };
+    let found = ctx
+        .pve
+        .find_lxc(vmid)
+        .await
+        .map_err(|error| preflight_failed("find the gateway container", error))?;
+    if found.is_none() {
+        observe(ctx, r.id.as_uuid(), &mut r.status, vmid).await?;
+    }
+    Ok(found)
+}
+
+pub(crate) async fn settle_blocked(
+    ctx: &GatewayCtx,
+    r: &mut Resource<GatewaySpec, GatewayStatus>,
+    blocked: Outcome,
+) -> Outcome {
+    let existing = match inspect_active(ctx, r).await {
+        Ok(existing) => existing,
+        Err(outcome) => return outcome,
+    };
+    let id = r.id.as_uuid();
+    if let Some(vmid) = r.status.ct_vmid
+        && !teardown::has_destroy_proof(&r.status, vmid)
+    {
+        match existing {
+            None => {
+                if let Err(outcome) =
+                    settle_absent(ctx, id, &mut r.status, vmid, Target::Active, None).await
+                {
+                    return outcome;
+                }
+            }
+            Some(lxc) if r.status.node.as_deref() == Some(lxc.node.as_str()) => {
+                match ctx.pve.lxc_status(vmid).await {
+                    Ok(state) if state.lock.is_none() => {
+                        if let Err(outcome) =
+                            creation::confirm(&ctx.pool, id, &mut r.status, vmid).await
+                        {
+                            return outcome;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return preflight_failed("read the gateway container status", error);
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    blocked
+}
+
 /// Complete both lookup pairs. The caller already observed the first pool miss.
 pub(crate) async fn settle_absent(
     ctx: &GatewayCtx,
@@ -92,6 +158,7 @@ pub(crate) async fn settle_absent(
     status: &mut GatewayStatus,
     vmid: u32,
     target: Target<'_>,
+    unavailable_task: Option<&str>,
 ) -> Result<Option<Lxc>, Outcome> {
     let now = ctx.now();
     let since = observe(ctx, id, status, vmid).await?;
@@ -117,7 +184,7 @@ pub(crate) async fn settle_absent(
         .map_err(|error| preflight_failed("recheck gateway container absence", error))?;
     if found.is_none() {
         require_free(ctx, vmid).await?;
-        quarantine(ctx, id, status, vmid, target, since).await?;
+        quarantine(ctx, id, status, vmid, target, since, unavailable_task).await?;
     }
     Ok(found)
 }
@@ -146,6 +213,7 @@ async fn quarantine(
     vmid: u32,
     target: Target<'_>,
     since: IntentSince,
+    unavailable_task: Option<&str>,
 ) -> Result<(), Outcome> {
     let mut tx = ctx.pool.begin().await.map_err(db_failed)?;
     lock_project_for_vmid(&mut tx, id)
@@ -158,7 +226,7 @@ async fn quarantine(
     .fetch_one(&mut *tx)
     .await
     .map_err(db_failed)?;
-    let stored = if matches!(target, Target::Stale) {
+    let stored = if matches!(target, Target::Stale { .. }) {
         stale
     } else {
         active
@@ -194,7 +262,7 @@ async fn quarantine(
         || creation::pending(&saved, vmid) != intent
         || saved.removals.get(&vmid) != status.removals.get(&vmid)
         || saved_task.is_some_and(|task| {
-            creation::is_create_task(task)
+            (creation::is_create_task(task) && Some(task) != unavailable_task)
                 || crate::task::TaskKind::of(task) == crate::task::TaskKind::Destroy
         })
     {
@@ -242,7 +310,7 @@ async fn quarantine(
     .map_err(db_failed)?;
     tx.commit().await.map_err(db_failed)?;
     target.set_checkpoint(status, vmid, None);
-    if !matches!(target, Target::Stale) {
+    if !matches!(target, Target::Stale { .. }) {
         status.ct_vmid = None;
         status.created = false;
         status.config_bumped_generation = None;

@@ -46,17 +46,19 @@ pub(super) async fn advance_destroy(
         }
         Err(error) => {
             tracing::warn!(%error, %upid, "gateway destroy result is unavailable");
-            return Err(named_wait(
-                format!("S4 waiting for destroy task {upid}"),
-                Duration::from_secs(5),
-            ));
+            // Keep the checkpoint for the next poll. Guarded absence can still
+            // quarantine this VMID if the node's task history is unavailable.
+            return Ok(false);
         }
     };
-    if result.status != "stopped" || result.exitstatus.is_none() {
+    if result.status == "running" {
         return Err(named_wait(
             format!("S4 destroy task {upid}"),
             Duration::from_secs(5),
         ));
+    }
+    if result.status != "stopped" || result.exitstatus.is_none() {
+        return Ok(false);
     }
     if unproven {
         // A later worker's OK does not establish the outcome of the earlier DELETE.
@@ -84,7 +86,7 @@ pub(crate) fn has_destroy_proof(status: &GatewayStatus, vmid: u32) -> bool {
         if matching_destroy(task, vmid).is_some())
 }
 
-fn matching_destroy(task: &str, vmid: u32) -> Option<Upid> {
+pub(super) fn matching_destroy(task: &str, vmid: u32) -> Option<Upid> {
     let id = task.split(':').nth(6)?.parse::<u32>().ok()?;
     if id == vmid && TaskKind::of(task) == TaskKind::Destroy {
         Upid::parse(task).ok()
@@ -110,6 +112,17 @@ async fn release_if_proven(
         || !matches!(ctx.pve.find_lxc(vmid).await, Ok(None))
     {
         return Err(awaiting_proof());
+    }
+    if matches!(
+        target,
+        Target::Stale {
+            defer_release: true
+        }
+    ) {
+        return Err(named_wait(
+            "S4 retaining the outgoing VMID until replacement reserves a distinct VMID",
+            Duration::from_secs(5),
+        ));
     }
     if matches!(target, Target::Fallback(_)) {
         // Keep the proof until create intent consumes it, even across a crash.

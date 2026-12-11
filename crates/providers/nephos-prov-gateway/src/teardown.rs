@@ -10,8 +10,7 @@ use uuid::Uuid;
 use crate::provider::database_error;
 use crate::stale::{StaleTask, node_is_healthy, old_host_unreachable};
 use crate::task::{
-    Completion, TaskKind, named_wait, poll_checkpoint, preflight_failed, pve_call_failed,
-    send_power,
+    Completion, TaskKind, named_wait, poll_checkpoint, preflight_failed, submission_wait,
 };
 use crate::{GatewayCtx, GatewayStatus, creation, quarantine};
 
@@ -31,7 +30,7 @@ pub(crate) enum DestroyAttempt {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Target<'a> {
-    Stale,
+    Stale { defer_release: bool },
     Active,
     Fallback(Option<&'a str>),
 }
@@ -68,7 +67,7 @@ pub(crate) async fn mark_fallback(
 impl Target<'_> {
     pub(crate) fn clear_slot_sql(self) -> &'static str {
         match self {
-            Self::Stale => {
+            Self::Stale { .. } => {
                 "update vpc_gateways set stale_ct_vmid = null, stale_node = null
                  where id = $1 and stale_ct_vmid = $2"
             }
@@ -87,7 +86,7 @@ impl Target<'_> {
 
     pub(crate) fn checkpoint(self, status: &GatewayStatus, vmid: u32) -> Option<String> {
         match self {
-            Self::Stale => status
+            Self::Stale { .. } => status
                 .stale_task
                 .as_ref()
                 .filter(|task| task.vmid == vmid as i32)
@@ -103,7 +102,7 @@ impl Target<'_> {
         task: Option<String>,
     ) {
         match self {
-            Self::Stale => {
+            Self::Stale { .. } => {
                 status.stale_task = task.map(|upid| StaleTask {
                     vmid: vmid as i32,
                     upid,
@@ -122,7 +121,7 @@ pub(crate) async fn remove(
     target: Target<'_>,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    if !has_destroy_proof(status, vmid) {
+    if creation::pending(status, vmid) || !has_destroy_proof(status, vmid) {
         quarantine::observe(ctx, id, status, vmid).await?;
     }
     let mut checkpoint = if status.removals.contains_key(&vmid) {
@@ -130,6 +129,8 @@ pub(crate) async fn remove(
     } else {
         target.checkpoint(status, vmid)
     };
+    let mut unavailable_task = None;
+    let had_task = checkpoint.is_some();
     let had_create_task = checkpoint.as_deref().is_some_and(creation::is_create_task);
     if let Some(task) = checkpoint.clone() {
         if TaskKind::of(&task) == TaskKind::Destroy {
@@ -137,13 +138,11 @@ pub(crate) async fn remove(
             save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Running(task))).await?;
             target.set_checkpoint(status, vmid, None);
         } else if let Ok(upid) = Upid::parse(&task) {
-            if !had_create_task {
-                target.check_host(ctx, upid.node()).await?;
-            }
-            // Wait for known create tasks, even on hosts in maintenance.
+            // Saved work can finish while its host is in maintenance.
             match poll_checkpoint(ctx.pve.as_ref(), &mut checkpoint, deadline).await {
                 Err(outcome) if had_create_task => return Err(s2_wait(&upid, outcome)),
                 Err(outcome) => return Err(outcome),
+                Ok(Completion::Unavailable(_)) => unavailable_task = Some(task),
                 Ok(_) if had_create_task => {
                     creation::forget_create_task(ctx, id, status, vmid, target).await?;
                 }
@@ -162,8 +161,8 @@ pub(crate) async fn remove(
 
     let mut node = match target {
         // Earlier reads cannot establish absence after a saved mutation task.
-        Target::Fallback(node) if !had_create_task && !status.removals.contains_key(&vmid) => {
-            node.map(str::to_owned)
+        Target::Fallback(Some(node)) if !had_task && !status.removals.contains_key(&vmid) => {
+            Some(node.to_owned())
         }
         _ => match ctx.pve.find_lxc(vmid).await {
             Ok(found) => found.map(|lxc| lxc.node),
@@ -176,14 +175,20 @@ pub(crate) async fn remove(
         },
     };
     if node.is_none() {
-        node = quarantine::settle_absent(ctx, id, status, vmid, target)
-            .await?
-            .map(|lxc| lxc.node);
+        node =
+            quarantine::settle_absent(ctx, id, status, vmid, target, unavailable_task.as_deref())
+                .await?
+                .map(|lxc| lxc.node);
     }
     let Some(node) = node else {
         return Ok(());
     };
-    target.check_host(ctx, &node).await?;
+    if let Some(task) = unavailable_task {
+        return Err(named_wait(
+            format!("R7 waiting for gateway task {task} or guarded absence"),
+            Duration::from_secs(5),
+        ));
+    }
     let state =
         ctx.pve.lxc_status(vmid).await.map_err(|error| {
             preflight_failed("read the gateway container before deletion", error)
@@ -194,18 +199,30 @@ pub(crate) async fn remove(
             Duration::from_secs(5),
         ));
     }
+    if let Some(DestroyAttempt::Running(task) | DestroyAttempt::RunningUnproven(task)) =
+        status.removals.get(&vmid)
+    {
+        return Err(named_wait(
+            format!("R7 waiting for destroy task {task} or guarded absence"),
+            Duration::from_secs(5),
+        ));
+    }
     if state.power() != pve_client::PowerState::Stopped {
-        let upid = send_power(
-            "stop the gateway container",
-            ctx.pve.prepare_lxc_stop(vmid).await,
-        )
-        .await?;
-        let mut checkpoint = upid.map(|upid| upid.to_string());
-        target.set_checkpoint(status, vmid, checkpoint.clone());
-        if checkpoint.is_some() {
+        let stop = ctx
+            .pve
+            .prepare_lxc_stop(vmid)
+            .await
+            .map_err(|error| preflight_failed("stop the gateway container", error))?;
+        if let Some(stop) = stop {
+            target.check_host(ctx, &node).await?;
+            let upid = stop.await.map_err(|error| submission_wait("stop", error))?;
+            let mut checkpoint = Some(upid.to_string());
+            target.set_checkpoint(status, vmid, checkpoint.clone());
             match poll_checkpoint(ctx.pve.as_ref(), &mut checkpoint, deadline).await? {
                 Completion::Finished(None) => target.set_checkpoint(status, vmid, None),
-                Completion::Finished(Some(_)) | Completion::Missing => {
+                Completion::Finished(Some(_))
+                | Completion::Missing
+                | Completion::Unavailable(_) => {
                     return Err(named_wait(
                         "S4 waiting for gateway container stop",
                         Duration::from_secs(5),
@@ -225,13 +242,20 @@ pub(crate) async fn remove(
         }
         Err(error) => return Err(preflight_failed("check the gateway before deletion", error)),
     };
+    target.check_host(ctx, &node).await?;
     // The guarded checks completed. An ambiguous DELETE keeps this fence.
     let retrying_unknown = status.removals.contains_key(&vmid);
     save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Submitting)).await?;
     target.set_checkpoint(status, vmid, None);
     let upid = delete
         .await
-        .map_err(|error| pve_call_failed("delete the gateway container", error))?;
+        .map_err(|error| submission_wait("delete", error))?;
+    if proof::matching_destroy(upid.as_str(), vmid).is_none() {
+        return Err(submission_wait(
+            "delete",
+            pve_client::Error::InvalidUpid(upid.to_string()),
+        ));
+    }
     save_attempt(
         ctx,
         id,

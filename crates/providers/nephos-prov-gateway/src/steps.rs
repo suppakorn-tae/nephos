@@ -14,7 +14,7 @@ use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::task::{preflight_failed, run_task, send_power};
+use crate::task::{preflight_failed, run_task, submission_wait};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
 use crate::{creation, follow, quarantine, stale, teardown};
 
@@ -23,9 +23,14 @@ pub(crate) async fn provision(
     r: &mut Resource<GatewaySpec, GatewayStatus>,
     node: &str,
     host_id: Uuid,
+    watch_stale: bool,
     deadline: Instant,
 ) -> Outcome {
     let id = r.id.as_uuid();
+    let fresh = r.status.ct_vmid.is_none();
+    if watch_stale && !fresh {
+        stale::watch(ctx, id, &mut r.status).await;
+    }
     let Some(template) = r.status.template.clone() else {
         return Outcome::Failed(UserError::new(
             "gateway allocation is incomplete",
@@ -38,31 +43,34 @@ pub(crate) async fn provision(
     };
     let has_subnets = !subnets.is_empty();
     if !has_subnets && (!r.status.created || r.status.ct_vmid.is_none()) {
+        if watch_stale && fresh {
+            stale::watch(ctx, id, &mut r.status).await;
+        }
         return waiting_for_subnet();
     }
 
-    let existing = match r.status.ct_vmid {
-        Some(vmid) if !teardown::has_destroy(&r.status, vmid) => {
-            match ctx.pve.find_lxc(vmid).await {
-                Ok(Some(lxc)) => Some(lxc),
-                Ok(None) => {
-                    if let Err(outcome) = quarantine::observe(ctx, id, &mut r.status, vmid).await {
-                        return outcome;
-                    }
-                    None
-                }
-                Err(error) => return preflight_failed("find the gateway container", error),
-            }
-        }
-        _ => None,
+    let existing = match quarantine::inspect_active(ctx, r).await {
+        Ok(existing) => existing,
+        Err(outcome) => return outcome,
     };
     let existing_vmid = match (r.status.ct_vmid, existing) {
         (vmid, Some(lxc)) if lxc.node == node => vmid,
         _ if !has_subnets => return waiting_for_subnet(),
-        (Some(vmid), prior) if prior.is_some() || teardown::fallback_pending(&r.status) => {
-            let old_node = prior.as_ref().map(|lxc| lxc.node.as_str());
+        (Some(vmid), Some(prior)) => {
+            let old_node = Some(prior.node.as_str());
             if let Err(outcome) =
                 follow::clear_leftover(ctx, id, &mut r.status, vmid, old_node, deadline).await
+            {
+                return outcome;
+            }
+            None
+        }
+        (Some(vmid), None)
+            if teardown::fallback_pending(&r.status)
+                && !teardown::has_destroy_proof(&r.status, vmid) =>
+        {
+            if let Err(outcome) =
+                follow::clear_leftover(ctx, id, &mut r.status, vmid, None, deadline).await
             {
                 return outcome;
             }
@@ -98,7 +106,6 @@ pub(crate) async fn provision(
                 .tag("gateway");
             nets.into_iter().fold(req, LxcCreate::net)
         };
-        let fresh = r.status.ct_vmid.is_none();
         let submitted = creation::submit(
             ctx,
             id,
@@ -109,21 +116,27 @@ pub(crate) async fn provision(
             deadline,
         )
         .await;
-        if fresh {
+        if watch_stale && fresh {
             stale::watch(ctx, id, &mut r.status).await;
         }
         let (vmid, create) = match submitted {
             Ok(submitted) => submitted,
             Err(outcome) => return outcome,
         };
-        if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
-            return outcome;
-        }
         (vmid, create)
     };
+    let placement = if existing_vmid.is_none() {
+        require_selected_node(ctx, vmid, node).await
+    } else {
+        Ok(())
+    };
+    let state = ctx.pve.lxc_status(vmid).await;
+    if let Err(outcome) = placement {
+        return outcome;
+    }
     r.status.created = true;
 
-    let state = match ctx.pve.lxc_status(vmid).await {
+    let state = match state {
         Ok(state) => state,
         Err(error) => return preflight_failed("read the gateway container status", error),
     };
@@ -138,23 +151,26 @@ pub(crate) async fn provision(
         return outcome;
     }
     if has_subnets && state.power() != PowerState::Running {
+        let start = match ctx.pve.prepare_lxc_start(vmid).await {
+            Ok(start) => start,
+            Err(error) => return preflight_failed("start the gateway container", error),
+        };
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
         }
         if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
             return outcome;
         }
-        let upid = match send_power(
-            "start the gateway container",
-            ctx.pve.prepare_lxc_start(vmid).await,
-        )
-        .await
-        {
-            Ok(upid) => upid,
-            Err(outcome) => return outcome,
-        };
-        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status.task, upid, deadline).await {
-            return outcome;
+        if let Some(start) = start {
+            let upid = match start.await {
+                Ok(upid) => upid,
+                Err(error) => return submission_wait("start", error),
+            };
+            if let Err(outcome) =
+                run_task(ctx.pve.as_ref(), &mut r.status.task, Some(upid), deadline).await
+            {
+                return outcome;
+            }
         }
     }
 

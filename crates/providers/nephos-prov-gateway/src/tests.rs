@@ -71,6 +71,7 @@ enum Call {
     DestroyVmid(u32),
     DestroyVmidOn(u32, &'static str),
     DestroyError(u16, &'static str),
+    DestroyUnreadable,
     DestroyPreflightUnavailable,
     DestroyRefused,
     /// A container task wait: task type and exit status (`None`: running).
@@ -344,11 +345,12 @@ impl GatewayPve for FakePve {
         &self,
         _vmid: u32,
     ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'_>>> {
-        match self.next_call() {
-            Call::Start(true) => Ok(Some(Box::pin(async { Ok(ct_upid("vzstart")) }))),
-            Call::Start(false) => Ok(None),
-            call => panic!("unexpected start_lxc, expected {call:?}"),
-        }
+        Ok(Some(Box::pin(async move {
+            match self.next_call() {
+                Call::Start(true) => Ok(ct_upid("vzstart")),
+                call => panic!("unexpected start_lxc, expected {call:?}"),
+            }
+        })))
     }
 
     async fn prepare_lxc_stop(
@@ -408,6 +410,7 @@ impl GatewayPve for FakePve {
                     status,
                     message: message.into(),
                 }),
+                Call::DestroyUnreadable => Err(pve_client::Error::Decode("missing UPID".into())),
                 call => panic!("unexpected delete_lxc, expected {call:?}"),
             }
         })))

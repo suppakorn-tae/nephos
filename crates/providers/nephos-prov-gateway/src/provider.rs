@@ -11,12 +11,10 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::stale::{self, CleanupMode};
-use crate::task::{TASK_BUDGET, TaskKind, await_task, pve_error, task_wait, transient_pve_error};
+use crate::task::{TASK_BUDGET, TaskKind, await_task, task_recovery_wait};
 use crate::teardown::{self, Target};
-use crate::{
-    GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE,
-};
-use crate::{creation, steps};
+use crate::{GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus};
+use crate::{creation, quarantine, steps};
 
 #[async_trait]
 impl Provider for GatewayProvider {
@@ -45,74 +43,85 @@ impl Provider for GatewayProvider {
             Ok(placement) => placement,
             Err(error) => return Outcome::Failed(error),
         };
-        if !matches!(placement, Placement::Deleting)
-            && let Err(outcome) =
-                crate::quarantine::observe_loaded(ctx, id, &mut r.status, stale_vmid).await
-        {
+        if matches!(placement, Placement::Deleting) {
+            return steps::deletion_in_progress();
+        }
+        if let Err(outcome) = quarantine::observe_loaded(ctx, id, &mut r.status, stale_vmid).await {
             return outcome;
         }
         r.phase = Phase::Provisioning;
         r.clear_error();
-        let (node, host_id) = match placement {
-            Placement::Placed(node, host_id) => (node, host_id),
-            Placement::NoHealthyHost(mem) => {
-                return Outcome::Wait(
-                    format!("no host has {mem} MiB free for a gateway").into(),
-                    Duration::from_secs(30),
-                );
-            }
-            Placement::Deleting => {
-                return Outcome::Wait(
-                    "gateway deletion is in progress".into(),
-                    Duration::from_secs(5),
-                );
-            }
-        };
 
         // Older snapshots saved downloads in the active container's task slot.
         if r.status.task.as_deref().map(TaskKind::of) == Some(TaskKind::Download) {
             r.status.template_task = r.status.task.take();
         }
-        if !teardown::fallback_pending(&r.status)
-            && let Err(outcome) = await_provisioning(ctx, r, deadline).await
+        let stale_unchecked = if stale_vmid.is_some_and(|vmid| {
+            r.status.removals.contains_key(&vmid)
+                || r.status
+                    .stale_task
+                    .as_ref()
+                    .is_some_and(|task| task.vmid == vmid as i32)
+        }) {
+            stale::watch(ctx, id, &mut r.status).await;
+            false
+        } else {
+            stale_vmid.is_some()
+        };
+        let fallback = r.status.ct_vmid.filter(|&vmid| {
+            teardown::has_destroy(&r.status, vmid)
+                || (r.status.fallback_vmid == Some(vmid) && r.status.task.is_some())
+        });
+        let active = if let Some(vmid) = fallback {
+            crate::follow::clear_leftover(ctx, id, &mut r.status, vmid, None, deadline).await
+        } else {
+            await_provisioning(ctx, r, deadline).await
+        };
+        if fallback.is_none()
+            && let Err(outcome) = active
         {
+            if stale_unchecked {
+                stale::watch(ctx, id, &mut r.status).await;
+            }
             return outcome;
         }
 
-        if r.status.template.is_none() {
-            match await_task(ctx.pve.as_ref(), &mut r.status.template_task, deadline).await {
-                Ok(None) => {}
-                Ok(Some(error)) => return Outcome::Failed(error),
-                Err(outcome) => return outcome,
+        let template_result =
+            await_task(ctx.pve.as_ref(), &mut r.status.template_task, deadline).await;
+        let ready = match placement {
+            Placement::Placed(node, host_id) => match template_result {
+                Ok(None) => crate::follow::ensure_template(ctx, &mut r.status, &node)
+                    .await
+                    .map(|()| (node, host_id)),
+                Ok(Some(error)) => Err(Outcome::Failed(error)),
+                Err(outcome) => Err(outcome),
+            },
+            Placement::NoHealthyHost(mem) => Err(Outcome::Wait(
+                format!("no host has {mem} MiB free for a gateway").into(),
+                Duration::from_secs(30),
+            )),
+            Placement::Deleting => return steps::deletion_in_progress(),
+        };
+        let inspect_blocked = active.is_ok();
+        match active.and(ready) {
+            Ok((node, host_id)) => {
+                let watch_stale = stale_unchecked
+                    || (r.status.ct_vmid.is_none()
+                        && stale_vmid
+                            .is_some_and(|vmid| teardown::has_destroy_proof(&r.status, vmid)));
+                steps::provision(ctx, r, &node, host_id, watch_stale, deadline).await
             }
-            match ctx
-                .pve
-                .ensure_appliance(&node, TEMPLATE_STORAGE, TEMPLATE_PREFIX)
-                .await
-            {
-                Ok((_, Some(upid))) => {
-                    r.status.template_task = Some(upid.to_string());
-                    return task_wait(TaskKind::Download);
+            Err(outcome) => {
+                if stale_unchecked {
+                    stale::watch(ctx, id, &mut r.status).await;
                 }
-                Ok((volid, None)) => r.status.template = Some(volid),
-                Err(error) if transient_pve_error(&error) => {
-                    tracing::warn!(%error, %node, "temporarily unable to ensure gateway template");
-                    return Outcome::Wait(
-                        "waiting for Proxmox appliance storage".into(),
-                        Duration::from_secs(30),
-                    );
-                }
-                Err(error) => {
-                    return Outcome::Failed(pve_error(
-                        "could not ensure the gateway template",
-                        error,
-                    ));
+                if inspect_blocked {
+                    quarantine::settle_blocked(ctx, r, outcome).await
+                } else {
+                    outcome
                 }
             }
         }
-
-        stale::watch(ctx, r.id.as_uuid(), &mut r.status).await;
-        steps::provision(ctx, r, &node, host_id, deadline).await
     }
 
     async fn delete(
@@ -162,7 +171,7 @@ impl Provider for GatewayProvider {
         }
         r.status.ct_vmid = active_vmid.map(|vmid| vmid as u32);
         if let Some(vmid) = r.status.ct_vmid
-            && !teardown::has_destroy_proof(&r.status, vmid)
+            && (creation::pending(&r.status, vmid) || !teardown::has_destroy_proof(&r.status, vmid))
             && let Err(outcome) = crate::quarantine::observe(ctx, id, &mut r.status, vmid).await
         {
             return outcome;
@@ -216,7 +225,7 @@ async fn await_provisioning(
     deadline: Instant,
 ) -> Result<(), Outcome> {
     match creation::await_active(ctx, r.id.as_uuid(), &mut r.status, deadline).await? {
-        Some(error) => Err(Outcome::Failed(error)),
+        Some(error) => Err(task_recovery_wait(error)),
         None => Ok(()),
     }
 }

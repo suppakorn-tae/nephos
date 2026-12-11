@@ -90,12 +90,14 @@ pub(crate) async fn await_task(
             *checkpoint = None;
             Ok(None)
         }
+        Completion::Unavailable(outcome) => Err(outcome),
     }
 }
 
 pub(crate) enum Completion {
     Finished(Option<UserError>),
     Missing,
+    Unavailable(Outcome),
 }
 
 pub(crate) async fn poll_checkpoint(
@@ -107,12 +109,15 @@ pub(crate) async fn poll_checkpoint(
         return Ok(Completion::Finished(None));
     };
     let kind = TaskKind::of(task);
-    let upid = Upid::parse(task).map_err(|error| {
-        Outcome::Failed(pve_error(
-            &format!("invalid gateway {} task", kind.subject()),
-            error,
-        ))
-    })?;
+    let upid = match Upid::parse(task) {
+        Ok(upid) => upid,
+        Err(error) => {
+            return Ok(Completion::Unavailable(Outcome::Failed(pve_error(
+                &format!("invalid gateway {} task", kind.subject()),
+                error,
+            ))));
+        }
+    };
     let timeout = deadline.saturating_duration_since(Instant::now());
     match pve.wait_task(&upid, timeout).await {
         Ok(()) => {
@@ -135,23 +140,23 @@ pub(crate) async fn poll_checkpoint(
         Err(error) if missing_task(&error) => Ok(Completion::Missing),
         Err(error) if transient_pve_error(&error) => {
             tracing::warn!(%error, %upid, "could not check gateway task");
-            Err(task_wait(kind))
+            Ok(Completion::Unavailable(task_wait(kind)))
         }
         Err(
             error @ PveError::Api {
                 status: 401 | 403, ..
             },
-        ) => Err(Outcome::Failed(pve_error(
+        ) => Ok(Completion::Unavailable(Outcome::Failed(pve_error(
             &format!(
                 "Proxmox denied access to the gateway {} task",
                 kind.subject()
             ),
             error,
-        ))),
-        Err(error) => Err(Outcome::Failed(pve_error(
+        )))),
+        Err(error) => Ok(Completion::Unavailable(Outcome::Failed(pve_error(
             &format!("could not read the Proxmox gateway {} task", kind.subject()),
             error,
-        ))),
+        )))),
     }
 }
 
@@ -161,20 +166,21 @@ pub(crate) fn missing_task(error: &PveError) -> bool {
 }
 
 pub(crate) async fn send_power(
-    what: &str,
+    action: &str,
     prepared: pve_client::Result<Option<PreparedLxcTask<'_>>>,
 ) -> Result<Option<Upid>, Outcome> {
-    match prepared.map_err(|error| preflight_failed(what, error))? {
+    match prepared
+        .map_err(|error| preflight_failed(&format!("{action} the gateway container"), error))?
+    {
         Some(send) => send
             .await
             .map(Some)
-            .map_err(|error| pve_call_failed(what, error)),
+            .map_err(|error| submission_wait(action, error)),
         None => Ok(None),
     }
 }
 
-/// Checkpoints a started task (if any) and waits on it. A failed task
-/// becomes the outcome to return.
+/// Checkpoints a power task and retries when its result leaves state uncertain.
 pub(crate) async fn run_task(
     pve: &dyn GatewayPve,
     checkpoint: &mut Option<String>,
@@ -185,10 +191,28 @@ pub(crate) async fn run_task(
         return Ok(());
     };
     *checkpoint = Some(upid.to_string());
-    match await_task(pve, checkpoint, deadline).await? {
-        Some(error) => Err(Outcome::Failed(error)),
-        None => Ok(()),
+    match poll_checkpoint(pve, checkpoint, deadline).await? {
+        Completion::Finished(Some(error)) => Err(task_recovery_wait(error)),
+        Completion::Unavailable(_) => Err(named_wait(
+            format!("R7 waiting for gateway task {upid} or guarded absence"),
+            TASK_RECHECK,
+        )),
+        Completion::Missing => {
+            *checkpoint = None;
+            Err(named_wait(
+                format!("R7 rechecking gateway state after missing task {upid}"),
+                TASK_RECHECK,
+            ))
+        }
+        Completion::Finished(None) => Ok(()),
     }
+}
+
+pub(crate) fn task_recovery_wait(error: UserError) -> Outcome {
+    named_wait(
+        format!("R7 rechecking gateway state after {}", error.reason),
+        TASK_RECHECK,
+    )
 }
 
 pub(crate) fn task_wait(kind: TaskKind) -> Outcome {
@@ -218,6 +242,15 @@ pub(crate) fn preflight_failed(what: &str, error: PveError) -> Outcome {
     tracing::warn!(%error, %what, "gateway preflight failed");
     named_wait(
         format!("R3' waiting for Proxmox to {what}"),
+        Duration::from_secs(30),
+    )
+}
+
+/// A request crossed the send boundary without yielding a usable task.
+pub(crate) fn submission_wait(action: &str, error: PveError) -> Outcome {
+    tracing::warn!(%error, %action, "gateway submission did not return a task");
+    named_wait(
+        format!("R7 waiting to confirm gateway {action} submission"),
         Duration::from_secs(30),
     )
 }

@@ -269,6 +269,7 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
         Call::Task("vzcreate", Some("OK")),
         // Left on the old node: no stop, no delete.
         Call::FindVmid(DEFAULT_VMID_MIN as u32, Some("node-1")),
+        Call::State("stopped", None),
         Call::Find(Some("node-2")),
         Call::State("running", None),
         Call::Find(Some("node-2")),
@@ -294,7 +295,7 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
 }
 
 #[tokio::test]
-async fn a_permanent_error_removing_the_leftover_fails() {
+async fn a_delete_refusal_keeps_the_leftover_reserved() {
     let Some((f, _, mut r)) = built([
         Call::Find(Some("node-2")),
         Call::State("stopped", None),
@@ -307,8 +308,12 @@ async fn a_permanent_error_removing_the_leftover_fails() {
     f.host("node-2").await;
     assert!(matches!(
         f.reconcile(&mut r).await,
-        Outcome::Failed(error) if error.reason == "could not delete the gateway container"
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 ")
     ));
+    assert_eq!(
+        f.status().await.removals[&(DEFAULT_VMID_MIN as u32)],
+        crate::teardown::DestroyAttempt::Submitting
+    );
     f.pve.assert_finished();
 }
 
@@ -327,7 +332,7 @@ async fn a_transient_error_removing_the_leftover_waits() {
     assert_eq!(
         f.reconcile(&mut r).await,
         Outcome::Wait(
-            "waiting for Proxmox to delete the gateway container".into(),
+            "R7 waiting to confirm gateway delete submission".into(),
             Duration::from_secs(30),
         )
     );
