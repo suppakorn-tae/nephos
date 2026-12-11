@@ -1,0 +1,216 @@
+//! Guarded attachment, detachment and growth of independently owned disks.
+
+use std::collections::BTreeMap;
+
+use reqwest::Method;
+use serde_json::Value;
+
+use crate::client::{PveClient, upid_from};
+use crate::error::{Error, Result};
+use crate::task::Upid;
+use crate::types::Vm;
+use crate::volume_storage::{VolumeOwner, disk_source, is_disk_key};
+
+impl PveClient {
+    async fn volume_vm(&self, owner: &VolumeOwner, vmid: u32, slot: u8) -> Result<Vm> {
+        if !(1..=30).contains(&slot) {
+            return Err(Error::Config("volume slot must be scsi1..30".into()));
+        }
+        let guests = self.check_volume_owner(owner).await?;
+        let vm = self.require_vm(vmid).await?;
+        if vm.node != owner.node {
+            return Err(owner.refuse("guest is not on the volume node"));
+        }
+        self.check_volume_storage(&owner.node, &owner.storage)
+            .await?;
+        if !self.find_volume_disk(owner, &owner.volume_id()).await? {
+            return Err(owner.refuse("volume does not exist"));
+        }
+        // The target is checked separately, including both its current and
+        // pending config; all other guests must have no reference at all.
+        self.check_volume_references(
+            owner,
+            &owner.volume_id(),
+            guests
+                .into_iter()
+                .filter(|g| {
+                    !(g.kind == "qemu"
+                        && g.vm.vmid == Some(vmid)
+                        && g.vm.node.as_deref() == Some(&owner.node))
+                })
+                .collect(),
+        )
+        .await?;
+        if !vm
+            .config
+            .get("digest")
+            .and_then(Value::as_str)
+            .is_some_and(|d| !d.is_empty())
+        {
+            return Err(owner.refuse("guest config has no digest"));
+        }
+        Ok(vm)
+    }
+
+    async fn checked_configs(&self, owner: &VolumeOwner, vm: &Vm, slot: u8) -> Result<bool> {
+        let path = ["nodes", &vm.node, "qemu", &vm.vmid.to_string(), "config"];
+        let current: BTreeMap<String, Value> = self.get(&path, &[("current", "1".into())]).await?;
+        let pending_disks: BTreeMap<_, _> =
+            vm.config.iter().filter(|(k, _)| is_disk_key(k)).collect();
+        let current_disks: BTreeMap<_, _> =
+            current.iter().filter(|(k, _)| is_disk_key(k)).collect();
+        if pending_disks != current_disks {
+            return Err(owner.refuse("guest has pending disk changes"));
+        }
+        let key = format!("scsi{slot}");
+        let volid = owner.volume_id();
+        let mut present = false;
+        for config in [&vm.config, &current] {
+            let mut found = false;
+            for (k, v) in config.iter().filter(|(k, _)| is_disk_key(k)) {
+                let source = v
+                    .as_str()
+                    .and_then(disk_source)
+                    .ok_or_else(|| owner.refuse("invalid guest disk entry"))?;
+                if source == volid {
+                    if k != &key || found {
+                        return Err(owner.refuse("volume is referenced in another slot"));
+                    }
+                    found = true;
+                } else if k == &key {
+                    return Err(owner.refuse("slot holds a different disk"));
+                }
+            }
+            if std::ptr::eq(config, &vm.config) {
+                present = found;
+            } else if present != found {
+                return Err(owner.refuse("guest has pending disk changes"));
+            }
+        }
+        Ok(present)
+    }
+
+    /// Attach the reserved volume to a free SCSI slot. `serial` is the stable
+    /// short serial chosen by the caller; callers must serialize volume operations.
+    pub async fn attach_volume_disk(
+        &self,
+        owner: &VolumeOwner,
+        vmid: u32,
+        slot: u8,
+        serial: &str,
+    ) -> Result<bool> {
+        if serial.is_empty()
+            || serial.len() > 20
+            || !serial
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Config("invalid disk serial".into()));
+        }
+        let vm = self.volume_vm(owner, vmid, slot).await?;
+        let present = self.checked_configs(owner, &vm, slot).await?;
+        let key = format!("scsi{slot}");
+        for (k, value) in vm.config.iter().filter(|(k, _)| is_disk_key(k)) {
+            if k != &key
+                && value
+                    .as_str()
+                    .is_some_and(|v| v.split(',').any(|p| p == format!("serial={serial}")))
+            {
+                return Err(owner.refuse("disk serial already used"));
+            }
+        }
+        if present {
+            let value = vm
+                .config
+                .get(&key)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !value.split(',').any(|p| p == format!("serial={serial}")) {
+                return Err(owner.refuse("attached disk serial differs"));
+            }
+            return Ok(false);
+        }
+        self.put_config(
+            &vm,
+            &crate::client::VmConfigUpdate::new()
+                .set(&key, format!("{},serial={serial}", owner.volume_id())),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Detach without freeing storage. A repeated detach is a no-op.
+    pub async fn detach_volume_disk(
+        &self,
+        owner: &VolumeOwner,
+        vmid: u32,
+        slot: u8,
+    ) -> Result<bool> {
+        let vm = self.volume_vm(owner, vmid, slot).await?;
+        if !self.checked_configs(owner, &vm, slot).await? {
+            return Ok(false);
+        }
+        self.put_config(
+            &vm,
+            &crate::client::VmConfigUpdate::new().delete(&format!("scsi{slot}")),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Grow the exact attached disk to an absolute GiB size. The caller must
+    /// store and wait for the returned task before performing another operation.
+    pub async fn resize_volume_disk(
+        &self,
+        owner: &VolumeOwner,
+        vmid: u32,
+        slot: u8,
+        size_gib: u32,
+    ) -> Result<Upid> {
+        if size_gib == 0 || size_gib > i32::MAX as u32 {
+            return Err(Error::Config("invalid volume size".into()));
+        }
+        let vm = self.volume_vm(owner, vmid, slot).await?;
+        if !self.checked_configs(owner, &vm, slot).await? {
+            return Err(owner.refuse("volume is not attached"));
+        }
+        let volumes = self
+            .storage_content(&owner.node, &owner.storage, None)
+            .await?;
+        let matches: Vec<_> = volumes
+            .iter()
+            .filter(|v| v.volid == owner.volume_id())
+            .collect();
+        let size = match matches.as_slice() {
+            [volume]
+                if volume.vmid == Some(owner.vmid)
+                    && volume.content.as_deref().is_none_or(|c| c == "images") =>
+            {
+                volume.size
+            }
+            _ => None,
+        }
+        .ok_or_else(|| owner.refuse("volume size or owner is unverified"))?;
+        if u64::from(size_gib) * 1024 * 1024 * 1024 <= size {
+            return Err(owner.refuse("resize must grow the volume"));
+        }
+        let digest = vm
+            .config
+            .get("digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| owner.refuse("guest config has no digest"))?;
+        let result = self
+            .send(
+                Method::PUT,
+                &["nodes", &vm.node, "qemu", &vmid.to_string(), "resize"],
+                &[],
+                &[
+                    ("disk", format!("scsi{slot}")),
+                    ("size", format!("{size_gib}G")),
+                    ("digest", digest.into()),
+                ],
+            )
+            .await?;
+        upid_from(&result)
+    }
+}
