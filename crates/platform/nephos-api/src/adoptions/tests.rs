@@ -421,6 +421,70 @@ async fn admission_reserves_a_stopped_vm_and_one_prepare_job() {
 }
 
 #[tokio::test]
+async fn admission_publishes_the_pending_vm_in_gateway_config() {
+    let Some(server) = Server::new(true, true).await else {
+        return;
+    };
+    let body = server.fixture().await;
+    let gateway: Uuid = sqlx::query_scalar(
+        "insert into resources (project_id, kind, name)
+         values ($1, 'gateway', 'gateway-1') returning id",
+    )
+    .bind(uuid(&body, "project_id"))
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "with host as (
+             update hosts set agent_cert_fingerprint = 'fp-node-1', config_version = 7
+             where pve_node = 'node-1' returning id
+         ), slot as (
+             insert into vmids (vmid, purpose) values (10001, 'gateway') returning vmid
+         )
+         insert into vpc_gateways (id, vpc_id, ct_vmid, host_id)
+         select $1, s.vpc_id, slot.vmid, host.id from subnets s, host, slot where s.id = $2",
+    )
+    .bind(gateway)
+    .bind(uuid(&body, "subnet_id"))
+    .execute(server.pool())
+    .await
+    .unwrap();
+
+    let (status, accepted) = server.start(body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let vm_id: Uuid = sqlx::query_scalar("select vm_id from adoptions where id = $1")
+        .bind(uuid(&accepted, "adoption_id"))
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    let response = server
+        .app
+        .clone()
+        .oneshot(
+            Request::get(crate::agents::CONFIG_PATH)
+                .extension(crate::agents::ClientCertFingerprint("fp-node-1".into()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let config: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["version"], 8, "{config}");
+    assert_eq!(
+        config["gateways"][0]["reservations"],
+        json!([{
+            "vm_id": vm_id,
+            "mac_address": nephos_prov_vm::MacAddress::from_uuid(vm_id).as_str(),
+            "address": "10.10.40.3",
+            "hostname": "adopted"
+        }])
+    );
+}
+
+#[tokio::test]
 async fn concurrent_admissions_reserve_the_last_address_without_leaks() {
     let Some(server) = Server::new(true, true).await else {
         return;

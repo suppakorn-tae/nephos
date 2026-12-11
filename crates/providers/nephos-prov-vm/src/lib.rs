@@ -49,6 +49,7 @@ pub use cloudinit::{
 pub use configure::{ConfigureInput, configure_diff};
 pub use connect::{AdoptionReader, connect_pve};
 pub use error::{Error, Result};
+pub use gateway_bump::VmAddressReservation;
 pub(crate) use lifecycle::sync_power_state;
 pub use mac::MacAddress;
 pub use row::VmRow;

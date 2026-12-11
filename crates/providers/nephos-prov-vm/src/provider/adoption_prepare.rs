@@ -92,8 +92,6 @@ impl VmProvider {
                 return Ok(progress(0, "reserve"));
             }
 
-            // Admission may have reserved the address before the gateway saw it.
-            nephos_store::gateways::bump_for_subnet(&mut *tx, copy.subnet_id).await?;
             // Never submit another clone if the first response or its checkpoint is lost.
             set_task(&mut tx, copy.vm_id, SUBMITTING).await?;
             tx.commit().await?;

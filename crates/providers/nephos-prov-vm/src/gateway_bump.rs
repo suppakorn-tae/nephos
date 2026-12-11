@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use nephos_ipam::Error as IpamError;
 use nephos_store::gateways;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -19,7 +19,37 @@ pub(crate) async fn allocate_and_bump(
     // Match IPAM's retry budget when concurrent allocators pick the same IP.
     for _ in 0..512 {
         let mut tx = pool.begin().await?;
-        // Like placement, take the host lock before the VM lock.
+        let result = async {
+            VmAddressReservation::lock(&mut tx, subnet_id)
+                .await?
+                .allocate(vm_id)
+                .await
+        }
+        .await;
+        match result {
+            Ok(ip) => {
+                tx.commit().await?;
+                return Ok(ip);
+            }
+            Err(Error::Ipam(IpamError::Contended(_))) => tx.rollback().await?,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(IpamError::Contended("subnet addresses").into())
+}
+
+/// Gateway locks held by the transaction reserving a VM's DHCP address.
+pub struct VmAddressReservation<'tx> {
+    conn: &'tx mut PgConnection,
+    host: Option<Uuid>,
+}
+
+impl<'tx> VmAddressReservation<'tx> {
+    /// Lock the gateway host first, then stabilize the gateway placement.
+    /// Call before locking or inserting the VM row. On contention, roll back the
+    /// transaction and retry so the next attempt can take the locks in order.
+    pub async fn lock(tx: &'tx mut Transaction<'_, Postgres>, subnet_id: Uuid) -> Result<Self> {
+        let conn = &mut **tx;
         let host: Option<Uuid> = sqlx::query_scalar(
             "select h.id from hosts h
              join vpc_gateways g on g.host_id = h.id
@@ -27,7 +57,7 @@ pub(crate) async fn allocate_and_bump(
              where s.id = $1 for no key update of h",
         )
         .bind(subnet_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
         // Keep the gateway from moving between the host lookup and commit.
         let current_host: Option<Option<Uuid>> = sqlx::query_scalar(
@@ -35,36 +65,39 @@ pub(crate) async fn allocate_and_bump(
              where s.id = $1 for share of g",
         )
         .bind(subnet_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
         if current_host.flatten() != host
-            || (current_host.is_none() && lock_vpc_and_check_gateway(&mut tx, subnet_id).await?)
+            || (current_host.is_none() && lock_vpc_and_check_gateway(conn, subnet_id).await?)
         {
-            tx.rollback().await?;
-            continue;
+            return Err(IpamError::Contended("subnet addresses").into());
         }
+        Ok(Self { conn, host })
+    }
+
+    /// Access the locked transaction to insert a pending VM before allocation.
+    pub fn connection(&mut self) -> &mut PgConnection {
+        self.conn
+    }
+
+    /// Reserve an address and bump the gateway host's version in this transaction.
+    /// If the VM already has an address, return it without bumping again.
+    /// On contention, roll back the transaction before retrying.
+    pub async fn allocate(self, vm_id: Uuid) -> Result<Ipv4Addr> {
+        let Self { conn, host } = self;
         let had_address: bool = sqlx::query_scalar(
             "select private_ip is not null from virtual_machines where id = $1 for no key update",
         )
         .bind(vm_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or(Error::RowMissing(vm_id))?;
-        let ip = match nephos_ipam::allocate_vm_address_in(&mut tx, vm_id).await {
-            Ok(ip) => ip,
-            Err(IpamError::Contended(_)) => {
-                tx.rollback().await?;
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let ip = nephos_ipam::allocate_vm_address_in(conn, vm_id).await?;
         if !had_address && let Some(host) = host {
-            gateways::bump_host_config(&mut *tx, host).await?;
+            gateways::bump_host_config(conn, host).await?;
         }
-        tx.commit().await?;
-        return Ok(ip);
+        Ok(ip)
     }
-    Err(IpamError::Contended("subnet addresses").into())
 }
 
 /// When there is no gateway row to lock, block inserts at their VPC foreign

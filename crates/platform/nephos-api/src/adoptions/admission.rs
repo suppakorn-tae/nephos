@@ -1,9 +1,9 @@
 //! Reserve the pending Virtual Machine and source slot in the admission transaction.
 
-use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vm_address_in, allocate_vmid_in};
-use nephos_prov_vm::MacAddress;
+use nephos_ipam::{DEFAULT_VMID_MIN, VmidPurpose, allocate_vmid_in};
+use nephos_prov_vm::{MacAddress, VmAddressReservation};
 use pve_client::AdoptionCandidate;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{AdoptionError, StartAdoption};
@@ -15,7 +15,7 @@ const UNSUPPORTED_DISK: Error =
     Error::Conflict("source disk sizes or storage classes could not be determined");
 
 pub(super) async fn reserve(
-    conn: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
     body: &StartAdoption,
     source: &AdoptionCandidate,
     vmid_min: u32,
@@ -42,6 +42,7 @@ pub(super) async fn reserve(
         .filter(|memory| *memory >= 256)
         .ok_or(Error::Conflict("source memory is unavailable"))?;
 
+    let conn = &mut **tx;
     nephos_store::projects::lock_for_resource_write(conn, body.project_id)
         .await
         .map_err(|err| match err {
@@ -94,6 +95,10 @@ pub(super) async fn reserve(
     })?;
 
     let (storage, disk) = source_storage(conn, source).await?;
+    let mut reservation = VmAddressReservation::lock(tx, body.subnet_id)
+        .await
+        .map_err(address_error)?;
+    let conn = reservation.connection();
     let floor = i32::try_from(vmid_min)
         .map_err(|_| AdoptionError::Unavailable)?
         .max(DEFAULT_VMID_MIN);
@@ -131,22 +136,27 @@ pub(super) async fn reserve(
          values ($1, $2, $3, $4, $5, $6, $7, $8::macaddr, 'root', 'stopped', 'stopped', false, false)",
     ).bind(vm).bind(vmid).bind(body.subnet_id).bind(storage).bind(vcpu).bind(memory).bind(disk)
         .bind(MacAddress::from_uuid(vm).as_str()).execute(&mut *conn).await?;
-    allocate_vm_address_in(conn, vm)
-        .await
-        .map_err(|error| match error {
-            nephos_ipam::Error::Exhausted(_) => {
-                Error::Conflict("destination subnet has no free private addresses").into()
-            }
-            nephos_ipam::Error::Contended(_) => AdoptionError::AddressContended,
-            nephos_ipam::Error::Sql(error) => AdoptionError::Sql(error),
-            other => Error::Internal(other.to_string()).into(),
-        })?;
+    reservation.allocate(vm).await.map_err(address_error)?;
     sqlx::query("update adoptions set vm_id = $2 where id = $1")
         .bind(adoption)
         .bind(vm)
-        .execute(conn)
+        .execute(&mut **tx)
         .await?;
     Ok((adoption, vm))
+}
+
+fn address_error(error: nephos_prov_vm::Error) -> AdoptionError {
+    use nephos_ipam::Error as IpamError;
+    use nephos_prov_vm::Error as VmError;
+
+    match error {
+        VmError::Ipam(IpamError::Exhausted(_)) => {
+            Error::Conflict("destination subnet has no free private addresses").into()
+        }
+        VmError::Ipam(IpamError::Contended(_)) => AdoptionError::AddressContended,
+        VmError::Ipam(IpamError::Sql(error)) | VmError::Db(error) => AdoptionError::Sql(error),
+        other => Error::Internal(other.to_string()).into(),
+    }
 }
 
 async fn check_subnet(conn: &mut PgConnection, body: &StartAdoption) -> Result<(), AdoptionError> {
