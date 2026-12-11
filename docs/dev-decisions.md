@@ -149,4 +149,6 @@ A full clone carries `nephos-adoption:<adoption id>` in its description. Immedia
 
 ### Adoption source retirement (2026-12-11)
 
-Retirement remains disabled: fresh reads cannot fence replacement between a check and a stop or delete, and no fencing mechanism has yet been verified against Proxmox. The client can recognize an already stopped source after verifying both recorded identities, but refuses to stop or delete it. Confirmation and publication must not treat this refusal as completed retirement. A future implementation needs a verified fence and authorization to mutate the source.
+Confirmed adoption retires only the recorded source. Before each shutdown, stop, or delete, the client reads fresh Nephos pool membership and current guest configs. It checks the untagged source's recorded SMBIOS UUID and digest, both identity fields on the managed copy, and refuses ambiguous or locked guests. Delete also requires the source to be stopped. Proxmox scopes unreferenced image cleanup to the source VMID.
+
+The orchestrator accepted the remaining race between these reads and the write. The Proxmox power and delete calls do not accept the recorded source identity as a condition, so these checks cannot prevent a concurrent out-of-band replacement, move, or change in that interval. The caller checkpoints each task and verifies successful deletion before publishing the copy. Absence from the pool alone is insufficient.
