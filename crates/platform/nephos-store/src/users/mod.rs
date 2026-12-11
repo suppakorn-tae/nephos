@@ -191,6 +191,9 @@ macro_rules! user_fields {
 mod preferences;
 mod sessions;
 mod tokens;
+/// Local TOTP two-factor sign-in: persisted password sign-in challenges
+/// (AUTH-05, AUTH-06, EP-08, #590).
+pub mod totp;
 
 pub use preferences::{ThemeMode, UserPreferences, update_preferences};
 pub use sessions::{
