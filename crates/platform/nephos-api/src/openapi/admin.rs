@@ -33,7 +33,7 @@ use utoipa::OpenApi;
         crate::admin_settings::SettingRequest,
         crate::admin_overview::VmCounts,
         crate::admin_overview::SubnetSlots,
-        crate::admin_overview::HostCapacityView,
+        crate::admin_overview::host::HostCapacityView,
         crate::admin_overview::ProjectUsageView,
         crate::admin_overview::QuotaView,
         crate::admin_overview::SetProjectQuotaRequest,

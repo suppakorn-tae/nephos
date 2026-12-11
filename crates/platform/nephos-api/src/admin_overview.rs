@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Caller, Error, ErrorView};
 
+pub(crate) mod host;
 mod quota;
+pub use host::HostCapacityView;
 pub use quota::SetProjectQuotaRequest;
 
 /// Path of `GET /api/admin/overview`.
@@ -48,37 +50,6 @@ pub struct SubnetSlots {
     pub used: i64,
     /// `total - used`.
     pub free: i64,
-}
-
-/// One host's capacity and use.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct HostCapacityView {
-    /// Host id.
-    pub id: Uuid,
-    /// Host name.
-    pub name: String,
-    /// The host takes no new Virtual Machines.
-    pub maintenance: bool,
-    /// Configured CPU overcommit ratio.
-    #[schema(read_only)]
-    pub cpu_overcommit_ratio: f64,
-    /// Hardware threads available to Nephos, defaulting to all threads.
-    #[schema(read_only)]
-    pub cpu_thread_limit: u32,
-    /// Total hardware threads.
-    #[schema(read_only)]
-    pub cpu_threads: u32,
-    /// Total physical memory, MiB.
-    #[schema(read_only)]
-    pub memory_mib: i64,
-    /// `floor(thread limit * overcommit ratio)`.
-    pub vcpu_capacity: i64,
-    /// vCPUs placed on the host (gateways count one each).
-    pub vcpu_used: i64,
-    /// Memory Nephos may use on the host, MiB.
-    pub memory_capacity_mib: i64,
-    /// Memory placed on the host, MiB.
-    pub memory_used_mib: i64,
 }
 
 /// The platform overview.
