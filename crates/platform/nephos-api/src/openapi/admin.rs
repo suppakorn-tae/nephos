@@ -5,6 +5,10 @@ use utoipa::OpenApi;
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        crate::adoptions::list_candidates,
+        crate::adoptions::start,
+        crate::adoptions::confirm,
+        crate::adoptions::rollback,
         crate::admin_overview::admin_overview,
         crate::admin_overview::admin_project_usage,
         crate::admin_overview::admin_set_project_quota,
@@ -27,6 +31,9 @@ use utoipa::OpenApi;
         crate::ip_pools::delete_pool,
     ),
     components(schemas(
+        crate::adoptions::CandidateView,
+        crate::adoptions::StartAdoption,
+        crate::adoptions::AdoptionAccepted,
         crate::admin_overview::OverviewView,
         crate::stats::ProvisioningStat,
         crate::admin_settings::SettingView,
