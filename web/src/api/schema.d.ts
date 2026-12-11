@@ -835,6 +835,27 @@ export interface paths {
         patch: operations["update_provider"];
         trace?: never;
     };
+    "/api/auth/providers/{id}/group-mappings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/auth/providers/{id}/group-mappings` — the provider's mappings. */
+        get: operations["list_group_mappings"];
+        /**
+         * `PUT /api/auth/providers/{id}/group-mappings` — atomically replace the
+         *     provider's mapping set.
+         */
+        put: operations["replace_group_mappings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -1980,6 +2001,26 @@ export interface components {
             private_key: string;
             /** @description The public key in OpenSSH format. */
             public_key: string;
+        };
+        /** @description One group-to-project role mapping, in a request or a response. */
+        GroupMapping: {
+            /** @description Exact, case-sensitive group name from the OIDC token. */
+            group_name: string;
+            /**
+             * Format: uuid
+             * @description Project the mapping grants a role in.
+             */
+            project_id: string;
+            /** @description Project role: `owner`, `member` or `viewer`. */
+            role: string;
+        };
+        /** @description A provider's full group mapping set. */
+        GroupMappingsView: {
+            /**
+             * @description The provider's mappings for live projects, sorted by group name then
+             *     project UUID.
+             */
+            mappings: components["schemas"]["GroupMapping"][];
         };
         /**
          * @description A host with its agent status, as the admin API returns it.
@@ -5866,6 +5907,146 @@ export interface operations {
             };
             /** @description The name or issuer URL is taken */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_group_mappings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The provider's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The provider's group mappings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupMappingsView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No provider has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    replace_group_mappings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The provider's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupMappingsView"];
+            };
+        };
+        responses: {
+            /** @description The mapping set was replaced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupMappingsView"];
+                };
+            };
+            /** @description The request cannot be used */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No provider or project has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Unsupported content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A database or audit failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -19,6 +19,7 @@ pub mod console;
 pub mod health;
 pub mod images;
 mod ip_pools;
+pub mod oidc_group_mappings;
 pub mod openapi;
 pub mod profile;
 pub mod projects;
@@ -239,6 +240,7 @@ pub fn router(state: AppState) -> Router {
         .route(health::READYZ_PATH, get(health::readyz))
         .route(sse::EVENTS_PATH, get(sse::events))
         .merge(auth::router(state.clone()))
+        .merge(oidc_group_mappings::router(state.clone()))
         .merge(catalog::router(state.clone()))
         .merge(projects::router(state.clone()))
         .merge(address_map::router(state.clone()))

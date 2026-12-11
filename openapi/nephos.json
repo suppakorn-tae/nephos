@@ -3334,6 +3334,180 @@
         }
       }
     },
+    "/api/auth/providers/{id}/group-mappings": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /api/auth/providers/{id}/group-mappings` — the provider's mappings.",
+        "operationId": "list_group_mappings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The provider's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The provider's group mappings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMappingsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No provider has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`PUT /api/auth/providers/{id}/group-mappings` — atomically replace the\nprovider's mapping set.",
+        "operationId": "replace_group_mappings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The provider's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupMappingsView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The mapping set was replaced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMappingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No provider or project has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body is too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A database or audit failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/events": {
       "get": {
         "tags": [
@@ -7374,6 +7548,48 @@
             "description": "The public key in OpenSSH format."
           }
         }
+      },
+      "GroupMapping": {
+        "type": "object",
+        "description": "One group-to-project role mapping, in a request or a response.",
+        "required": [
+          "group_name",
+          "project_id",
+          "role"
+        ],
+        "properties": {
+          "group_name": {
+            "type": "string",
+            "description": "Exact, case-sensitive group name from the OIDC token."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project the mapping grants a role in."
+          },
+          "role": {
+            "type": "string",
+            "description": "Project role: `owner`, `member` or `viewer`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "GroupMappingsView": {
+        "type": "object",
+        "description": "A provider's full group mapping set.",
+        "required": [
+          "mappings"
+        ],
+        "properties": {
+          "mappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupMapping"
+            },
+            "description": "The provider's mappings for live projects, sorted by group name then\nproject UUID."
+          }
+        },
+        "additionalProperties": false
       },
       "HostAgentView": {
         "type": "object",
