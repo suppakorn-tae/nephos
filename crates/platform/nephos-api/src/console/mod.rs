@@ -367,7 +367,7 @@ async fn authorize(
 /// Refuses a browser request from another origin (cross-site WebSocket
 /// hijacking). A request without `Origin` is not a browser. An `Origin` must
 /// match the `Host` the request came to, or the configured public URL.
-fn origin_allowed(headers: &HeaderMap, public_url: Option<&str>) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap, public_url: Option<&str>) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };

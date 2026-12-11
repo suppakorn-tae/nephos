@@ -15,7 +15,6 @@ mod prepare;
 mod retire;
 pub use prepare::AdoptionNetwork;
 pub use retire::ConfirmedAdoptionSource;
-
 const SOURCE_VMIDS: std::ops::RangeInclusive<u32> = 100..=999_999_999;
 
 /// A source VM made available for adoption by moving it into the Nephos pool.
@@ -29,6 +28,8 @@ pub struct AdoptionCandidate {
     pub status: String,
     /// Configured cores per socket, if set.
     pub cores: Option<u32>,
+    /// Configured vCPU capacity across all sockets for admission accounting.
+    pub vcpu: Option<u32>,
     /// Configured memory in MiB, if set.
     pub memory_mib: Option<u64>,
     /// Configured disk slots, including attached media and firmware volumes.
@@ -70,6 +71,7 @@ struct CandidateConfig {
     tags: Option<String>,
     name: Option<String>,
     cores: Option<u32>,
+    sockets: Option<u32>,
     memory: Option<Memory>,
     smbios1: Option<String>,
     digest: Option<String>,
@@ -352,6 +354,9 @@ impl PveClient {
             node,
             status: status.status,
             cores: config.cores,
+            vcpu: config
+                .cores
+                .and_then(|cores| cores.checked_mul(config.sockets.unwrap_or(1))),
             memory_mib: config.memory.map(Memory::mib).transpose()?,
             disks,
             nics,

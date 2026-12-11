@@ -31,7 +31,7 @@ use crate::auth::ProjectMember;
 
 mod login;
 mod parse;
-mod quota;
+pub(crate) mod quota;
 
 use login::*;
 use parse::*;

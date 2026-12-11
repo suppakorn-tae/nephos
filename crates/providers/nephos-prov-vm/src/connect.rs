@@ -43,6 +43,42 @@ pub async fn connect_pve(pool: &PgPool, secrets: &SecretStore) -> Result<PveClie
     Ok(PveClient::new(cfg)?)
 }
 
+/// Read-only Proxmox facts for the adoption admission API.
+#[async_trait::async_trait]
+pub trait AdoptionReader: Send + Sync {
+    /// List eligible members of the configured pool.
+    async fn candidates(&self) -> Result<Vec<pve_client::AdoptionCandidate>>;
+    /// Look up a single candidate from fresh pool membership.
+    async fn candidate(&self, vmid: u32) -> Result<Option<pve_client::AdoptionCandidate>>;
+    /// Prove the configured pool is reachable and the cluster is quorate.
+    async fn check_adoption_ready(&self) -> Result<()>;
+    /// The configured lower bound of managed VMIDs.
+    fn vmid_min(&self) -> u32;
+}
+
+#[async_trait::async_trait]
+impl AdoptionReader for PveClient {
+    async fn candidates(&self) -> Result<Vec<pve_client::AdoptionCandidate>> {
+        Ok(self.list_adoption_candidates().await?)
+    }
+
+    async fn candidate(&self, vmid: u32) -> Result<Option<pve_client::AdoptionCandidate>> {
+        Ok(self.get_adoption_candidate(vmid).await?)
+    }
+
+    async fn check_adoption_ready(&self) -> Result<()> {
+        if !self.cluster_status().await?.quorate {
+            return Err(pve_client::Error::Decode("cluster lacks quorum".into()).into());
+        }
+        self.pool().await?;
+        Ok(())
+    }
+
+    fn vmid_min(&self) -> u32 {
+        self.guard().min_vmid()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

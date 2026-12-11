@@ -302,3 +302,36 @@ async fn uncertain_clone_submission_does_not_submit_again() {
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].path, SOURCE_CLONE);
 }
+
+#[tokio::test]
+async fn ordinary_reconcile_preserves_an_image_less_adoption() {
+    use nephos_core::{ids::ResourceId, kinds::Kind, provider::Provider};
+
+    let Some((_test, db, adoption, vm)) = fixture().await else {
+        return;
+    };
+    sqlx::query("update adoptions set status = 'confirmed' where id = $1")
+        .bind(adoption)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (pve, _) = proxmox(adoption).await;
+    let ctx = VmCtx::new(db.pool().clone(), pve.client());
+    let row = row::load(db.pool(), vm).await.unwrap().unwrap();
+    let mut resource = Resource::new(
+        ResourceId::from_uuid(vm),
+        row.spec.project_id,
+        Kind::Vm,
+        row.name,
+        None,
+        row.spec,
+        row.status,
+        None,
+        OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Failed(error)
+        if error.reason == "spec changes to adopted Virtual Machines are unavailable"));
+    assert!(pve.mutations().is_empty());
+}

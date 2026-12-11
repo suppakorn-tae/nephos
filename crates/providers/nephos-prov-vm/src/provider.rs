@@ -164,6 +164,13 @@ impl VmProvider {
         };
         r.spec = row.spec.clone();
         r.status = row.status.clone();
+        if row.spec.image_build_id.is_none() {
+            // Image-specific placement and failure cleanup must never run for a copy.
+            return Ok(Outcome::Failed(nephos_core::provider::UserError::new(
+                "spec changes to adopted Virtual Machines are unavailable",
+                None,
+            )));
+        }
         if matches!(r.phase, Phase::Pending | Phase::Updating) {
             r.phase = Phase::Provisioning;
         }
