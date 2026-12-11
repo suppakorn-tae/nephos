@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use attachment::VolumeRow;
+use grow::CAPACITY;
 use nephos_core::operation::StepOutcome;
 use nephos_core::provider::{Outcome, Provider, Step, UserError, ValidationFailure};
 use nephos_core::resource::{Phase, Resource};
@@ -16,6 +17,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 mod attachment;
+mod grow;
 mod vm_delete;
 pub use vm_delete::VmDeleteVolumes;
 
@@ -40,6 +42,10 @@ pub struct VolumeStatus {
     pub delete_task: Option<String>,
     #[serde(skip_serializing_if = "attachment::State::is_empty")]
     attachment: attachment::State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "grow::State::is_empty")]
+    growth: grow::State,
 }
 
 /// The exact backing disk and the reservation that authorizes operations on it.
@@ -113,10 +119,10 @@ impl Provider for VolumeProvider {
             ));
         }
         if old.is_some_and(|old| {
-            old.size_gib != new.size_gib || old.storage_class_id != new.storage_class_id
+            old.size_gib > new.size_gib || old.storage_class_id != new.storage_class_id
         }) {
             return Err(ValidationFailure::new(
-                "volume size and storage class cannot be changed",
+                "volume size cannot be reduced and storage class is immutable",
                 None,
             ));
         }
@@ -179,11 +185,13 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
     let outcome = if let Some(placement) = &status.placement {
         let owner = verified_owner(&mut tx, placement).await?;
         if !deleting && status.disk_created_at.is_none() {
-            match ctx
-                .pve
-                .create_volume_disk(&owner, row.size_gib as u32)
-                .await
-            {
+            let initial_size = u32::try_from(row.size_gib).map_err(|_| Error::Reservation)?;
+            // A PATCH can raise the requested size after placement reserved the disk.
+            // The outstanding reservation already includes the full current size.
+            if !grow::has_room(&mut tx, &row, &status, initial_size, 0).await? {
+                return Err(Error::Capacity);
+            }
+            match ctx.pve.create_volume_disk(&owner, initial_size).await {
                 Ok(volid) if volid == placement.volume_id => {
                     status.disk_created_at = Some(
                         sqlx::query_scalar("select clock_timestamp()")
@@ -195,17 +203,8 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
                 Ok(_) => return Err(Error::Reservation),
                 Err(err) => retry_write(err)?,
             }
-        } else if let Some(outcome) =
-            attachment::reconcile(ctx, &mut tx, &row, &mut status.attachment, &owner, deleting)
-                .await?
-        {
-            outcome
-        } else if deleting {
-            remove_disk(ctx, &mut tx, &mut status, &owner).await?
         } else {
-            r.phase = Phase::Ready;
-            r.mark_observed();
-            Outcome::Done
+            grow::reconcile(ctx, &mut tx, &row, &mut status, &owner, deleting).await?
         }
     } else if row.vm_id.is_some() || !status.attachment.is_empty() {
         return Err(Error::Attachment(id));
@@ -230,8 +229,13 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
     }
     tx.commit().await?;
     r.status = status;
-    if !deleting && matches!(r.phase, Phase::Pending | Phase::Updating) {
-        r.phase = Phase::Provisioning;
+    if !deleting {
+        if matches!(outcome, Outcome::Done) {
+            r.phase = Phase::Ready;
+            r.mark_observed();
+        } else if matches!(r.phase, Phase::Pending | Phase::Updating) {
+            r.phase = Phase::Provisioning;
+        }
     }
     Ok(outcome)
 }
@@ -308,29 +312,6 @@ struct Storage {
     name: String,
 }
 
-// Count volume reservations until an inventory sample can include the disk.
-const CAPACITY: &str = "
-    select s.id, s.host_id, h.pve_node as node, s.pve_storage as name
-    from host_storages s join hosts h on h.id = s.host_id
-    cross join lateral (
-        select coalesce(sum(v.size_gib), 0) as logical_gib,
-               coalesce(sum(v.size_gib) filter (
-                   where s.observed_at is null
-                      or (r.status->>'disk_created_at')::timestamptz >= s.observed_at
-                      or r.status->>'disk_created_at' is null
-               ), 0) as pending_gib
-        from volumes v join resources r on r.id = v.id
-        where v.storage_id = s.id
-    ) volumes
-    where s.storage_class_id = $1 and ($3::uuid is null or s.id = $3)
-      and not h.maintenance and s.total_bytes > 0
-      and (s.used_bytes::numeric + (volumes.pending_gib::numeric + $2::integer) * 1073741824)
-          * 100 <= s.total_bytes::numeric * 80
-      and (s.disk_limit_gib is null or volumes.logical_gib::numeric + $2 +
-          (select coalesce(sum(boot_disk_gib), 0) from virtual_machines
-           where boot_storage_id = s.id) <= s.disk_limit_gib)
-    order by h.id, s.id";
-
 async fn reserve(
     ctx: &VolumeCtx,
     tx: &mut PgConnection,
@@ -338,8 +319,10 @@ async fn reserve(
 ) -> Result<VolumePlacement> {
     let candidates = sqlx::query_as::<_, Storage>(CAPACITY)
         .bind(row.storage_class_id)
-        .bind(row.size_gib)
+        .bind(i64::from(row.size_gib) << 30)
         .bind(None::<Uuid>)
+        .bind(None::<Uuid>)
+        .bind(i64::from(row.size_gib))
         .fetch_all(&mut *tx)
         .await?;
     for entry in candidates {
@@ -362,8 +345,10 @@ async fn reserve(
             .await?;
         let current = sqlx::query_as::<_, Storage>(CAPACITY)
             .bind(row.storage_class_id)
-            .bind(row.size_gib)
+            .bind(i64::from(row.size_gib) << 30)
             .bind(entry.id)
+            .bind(None::<Uuid>)
+            .bind(i64::from(row.size_gib))
             .fetch_optional(&mut *tx)
             .await?;
         let Some(current) = current

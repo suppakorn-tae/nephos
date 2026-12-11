@@ -99,6 +99,25 @@ async fn volume_patch_checks_project_and_host_and_null_only_changes_desired_stat
     assert_eq!(detail["spec"]["vm_id"], json!(vm));
     assert_eq!(detail["generation"], 2);
 
+    for (size, expected) in [
+        (3, StatusCode::ACCEPTED),
+        (2, StatusCode::CONFLICT),
+        (3, StatusCode::ACCEPTED),
+        (0, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = patch_json(
+            &server,
+            &path,
+            json!({"spec":{"size_gib":size}}),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(response.status, expected, "{}", response.text);
+    }
+    let detail = get_json(&server, &path, Some(&token)).await.json();
+    assert_eq!(detail["spec"]["size_gib"], 3);
+    assert_eq!(detail["spec"]["vm_id"], json!(vm));
+
     sqlx::query("update volumes set vm_id = $2, scsi_slot = 1 where id = $1")
         .bind(volume)
         .bind(vm)
