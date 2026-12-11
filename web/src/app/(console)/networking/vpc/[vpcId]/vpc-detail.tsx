@@ -16,6 +16,7 @@ import { useProject } from '@/components/shell/project-provider';
 import { parseCidr, subnetAddressing } from '@/lib/net/cidr';
 import { AddressMap } from './address-map';
 import { AddSubnetDialog } from './add-subnet-dialog';
+import { FirewallEditor } from './firewall-editor';
 
 interface DetailState {
   readonly loading: boolean;
@@ -117,6 +118,7 @@ export function VpcDetail() {
           <section aria-label="Address map" className="flex flex-col gap-3">
             <AddressMap vpcCidr={vpc.cidr} subnets={vpc.subnets} />
           </section>
+          <FirewallEditor key={`${projectId}:${vpcId}`} projectId={projectId} vpcId={vpcId} />
         </>
       ) : null}
     </div>
