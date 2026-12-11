@@ -9,7 +9,7 @@ and judged by `ci/lab/check-firewall.sh`). The scripts are the executable versio
 this reference. **Never run anything here against a real host from CI or from an
 agent** — the lab exists so this document is written from evidence, not guesses.
 
-> **Status (root cause found — spike #563; lab fix landed as #566; step still non-blocking):**
+> **Status (root cause found — spike #563; lab fix landed as #566; step now blocking — flipped per #570):**
 > The "nested-PVE build anomaly" this status used to cite was **wrong**, and #563
 > dissolved it — source-verified against pve-firewall 4.2/5.0/6.0, pve-container
 > 6.1.9, libpve-common-perl 9.2.9 and the PVE 9.3.1 admin guide. **(1) Guest
@@ -31,9 +31,12 @@ agent** — the lab exists so this document is written from evidence, not guesse
 > only when `protection_synflood` is enabled or `nf_conntrack_helpers` is set — both
 > default off; its absence is informational, not a failure).
 >
-> **Decision (Tae, 2026-12-11, #373 — unchanged):** the CI firewall step stays
-> **non-blocking** (`continue-on-error` in `pve-lab.yml`) until a green CI run proves
-> enforcement with the flag set; the lead/Tae then decide the flip. Also corrected by
+> **Decision (Tae, 2026-12-11, #373; flip executed per #570):** the CI firewall step
+> was kept **non-blocking** (`continue-on-error` in `pve-lab.yml`) until a green CI run
+> proved enforcement with the flag set; two consecutive green runs (48622788700 and
+> nightly 48633054957, both passing all six assertions on their own) proved it, so the
+> step is now **blocking** — `continue-on-error` removed per #570 and an enforcement
+> regression fails the workflow. Also corrected by
 > #563: VNet-level firewall rules are **ignored by the stock pve-firewall** (API-only;
 > only the nft backend consumes them), so assertions 1–3 pass via the SDN `nephos` nft
 > table, not the VNet rules. The configuration below is what `ci/lab/firewall.sh`
@@ -390,3 +393,8 @@ and the call list above is corrected to match the observed behaviour)*
   names) and gates assertion 4 on it. The step stays **non-blocking** until a green
   run proves enforcement; flipping it to blocking is a lead/Tae call after that — the
   CI implications are reported on #566.
+- Flip (2026-12-11, #570): the promised green runs arrived — 48622788700 and nightly
+  48633054957, two consecutive pve-lab runs on main, both passing all six assertions
+  on their own — proving the #566 enforcement fix. `continue-on-error` was removed
+  from the firewall step in `pve-lab.yml`: the step is now **blocking**, so an
+  enforcement regression fails the workflow.
