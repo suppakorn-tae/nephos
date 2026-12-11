@@ -98,8 +98,12 @@ pub(super) async fn resolve_keys(
     }
     let users = uuid_list(map, "member_key_user_ids")?;
     if !users.is_empty() {
+        // Eligible key owners are the project's effective members: manual
+        // `project_members` plus OIDC project grants (issue #574). The view
+        // holds each (project, user) once with the highest role, so an OIDC
+        // member counts and a user listed twice still counts once.
         let members: i64 = sqlx::query_scalar(
-            "select count(*) from project_members where project_id = $1 and user_id = any($2)",
+            "select count(*) from project_effective_members where project_id = $1 and user_id = any($2)",
         )
         .bind(member.project_id)
         .bind(&users)
