@@ -1,4 +1,4 @@
-//! OpenAPI paths and schemas for resources, VPC firewalls, and consoles.
+//! OpenAPI paths and schemas for resources, VPCs, and consoles.
 
 use utoipa::OpenApi;
 
@@ -12,6 +12,8 @@ use utoipa::OpenApi;
         crate::resources::update_resource,
         crate::resources::delete_resource,
         crate::resources::get_operation,
+        crate::resources::vpc_read::list_vpcs,
+        crate::resources::vpc_read::get_vpc,
         crate::resources::vpc_firewall::get_firewall,
         crate::resources::vpc_firewall::put_firewall,
         crate::console::open_console,
@@ -25,6 +27,9 @@ use utoipa::OpenApi;
         crate::resources::Accepted,
         crate::resources::OperationView,
         crate::resources::StepView,
+        crate::resources::vpc_read::VpcView,
+        crate::resources::vpc_read::VpcDetailView,
+        crate::resources::vpc_read::VpcSubnetView,
         crate::resources::vpc_firewall::VpcFirewallView,
         crate::resources::vpc_firewall::RuleView,
         crate::resources::vpc_firewall::ReplaceFirewallRequest,

@@ -4596,6 +4596,125 @@
         }
       }
     },
+    "/api/projects/{id}/vpcs": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "summary": "List the project's VPCs.",
+        "operationId": "list_vpcs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project's VPCs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VpcView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member of the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{id}/vpcs/{vpc_id}": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Read a VPC with its subnets and gateway placement.",
+        "operationId": "get_vpc",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vpc_id",
+            "in": "path",
+            "description": "The VPC's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VPC and its subnets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VpcDetailView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or the VPC is not in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vpcs/{vpc_id}/firewall": {
       "get": {
         "tags": [
@@ -8374,6 +8493,41 @@
           }
         }
       },
+      "VpcDetailView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/VpcView"
+          },
+          {
+            "type": "object",
+            "required": [
+              "subnets"
+            ],
+            "properties": {
+              "gateway_host": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Name of the gateway's assigned host, when placed."
+              },
+              "gateway_status": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Stored lifecycle phase of the live gateway resource, when present."
+              },
+              "subnets": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/VpcSubnetView"
+                }
+              }
+            }
+          }
+        ]
+      },
       "VpcFirewallView": {
         "type": "object",
         "description": "Both directions in evaluation order, plus the policy an empty direction\nfalls back to.",
@@ -8397,6 +8551,74 @@
             "items": {
               "$ref": "#/components/schemas/RuleView"
             }
+          }
+        }
+      },
+      "VpcSubnetView": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "cidr",
+          "snat",
+          "created_at"
+        ],
+        "properties": {
+          "cidr": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "gateway_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reserved gateway address when the gateway has a host assignment."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "snat": {
+            "type": "boolean"
+          }
+        }
+      },
+      "VpcView": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "cidr",
+          "subnet_count",
+          "created_at"
+        ],
+        "properties": {
+          "cidr": {
+            "type": "string",
+            "description": "Configured allocation range shared by VPCs. Each subnet has its own CIDR."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "subnet_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of live subnets in the VPC."
           }
         }
       },
