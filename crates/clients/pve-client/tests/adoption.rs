@@ -113,3 +113,114 @@ async fn rejects_a_qemu_member_with_no_valid_node_before_reading_it() {
     ));
     assert_eq!(fake.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn selected_candidate_reads_only_its_own_config_and_status() {
+    let fake = Fake::start().await;
+    fake.pool_mixed(&[("qemu", 9100), ("qemu", 9001), ("lxc", 9002)])
+        .vm(9001, Some("unmanaged"), false);
+
+    let candidate = fake
+        .client()
+        .get_adoption_candidate(9001)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(candidate.vmid, 9001);
+    assert_eq!(candidate.node, "node-1");
+    assert_eq!(candidate.status, "stopped");
+    assert_eq!(candidate.cores, Some(2));
+    let requests = fake.requests();
+    assert_eq!(requests[0].query, "type=qemu");
+    assert_eq!(
+        requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/pools/nephos",
+            "/nodes/node-1/qemu/9001/config",
+            "/nodes/node-1/qemu/9001/status/current",
+        ]
+    );
+    assert!(fake.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn selected_candidate_rechecks_membership_and_ignores_containers() {
+    let fake = Fake::start().await;
+    fake.vm(9001, None, true).pool(&[9001]);
+    let client = fake.client();
+    assert!(client.get_adoption_candidate(9001).await.unwrap().is_some());
+
+    fake.pool_mixed(&[("lxc", 9002)]);
+    assert!(client.get_adoption_candidate(9001).await.unwrap().is_none());
+    assert!(client.get_adoption_candidate(9002).await.unwrap().is_none());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[3..].iter().all(|r| r.path == "/pools/nephos"));
+    assert!(fake.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn selected_managed_vm_does_not_read_status() {
+    let fake = Fake::start().await;
+    fake.pool(&[10001])
+        .vm(10001, Some("example;nephos-managed"), true);
+
+    assert!(
+        fake.client()
+            .get_adoption_candidate(10001)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.requests().len(), 2);
+    assert!(fake.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn selected_invalid_vmid_is_refused_without_requests() {
+    let fake = Fake::start().await;
+    let client = fake.client();
+    for vmid in [99, 1_000_000_000] {
+        assert!(matches!(
+            client.get_adoption_candidate(vmid).await,
+            Err(Error::Config(_))
+        ));
+    }
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn selected_candidate_with_invalid_node_is_rejected() {
+    let fake = Fake::start().await;
+    fake.on(
+        "GET",
+        "/pools/nephos",
+        json!({"members": [{"type": "qemu", "vmid": 9001, "node": "node/1"}]}),
+    );
+
+    assert!(matches!(
+        fake.client().get_adoption_candidate(9001).await,
+        Err(Error::Decode(_))
+    ));
+    assert_eq!(fake.requests().len(), 1);
+    assert!(fake.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn selected_candidate_propagates_upstream_errors() {
+    let fake = Fake::start().await;
+    fake.pool(&[9001]).on_status(
+        "GET",
+        "/nodes/node-1/qemu/9001/config",
+        503,
+        json!({"message": "unavailable"}),
+    );
+
+    assert!(matches!(
+        fake.client().get_adoption_candidate(9001).await,
+        Err(Error::Api { status: 503, .. })
+    ));
+    assert_eq!(fake.requests().len(), 2);
+    assert!(fake.mutations().is_empty());
+}
