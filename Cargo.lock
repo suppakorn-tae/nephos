@@ -2282,6 +2282,22 @@ dependencies = [
 [[package]]
 name = "nephos-prov-volume"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "nephos-core",
+ "nephos-ipam",
+ "nephos-store",
+ "pve-client",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-vpc"
