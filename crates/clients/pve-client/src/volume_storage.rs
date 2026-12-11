@@ -16,9 +16,9 @@ use crate::types::ResourceEntry;
 /// Caller-verified Nephos volume VMID bound to its reserved placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeOwner {
-    vmid: u32,
-    node: String,
-    storage: String,
+    pub(crate) vmid: u32,
+    pub(crate) node: String,
+    pub(crate) storage: String,
 }
 
 impl VolumeOwner {
@@ -56,7 +56,7 @@ impl VolumeOwner {
         format!("vm-{}-disk-0", self.vmid)
     }
 
-    fn refuse(&self, why: &str) -> Error {
+    pub(crate) fn refuse(&self, why: &str) -> Error {
         GuardViolation::NotOwned {
             kind: "volume",
             id: self.volume_id(),
@@ -123,7 +123,10 @@ impl PveClient {
         Ok(Some(upid_from(&task)?))
     }
 
-    async fn check_volume_owner(&self, owner: &VolumeOwner) -> Result<Vec<ResourceEntry>> {
+    pub(crate) async fn check_volume_owner(
+        &self,
+        owner: &VolumeOwner,
+    ) -> Result<Vec<ResourceEntry>> {
         self.guard().check_vmid(owner.vmid)?;
         let mut guests: Vec<ResourceEntry> = self
             .get(&["cluster", "resources"], &[("type", "vm".into())])
@@ -138,7 +141,7 @@ impl PveClient {
         Ok(guests)
     }
 
-    async fn check_volume_references(
+    pub(crate) async fn check_volume_references(
         &self,
         owner: &VolumeOwner,
         volid: &str,
@@ -187,7 +190,7 @@ impl PveClient {
         Ok(())
     }
 
-    async fn check_volume_storage(&self, node: &str, storage: &str) -> Result<()> {
+    pub(crate) async fn check_volume_storage(&self, node: &str, storage: &str) -> Result<()> {
         let status: Value = self
             .get(&["nodes", node, "storage", storage, "status"], &[])
             .await?;
@@ -208,7 +211,7 @@ impl PveClient {
         Ok(())
     }
 
-    async fn find_volume_disk(&self, owner: &VolumeOwner, volid: &str) -> Result<bool> {
+    pub(crate) async fn find_volume_disk(&self, owner: &VolumeOwner, volid: &str) -> Result<bool> {
         let volumes: Vec<StorageVolume> = self
             .storage_content(&owner.node, &owner.storage, None)
             .await?;
@@ -225,7 +228,7 @@ impl PveClient {
     }
 }
 
-fn is_disk_key(key: &str) -> bool {
+pub(crate) fn is_disk_key(key: &str) -> bool {
     matches!(key, "rootfs" | "vmstate")
         || [
             "ide", "sata", "scsi", "virtio", "efidisk", "tpmstate", "mp", "unused",
@@ -238,7 +241,7 @@ fn is_disk_key(key: &str) -> bool {
         })
 }
 
-fn disk_source(value: &str) -> Option<&str> {
+pub(crate) fn disk_source(value: &str) -> Option<&str> {
     // Proxmox property strings can use a bare first field or a named source.
     let mut source = None;
     let mut keys = std::collections::BTreeSet::new();
