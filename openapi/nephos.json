@@ -2244,6 +2244,73 @@
         }
       }
     },
+    "/api/admin/users/{id}/totp/reset": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/users/{id}/totp/reset` — clear another local account's\nTOTP factor and pending enrolment.",
+        "description": "A live admin browser session is the only credential that works; the\ntarget must be a different local account. `204` covers both the reset\nand the already-off no-op; the retry of a completed reset audits and\nrevokes nothing again.",
+        "operationId": "reset_totp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The factor and pending enrolment are cleared and the target's sessions and tokens ended; already off answers the same, without a second audit or revocation"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator, a bearer token, or a self-reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No user has this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The target is an OIDC-only account with no local factor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/login": {
       "post": {
         "tags": [

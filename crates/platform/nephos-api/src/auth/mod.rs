@@ -61,6 +61,7 @@ mod test_support;
 mod tests;
 pub(crate) mod tokens;
 pub mod totp;
+mod totp_admin;
 pub(crate) mod totp_login;
 
 #[allow(unused_imports)] // the utoipa path items, registered in `crate::openapi`
@@ -91,6 +92,9 @@ pub use shapes::{
     create_shape_or_series, delete_shape_or_series, list_shapes, set_default_shape,
     update_shape_or_series,
 };
+#[allow(unused_imports)] // the utoipa path item, registered in `crate::openapi`
+pub use totp_admin::__path_reset_totp;
+pub use totp_admin::reset_totp;
 #[allow(unused_imports)] // the utoipa path item, registered in `crate::openapi`
 pub use totp_login::__path_login_totp;
 pub use totp_login::{TotpLoginRequest, TotpRequired, login_totp};
@@ -134,6 +138,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(admin::USER_PATH, patch(admin::update_user))
         .route(admin::USER_PASSWORD_PATH, post(admin::reset_password))
+        .route(
+            totp_admin::USER_TOTP_RESET_PATH,
+            post(totp_admin::reset_totp),
+        )
         .route(
             shapes::SHAPES_PATH,
             get(shapes::list_shapes).post(shapes::create_shape_or_series),
