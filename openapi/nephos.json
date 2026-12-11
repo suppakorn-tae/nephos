@@ -3701,6 +3701,283 @@
         }
       }
     },
+    "/api/profile/security/totp": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /api/profile/security/totp` — the caller's own TOTP status.",
+        "operationId": "totp_status",
+        "responses": {
+          "200": {
+            "description": "The account's TOTP status; no seed material",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpStatusView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A bearer token cannot read this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/security/totp/confirm": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/profile/security/totp/confirm` — activate the factor.",
+        "operationId": "confirm_totp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmTotpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The factor is active; the ten recovery codes are shown once and the session rotated to a verified one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmTotpResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not one JSON object with the six-digit code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The code is wrong or replayed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A bearer token, an OIDC-only account or a non-password session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The factor is already enabled, or the enrolment is missing, stale or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Five failed code submissions; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/security/totp/disable": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/profile/security/totp/disable` — remove the caller's factor.",
+        "operationId": "disable_totp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisableTotpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The factor is off; the cookie is cleared and every session and token is revoked"
+          },
+          "400": {
+            "description": "The body is not one JSON object with the password and a fresh code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The password is wrong, or the code is wrong or replayed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A bearer token, an OIDC-only account or a non-password session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The authenticator is not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many attempts; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile/security/totp/enrol": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /api/profile/security/totp/enrol` — start the enrolment.",
+        "operationId": "enrol_totp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrolTotpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The pending enrolment is bound to this session; the URI is shown once and any prior pending seed was replaced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrolTotpResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not one JSON object with the current password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The password is wrong or the session no longer qualifies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A bearer token, an OIDC-only account or a non-password session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The factor is already enabled or the password must change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many attempts; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/profile/ssh-keys": {
       "get": {
         "tags": [
@@ -6044,6 +6321,34 @@
           }
         }
       },
+      "ConfirmTotpRequest": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The six-digit code from the authenticator app."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ConfirmTotpResponse": {
+        "type": "object",
+        "required": [
+          "recovery_codes"
+        ],
+        "properties": {
+          "recovery_codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ten independent recovery codes, shown once after the commit."
+          }
+        }
+      },
       "ConnectionView": {
         "type": "object",
         "description": "A Cloudflare connection as the API returns it: metadata and zones,\nnever the token.",
@@ -6500,6 +6805,56 @@
           "user": {
             "$ref": "#/components/schemas/UserView",
             "description": "The new user."
+          }
+        }
+      },
+      "DisableTotpRequest": {
+        "type": "object",
+        "required": [
+          "password",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "A fresh six-digit authenticator code; a recovery code cannot disable."
+          },
+          "password": {
+            "type": "string",
+            "description": "The password in use now."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EnrolTotpRequest": {
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "The password in use now."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EnrolTotpResponse": {
+        "type": "object",
+        "required": [
+          "otpauth_uri",
+          "expires_in"
+        ],
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The enrolment window in seconds: always 600.",
+            "minimum": 0
+          },
+          "otpauth_uri": {
+            "type": "string",
+            "description": "The `otpauth://` URI an authenticator scans; shown once per start."
           }
         }
       },
@@ -8233,6 +8588,23 @@
           "totp_required": {
             "type": "boolean",
             "description": "Always `true`: the password checked out, the factor is next."
+          }
+        }
+      },
+      "TotpStatusView": {
+        "type": "object",
+        "required": [
+          "available",
+          "enabled"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "A local password exists: the account can enrol."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "An active encrypted seed is linked: the factor is on."
           }
         }
       },
