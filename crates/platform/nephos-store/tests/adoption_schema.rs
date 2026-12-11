@@ -161,5 +161,24 @@ async fn upgrade_from_0019_preserves_legacy_rows() {
             "confirmed"
         ]
     );
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/0021_volume_vmid_purpose.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("upgrade to 0021");
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/0022_adoption_copy_identity.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("upgrade to 0022");
+    let upgraded: Vec<Uuid> = sqlx::query_scalar(
+        "select id from adoptions where copy_smbios_uuid is null and copy_vmgenid is null order by id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("legacy adoptions keep nullable copy identifiers");
+    assert_eq!(upgraded, legacy_ids);
     check_reservations(&pool, project).await;
 }

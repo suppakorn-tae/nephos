@@ -152,3 +152,9 @@ A full clone carries `nephos-adoption:<adoption id>` in its description. Immedia
 Confirmed adoption retires only the recorded source. Before each shutdown, stop, or delete, the client reads fresh Nephos pool membership and current guest configs. It checks the untagged source's recorded SMBIOS UUID and digest, both identity fields on the managed copy, and refuses ambiguous or locked guests. Delete also requires the source to be stopped. Proxmox scopes unreferenced image cleanup to the source VMID.
 
 The orchestrator accepted the remaining race between these reads and the write. The Proxmox power and delete calls do not accept the recorded source identity as a condition, so these checks cannot prevent a concurrent out-of-band replacement, move, or change in that interval. The caller checkpoints each task and verifies successful deletion before publishing the copy. Absence from the pool alone is insufficient.
+
+### Adoption copy preparation (#650)
+
+- Admission records the source identity as `<SMBIOS UUID>:<current config digest>`. Missing or malformed identities block preparation.
+- If clone delivery is uncertain and no UPID was recorded, preparation stops at the submission checkpoint. It cannot prove task provenance from a VMID, name or marker alone.
+- Preparation refuses host-bound devices and storage volumes whose full clones cannot be verified. It leaves the primary NIC on the destination VNet with the link down and clears inherited cloud-init IP overrides. The administrator must verify guest DHCP before connecting it, since a stopped copy does not expose its in-guest settings.
