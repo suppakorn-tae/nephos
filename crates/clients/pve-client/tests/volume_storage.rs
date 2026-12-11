@@ -145,15 +145,46 @@ async fn stopped_foreign_guest_with_a_disk_reference_blocks_deletion() {
 }
 
 #[tokio::test]
+async fn malformed_disk_entries_block_deletion() {
+    let f = storage().await;
+    existing(&f);
+    f.on(
+        "GET",
+        RESOURCES,
+        json!([{"type":"qemu","node":"node-1","vmid":101}]),
+    );
+    let path = "/nodes/node-1/qemu/101/config";
+    for config in [
+        json!({"unused0": {"file": VOLID}}),
+        json!({"scsi0": "file=,size=10G"}),
+        json!({"scsi0": "size=10G"}),
+        json!({"scsi0": "local-lvm:vm-101-disk-0,invalid"}),
+    ] {
+        f.on("GET", path, config);
+        assert!(matches!(
+            f.client().free_volume_disk(&owner()).await,
+            Err(Error::Guard(_))
+        ));
+        assert_eq!(f.requests().last().unwrap().path, path);
+        assert!(f.mutations().is_empty(), "no DELETE may be sent");
+    }
+}
+
+#[tokio::test]
 async fn incomplete_audit_access_blocks_deletion() {
     let f = storage().await;
     existing(&f);
-    f.on("GET", PERMISSIONS, json!({"/vms":{"VM.Audit":0}}));
-    assert!(matches!(
-        f.client().free_volume_disk(&owner()).await,
-        Err(Error::Guard(_))
-    ));
-    assert!(f.mutations().is_empty());
+    for permissions in [json!({"/vms": {}}), json!({"/vms": {"VM.Audit": 0}})] {
+        f.on("GET", PERMISSIONS, permissions);
+        assert!(matches!(
+            f.client().free_volume_disk(&owner()).await,
+            Err(Error::Guard(_))
+        ));
+        let request = f.requests().pop().unwrap();
+        assert_eq!(request.path, PERMISSIONS);
+        assert_eq!(request.query, "path=%2Fvms");
+        assert!(f.mutations().is_empty(), "no DELETE may be sent");
+    }
     f.on("GET", PERMISSIONS, json!({"/vms":{"VM.Audit":1}}));
     f.on(
         "GET",

@@ -9,7 +9,7 @@ use crate::client::{PveClient, upid_from};
 use crate::error::{Error, GuardViolation, Result};
 use crate::guard::valid_name;
 use crate::occupancy::VmidOccupancy;
-use crate::storage::StorageVolume;
+use crate::storage::{StorageVolume, valid_volume_id};
 use crate::task::Upid;
 use crate::types::ResourceEntry;
 
@@ -147,6 +147,8 @@ impl PveClient {
         let permissions: Value = self
             .get(&["access", "permissions"], &[("path", "/vms".into())])
             .await?;
+        // Proxmox reports the propagation flag as the privilege's value.
+        // Per-guest NoAccess ACLs are forbidden by the token setup contract.
         if !matches!(permissions["/vms"]["VM.Audit"], Value::Bool(true))
             && permissions["/vms"]["VM.Audit"].as_u64() != Some(1)
         {
@@ -171,11 +173,14 @@ impl PveClient {
             for current in ["1", "0"] {
                 let config: BTreeMap<String, Value> =
                     self.get(&path, &[("current", current.into())]).await?;
-                if config
-                    .iter()
-                    .any(|(key, value)| disk_names_volume(key, value, volid))
-                {
-                    return Err(owner.refuse("a guest config references the disk"));
+                for (_, value) in config.iter().filter(|(key, _)| is_disk_key(key)) {
+                    let source = value
+                        .as_str()
+                        .and_then(disk_source)
+                        .ok_or_else(|| owner.refuse("a guest config has an invalid disk entry"))?;
+                    if source == volid {
+                        return Err(owner.refuse("a guest config references the disk"));
+                    }
                 }
             }
         }
@@ -220,8 +225,8 @@ impl PveClient {
     }
 }
 
-fn disk_names_volume(key: &str, value: &Value, volid: &str) -> bool {
-    let disk_key = matches!(key, "rootfs" | "vmstate")
+fn is_disk_key(key: &str) -> bool {
+    matches!(key, "rootfs" | "vmstate")
         || [
             "ide", "sata", "scsi", "virtio", "efidisk", "tpmstate", "mp", "unused",
         ]
@@ -230,15 +235,33 @@ fn disk_names_volume(key: &str, value: &Value, volid: &str) -> bool {
             key.strip_prefix(prefix).is_some_and(|slot| {
                 !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit())
             })
-        });
-    disk_key
-        && value.as_str().is_some_and(|value| {
-            value.split(',').enumerate().any(|(index, field)| {
-                field
-                    .strip_prefix("file=")
-                    .or_else(|| field.strip_prefix("volume="))
-                    == Some(volid)
-                    || (index == 0 && field == volid)
-            })
         })
+}
+
+fn disk_source(value: &str) -> Option<&str> {
+    // Proxmox property strings can use a bare first field or a named source.
+    let mut source = None;
+    let mut keys = std::collections::BTreeSet::new();
+    for (index, field) in value.split(',').enumerate() {
+        let candidate = match field.split_once('=') {
+            _ if index == 0 && (valid_volume_id(field) || field.starts_with('/')) => field,
+            Some(("file" | "volume", source)) => source,
+            Some((key, value)) if valid_name(key) && !value.is_empty() => {
+                if !keys.insert(key) || value.chars().any(char::is_control) {
+                    return None;
+                }
+                continue;
+            }
+            None if index == 0 => field,
+            _ => return None,
+        };
+        if source.replace(candidate).is_some() {
+            return None;
+        }
+    }
+    source.filter(|source| {
+        valid_volume_id(source)
+            || matches!(*source, "none" | "cdrom")
+            || (source.starts_with('/') && !source.chars().any(char::is_control))
+    })
 }

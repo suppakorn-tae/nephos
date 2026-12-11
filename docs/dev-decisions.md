@@ -6,6 +6,7 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 
 - The provider builds `VolumeOwner` from a verified nephos-ipam row with purpose `volume` and the same volume's reserved node and storage. It holds the reservation through task completion. The client rejects an owner VMID held by any guest, even outside the Nephos pool.
 - **Read-only ISO-01/02 exception for freeing a block disk**: the client checks current and pending QEMU and LXC disk configuration on the storage node, including stopped guests and guests outside the Nephos pool. The scan stays private to the client and aborts deletion on an unreadable guest or a disk reference. Proxmox filters guest inventory by ACL, so freeing requires propagated `VM.Audit` on `/vms` for the token without per-guest ACL exclusions. Guest write permissions remain pool-scoped.
+- The Nephos Proxmox token **must** have `VM.Audit` on `/vms` with propagation enabled and no `NoAccess` ACL on individual guests, because hidden guests cannot be scanned before disk deletion.
 
 ## 2026-12-10 — boot-storage room uses the last sample (issue #525, decided by Tae: option 1)
 
