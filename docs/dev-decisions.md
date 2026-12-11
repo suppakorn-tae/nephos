@@ -2,6 +2,15 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-11 — Real-host spikes R-01, R-02 and R-04 (issues #1, #2, #3)
+
+Tae ran these on the two real hosts (called `node-1` and `node-2` here) with a hand-made EVPN test zone (MTU 1450), one VNet, and one test Virtual Machine on each host. Claude guided each step and recorded the results.
+
+- **R-04 / AD-12, MTU 1450 confirmed (#3)**: a 1500-byte host-to-host ping passes. Guests get MTU 1450. A 1422-byte ping with "don't fragment" passes between hosts and to the internet. A 1423-byte ping is refused locally.
+- **VXLAN offload must be off on the underlay interface (#3)**: with `tx-udp_tnl-segmentation` on, guest TCP from one host fell to about 6 Mbit/s with constant retransmits. The reverse direction ran at about 900 Mbit/s. Turning off `tx-udp_tnl-segmentation` and `tx-udp_tnl-csum-segmentation` on the underlay interface restored about 900 Mbit/s in both directions, with guest offloads on. Only one host showed the fault, but both hosts get the setting so they behave the same. The install guide now has this as a prerequisite.
+- **R-02 / AD-05, SDN apply on real hosts (#2)**: a cluster-wide `PUT /cluster/sdn` took about 7 s across both hosts. Over 5 applies (adding and removing a VNet, and one with no change), a 0.2 s ping between the guests showed no loss, apart from one 5.0 s gap on the very first VNet add. Two later adds showed no gap, so that gap is a watch item, not a design change. The 3 s debounce stays.
+- **R-01, egress and failover (#1)**: not hand-built on the real hosts (Tae's call). SNAT egress and keepalived failover are proven on the nested lab (#31, #270). The first real install checks failover in the install guide's Verify steps. The 1:1 NAT part moves to the lab test #732 (after v0.1.0).
+
 ## 2026-12-11 — Independent block disk ownership and reference checks (#659)
 
 - The provider builds `VolumeOwner` from a verified nephos-ipam row with purpose `volume` and the same volume's reserved node and storage. It holds the reservation through task completion. The client rejects an owner VMID held by any guest, even outside the Nephos pool.
