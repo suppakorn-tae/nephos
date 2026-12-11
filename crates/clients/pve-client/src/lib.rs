@@ -42,6 +42,7 @@ mod sdn;
 mod storage;
 mod task;
 mod types;
+mod volume_storage;
 
 pub use adoption::{AdoptionCandidate, AdoptionCloneRequest, AdoptionSourceIdentity};
 pub use agent::{
@@ -69,3 +70,4 @@ pub use types::{
     ClusterNode, ClusterStatus, NodeInfo, Pool, PoolMember, PowerState, RrdConsolidation, RrdPoint,
     RrdTimeframe, TaskStatus, Version, Vm, VmStatus, VmSummary,
 };
+pub use volume_storage::VolumeOwner;
