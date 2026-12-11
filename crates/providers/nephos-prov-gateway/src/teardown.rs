@@ -121,9 +121,9 @@ pub(crate) async fn remove(
     target: Target<'_>,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    if creation::pending(status, vmid) || !has_destroy_proof(status, vmid) {
-        quarantine::observe(ctx, id, status, vmid).await?;
-    }
+    let settling_elapsed = (creation::pending(status, vmid) || !has_destroy_proof(status, vmid))
+        && ctx.now()
+            >= quarantine::observe(ctx, id, status, vmid).await?.0 + quarantine::INTENT_SETTLE;
     let mut checkpoint = if status.removals.contains_key(&vmid) {
         None
     } else {
@@ -184,10 +184,13 @@ pub(crate) async fn remove(
         return Ok(());
     };
     if let Some(task) = unavailable_task {
-        return Err(named_wait(
-            format!("R7 waiting for gateway task {task} or guarded absence"),
-            Duration::from_secs(5),
-        ));
+        if !settling_elapsed || !matches!(TaskKind::of(&task), TaskKind::Start | TaskKind::Stop) {
+            return Err(named_wait(
+                format!("R7 waiting for gateway task {task} or guarded absence"),
+                Duration::from_secs(5),
+            ));
+        }
+        target.set_checkpoint(status, vmid, None);
     }
     let state =
         ctx.pve.lxc_status(vmid).await.map_err(|error| {
@@ -202,10 +205,14 @@ pub(crate) async fn remove(
     if let Some(DestroyAttempt::Running(task) | DestroyAttempt::RunningUnproven(task)) =
         status.removals.get(&vmid)
     {
-        return Err(named_wait(
-            format!("R7 waiting for destroy task {task} or guarded absence"),
-            Duration::from_secs(5),
-        ));
+        if !settling_elapsed {
+            return Err(named_wait(
+                format!("R7 waiting for destroy task {task} or guarded absence"),
+                Duration::from_secs(5),
+            ));
+        }
+        // A known-running destroy already returned a wait from advance_destroy.
+        save_attempt(ctx, id, status, vmid, Some(DestroyAttempt::Submitting)).await?;
     }
     if state.power() != pve_client::PowerState::Stopped {
         let stop = ctx

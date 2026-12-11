@@ -282,3 +282,85 @@ async fn regression_17_created_legacy_intent_starts_clock_before_first_read() {
     );
     f.pve.assert_finished();
 }
+
+#[tokio::test]
+async fn regression_18_unavailable_power_history_stops_the_visible_gateway_after_deadline() {
+    let Some(f) = Fixture::new([
+        Call::TaskError("vzstart", 595, "node no longer exists"),
+        Call::FindVmid(OLD, Some("node-2")),
+        Call::State("running", None),
+        Call::Stop(true),
+        Call::Task("vzstop", Some("OK")),
+        Call::DestroyVmidOn(OLD, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::Occupancy(OLD, VmidOccupancy::Free),
+        Call::FindVmid(OLD, None),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.host("node-2").await;
+    let since = OffsetDateTime::now_utc();
+    seed(
+        &f,
+        GatewayStatus {
+            stale_task: Some(StaleTask {
+                vmid: OLD as i32,
+                upid: ct_upid("vzstart").to_string(),
+            }),
+            unproven_since: [(OLD, crate::quarantine::IntentSince(since))].into(),
+            ..Default::default()
+        },
+        Some(OLD),
+    )
+    .await;
+
+    assert_eq!(delete(&f, since + INTENT_SETTLE).await, Outcome::Done);
+    f.pve.assert_finished();
+}
+
+#[tokio::test]
+async fn regression_19_unavailable_destroy_history_retries_visible_gateway_without_release() {
+    let Some(f) = Fixture::new([
+        Call::TaskError("vzdestroy", 595, "node no longer exists"),
+        Call::FindVmid(OLD, Some("node-2")),
+        Call::State("stopped", None),
+        Call::DestroyVmidOn(OLD, "node-2"),
+        Call::TaskOn("node-2", "vzdestroy", Some("OK")),
+        Call::FindVmid(OLD, None),
+        Call::Occupancy(OLD, VmidOccupancy::Free),
+        Call::FindVmid(OLD, None),
+        Call::Occupancy(OLD, VmidOccupancy::Free),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.host("node-2").await;
+    let since = OffsetDateTime::now_utc();
+    seed(
+        &f,
+        GatewayStatus {
+            removals: [(
+                OLD,
+                DestroyAttempt::Running(destroy_upid("node-1", OLD).to_string()),
+            )]
+            .into(),
+            unproven_since: [(OLD, crate::quarantine::IntentSince(since))].into(),
+            ..Default::default()
+        },
+        Some(OLD),
+    )
+    .await;
+
+    let now = since + INTENT_SETTLE;
+    assert_eq!(delete(&f, now).await, crate::teardown::awaiting_proof());
+    assert_eq!(reservation(&f, OLD).await, ("gateway".into(), None, true));
+    assert_eq!(delete(&f, now).await, Outcome::Done);
+    assert_eq!(
+        reservation(&f, OLD).await,
+        ("gateway".into(), Some(f.id), false)
+    );
+    f.pve.assert_finished();
+}
