@@ -140,7 +140,8 @@ async fn serve() -> anyhow::Result<()> {
                 Ok(secrets) => {
                     let state = match nephos_prov_vm::connect_pve(state.db().pool(), &secrets).await
                     {
-                        Ok(client) => state.with_console(Arc::new(PveConsole::new(client))),
+                        Ok(client) => worker::enable_volume(state)
+                            .with_console(Arc::new(PveConsole::new(client))),
                         Err(nephos_prov_vm::Error::NoProxmoxConnection) => {
                             info!("no Proxmox connection yet; the console is off");
                             state
@@ -264,8 +265,7 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Builds the engine with the typed providers registered by kind (VPC,
-/// subnet, gateway, VM), and starts the cluster-gate poll task (NFR-06).
+/// Builds the provider registry and starts the cluster-gate poll task (NFR-06).
 ///
 /// The guarded Proxmox client comes from the `proxmox_connections` row and
 /// the secrets store (DB-09); ARC-01 keeps Proxmox traffic inside
@@ -296,6 +296,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
                 pve: Arc::new(pve.clone()),
             },
         )));
+        worker::register_volume(&mut r, &vm_ctx);
         r.register(Box::new(TypedProvider::new(VmProvider, vm_ctx)));
         r
     };
