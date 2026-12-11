@@ -228,6 +228,198 @@ async fn selected_candidate_propagates_upstream_errors() {
 const SOURCE_UUID: &str = "12345678-1234-4234-8234-123456789abc";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
 
+const SOURCE_CONFIG: &str = "/nodes/node-1/qemu/9001/config?current=1";
+const SOURCE_STATUS: &str = "/nodes/node-1/qemu/9001/status/current";
+const SOURCE_SHUTDOWN: &str = "/nodes/node-1/qemu/9001/status/shutdown";
+const SOURCE_STOP: &str = "/nodes/node-1/qemu/9001/status/stop";
+const SOURCE_DELETE: &str = "/nodes/node-1/qemu/9001";
+const STOP_TASK: &str = "UPID:node-1:1:2:3:qmstop:9001:nephos@pve!panel:";
+const DELETE_TASK: &str = "UPID:node-1:1:2:4:qmdestroy:9001:nephos@pve!panel:";
+
+fn retirement_source_config() -> serde_json::Value {
+    json!({"smbios1": format!("uuid={SOURCE_UUID}"), "digest": DIGEST})
+}
+
+fn retirement_copy_config() -> serde_json::Value {
+    json!({"smbios1": format!("uuid={COPY_UUID}"), "vmgenid": COPY_GENID, "tags": "nephos-managed"})
+}
+
+async fn retirement_fake() -> (Fake, pve_client::ConfirmedAdoptionSource) {
+    let f = Fake::start().await;
+    f.pool(&[9001, 10001])
+        .vm(9001, None, true)
+        .on("GET", SOURCE_CONFIG, retirement_source_config())
+        .on("GET", COPY_CONFIG, retirement_copy_config())
+        .on(
+            "POST",
+            SOURCE_SHUTDOWN,
+            json!("UPID:node-1:1:2:2:qmshutdown:9001:nephos@pve!panel:"),
+        )
+        .on("POST", SOURCE_STOP, json!(STOP_TASK))
+        .on("DELETE", SOURCE_DELETE, json!(DELETE_TASK));
+    for task in [STOP_TASK, DELETE_TASK] {
+        f.on(
+            "GET",
+            &format!("/nodes/node-1/tasks/{task}/status"),
+            json!({"status": "stopped", "exitstatus": "OK"}),
+        );
+    }
+    (
+        f,
+        pve_client::ConfirmedAdoptionSource {
+            source_vmid: 9001,
+            source_identity: clone_request().source_identity,
+            copy_vmid: 10001,
+            copy_identity: copy_identity(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn retirement_stops_then_deletes_only_the_verified_source() {
+    let (f, req) = retirement_fake().await;
+    let client = f.client();
+    let stop = client.stop_adoption_source(&req).await.unwrap().unwrap();
+    assert_eq!(stop.as_str(), STOP_TASK);
+    client
+        .wait_task(&stop, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    f.vm(9001, None, false);
+    assert!(client.stop_adoption_source(&req).await.unwrap().is_none());
+    let delete = client.delete_adoption_source(&req).await.unwrap().unwrap();
+    assert_eq!(delete.as_str(), DELETE_TASK);
+    client
+        .wait_task(&delete, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    f.pool(&[10001]);
+    assert!(client.delete_adoption_source(&req).await.is_err());
+
+    let mutations = f.mutations();
+    let [stop, delete] = mutations.as_slice() else {
+        panic!("expected stop and delete")
+    };
+    assert_eq!(
+        (stop.method.as_str(), stop.path.as_str()),
+        ("POST", SOURCE_STOP)
+    );
+    assert_eq!(
+        (delete.method.as_str(), delete.path.as_str()),
+        ("DELETE", SOURCE_DELETE)
+    );
+    assert_eq!(delete.query, "purge=1&destroy-unreferenced-disks=1");
+    let requests = f.requests();
+    for (index, request) in requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.method != "GET")
+    {
+        let reads = &requests[index - 4..index];
+        assert_eq!(reads[0].path, "/pools/nephos");
+        assert_eq!(reads[1].path, "/nodes/node-1/qemu/10001/config");
+        assert_eq!(reads[1].query, "current=1");
+        assert_eq!(reads[2].path, SOURCE_STATUS);
+        assert_eq!(reads[3].path, "/nodes/node-1/qemu/9001/config");
+        assert_eq!(reads[3].query, "current=1");
+        assert!(request.body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn retirement_shutdown_and_fallback_stop_each_check_the_source() {
+    let (f, req) = retirement_fake().await;
+    let client = f.client();
+    assert!(
+        client
+            .shutdown_adoption_source(&req, 30)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(client.stop_adoption_source(&req).await.unwrap().is_some());
+    let mutations = f.mutations();
+    let [shutdown, stop] = mutations.as_slice() else {
+        panic!("expected shutdown and stop")
+    };
+    assert_eq!(shutdown.method, "POST");
+    assert_eq!(shutdown.path, SOURCE_SHUTDOWN);
+    assert_eq!(shutdown.body, "timeout=30");
+    assert_eq!(stop.method, "POST");
+    assert_eq!(stop.path, SOURCE_STOP);
+}
+
+#[tokio::test]
+async fn retirement_refuses_changed_or_ambiguous_guests_without_further_writes() {
+    for scenario in [
+        "source_missing",
+        "copy_missing",
+        "source_uuid",
+        "source_digest",
+        "copy_uuid",
+        "copy_genid",
+        "source_tagged",
+        "config_lock",
+        "status_lock",
+        "ambiguous",
+        "same_guest",
+        "still_running",
+    ] {
+        let (f, mut req) = retirement_fake().await;
+        let client = f.client();
+        assert!(client.stop_adoption_source(&req).await.unwrap().is_some());
+        f.vm(9001, None, scenario == "still_running");
+        let mut source = retirement_source_config();
+        let mut copy = retirement_copy_config();
+        match scenario {
+            "source_missing" => {
+                f.pool(&[10001]);
+            }
+            "copy_missing" => {
+                f.pool(&[9001]);
+            }
+            "source_uuid" => source["smbios1"] = json!(format!("uuid={COPY_UUID}")),
+            "source_digest" => source["digest"] = json!("0".repeat(40)),
+            "copy_uuid" => copy["smbios1"] = json!(format!("uuid={SOURCE_UUID}")),
+            "copy_genid" => copy["vmgenid"] = json!(SOURCE_UUID),
+            "source_tagged" => source["tags"] = json!("nephos-managed"),
+            "config_lock" => source["lock"] = json!("backup"),
+            "status_lock" => {
+                f.on(
+                    "GET",
+                    SOURCE_STATUS,
+                    json!({"status": "stopped", "lock": "backup"}),
+                );
+            }
+            "ambiguous" => {
+                f.pool(&[9001, 10001, 9001]);
+            }
+            "same_guest" => req.copy_vmid = req.source_vmid,
+            "still_running" => {}
+            _ => unreachable!(),
+        }
+        f.on("GET", SOURCE_CONFIG, source)
+            .on("GET", COPY_CONFIG, copy);
+        assert!(
+            client.delete_adoption_source(&req).await.is_err(),
+            "{scenario}"
+        );
+        if scenario != "still_running" {
+            assert!(
+                client.stop_adoption_source(&req).await.is_err(),
+                "{scenario}"
+            );
+            assert!(
+                client.shutdown_adoption_source(&req, 30).await.is_err(),
+                "{scenario}"
+            );
+        }
+        let writes = f.mutations();
+        assert_eq!(writes.len(), 1, "{scenario}");
+        assert_eq!(writes[0].path, SOURCE_STOP, "{scenario}");
+    }
+}
+
 fn clone_request() -> pve_client::AdoptionCloneRequest {
     pve_client::AdoptionCloneRequest {
         adoption_id: "0190e0a0-0000-7000-8000-000000000001".parse().unwrap(),

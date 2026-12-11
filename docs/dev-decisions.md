@@ -146,3 +146,9 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 ### Adoption copy provenance (2026-12-11)
 
 A full clone carries `nephos-adoption:<adoption id>` in its description. Immediately after the matching clone task succeeds, the provider observes the destination's SMBIOS UUID and `vmgenid` using `current=1` and persists both on the adoption row before finalization. A clone of that copy can inherit its description, but Proxmox regenerates both identifiers. Finalization checks the task, VMID range and pool, exact marker, and both recorded identifiers on a fresh current config read. It merges the management tag and removes the marker in one digest-guarded update. Missing proof or any mismatch fails closed, including a missing marker on a retry after a completed update.
+
+### Adoption source retirement (2026-12-11)
+
+Confirmed adoption retires only the recorded source. Before each shutdown, stop, or delete, the client reads fresh Nephos pool membership and current guest configs. It checks the untagged source's recorded SMBIOS UUID and digest, both identity fields on the managed copy, and refuses ambiguous or locked guests. Delete also requires the source to be stopped. Proxmox scopes unreferenced image cleanup to the source VMID.
+
+The orchestrator accepted the remaining race between these reads and the write. The Proxmox power and delete calls do not accept the recorded source identity as a condition, so these checks cannot prevent a concurrent out-of-band replacement, move, or change in that interval. The caller checkpoints each task and verifies successful deletion before publishing the copy. Absence from the pool alone is insufficient.
