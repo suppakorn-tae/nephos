@@ -9,6 +9,7 @@ Identify and respond to common control-plane incidents.
 - Database is unavailable: [database unavailable](#database-unavailable).
 - A change does not finish: [operation stuck or retrying](#operation-stuck-or-retrying).
 - Proxmox is read-only or a host agent is stale: [Proxmox or host agent](#proxmox-or-host-agent).
+- A gateway VMID is held in quarantine: [gateway VMID quarantined](#gateway-vmid-quarantined).
 
 !!! note "Before you begin"
     Use the panel host for Compose checks. The shipped services are `postgres`,
@@ -132,6 +133,60 @@ Identify and respond to common control-plane incidents.
     the gate reports `cluster_read_only: false` after a successful quorum poll,
     the agent is running and communicating, and waiting work progresses. If any
     evidence is missing, continue escalation.
+
+## Gateway VMID quarantined
+
+Nephos quarantines a gateway VMID when it cannot prove that the ID is free.
+The reservation stays in `vmids`, so Nephos cannot reuse it; the durable
+`quarantined_vmids` record also protects it from the orphan reaper. The gateway
+itself may already have been deleted.
+
+!!! warning
+    Do not clear a quarantine unless the VMID is absent from every Proxmox
+    node and no task for it is running. Coordinate with the Proxmox administrator
+    to prevent new operations on that ID while checking and clearing it. An
+    unreachable node, incomplete task visibility, or an error is not proof of
+    absence: leave the reservation in place and escalate.
+
+1. Have a database administrator query the Nephos database read-only:
+
+    ```sql
+    SELECT vmid, gateway_id, reason, quarantined_at
+    FROM quarantined_vmids
+    ORDER BY quarantined_at;
+    ```
+
+    **Expected:** each row identifies a held VMID, its original gateway, the
+    reason and the time of quarantine. Use the relevant ID for the checks below;
+    `9001` is an example.
+2. Have the Proxmox administrator inventory all cluster nodes, then on every
+    node run these read-only commands:
+
+    ```sh
+    qm list
+    pct list
+    ```
+
+    **Expected:** neither the Virtual Machines nor the containers on any node
+    include `9001`. If it appears, investigate and resolve its ownership through
+    the site's procedures before considering a clear.
+3. Check active tasks on every node, replacing `node-1` with each node name:
+
+    ```sh
+    pvesh get /nodes/node-1/tasks --source active --vmid 9001
+    ```
+
+    **Expected:** no running task for `9001` on any node. Use an administrator
+    account with permission to see all node tasks; a filtered or failed result
+    cannot establish that no task is running. Wait for any task to finish, then
+    repeat the absence and task checks.
+4. Once both checks succeed and new operations on the ID are prevented, a
+    database administrator can clear the quarantine manually. There is no admin
+    sweep yet; it is a follow-up in [#613](https://github.com/suppakorn-tae/nephos/issues/613).
+    In a database transaction, delete the `quarantined_vmids` row for the
+    verified ID, then delete its `vmids` reservation. Commit only if both deletes
+    succeed; otherwise roll back and investigate. **Expected:** both rows are
+    gone and the ID can be allocated again. Recheck the quarantine query.
 
 ## Next steps
 
