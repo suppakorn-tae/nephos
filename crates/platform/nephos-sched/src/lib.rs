@@ -66,6 +66,8 @@ pub struct StorageCandidate {
     pub total_bytes: Option<i64>,
     /// Bytes used; `None` = never observed.
     pub used_bytes: Option<i64>,
+    /// `host_storages.disk_limit_gib`; `None` = no limit (CAP-09).
+    pub disk_limit_gib: Option<i32>,
 }
 
 /// A host and what is already placed on it.
@@ -168,6 +170,12 @@ pub enum Reason {
         /// The refuse threshold.
         refuse_percent: u8,
     },
+    /// The new disk would push the storage past its `disk_limit_gib` (CAP-09).
+    #[error("storage would pass its {disk_limit_gib} GiB disk limit")]
+    StorageOverDiskLimit {
+        /// The storage's disk limit in GiB.
+        disk_limit_gib: i32,
+    },
 }
 
 /// Placement failed.
@@ -206,6 +214,7 @@ pub fn storage_level(storage: &StorageCandidate, t: Thresholds) -> StorageLevel 
 fn pick_storage(host: &Candidate, req: &Request, t: Thresholds) -> Result<Uuid, Reason> {
     let mut of_class = false;
     let mut best: Option<(i64, Uuid)> = None;
+    let mut over_limit: Option<i32> = None;
     for s in &host.storages {
         if s.class_id != Some(req.storage_class) {
             continue;
@@ -220,6 +229,13 @@ fn pick_storage(host: &Candidate, req: &Request, t: Thresholds) -> Result<Uuid, 
         if above(used, req.disk_bytes, total, t.refuse_percent) {
             continue;
         }
+        // The per-storage disk limit (GiB) is a hard cap: NULL = no limit.
+        if let Some(limit_gib) = s.disk_limit_gib
+            && i128::from(used) + i128::from(req.disk_bytes) > i128::from(limit_gib) * 1_073_741_824
+        {
+            over_limit = Some(limit_gib);
+            continue;
+        }
         let free_after = total - used - req.disk_bytes;
         let better = match best {
             None => true,
@@ -231,9 +247,14 @@ fn pick_storage(host: &Candidate, req: &Request, t: Thresholds) -> Result<Uuid, 
     }
     match best {
         Some((_, id)) => Ok(id),
-        None if of_class => Err(Reason::StorageFull {
-            refuse_percent: t.refuse_percent,
-        }),
+        None if of_class => match over_limit {
+            Some(limit_gib) => Err(Reason::StorageOverDiskLimit {
+                disk_limit_gib: limit_gib,
+            }),
+            None => Err(Reason::StorageFull {
+                refuse_percent: t.refuse_percent,
+            }),
+        },
         None => Err(Reason::NoStorageOfClass),
     }
 }

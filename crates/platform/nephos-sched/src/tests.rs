@@ -16,6 +16,7 @@ fn storage(n: u128, class: u128, total_gib: i64, used_gib: i64) -> StorageCandid
         class_id: Some(id(class)),
         total_bytes: Some(total_gib * GIB),
         used_bytes: Some(used_gib * GIB),
+        disk_limit_gib: None,
     }
 }
 
@@ -207,6 +208,13 @@ fn table_of_refusals() {
             |h, _| h.storages[0].used_bytes = Some(790 * GIB),
             Reason::StorageFull { refuse_percent: 80 },
         ),
+        (
+            "storage would pass its disk limit",
+            |h, _| h.storages[0].disk_limit_gib = Some(100),
+            Reason::StorageOverDiskLimit {
+                disk_limit_gib: 100,
+            },
+        ),
     ];
     for (name, tweak, want) in cases {
         let (mut h, mut r) = (host(1), req());
@@ -332,6 +340,51 @@ fn full_storage_is_skipped_when_another_of_the_class_fits() {
 }
 
 #[test]
+fn disk_limit_refuses_a_disk_that_would_pass_it() {
+    // 100 GiB used + 20 GiB disk = 120 GiB, past the 100 GiB limit.
+    let mut h = host(1);
+    h.storages[0].disk_limit_gib = Some(100);
+    assert_eq!(
+        reason_of(run(&[h], &req())),
+        Reason::StorageOverDiskLimit {
+            disk_limit_gib: 100
+        }
+    );
+}
+
+#[test]
+fn disk_limit_at_the_limit_is_not_past_it() {
+    // 100 + 20 == 120: at the limit, not past it.
+    let mut h = host(1);
+    h.storages[0].disk_limit_gib = Some(120);
+    assert!(run(&[h], &req()).is_ok());
+}
+
+#[test]
+fn over_limit_storage_is_skipped_when_another_of_the_class_fits() {
+    let mut h = host(1);
+    h.storages = vec![
+        storage(10, CLASS, 1000, 100), // no limit: fits
+        storage(20, CLASS, 1000, 100), // 100 + 20 = 120, past its 100 GiB limit
+    ];
+    h.storages[1].disk_limit_gib = Some(100);
+    assert_eq!(run(&[h], &req()).unwrap().storage_id, id(10));
+}
+
+#[test]
+fn no_disk_limit_keeps_the_old_behaviour() {
+    let mut h = host(1); // disk_limit_gib is None
+    // Below the refuse threshold: fits, as before.
+    assert!(run(&[h.clone()], &req()).is_ok());
+    // Above the refuse threshold: still refused by CAP-07.
+    h.storages[0].used_bytes = Some(790 * GIB);
+    assert_eq!(
+        reason_of(run(&[h], &req())),
+        Reason::StorageFull { refuse_percent: 80 }
+    );
+}
+
+#[test]
 fn thresholds_are_settings() {
     let mut h = host(1);
     h.storages[0].used_bytes = Some(500 * GIB);
@@ -359,6 +412,7 @@ fn storage_level_against_thresholds() {
             class_id: Some(id(CLASS)),
             total_bytes: Some(1000),
             used_bytes: Some(used),
+            disk_limit_gib: None,
         };
         assert_eq!(storage_level(&s, t), want, "used {used}");
     }
@@ -367,6 +421,7 @@ fn storage_level_against_thresholds() {
         class_id: None,
         total_bytes: None,
         used_bytes: None,
+        disk_limit_gib: None,
     };
     assert_eq!(storage_level(&unseen, t), StorageLevel::Refusing);
 }
