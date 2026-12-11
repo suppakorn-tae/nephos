@@ -205,6 +205,22 @@ async fn incomplete_audit_access_blocks_deletion() {
 }
 
 #[tokio::test]
+async fn permissions_request_failure_blocks_deletion() {
+    let f = storage().await;
+    existing(&f);
+    f.on_status("GET", PERMISSIONS, 500, json!({"data": null}));
+
+    assert!(matches!(
+        f.client().free_volume_disk(&owner()).await,
+        Err(Error::Api { status: 500, .. })
+    ));
+    let request = f.requests().pop().unwrap();
+    assert_eq!(request.path, PERMISSIONS);
+    assert_eq!(request.query, "path=%2Fvms");
+    assert!(f.mutations().is_empty(), "no DELETE may be sent");
+}
+
+#[tokio::test]
 async fn refuses_unverified_owner_and_shared_storage_without_mutation() {
     let f = storage().await;
     f.on("GET", STATUS, json!({"type":"zfspool", "shared":0}));
