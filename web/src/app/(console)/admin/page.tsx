@@ -129,6 +129,10 @@ export default function AdminPage() {
             Edit update rules, tracks and the default release of each source.
           </p>
         </Link>
+        <Link href="/admin/connections" className="group rounded-sm border border-border bg-layer p-6 transition-colors hover:border-accent-text">
+          <h2 className="font-semibold text-fg group-hover:text-accent-text">Connections</h2>
+          <p className="text-sm text-fg-muted">Manage Cloudflare and Tailscale connections</p>
+        </Link>
         <Link href="/admin/ip-pools" className="group rounded-sm border border-border bg-layer p-6 transition-colors hover:border-accent-text">
           <h2 className="font-semibold text-fg group-hover:text-accent-text">IP pools</h2>
           <p className="text-sm text-fg-muted">Manage pseudo-public address pools</p>
