@@ -312,11 +312,10 @@ async fn password_login_rechecks_locked_state() {
         let pool = db.pool();
         let store = secret_store();
         let user = enrolled_user(pool, &store, "enrolled-login").await;
-        let tok = token(5);
-        let sess = session(user.id, &tok);
-        let outcome = begin_password_login(pool, &sess, HASH, &digest(20), None)
-            .await
-            .expect("begin");
+        let outcome =
+            begin_password_login(pool, &session(user.id, &token(5)), HASH, &digest(20), None)
+                .await
+                .expect("begin");
         assert_eq!(outcome, BeginOutcome::ChallengeRequired);
         assert_eq!(
             session_count(pool, user.id).await,
@@ -334,11 +333,10 @@ async fn password_login_rechecks_locked_state() {
         let ttl = (expires_at - OffsetDateTime::now_utc()).whole_seconds();
         assert!((290..=305).contains(&ttl), "TTL is 300 seconds, got {ttl}");
         // The upsert replaces: the old digest carries no authority.
-        let tok = token(6);
-        let sess = session(user.id, &tok);
-        let outcome = begin_password_login(pool, &sess, HASH, &digest(21), None)
-            .await
-            .expect("begin");
+        let outcome =
+            begin_password_login(pool, &session(user.id, &token(6)), HASH, &digest(21), None)
+                .await
+                .expect("begin");
         assert_eq!(outcome, BeginOutcome::ChallengeRequired);
         assert_eq!(
             challenge_count(pool, user.id).await,
@@ -368,11 +366,10 @@ async fn factor_redemption_is_atomic() {
         let store = secret_store();
         let user = enrolled_user(pool, &store, "race-otp").await;
         let pending = digest(30);
-        let tok = token(31);
-        let sess = session(user.id, &tok);
-        let outcome = begin_password_login(pool, &sess, HASH, &pending, None)
-            .await
-            .expect("begin");
+        let outcome =
+            begin_password_login(pool, &session(user.id, &token(31)), HASH, &pending, None)
+                .await
+                .expect("begin");
         assert_eq!(outcome, BeginOutcome::ChallengeRequired);
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut tasks = Vec::new();
@@ -749,4 +746,55 @@ async fn locked_challenge_lifecycle() {
             "the other digest was untouched: {signed_in:?}"
         );
     }
+}
+
+/// CONTRACT 4 — the two failure fall-throughs of #617: replay guard and recovery mismatch.
+#[tokio::test]
+async fn fallthroughs_commit_only_failures() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let pool = db.pool();
+    let store = secret_store();
+    let user = enrolled_user(pool, &store, "replay").await;
+    sqlx::query("update users set totp_last_used_step = 7 where id = $1")
+        .bind(user.id)
+        .execute(pool)
+        .await
+        .expect("saved step");
+    let pending = digest(90);
+    seed_challenge(pool, user.id, &pending, 300).await;
+    sqlx::query("insert into totp_recovery_codes (user_id, code_hash) values ($1, $2)")
+        .bind(user.id)
+        .bind([0x99u8; DIGEST_LEN])
+        .execute(pool)
+        .await
+        .expect("recovery code");
+    let tok = token(92);
+    let sess = session(user.id, &tok);
+    let v = |a: &Attempt<'_>| Verdict::OtpStep(a.saved_step);
+    let f = Factor::Otp("654321");
+    let res = complete_totp_login(pool, &store, &sess, &pending, f, None, v).await;
+    let out = res.expect("complete");
+    assert!(matches!(out, CompleteOutcome::Invalid), "replay: {out:?}");
+    assert_eq!(challenge_row(pool, user.id).await.1, 1, "failure committed");
+    assert_eq!(session_count(pool, user.id).await, 0, "no session");
+    let step: i64 = sqlx::query_scalar("select totp_last_used_step from users where id = $1")
+        .bind(user.id)
+        .fetch_one(pool)
+        .await
+        .expect("step");
+    assert_eq!(step, 7, "the saved step did not advance");
+    let rv = recovery_verifier([0xAA; DIGEST_LEN]);
+    let g = Factor::Recovery("code");
+    let res = complete_totp_login(pool, &store, &sess, &pending, g, None, rv).await;
+    let out = res.expect("complete");
+    assert!(matches!(out, CompleteOutcome::Invalid), "mismatch: {out:?}");
+    assert_eq!(challenge_row(pool, user.id).await.1, 2, "second failure");
+    assert_eq!(session_count(pool, user.id).await, 0, "no session");
+    let left: i64 = sqlx::query_scalar("select count(*) from totp_recovery_codes")
+        .fetch_one(pool)
+        .await
+        .expect("count");
+    assert_eq!(left, 1, "the present digest was not consumed");
 }

@@ -159,7 +159,7 @@ pub enum Factor<'a> {
 
 /// What the store asks the caller's verifier about one submission, under
 /// the user lock and before any factor write.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Attempt<'a> {
     /// The submitted factor.
     pub factor: Factor<'a>,
