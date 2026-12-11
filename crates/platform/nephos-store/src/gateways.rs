@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use sqlx::PgExecutor;
+use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::Result;
@@ -20,15 +20,57 @@ pub const GATEWAY_VCPU: i64 = 1;
 /// and Proxmox node name, or `None` when no host qualifies. Placed Virtual
 /// Machines count their memory plus a per-VM overhead (`overhead_mib`,
 /// CAP-11), so the caller reads `settings::vm_memory_overhead_mib` first.
+/// The caller must keep the transaction open until it records the placement
+/// so the chosen host stays locked against concurrent updates.
 pub async fn pick_host(
-    db: impl PgExecutor<'_>,
+    db: &mut PgConnection,
     need_memory_mib: u32,
     overhead_mib: u32,
 ) -> Result<Option<(Uuid, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT h.id, h.pve_node FROM hosts h
+    let mut rejected = Vec::new();
+    for _ in 0..3 {
+        let Some(id) = eligible_host(db, need_memory_mib, overhead_mib, None, &rejected).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(node) = lock_host(db, id).await? {
+            // Read Committed gets a new snapshot after any lock wait, including
+            // reservations committed by the preceding holder of the host lock.
+            if eligible_host(db, need_memory_mib, overhead_mib, Some(id), &[])
+                .await?
+                .is_some()
+            {
+                return Ok(Some((id, node)));
+            }
+        }
+        rejected.push(id);
+    }
+    Ok(None)
+}
+
+/// Locks the host before a caller locks its gateway row. Returns the Proxmox node.
+pub async fn lock_host(db: &mut PgConnection, host_id: Uuid) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT pve_node FROM hosts WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(host_id)
+            .fetch_optional(db)
+            .await?,
+    )
+}
+
+async fn eligible_host(
+    db: &mut PgConnection,
+    need_memory_mib: u32,
+    overhead_mib: u32,
+    host_id: Option<Uuid>,
+    rejected: &[Uuid],
+) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT h.id FROM hosts h
          WHERE NOT h.maintenance AND h.agent_cert_fingerprint IS NOT NULL
-           AND h.agent_seen_at > now() - make_interval(secs => $1)
+           AND h.agent_seen_at > statement_timestamp() - make_interval(secs => $1)
+           AND ($5::uuid IS NULL OR h.id = $5)
+           AND NOT (h.id = ANY($6::uuid[]))
            AND EXISTS (SELECT 1 FROM host_storages hs
                        JOIN storage_classes sc ON sc.id = hs.storage_class_id
                        WHERE hs.host_id = h.id AND sc.is_default)
@@ -43,21 +85,38 @@ pub async fn pick_host(
     .bind(i64::from(need_memory_mib))
     .bind(DEFAULT_MEMORY_HEADROOM_MIB)
     .bind(i64::from(overhead_mib))
+    .bind(host_id)
+    .bind(rejected)
     .fetch_optional(db)
     .await?)
 }
 
 /// Checks whether this host still qualifies for gateway placement.
 pub async fn host_is_healthy(db: impl PgExecutor<'_>, host_id: Uuid) -> Result<bool> {
+    check_host(db, host_id, true).await
+}
+
+/// The host's agent is enrolled and was seen recently. Ignores maintenance for placed gateways.
+pub async fn host_is_alive(db: impl PgExecutor<'_>, host_id: Uuid) -> Result<bool> {
+    check_host(db, host_id, false).await
+}
+
+async fn check_host(
+    db: impl PgExecutor<'_>,
+    host_id: Uuid,
+    exclude_maintenance: bool,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM hosts
-             WHERE id = $1 AND NOT maintenance AND agent_cert_fingerprint IS NOT NULL
-               AND agent_seen_at > now() - make_interval(secs => $2)
+             WHERE id = $1 AND agent_cert_fingerprint IS NOT NULL
+               AND agent_seen_at > statement_timestamp() - make_interval(secs => $2)
+               AND (NOT $3 OR NOT maintenance)
          )",
     )
     .bind(host_id)
     .bind(HEALTHY_WITHIN.as_secs_f64())
+    .bind(exclude_maintenance)
     .fetch_one(db)
     .await?)
 }

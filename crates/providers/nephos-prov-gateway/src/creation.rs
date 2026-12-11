@@ -53,7 +53,7 @@ async fn reserve_vmid(
     .map_err(failed)?;
     steps::ensure_wanted(&mut *db, id).await?;
     if unallocated != Some(true)
-        || !gateways::host_is_healthy(&mut *db, host_id)
+        || !gateways::host_is_alive(&mut *db, host_id)
             .await
             .map_err(|error| Outcome::Failed(database_error(error)))?
     {

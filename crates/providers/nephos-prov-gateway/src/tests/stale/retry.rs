@@ -20,7 +20,7 @@ async fn delete_during_a_replacement_download_only_destroys_the_old_gateway() {
         return;
     };
     let new_host = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(
         f.reconcile(&mut r).await,
         crate::task::task_wait(crate::task::TaskKind::Download)
@@ -29,11 +29,7 @@ async fn delete_during_a_replacement_download_only_destroys_the_old_gateway() {
     if f.placement().await.unwrap().0.is_some() {
         f.pve.push([Call::FindVmid(STALE, None)]);
     }
-    sqlx::query("update hosts set maintenance = false where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
     let mut deleting = f.resource().await;
     assert_eq!(
         GatewayProvider.delete(&f.ctx(), &mut deleting).await,
@@ -64,7 +60,7 @@ async fn fallback_retries_the_selected_nodes_download_without_losing_the_stop_ta
     };
     seed_stale(&f).await;
     let new_host = f.host_with_storage("node-3").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     let stop = Some(ct_upid("vzstop").to_string());
     r.status.task = stop.clone();
     sqlx::query("update resources set status = $2 where id = $1")
@@ -81,11 +77,7 @@ async fn fallback_retries_the_selected_nodes_download_without_losing_the_stop_ta
         assert_eq!(status.template_task, Some(upid("node-3").to_string()));
         assert_eq!(status.task, stop);
     }
-    sqlx::query("update hosts set maintenance = false where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     let status = f.status().await;
     assert_eq!(status.template_task, None);
@@ -186,17 +178,13 @@ async fn delete_preserves_replacement_intent_after_reloading_an_outgoing_create_
         .await
         .unwrap();
     let new_host = f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
 
     let mut moved = f.resource().await;
     assert!(matches!(f.reconcile(&mut moved).await, Outcome::Wait(..)));
     assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));
     assert_eq!(f.placement().await, Some((None, Some(new_host))));
-    sqlx::query("update hosts set maintenance = false where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
 
     // Lose typed status after placement commits and again after the replacement POST.
     let mut retry = f.resource().await;
@@ -255,14 +243,10 @@ async fn inconclusive_stale_lookups_allow_replacement_container_and_network_chec
     let mut r = f.resource().await;
     assert!(matches!(f.reconcile(&mut r).await, Outcome::Wait(..)));
     f.host_with_storage("node-2").await;
-    f.put_in_maintenance(old_host).await;
+    f.set_host_alive(old_host, false).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
 
-    sqlx::query("update hosts set maintenance = false, agent_seen_at = now() where id = $1")
-        .bind(old_host)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.set_host_alive(old_host, true).await;
     for _ in 0..2 {
         assert_eq!(f.reconcile(&mut r).await, watching());
         assert_eq!(stored_pair(&f).await.0, Some(ACTIVE as i32));

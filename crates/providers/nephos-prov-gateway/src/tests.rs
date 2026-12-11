@@ -593,8 +593,17 @@ impl Fixture {
     }
 
     async fn put_in_maintenance(&self, host: uuid::Uuid) {
-        sqlx::query("update hosts set maintenance = (id = $1)")
+        sqlx::query("update hosts set maintenance = true where id = $1")
             .bind(host)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn set_host_alive(&self, host: uuid::Uuid, alive: bool) {
+        sqlx::query("update hosts set agent_seen_at = case when $2 then now() end where id = $1")
+            .bind(host)
+            .bind(alive)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -646,6 +655,7 @@ async fn allocates_one_vmid_and_keeps_it_on_retry() {
         .execute(&f.pool)
         .await
         .unwrap();
+    f.put_in_maintenance(host).await;
     let (ctx, mut first, mut second) =
         (f.ctx(), GatewayStatus::default(), GatewayStatus::default());
     let build = |vmid| LxcCreate::new("node-1", vmid, VOLID);
@@ -717,7 +727,7 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     let initial = f.status().await;
     assert_eq!(initial.node.as_deref(), Some("node-1"));
     assert_eq!(initial.template_task, Some(upid("node-1").to_string()));
-    f.put_in_maintenance(host1).await;
+    f.set_host_alive(host1, false).await;
 
     assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
     assert_eq!(f.placement().await, Some((None, Some(host2))));
@@ -728,7 +738,8 @@ async fn moves_to_another_host_when_its_host_goes_unhealthy() {
     assert_eq!(moved.template.as_deref(), Some(VOLID));
 
     // A worker committed a move but stopped before writing the typed status.
-    f.put_in_maintenance(host2).await;
+    f.set_host_alive(host1, true).await;
+    f.set_host_alive(host2, false).await;
     sqlx::query("update vpc_gateways set host_id = $2 where id = $1")
         .bind(f.id)
         .bind(host1)
