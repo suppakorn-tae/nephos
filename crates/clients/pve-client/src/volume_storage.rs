@@ -1,44 +1,93 @@
 //! Guarded allocation and deletion of independent local block disks.
 
+use std::collections::BTreeMap;
+
 use reqwest::Method;
 use serde_json::Value;
 
 use crate::client::{PveClient, upid_from};
-use crate::error::{Error, Result};
+use crate::error::{Error, GuardViolation, Result};
 use crate::guard::valid_name;
+use crate::occupancy::VmidOccupancy;
 use crate::storage::StorageVolume;
 use crate::task::Upid;
+use crate::types::ResourceEntry;
+
+/// Caller-verified Nephos volume VMID bound to its reserved placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeOwner {
+    vmid: u32,
+    node: String,
+    storage: String,
+}
+
+impl VolumeOwner {
+    /// Build from the provider's verified nephos-ipam reservation row with
+    /// purpose `volume` and the placement reserved for the same volume.
+    /// The provider must keep both reservations valid throughout the operation
+    /// and until the deletion task finishes. The client cannot query the database.
+    pub fn from_verified_reservation(
+        vmid: u32,
+        purpose: &str,
+        node: &str,
+        storage: &str,
+    ) -> Result<Self> {
+        let valid_location = |name: &str| valid_name(name) && !matches!(name, "." | "..");
+        if purpose != "volume"
+            || vmid > 999_999_999
+            || !valid_location(node)
+            || !valid_location(storage)
+        {
+            return Err(Error::Config("invalid volume reservation".into()));
+        }
+        Ok(Self {
+            vmid,
+            node: node.into(),
+            storage: storage.into(),
+        })
+    }
+
+    /// The only disk identity this reservation may allocate or free.
+    pub fn volume_id(&self) -> String {
+        format!("{}:{}", self.storage, self.filename())
+    }
+
+    fn filename(&self) -> String {
+        format!("vm-{}-disk-0", self.vmid)
+    }
+
+    fn refuse(&self, why: &str) -> Error {
+        GuardViolation::NotOwned {
+            kind: "volume",
+            id: self.volume_id(),
+            why: why.into(),
+        }
+        .into()
+    }
+}
 
 impl PveClient {
     /// Allocate one disk for a VMID reserved exclusively for this volume.
     /// The caller must retain that reservation until the disk is freed and its
     /// deletion task completes. Returns the exact volume ID to persist.
-    pub async fn create_volume_disk(
-        &self,
-        node: &str,
-        storage: &str,
-        owner_vmid: u32,
-        size_gib: u32,
-    ) -> Result<String> {
-        let volid = self.volume_identity(node, storage, owner_vmid)?;
+    pub async fn create_volume_disk(&self, owner: &VolumeOwner, size_gib: u32) -> Result<String> {
         if size_gib == 0 || size_gib > i32::MAX as u32 {
             return Err(Error::Config("invalid volume size".into()));
         }
+        self.check_volume_owner(owner).await?;
+        let (node, storage) = (owner.node.as_str(), owner.storage.as_str());
+        let volid = owner.volume_id();
         self.check_volume_storage(node, storage).await?;
-        if self
-            .find_volume_disk(node, storage, owner_vmid, &volid)
-            .await?
-        {
+        if self.find_volume_disk(owner, &volid).await? {
             return Ok(volid);
         }
-        let filename = format!("vm-{owner_vmid}-disk-0");
         let result: String = self
             .send_form(
                 Method::POST,
                 &["nodes", node, "storage", storage, "content"],
                 &[
-                    ("vmid", owner_vmid.to_string()),
-                    ("filename", filename),
+                    ("vmid", owner.vmid.to_string()),
+                    ("filename", owner.filename()),
                     ("size", format!("{size_gib}G")),
                     ("format", "raw".into()),
                 ],
@@ -52,32 +101,21 @@ impl PveClient {
         Ok(volid)
     }
 
-    /// Free the exact persisted volume ID. Wait for the returned task before
+    /// Free the exact disk derived from the reservation. Wait for the returned task before
     /// releasing the reserved VMID. An already absent disk returns `None`.
-    pub async fn free_volume_disk(
-        &self,
-        node: &str,
-        storage: &str,
-        owner_vmid: u32,
-        volid: &str,
-    ) -> Result<Option<Upid>> {
-        let expected = self.volume_identity(node, storage, owner_vmid)?;
-        if volid != expected {
-            return Err(Error::Config(format!(
-                "volume ID `{volid}` does not match `{expected}`"
-            )));
-        }
+    pub async fn free_volume_disk(&self, owner: &VolumeOwner) -> Result<Option<Upid>> {
+        let guests = self.check_volume_owner(owner).await?;
+        let (node, storage) = (owner.node.as_str(), owner.storage.as_str());
+        let volid = owner.volume_id();
         self.check_volume_storage(node, storage).await?;
-        if !self
-            .find_volume_disk(node, storage, owner_vmid, volid)
-            .await?
-        {
+        if !self.find_volume_disk(owner, &volid).await? {
             return Ok(None);
         }
+        self.check_volume_references(owner, &volid, guests).await?;
         let task = self
             .send(
                 Method::DELETE,
-                &["nodes", node, "storage", storage, "content", volid],
+                &["nodes", node, "storage", storage, "content", &volid],
                 &[],
                 &[],
             )
@@ -85,12 +123,63 @@ impl PveClient {
         Ok(Some(upid_from(&task)?))
     }
 
-    fn volume_identity(&self, node: &str, storage: &str, owner_vmid: u32) -> Result<String> {
-        self.guard().check_vmid(owner_vmid)?;
-        if owner_vmid > 999_999_999 || !valid_name(node) || !valid_name(storage) {
-            return Err(Error::Config("invalid node, storage or owner VMID".into()));
+    async fn check_volume_owner(&self, owner: &VolumeOwner) -> Result<Vec<ResourceEntry>> {
+        self.guard().check_vmid(owner.vmid)?;
+        let mut guests: Vec<ResourceEntry> = self
+            .get(&["cluster", "resources"], &[("type", "vm".into())])
+            .await?;
+        guests.retain(|entry| matches!(entry.kind.as_str(), "qemu" | "lxc"));
+        // The inventory is ACL-filtered. nextid also catches guests hidden from it.
+        if guests.iter().any(|entry| entry.vm.vmid == Some(owner.vmid))
+            || self.vmid_occupancy(owner.vmid).await? == VmidOccupancy::Occupied
+        {
+            return Err(owner.refuse("the owner VMID is in use by a guest"));
         }
-        Ok(format!("{storage}:vm-{owner_vmid}-disk-0"))
+        Ok(guests)
+    }
+
+    async fn check_volume_references(
+        &self,
+        owner: &VolumeOwner,
+        volid: &str,
+        guests: Vec<ResourceEntry>,
+    ) -> Result<()> {
+        let permissions: Value = self
+            .get(&["access", "permissions"], &[("path", "/vms".into())])
+            .await?;
+        if !matches!(permissions["/vms"]["VM.Audit"], Value::Bool(true))
+            && permissions["/vms"]["VM.Audit"].as_u64() != Some(1)
+        {
+            return Err(owner.refuse("the reference scan requires propagated VM.Audit on /vms"));
+        }
+        // The only unguarded config reads here are for disk references. Guest
+        // configs stay inside the client and no guest can be changed by this path.
+        for guest in guests {
+            let node = guest
+                .vm
+                .node
+                .ok_or_else(|| owner.refuse("guest inventory is missing a node"))?;
+            if node != owner.node {
+                continue;
+            }
+            let vmid = guest
+                .vm
+                .vmid
+                .ok_or_else(|| owner.refuse("guest inventory is missing a VMID"))?;
+            let vmid = vmid.to_string();
+            let path = ["nodes", &node, &guest.kind, &vmid, "config"];
+            for current in ["1", "0"] {
+                let config: BTreeMap<String, Value> =
+                    self.get(&path, &[("current", current.into())]).await?;
+                if config
+                    .iter()
+                    .any(|(key, value)| disk_names_volume(key, value, volid))
+                {
+                    return Err(owner.refuse("a guest config references the disk"));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn check_volume_storage(&self, node: &str, storage: &str) -> Result<()> {
@@ -114,19 +203,14 @@ impl PveClient {
         Ok(())
     }
 
-    async fn find_volume_disk(
-        &self,
-        node: &str,
-        storage: &str,
-        owner: u32,
-        volid: &str,
-    ) -> Result<bool> {
-        let volumes: Vec<StorageVolume> = self.storage_content(node, storage, None).await?;
+    async fn find_volume_disk(&self, owner: &VolumeOwner, volid: &str) -> Result<bool> {
+        let volumes: Vec<StorageVolume> = self
+            .storage_content(&owner.node, &owner.storage, None)
+            .await?;
         let matches: Vec<_> = volumes.iter().filter(|v| v.volid == volid).collect();
-        if matches
-            .iter()
-            .any(|v| v.vmid != Some(owner) || v.content.as_deref().is_some_and(|c| c != "images"))
-            || matches.len() > 1
+        if matches.iter().any(|v| {
+            v.vmid != Some(owner.vmid) || v.content.as_deref().is_some_and(|c| c != "images")
+        }) || matches.len() > 1
         {
             return Err(Error::Config(format!(
                 "unverified owner or content for `{volid}`"
@@ -134,4 +218,27 @@ impl PveClient {
         }
         Ok(!matches.is_empty())
     }
+}
+
+fn disk_names_volume(key: &str, value: &Value, volid: &str) -> bool {
+    let disk_key = matches!(key, "rootfs" | "vmstate")
+        || [
+            "ide", "sata", "scsi", "virtio", "efidisk", "tpmstate", "mp", "unused",
+        ]
+        .iter()
+        .any(|prefix| {
+            key.strip_prefix(prefix).is_some_and(|slot| {
+                !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        });
+    disk_key
+        && value.as_str().is_some_and(|value| {
+            value.split(',').enumerate().any(|(index, field)| {
+                field
+                    .strip_prefix("file=")
+                    .or_else(|| field.strip_prefix("volume="))
+                    == Some(volid)
+                    || (index == 0 && field == volid)
+            })
+        })
 }

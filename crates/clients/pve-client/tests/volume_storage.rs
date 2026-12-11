@@ -1,25 +1,48 @@
 //! Mocked independent block disk allocation and deletion guards.
 mod common;
 use common::{Fake, UPID};
+use pve_client::{Error, VolumeOwner};
 use serde_json::json;
 
+const RESOURCES: &str = "/cluster/resources";
+const PERMISSIONS: &str = "/access/permissions";
 const STATUS: &str = "/nodes/node-1/storage/local-lvm/status";
 const CONTENT: &str = "/nodes/node-1/storage/local-lvm/content";
 const VOLID: &str = "local-lvm:vm-10001-disk-0";
 
+fn owner() -> VolumeOwner {
+    VolumeOwner::from_verified_reservation(10001, "volume", "node-1", "local-lvm").unwrap()
+}
+
+async fn storage() -> Fake {
+    let f = Fake::start().await;
+    f.on("GET", RESOURCES, json!([]));
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type":"cluster","quorate":1}]),
+    );
+    f.on("GET", "/cluster/nextid", json!(10001));
+    f.on("GET", PERMISSIONS, json!({"/vms":{"VM.Audit":1}}));
+    f.on("GET", STATUS, json!({"type":"lvmthin","shared":0}));
+    f
+}
+
+fn existing(f: &Fake) {
+    f.on(
+        "GET",
+        CONTENT,
+        json!([{"volid":VOLID,"vmid":10001,"content":"images"}]),
+    );
+}
+
 #[tokio::test]
 async fn create_and_free_are_retry_safe() {
-    let f = Fake::start().await;
-    f.on("GET", STATUS, json!({"type":"lvmthin", "shared":0}));
+    let f = storage().await;
     f.on("GET", CONTENT, json!([]));
     f.on("POST", CONTENT, json!(VOLID));
     let c = f.client();
-    assert_eq!(
-        c.create_volume_disk("node-1", "local-lvm", 10001, 10)
-            .await
-            .unwrap(),
-        VOLID
-    );
+    assert_eq!(c.create_volume_disk(&owner(), 10).await.unwrap(), VOLID);
     let post = &f.mutations()[0];
     for part in [
         "vmid=10001",
@@ -34,50 +57,125 @@ async fn create_and_free_are_retry_safe() {
         CONTENT,
         json!([{"volid":VOLID,"vmid":10001,"content":"images"}]),
     );
-    assert_eq!(
-        c.create_volume_disk("node-1", "local-lvm", 10001, 10)
-            .await
-            .unwrap(),
-        VOLID
-    );
+    assert_eq!(c.create_volume_disk(&owner(), 10).await.unwrap(), VOLID);
     f.on("DELETE", &format!("{CONTENT}/{VOLID}"), json!(UPID));
-    assert!(
-        c.free_volume_disk("node-1", "local-lvm", 10001, VOLID)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(c.free_volume_disk(&owner()).await.unwrap().is_some());
     f.on("GET", CONTENT, json!([]));
-    assert!(
-        c.free_volume_disk("node-1", "local-lvm", 10001, VOLID)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(c.free_volume_disk(&owner()).await.unwrap().is_none());
     assert_eq!(f.mutations().len(), 2);
 }
 
 #[tokio::test]
-async fn refuses_mismatched_identity_before_any_request() {
-    let f = Fake::start().await;
-    for volid in [
-        "other:vm-10001-disk-0",
-        "local-lvm:vm-10002-disk-0",
-        "local-lvm:vm-10001-disk-1",
-    ] {
-        assert!(
-            f.client()
-                .free_volume_disk("node-1", "local-lvm", 10001, volid)
-                .await
-                .is_err()
+async fn never_deletes_a_different_name_or_storage() {
+    let f = storage().await;
+    f.on(
+        "GET",
+        CONTENT,
+        json!([
+            {"volid":"other:vm-10001-disk-0","vmid":10001},
+            {"volid":"local-lvm:vm-10002-disk-0","vmid":10002},
+            {"volid":"local-lvm:vm-10001-disk-1","vmid":10001}
+        ]),
+    );
+    assert!(
+        f.client()
+            .free_volume_disk(&owner())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.mutations().is_empty());
+    assert!(VolumeOwner::from_verified_reservation(10001, "vm", "node-1", "local-lvm").is_err());
+}
+
+#[tokio::test]
+async fn foreign_guest_owning_the_vmid_blocks_adoption_and_deletion() {
+    let f = storage().await;
+    existing(&f);
+    let c = f.client();
+    for kind in ["qemu", "lxc"] {
+        f.on(
+            "GET",
+            RESOURCES,
+            json!([{"type":kind,"node":"node-2","vmid":10001}]),
         );
-        assert!(f.requests().is_empty());
+        assert!(matches!(
+            c.create_volume_disk(&owner(), 10).await,
+            Err(Error::Guard(_))
+        ));
+        assert!(matches!(
+            c.free_volume_disk(&owner()).await,
+            Err(Error::Guard(_))
+        ));
+    }
+    assert!(f.requests().iter().all(|req| req.path == RESOURCES));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn stopped_foreign_guest_with_a_disk_reference_blocks_deletion() {
+    let f = storage().await;
+    existing(&f);
+    for (kind, config) in [
+        ("qemu", json!({"scsi1":format!("file={VOLID},size=10G")})),
+        ("qemu", json!({"unused0":VOLID})),
+        ("lxc", json!({"mp0":format!("volume={VOLID},mp=/data")})),
+    ] {
+        f.on(
+            "GET",
+            RESOURCES,
+            json!([{"type":kind,"node":"node-1","vmid":101,"status":"stopped","pool":"foreign"}]),
+        );
+        let path = format!("/nodes/node-1/{kind}/101/config");
+        f.on_seq(
+            "GET",
+            &path,
+            vec![json!({"scsi0": "local-lvm:vm-101-disk-0"}), config],
+        );
+        assert!(matches!(
+            f.client().free_volume_disk(&owner()).await,
+            Err(Error::Guard(_))
+        ));
+        let requests = f.requests();
+        assert_eq!(requests[requests.len() - 2].path, path);
+        assert_eq!(requests[requests.len() - 2].query, "current=1");
+        assert_eq!(requests.last().unwrap().query, "current=0");
+        assert!(f.mutations().is_empty(), "no DELETE may be sent");
     }
 }
 
 #[tokio::test]
+async fn incomplete_audit_access_blocks_deletion() {
+    let f = storage().await;
+    existing(&f);
+    f.on("GET", PERMISSIONS, json!({"/vms":{"VM.Audit":0}}));
+    assert!(matches!(
+        f.client().free_volume_disk(&owner()).await,
+        Err(Error::Guard(_))
+    ));
+    assert!(f.mutations().is_empty());
+    f.on("GET", PERMISSIONS, json!({"/vms":{"VM.Audit":1}}));
+    f.on(
+        "GET",
+        RESOURCES,
+        json!([{"type":"lxc","node":"node-1","vmid":101}]),
+    );
+    f.on_status(
+        "GET",
+        "/nodes/node-1/lxc/101/config",
+        403,
+        json!({"data":null}),
+    );
+    assert!(matches!(
+        f.client().free_volume_disk(&owner()).await,
+        Err(Error::Api { status: 403, .. })
+    ));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
 async fn refuses_unverified_owner_and_shared_storage_without_mutation() {
-    let f = Fake::start().await;
+    let f = storage().await;
     f.on("GET", STATUS, json!({"type":"zfspool", "shared":0}));
     for volume in [
         json!({"volid":VOLID,"vmid":10002}),
@@ -85,33 +183,13 @@ async fn refuses_unverified_owner_and_shared_storage_without_mutation() {
         json!({"volid":VOLID,"vmid":10001,"content":"backup"}),
     ] {
         f.on("GET", CONTENT, json!([volume]));
-        assert!(
-            f.client()
-                .free_volume_disk("node-1", "local-lvm", 10001, VOLID)
-                .await
-                .is_err()
-        );
+        assert!(f.client().free_volume_disk(&owner()).await.is_err());
         assert!(f.mutations().is_empty());
-        assert!(
-            f.client()
-                .create_volume_disk("node-1", "local-lvm", 10001, 10)
-                .await
-                .is_err()
-        );
+        assert!(f.client().create_volume_disk(&owner(), 10).await.is_err());
         assert!(f.mutations().is_empty());
     }
     f.on("GET", STATUS, json!({"type":"zfspool", "shared":1}));
-    assert!(
-        f.client()
-            .free_volume_disk("node-1", "local-lvm", 10001, VOLID)
-            .await
-            .is_err()
-    );
-    assert!(
-        f.client()
-            .create_volume_disk("node-1", "local-lvm", 10001, 10)
-            .await
-            .is_err()
-    );
+    assert!(f.client().free_volume_disk(&owner()).await.is_err());
+    assert!(f.client().create_volume_disk(&owner(), 10).await.is_err());
     assert!(f.mutations().is_empty());
 }

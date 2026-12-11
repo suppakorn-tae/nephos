@@ -70,3 +70,4 @@ pub use types::{
     ClusterNode, ClusterStatus, NodeInfo, Pool, PoolMember, PowerState, RrdConsolidation, RrdPoint,
     RrdTimeframe, TaskStatus, Version, Vm, VmStatus, VmSummary,
 };
+pub use volume_storage::VolumeOwner;
