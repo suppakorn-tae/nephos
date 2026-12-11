@@ -289,7 +289,6 @@ struct Storage {
 }
 
 // Count volume reservations until an inventory sample can include the disk.
-// VM placement still only counts observed usage for CAP-07 (issue #684).
 const CAPACITY: &str = "
     select s.id, s.host_id, h.pve_node as node, s.pve_storage as name
     from host_storages s join hosts h on h.id = s.host_id
