@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod config;
 mod connections;
 pub mod console;
+pub mod drift;
 pub mod health;
 pub mod images;
 mod ip_pools;
@@ -247,6 +248,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_hosts::router(state.clone()))
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
+        .merge(drift::router(state.clone()))
         .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))
         .merge(agents::router(state.clone()))
