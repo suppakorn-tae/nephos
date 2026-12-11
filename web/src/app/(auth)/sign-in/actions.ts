@@ -34,7 +34,15 @@ async function sessionClient() {
     .join('; ');
   return createNephosClient({
     fetch: async (input, init) => {
-      const headers = new Headers(init?.headers);
+      // openapi-fetch calls this wrapper as fetch(request, undefined): the
+      // real headers (Content-Type, Accept, …) live on the Request object.
+      // Per the fetch spec, init.headers REPLACES that list, so building the
+      // headers from init alone would strip them (axum's Json extractor
+      // answers 415 without Content-Type). Source the effective headers from
+      // the Request when the input is one.
+      const headers = new Headers(
+        input instanceof Request ? input.headers : init?.headers,
+      );
       // Forward the session AND any pending challenge cookie: the pending
       // cookie is the credential of `/api/auth/login/totp`, and logout cancels
       // the pending challenge when the request carries one.
@@ -122,6 +130,12 @@ export async function signIn(
     if (status === 429) {
       const retryAfter = retryAfterSeconds(response);
       return { error: tooManyAttemptsMessage(retryAfter), retryAfterSeconds: retryAfter };
+    }
+    if (status === 500) {
+      // A server error is not a wrong password: say so (N4 on PR #670).
+      return {
+        error: 'The sign-in service is having problems. Please try again later.',
+      };
     }
     return { error: 'Username or password is wrong. Please try again.' };
   }

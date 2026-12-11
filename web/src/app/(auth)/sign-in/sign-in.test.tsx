@@ -84,6 +84,7 @@ interface RecordedRequest {
   url: string;
   path: string;
   cookie?: string;
+  contentType?: string;
   body?: Record<string, unknown>;
 }
 
@@ -93,10 +94,20 @@ function stubApi(answer: (request: { url: string; path: string }) => Response) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      // openapi-fetch calls fetch with a Request object; read URL and body
-      // from it (the init carries the headers the wrapper built).
+      // Model the real fetch the way the spec (and Next's patched fetch)
+      // behaves: openapi-fetch 0.17 calls custom fetchers as
+      // fetch(request, undefined) — the headers live on the Request object.
+      // When init.headers IS set, it REPLACES the Request's header list, it
+      // does not merge (WHATWG fetch). Reading init alone would therefore
+      // miss the Request's headers (B1 on PR #670: the wrapper stripped
+      // Content-Type and axum's Json extractor answered 415).
       const url = input instanceof Request ? input.url : String(input);
-      const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
+      const headers =
+        input instanceof Request
+          ? init?.headers !== undefined
+            ? new Headers(init.headers)
+            : new Headers(input.headers)
+          : new Headers(init?.headers);
       const rawBody =
         input instanceof Request
           ? await input.text()
@@ -107,6 +118,7 @@ function stubApi(answer: (request: { url: string; path: string }) => Response) {
         url,
         path: new URL(url).pathname,
         cookie: headers.get('cookie') ?? undefined,
+        contentType: headers.get('content-type') ?? undefined,
         body: rawBody === undefined || rawBody === '' ? undefined : JSON.parse(rawBody),
       });
       return answer({ url, path: new URL(url).pathname });
@@ -199,6 +211,65 @@ describe('sign-in server actions', () => {
       secure: true,
       sameSite: 'strict',
     });
+  });
+
+  it('keeps Content-Type and Cookie on the login POST through the fetch wrapper', async () => {
+    // B1 regression (PR #670): openapi-fetch calls the session client's fetch
+    // wrapper as fetch(request, undefined) — the headers live on the Request.
+    // The wrapper must source them from there: init.headers alone REPLACES
+    // the Request's list per the fetch spec, and stripping Content-Type makes
+    // axum's Json extractor answer 415, which reads as "wrong password" for
+    // correct credentials.
+    cookieJar.set(PENDING_COOKIE, 'pending-token');
+    const requests = stubApi(() =>
+      apiAnswer(202, { totp_required: true, expires_in: 300 }, [PENDING_SET_COOKIE]),
+    );
+
+    await signIn(null, credentials());
+
+    expect(requests[0]?.path).toBe('/api/auth/login');
+    expect(requests[0]?.contentType).toBe('application/json');
+    expect(requests[0]?.cookie).toContain(`${PENDING_COOKIE}=pending-token`);
+    expect(requests[0]?.body).toEqual({
+      username: 'tae',
+      password: 'correct horse battery staple',
+    });
+  });
+
+  it('forwards the pending clear a password-only 200 answers when the request carried one', async () => {
+    // login.rs: a password-only 200 clears a pending cookie the request
+    // carried (a retry after a 202) and sends no second cookie when it did
+    // not (N1 on PR #670).
+    cookieJar.set(PENDING_COOKIE, 'pending-token');
+    const requests = stubApi(() =>
+      apiAnswer(200, USER, [PENDING_CLEAR_SET_COOKIE, SESSION_SET_COOKIE]),
+    );
+
+    const result = await signIn(null, credentials());
+
+    // Success: redirect to the console, no error.
+    expect(result).toBeUndefined();
+    expect(redirectMock).toHaveBeenCalledWith('/');
+    expect(requests[0]?.cookie).toContain(`${PENDING_COOKIE}=pending-token`);
+    expect(cookieSet).toHaveBeenCalledWith(PENDING_COOKIE, '', {
+      path: '/',
+      maxAge: 0,
+      httpOnly: true,
+      secure: true,
+      sameSite: 'strict',
+    });
+    expect(cookieJar.has(PENDING_COOKIE)).toBe(false);
+  });
+
+  it('does not call a 500 a wrong password', async () => {
+    // N4 on PR #670: a server error is not a credential problem.
+    stubApi(() => apiAnswer(500, { error: 'internal' }));
+
+    const result = await signIn(null, credentials());
+
+    expect(result?.error).toMatch(/service is having problems/i);
+    expect(result?.error).not.toMatch(/wrong/i);
+    expect(redirectMock).not.toHaveBeenCalled();
   });
 
   it('forwards BOTH set-cookie headers on completion: session set + pending clear', async () => {

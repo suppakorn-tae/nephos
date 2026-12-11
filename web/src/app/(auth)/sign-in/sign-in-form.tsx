@@ -80,6 +80,7 @@ export function SignInForm({ providers }: { providers: readonly OidcProvider[] }
   const [seenSignIn, setSeenSignIn] = useState<typeof state>(null);
   const [seenFactor, setSeenFactor] = useState<typeof factorState>(null);
   const factorInputRef = useRef<HTMLInputElement | null>(null);
+  const restartButtonRef = useRef<HTMLButtonElement | null>(null);
 
   // The server answers drive the stage; adjust during render (not in an
   // effect) so the first paint of the new stage is already correct: a `202`
@@ -104,7 +105,12 @@ export function SignInForm({ providers }: { providers: readonly OidcProvider[] }
     if (stage === 'challenge') factorInputRef.current?.focus();
   }, [stage, mode]);
 
-  const handleExpire = useCallback(() => setExpired(true), []);
+  const handleExpire = useCallback(() => {
+    // Expiry disables the factor input; if it held focus, focus would drop to
+    // <body>. Move it to the Start-over button first (N2 on PR #670).
+    restartButtonRef.current?.focus();
+    setExpired(true);
+  }, []);
 
   const handleProvider = useCallback(
     async (id: string) => {
@@ -254,7 +260,10 @@ export function SignInForm({ providers }: { providers: readonly OidcProvider[] }
               {factorPending ? 'Verifying…' : 'Verify and sign in'}
             </Button>
 
+            {/* React 19 passes `ref` through as a prop; the shared Button
+                type does not declare it, hence the spread (runtime forwards). */}
             <Button
+              {...{ ref: restartButtonRef }}
               type="button"
               variant="secondary"
               size="sm"
