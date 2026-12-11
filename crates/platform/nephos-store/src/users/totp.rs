@@ -25,6 +25,12 @@ pub use enrolment::{
     BeginEnrolmentOutcome, ConfirmEnrolmentOutcome, TotpStatus, begin_totp_enrolment,
     confirm_totp_enrolment, totp_status,
 };
+// #592: the removal operations live in their own submodule; the two
+// private sign-in types below moved there to keep this file at the 400-line
+// cap (a pure move — no behaviour change).
+mod removal;
+use removal::{ChallengeRow, Consumed};
+pub use removal::{DisableOutcome, ResetOutcome, disable_totp, reset_totp};
 
 /// The length of every digest here: the SHA-256 of a pending token.
 pub const DIGEST_LEN: usize = 32;
@@ -192,20 +198,6 @@ pub enum CompleteOutcome {
     Invalid,
     /// Five failures committed; `retry_after` runs until expiry.
     Throttled { retry_after: time::Duration },
-}
-
-/// One challenge as reread under the lock.
-#[derive(sqlx::FromRow)]
-struct ChallengeRow {
-    failures: i16,
-    expired: bool,
-    retry_secs: f64,
-}
-
-/// The factor a committed success consumed, for the session insert.
-enum Consumed {
-    Otp { step: u64 },
-    Recovery,
 }
 
 /// Phase two of the password sign-in (AUTH-05, AUTH-06). Resolves the
