@@ -9,6 +9,7 @@ import { TextField } from '@/components/ui/text-field';
 import { Select, SelectItem } from '@/components/ui/select';
 import { ConfirmDialog } from '@/components/ui/dialog';
 import { SshKeysSection } from './ssh-keys-section';
+import { SecuritySection } from './security-section';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/ui/tabs';
 import type { components } from '@/api/schema';
 import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
@@ -148,7 +149,9 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
   };
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-6">
+    // The preferences form wraps only the preferences panel: the Security
+    // section (TOTP) lives outside it, so its forms never submit preferences.
+    <div className="flex flex-col gap-6">
       <Toaster />
       <Tabs defaultSelectedKey="preferences" className="w-full">
         <TabList className="border-b border-border">
@@ -161,7 +164,7 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
         </TabList>
 
         <TabPanel id="preferences" className="py-4">
-          <div className="flex flex-col gap-4 max-w-2xl">
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4 max-w-2xl">
             <h2 className="text-lg font-semibold text-fg">Name</h2>
             <div className="grid gap-4 sm:grid-cols-2">
               <TextField
@@ -229,7 +232,7 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
                 Save changes
               </Button>
             </div>
-          </div>
+          </form>
         </TabPanel>
 
         <TabPanel id="ssh-keys" className="py-4">
@@ -241,6 +244,10 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
         </TabPanel>
       </Tabs>
 
+      {/* Dedicated security section, mounted OUTSIDE the preferences form so
+          the TOTP forms can never submit the preferences (AUTH-05). */}
+      <SecuritySection />
+
       <ConfirmDialog
         isOpen={deleteSshKeyDialog.isOpen}
         onOpenChange={(open) => setDeleteSshKeyDialog((prev) => ({ ...prev, isOpen: open }))}
@@ -251,6 +258,6 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
         confirmName={deleteSshKeyDialog.keyName}
         onConfirm={() => handleDeleteSshKey(deleteSshKeyDialog.keyId, deleteSshKeyDialog.keyName)}
       />
-    </form>
+    </div>
   );
 }
