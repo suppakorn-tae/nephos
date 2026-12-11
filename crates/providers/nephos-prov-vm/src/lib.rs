@@ -156,19 +156,7 @@ impl Provider for VmProvider {
     }
 
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
-        match self.delete_inner(ctx, r.id.as_uuid()).await {
-            Ok(()) => Outcome::Done,
-            Err(e) => {
-                if provider::transient(&e) {
-                    return Outcome::Wait(
-                        nephos_core::provider::WaitReason::new("Proxmox is unreachable; retrying"),
-                        std::time::Duration::from_secs(30),
-                    );
-                }
-                let (reason, hint) = provider::user_message(&e);
-                Outcome::Failed(UserError::new(reason, hint))
-            }
-        }
+        self.delete_outcome(ctx, r.id.as_uuid()).await
     }
 }
 

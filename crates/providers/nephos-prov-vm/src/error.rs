@@ -77,18 +77,12 @@ pub enum Error {
     /// The guest did not answer within the ready window (VM-04/06).
     #[error("the guest did not become ready in time")]
     GuestTimeout,
-    /// A data volume that must be kept is still attached in Proxmox, where
-    /// deleting the VM would destroy its disk. Fail closed (no attach or
-    /// detach code exists yet, see issue #69).
-    #[error("data volume {volume} is still attached to VM {vmid} in Proxmox as {slot}")]
-    KeptVolumeAttached {
-        /// The VMID.
-        vmid: u32,
-        /// The volume.
-        volume: uuid::Uuid,
-        /// The Proxmox config key (`scsiN`).
-        slot: String,
-    },
+    /// The volume provider could not verify or detach an attached disk.
+    #[error(transparent)]
+    Volume(#[from] nephos_prov_volume::Error),
+    /// The guest is absent from the pool but its VMID is still occupied.
+    #[error("VM {0} is outside the Nephos pool; cannot confirm destruction")]
+    UnconfirmedDestroy(u32),
     /// The guest agent is not answering yet; retry after a pause.
     #[error("guest agent not answering: {0}")]
     AgentNotReady(String),

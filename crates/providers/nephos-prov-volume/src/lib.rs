@@ -14,6 +14,9 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+mod vm_delete;
+pub use vm_delete::VmDeleteVolumes;
+
 #[cfg(test)]
 mod tests;
 
@@ -59,7 +62,7 @@ type Volume = Resource<VolumeSpec, VolumeStatus>;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
-enum Error {
+pub enum Error {
     #[error(transparent)]
     Db(#[from] sqlx::Error),
     #[error(transparent)]
@@ -70,6 +73,12 @@ enum Error {
     Reservation,
     #[error("no eligible local storage has enough space in this class")]
     Capacity,
+    #[error("cannot verify the attachment of data volume {0}")]
+    Attachment(Uuid),
+    #[error("waiting for deletion of data volume {0} to finish")]
+    AttachmentDeletePending(Uuid),
+    #[error("{0}")]
+    MissingAfterVmDelete(String),
 }
 
 #[async_trait]
@@ -126,6 +135,7 @@ fn progress(seq: u32, name: &'static str) -> Outcome {
 struct VolumeRow {
     status: Json<VolumeStatus>,
     deleting: bool,
+    error_reason: Option<String>,
     size_gib: i32,
     storage_class_id: Uuid,
     storage_id: Option<Uuid>,
@@ -140,7 +150,7 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
     let mut tx = ctx.pool.begin().await?;
     let Some(row) = sqlx::query_as::<_, VolumeRow>(
         "select r.status, r.deleting_at is not null as deleting,
-                v.size_gib, v.storage_class_id, v.storage_id
+                r.error_reason, v.size_gib, v.storage_class_id, v.storage_id
          from resources r join volumes v on v.id = r.id
          where r.id = $1 for no key update of r, v",
     )
@@ -159,6 +169,14 @@ async fn run(ctx: &VolumeCtx, r: &mut Volume, deleting: bool) -> Result<Outcome>
     r.status = row.status.0.clone();
     if !deleting && row.deleting {
         return Ok(wait("volume deletion was requested"));
+    }
+    if !deleting
+        && let Some(reason) = row
+            .error_reason
+            .as_ref()
+            .filter(|r| r.starts_with(vm_delete::MISSING_DISK))
+    {
+        return Err(Error::MissingAfterVmDelete(reason.clone()));
     }
     if status.placement.as_ref().map(|p| p.storage_id) != row.storage_id {
         return Err(Error::Reservation);

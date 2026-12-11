@@ -18,6 +18,7 @@ nephos-core = { workspace = true }
 nephos-store = { workspace = true }
 nephos-sched = { workspace = true }
 nephos-ipam = { workspace = true }
+nephos-prov-volume = { path = "../nephos-prov-volume" }
 pve-client = { workspace = true }
 # Runtime and data
 sqlx = { workspace = true }

@@ -67,82 +67,6 @@ async fn delete_releases_vmid_and_address_and_is_idempotent() {
 }
 
 #[tokio::test]
-async fn delete_keeps_data_volumes_unless_delete_with_vm() {
-    let Some((_test, db)) = test_db().await else {
-        return;
-    };
-    let pool = db.pool();
-    let (f, addr) = FakePve::start().await;
-    let pve = client_for(addr);
-    let vmid = 10001u32;
-    let (id, _) = seed_vm(pool).await;
-    let ctx = VmCtx::new(pool.clone(), pve.clone());
-
-    let storage_class_id: Uuid = sqlx::query_scalar("select id from storage_classes limit 1")
-        .fetch_one(pool)
-        .await
-        .expect("storage class");
-
-    let project_id: Uuid = sqlx::query_scalar("select project_id from resources limit 1")
-        .fetch_one(pool)
-        .await
-        .expect("project");
-    let vol_keep = Uuid::now_v7();
-    let vol_drop = Uuid::now_v7();
-    sqlx::query(
-        "insert into resources (id, project_id, kind, name) values ($1, $2, 'volume', 'vol-keep')",
-    )
-    .bind(vol_keep)
-    .bind(project_id)
-    .execute(pool)
-    .await
-    .expect("vol keep resource");
-    sqlx::query(
-        "insert into resources (id, project_id, kind, name) values ($1, $2, 'volume', 'vol-drop')",
-    )
-    .bind(vol_drop)
-    .bind(project_id)
-    .execute(pool)
-    .await
-    .expect("vol drop resource");
-    sqlx::query("insert into volumes (id, kind, size_gib, storage_class_id, vm_id, scsi_slot, serial, delete_with_vm) values ($1, 'volume', 10, $2, $3, 1, 'sn-keep', false)")
-        .bind(vol_keep).bind(storage_class_id).bind(id).execute(pool).await.expect("vol keep");
-    sqlx::query("insert into volumes (id, kind, size_gib, storage_class_id, vm_id, scsi_slot, serial, delete_with_vm) values ($1, 'volume', 10, $2, $3, 2, 'sn-drop', true)")
-        .bind(vol_drop).bind(storage_class_id).bind(id).execute(pool).await.expect("vol drop");
-
-    pool_member(&f, vmid);
-    vm_config(&f, vmid);
-    f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
-    task_ok(&f);
-
-    VmProvider.delete_inner(&ctx, id).await.expect("delete");
-
-    // Kept volume survives with vm_id nulled.
-    let keep_vm_id: Option<Uuid> = sqlx::query_scalar("select vm_id from volumes where id = $1")
-        .bind(vol_keep)
-        .fetch_one(pool)
-        .await
-        .expect("read kept volume");
-    assert_eq!(keep_vm_id, None, "kept volume detached (vm_id null)");
-    let keep_exists: bool =
-        sqlx::query_scalar("select exists(select 1 from volumes where id = $1)")
-            .bind(vol_keep)
-            .fetch_one(pool)
-            .await
-            .expect("read kept volume exists");
-    assert!(keep_exists, "kept volume not removed");
-
-    // delete_with_vm volume is removed.
-    let drop_exists: bool =
-        sqlx::query_scalar("select exists(select 1 from volumes where id = $1)")
-            .bind(vol_drop)
-            .fetch_one(pool)
-            .await
-            .expect("read drop volume exists");
-    assert!(!drop_exists, "delete_with_vm volume removed");
-}
-
-#[tokio::test]
 async fn delete_from_never_cloned_vm_is_a_noop() {
     let Some((_test, db)) = test_db().await else {
         return;
@@ -172,184 +96,323 @@ async fn delete_from_never_cloned_vm_is_a_noop() {
     assert!(!gone);
 }
 
-/// A kept and a `delete_with_vm` data volume attached to the VM, each
-/// with its `resources` row. Returns `(kept, doomed)`.
+const BOOT: &str = "local-lvm:vm-10001-disk-0";
+const KEEP: &str = "local-lvm:vm-10002-disk-0";
+const DROP: &str = "local-lvm:vm-10003-disk-0";
+const CONFIG: &str = "/nodes/node-1/qemu/10001/config";
+const GUEST: &str = "/nodes/node-1/qemu/10001";
+
 async fn seed_volumes(pool: &sqlx::PgPool, vm: Uuid) -> (Uuid, Uuid) {
-    let class: Uuid = sqlx::query_scalar("select id from storage_classes limit 1")
-        .fetch_one(pool)
-        .await
-        .expect("class");
-    let project: Uuid = sqlx::query_scalar("select project_id from resources limit 1")
-        .fetch_one(pool)
-        .await
-        .expect("project");
+    let (storage, class, project): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "select s.id, s.storage_class_id, r.project_id
+         from host_storages s cross join resources r where r.id = $1",
+    )
+    .bind(vm)
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let mut ids = Vec::new();
-    for (slot, name, with_vm) in [(1i16, "keep", false), (2, "drop", true)] {
-        let v = Uuid::now_v7();
-        sqlx::query(
-            "insert into resources (id, project_id, kind, name) values ($1, $2, 'volume', $3)",
-        )
-        .bind(v)
-        .bind(project)
-        .bind(format!("vol-{name}"))
-        .execute(pool)
-        .await
-        .expect("volume resource");
-        sqlx::query("insert into volumes (id, kind, size_gib, storage_class_id, vm_id, scsi_slot, serial, delete_with_vm) values ($1, 'volume', 10, $2, $3, $4, $5, $6)")
-            .bind(v)
-            .bind(class)
-            .bind(vm)
-            .bind(slot)
-            .bind(format!("sn-{name}"))
-            .bind(with_vm)
+    for (slot, volume_id, owner_vmid, delete) in
+        [(1i16, KEEP, 10002, false), (2, DROP, 10003, true)]
+    {
+        let id = Uuid::now_v7();
+        let name = format!("vol-{slot}");
+        let status = json!({
+            "placement": {"storage_id": storage, "node": NODE, "storage": "local-lvm",
+                          "owner_vmid": owner_vmid, "volume_id": volume_id},
+            "disk_created_at": "2026-01-01T00:00:00Z"
+        });
+        sqlx::query("insert into vmids (vmid, purpose) values ($1, 'volume')")
+            .bind(owner_vmid)
             .execute(pool)
             .await
-            .expect("volume");
-        ids.push(v);
+            .unwrap();
+        sqlx::query(
+            "insert into resources (id, project_id, kind, name, phase, status, observed_generation)
+             values ($1, $2, 'volume', $3, 'ready', $4, 1)",
+        )
+        .bind(id)
+        .bind(project)
+        .bind(&name)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into volumes (id, size_gib, storage_class_id, storage_id, vm_id, scsi_slot,
+                                  serial, delete_with_vm)
+             values ($1, 10, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(class)
+        .bind(storage)
+        .bind(vm)
+        .bind(slot)
+        .bind(name)
+        .bind(delete)
+        .execute(pool)
+        .await
+        .unwrap();
+        ids.push(id);
     }
     (ids[0], ids[1])
 }
 
-async fn count(pool: &sqlx::PgPool, sql: &'static str, id: Uuid) -> i64 {
-    sqlx::query_scalar(sql)
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .expect("count")
+fn attached_disks(f: &FakePve, lose_on_destroy: Option<u32>) {
+    pool_member(f, 10001);
+    f.on(
+        "GET",
+        CONFIG,
+        json!({"tags":TAG,"digest":"abc","scsi0":BOOT,"scsi1":KEEP,"scsi2":DROP}),
+    );
+    f.on(
+        "GET",
+        &format!("{GUEST}/status/current"),
+        json!({"status":"stopped"}),
+    );
+    f.on("PUT", CONFIG, json!(null));
+    f.on("DELETE", GUEST, json!(UPID));
+    f.on(
+        "GET",
+        "/cluster/resources",
+        json!([{"type":"qemu","node":NODE,"vmid":10001}]),
+    );
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type":"cluster","quorate":1}]),
+    );
+    f.on("GET", "/access/permissions", json!({"/vms":{"VM.Audit":1}}));
+    f.on(
+        "GET",
+        "/nodes/node-1/storage/local-lvm/status",
+        json!({"type":"lvmthin","shared":0}),
+    );
+    f.volume_storage(
+        [(BOOT, 10001), (KEEP, 10002), (DROP, 10003)]
+            .map(|(volid, vmid)| json!({"volid":volid,"vmid":vmid,"content":"images"}))
+            .into(),
+        lose_on_destroy,
+    );
+    task_ok(f);
+    // nextid verifies the volume owner each time; the fake ignores the query.
+    // Use a route keyed by the full query so each reservation has its own reply.
+    for vmid in [10001, 10002, 10003] {
+        f.on("GET", &format!("/cluster/nextid?vmid={vmid}"), json!(vmid));
+    }
+}
+
+async fn detached_phase(pool: &sqlx::PgPool, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as(
+        "select r.phase::text, r.error_reason from resources r join volumes v on v.id = r.id
+         where r.id = $1 and v.vm_id is null and v.scsi_slot is null",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn delete_jobs(pool: &sqlx::PgPool, id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from jobs j join operations o on o.id = j.operation_id
+         where j.resource_id = $1 and o.action = 'delete' and j.job_type = 'reconcile'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
-async fn delete_retry_after_a_failure_leaks_nothing() {
-    let Some((_test, db)) = test_db().await else {
-        return;
-    };
+async fn delete_keeps_data_volumes_and_queues_opted_in_volume_once_after_retry() {
+    let (_test, db) = test_db()
+        .await
+        .expect("volume deletion regression needs Postgres");
     let pool = db.pool();
     let (f, addr) = FakePve::start().await;
     let ctx = VmCtx::new(pool.clone(), client_for(addr));
-    let vmid = 10001u32;
     let (id, _) = seed_vm(pool).await;
     let (keep, drop) = seed_volumes(pool, id).await;
-    pool_member(&f, vmid);
-    vm_config(&f, vmid);
-    f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
-    task_ok(&f);
+    attached_disks(&f, None);
 
-    // Inject a failure on the last step of the database phase.
+    // A failure after Proxmox destroy rolls back the database cleanup and job.
     sqlx::query("create function boom() returns trigger language plpgsql as $$ begin raise exception 'injected'; end $$")
-        .execute(pool)
-        .await
-        .expect("fn");
+        .execute(pool).await.unwrap();
     sqlx::query("create trigger boom before delete on vmids for each row execute function boom()")
         .execute(pool)
         .await
-        .expect("trigger");
+        .unwrap();
 
     let first = VmProvider.delete_inner(&ctx, id).await;
-    assert!(first.is_err(), "the injected failure is propagated");
-    // All or nothing: nothing was changed by the failed attempt.
-    assert_eq!(
-        count(
-            pool,
-            "select count(*) from virtual_machines where id = $1",
-            id
-        )
-        .await,
-        1
-    );
-    assert_eq!(
-        count(pool, "select count(*) from resources where id = $1", drop).await,
-        1
-    );
-    assert_eq!(
-        count(pool, "select count(*) from volumes where vm_id = $1", id).await,
-        2
-    );
+    assert!(matches!(first, Err(Error::Ipam(_))), "{first:?}");
+    assert_eq!(delete_jobs(pool, drop).await, 0);
+    let still_attached: i64 = sqlx::query_scalar("select count(*) from volumes where vm_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(still_attached, 2);
 
     sqlx::query("drop trigger boom on vmids")
         .execute(pool)
         .await
-        .expect("drop trigger");
-    VmProvider
-        .delete_inner(&ctx, id)
-        .await
-        .expect("retry finishes the cleanup");
+        .unwrap();
+    VmProvider.delete_inner(&ctx, id).await.unwrap();
+    VmProvider.delete_inner(&ctx, id).await.unwrap();
 
-    assert_eq!(
-        count(
-            pool,
-            "select count(*) from virtual_machines where id = $1",
-            id
-        )
-        .await,
-        0
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 3);
+    for request in &mutations[..2] {
+        assert_eq!(request.method, Method::PUT);
+        assert_eq!(request.path, CONFIG);
+    }
+    assert!(
+        mutations[..2]
+            .iter()
+            .any(|r| r.body.contains("delete=scsi1"))
     );
+    assert!(
+        mutations[..2]
+            .iter()
+            .any(|r| r.body.contains("delete=scsi2"))
+    );
+    assert!(mutations[..2].iter().all(|r| r.body.contains("digest=abc")));
+    assert_eq!(mutations[2].method, Method::DELETE);
+    assert_eq!(mutations[2].path, GUEST);
+
+    let content = ctx
+        .pve
+        .storage_content(NODE, "local-lvm", None)
+        .await
+        .unwrap();
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("select count(*) from vmids where vmid = 10001")
-            .fetch_one(pool)
+        content
+            .iter()
+            .map(|disk| disk.volid.as_str())
+            .collect::<Vec<_>>(),
+        [KEEP, DROP]
+    );
+    let vmids: Vec<i32> =
+        sqlx::query_scalar("select vmid from vmids where vmid >= 10001 order by vmid")
+            .fetch_all(pool)
             .await
-            .expect("count"),
-        0,
-        "VMID released"
-    );
-    assert_eq!(
-        count(pool, "select count(*) from volumes where id = $1", drop).await,
-        0
-    );
-    assert_eq!(
-        count(pool, "select count(*) from resources where id = $1", drop).await,
-        0,
-        "no orphan resources row"
-    );
-    assert_eq!(
-        count(pool, "select count(*) from resources where id = $1", id).await,
-        1,
-        "engine owns the VM resources row"
-    );
-    assert_eq!(
-        count(
-            pool,
-            "select count(*) from volumes where id = $1 and vm_id is null and scsi_slot is null",
-            keep
-        )
-        .await,
-        1,
-        "kept volume survives detached"
-    );
+            .unwrap();
+    assert_eq!(vmids, [10002, 10003]);
+    assert_eq!(detached_phase(pool, keep).await, ("ready".into(), None));
+    assert_eq!(detached_phase(pool, drop).await, ("deleting".into(), None));
+    assert_eq!(delete_jobs(pool, keep).await, 0);
+    assert_eq!(delete_jobs(pool, drop).await, 1);
 }
 
 #[tokio::test]
-async fn delete_fails_closed_while_a_kept_volume_is_attached_in_proxmox() {
-    let Some((_test, db)) = test_db().await else {
-        return;
-    };
+async fn delete_marks_missing_backing_disk_failed() {
+    let (_test, db) = test_db()
+        .await
+        .expect("volume deletion regression needs Postgres");
     let pool = db.pool();
     let (f, addr) = FakePve::start().await;
     let ctx = VmCtx::new(pool.clone(), client_for(addr));
-    let vmid = 10001u32;
     let (id, _) = seed_vm(pool).await;
-    let (_keep, _drop) = seed_volumes(pool, id).await;
-    pool_member(&f, vmid);
-    f.on(
-        "GET",
-        &format!("/nodes/{NODE}/qemu/{vmid}/config"),
-        json!({"name": "vm-10001", "cores": 2, "tags": TAG, "scsi1": "local-lvm:vm-10001-disk-1"}),
+    let (keep, _) = seed_volumes(pool, id).await;
+    attached_disks(&f, Some(10002));
+    VmProvider.delete_inner(&ctx, id).await.unwrap();
+
+    let (phase, reason) = detached_phase(pool, keep).await;
+    assert_eq!(phase, "error");
+    assert_eq!(
+        reason.unwrap(),
+        format!("Backing disk missing after Virtual Machine deletion: {KEEP}")
     );
-    f.on("DELETE", &format!("/nodes/{NODE}/qemu/{vmid}"), json!(UPID));
-    task_ok(&f);
+    let reservation: bool = sqlx::query_scalar(
+        "select exists(select 1 from vmids where vmid = 10002 and purpose = 'volume')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(reservation);
+}
+
+#[tokio::test]
+async fn delete_refuses_to_destroy_guest_when_detach_fails() {
+    let (_test, db) = test_db()
+        .await
+        .expect("volume deletion regression needs Postgres");
+    let pool = db.pool();
+    let (f, addr) = FakePve::start().await;
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let (id, _) = seed_vm(pool).await;
+    seed_volumes(pool, id).await;
+    attached_disks(&f, None);
+    f.on_status("PUT", CONFIG, 409, json!({"message":"digest mismatch"}));
 
     let out = VmProvider.delete_inner(&ctx, id).await;
     assert!(
-        matches!(out, Err(Error::KeptVolumeAttached { .. })),
+        matches!(
+            out,
+            Err(Error::Volume(nephos_prov_volume::Error::Pve(
+                pve_client::Error::Api { status: 409, .. }
+            )))
+        ),
         "{out:?}"
     );
-    assert_eq!(f.mutation_count(), 0, "nothing was sent to Proxmox");
-    assert_eq!(
-        count(
-            pool,
-            "select count(*) from virtual_machines where id = $1",
-            id
-        )
-        .await,
-        1
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(mutations[0].method, Method::PUT);
+    assert_eq!(mutations[0].path, CONFIG);
+}
+
+#[tokio::test]
+async fn delete_waits_for_independently_deleted_volume_row() {
+    let (_test, db) = test_db()
+        .await
+        .expect("volume deletion regression needs Postgres");
+    let pool = db.pool();
+    let (f, addr) = FakePve::start().await;
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let (id, vmid) = seed_vm(pool).await;
+    let (_, drop) = seed_volumes(pool, id).await;
+    attached_disks(&f, None);
+    sqlx::query("update volumes set storage_id = null where id = $1")
+        .bind(drop)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("update resources set status = '{}' where id = $1")
+        .bind(drop)
+        .execute(pool)
+        .await
+        .unwrap();
+    vm_status_running(&f, vmid);
+    let invalid = VmProvider.delete_inner(&ctx, id).await;
+    assert!(matches!(
+        invalid,
+        Err(Error::Volume(nephos_prov_volume::Error::Attachment(volume))) if volume == drop
+    ));
+    assert!(
+        f.mutations().is_empty(),
+        "unverified identity leaves the guest running"
     );
+
+    // Simulate guest destruction and a volume delete that cleared placement
+    // before the engine finalized the resource row.
+    f.on("GET", "/pools/nephos", json!({"members":[]}));
+    sqlx::query("update resources set deleting_at = now() where id = $1")
+        .bind(drop)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let mut resource = stopped_resource(id);
+    resource.status.vmid = vmid;
+    let outcome = nephos_core::provider::Provider::delete(&VmProvider, &ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Wait(..)), "{outcome:?}");
+
+    sqlx::query("delete from resources where id = $1")
+        .bind(drop)
+        .execute(pool)
+        .await
+        .unwrap();
+    VmProvider.delete_inner(&ctx, id).await.unwrap();
+    assert!(f.mutations().is_empty());
 }

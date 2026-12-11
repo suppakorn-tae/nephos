@@ -10,12 +10,14 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 nephos-core.workspace = true
+nephos-engine.workspace = true
 nephos-ipam.workspace = true
 pve-client.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tracing.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
 
