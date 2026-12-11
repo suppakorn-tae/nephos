@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 use super::*;
 
+mod quarantine;
+
 /// A migrated test database whose connections skip foreign-key checks, so a
 /// test inserts only the rows IPAM reads (the keys are not what is tested).
 pub(crate) async fn setup() -> Option<(TestDatabase, PgPool)> {

@@ -4,7 +4,7 @@ use super::create::create_and_start;
 use super::*;
 
 impl Fixture {
-    async fn memory_mib(&self) -> Option<i32> {
+    pub(super) async fn memory_mib(&self) -> Option<i32> {
         sqlx::query_scalar("select memory_mib from vpc_gateways where id = $1")
             .bind(self.id)
             .fetch_one(&self.pool)
@@ -52,8 +52,8 @@ async fn defaults_to_128_without_a_setting() {
 #[tokio::test]
 async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     let mut calls = create_and_start("node-1");
-    calls.truncate(3);
-    calls.push(Call::Task("vzcreate", Some("ERROR: boom")));
+    calls.truncate(2);
+    calls.push(Call::Task("vzcreate", None));
     let Some(f) = Fixture::new(calls).await else {
         return;
     };
@@ -64,18 +64,25 @@ async fn a_retry_keeps_the_stored_size_after_the_setting_changes() {
     f.subnet("10.10.40.0/24", "vneta", false).await;
     let mut r = f.resource().await;
     let first = GatewayProvider.reconcile(&f.ctx(), &mut r).await;
-    assert!(matches!(first, Outcome::Failed(_)), "{first:?}");
+    assert!(matches!(first, Outcome::Wait(..)), "{first:?}");
     assert_eq!(f.memory_mib().await, Some(256));
 
     nephos_store::set_setting(&f.pool, "network.gateway_memory_mib", "512")
         .await
         .unwrap();
+    // The first create finishes, but another actor removes it before the retry.
+    f.pve.push([
+        Call::Task("vzcreate", Some("OK")),
+        Call::Find(None),
+        Call::Create("node-1"),
+        Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, None),
+    ]);
     // The template is already stored, so the retry skips `ensure_appliance`.
-    f.pve.push(create_and_start("node-1").into_iter().skip(1));
-    assert_eq!(
-        GatewayProvider.reconcile(&f.ctx(), &mut r).await,
-        watching()
-    );
+    f.pve.push(create_and_start("node-1").into_iter().skip(3));
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R6'' ")));
+    assert_eq!(f.reconcile(&mut r).await, watching());
     let created = f.pve.created();
     assert_eq!(created.len(), 2);
     assert_eq!(created[1].memory_mib, Some(256));

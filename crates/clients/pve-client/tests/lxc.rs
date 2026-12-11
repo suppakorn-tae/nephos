@@ -56,6 +56,26 @@ async fn create_sends_the_guard_pool_and_tag_and_is_retry_safe() {
 }
 
 #[tokio::test]
+async fn create_prepares_the_guarded_post_only_after_a_successful_pool_lookup() {
+    let f = Fake::start().await;
+    let c = f.client();
+    let req = create();
+    f.on_status("GET", "/pools/nephos", 503, json!(null));
+    assert!(matches!(
+        c.prepare_lxc_create(&req).await,
+        Err(Error::Api { status: 503, .. })
+    ));
+    assert!(f.mutations().is_empty());
+
+    f.pool_of("lxc", &[]);
+    f.on_status("POST", "/nodes/node-1/lxc", 503, json!(null));
+    let post = c.prepare_lxc_create(&req).await.unwrap().unwrap();
+    assert!(f.mutations().is_empty());
+    assert!(matches!(post.await, Err(Error::Api { status: 503, .. })));
+    assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
 async fn create_sends_cpuunits() {
     let f = Fake::start().await;
     f.pool_of("lxc", &[]);
@@ -267,5 +287,58 @@ async fn delete_twice_gives_the_same_result() {
 
     f.pool_of("lxc", &[]);
     assert_eq!(c.delete_lxc(10_100).await.unwrap(), None);
+    assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn delete_distinguishes_a_preflight_503_from_a_delete_503() {
+    let f = Fake::start().await;
+    let c = f.client();
+    f.on_status("GET", "/pools/nephos", 503, json!(null));
+    assert!(matches!(
+        c.delete_lxc(10_100).await.unwrap_err(),
+        Error::LxcDeletePreflight(source) if matches!(*source, Error::Api { status: 503, .. })
+    ));
+    assert!(f.mutations().is_empty());
+
+    f.lxc(10_100, TAG, false).pool_of("lxc", &[10_100]);
+    f.on_status("GET", "/nodes/node-1/lxc/10100/config", 503, json!(null));
+    assert!(matches!(
+        c.delete_lxc(10_100).await.unwrap_err(),
+        Error::LxcDeletePreflight(source) if matches!(*source, Error::Api { status: 503, .. })
+    ));
+    assert!(f.mutations().is_empty());
+
+    f.lxc(10_100, TAG, false);
+    f.on_status("DELETE", "/nodes/node-1/lxc/10100", 503, json!(null));
+    let delete = c.prepare_lxc_delete(10_100).await.unwrap().unwrap();
+    assert!(f.mutations().is_empty());
+    assert!(matches!(
+        delete.await.unwrap_err(),
+        Error::Api { status: 503, .. }
+    ));
+    assert_eq!(f.mutations().len(), 1);
+
+    f.on("DELETE", "/nodes/node-1/lxc/10100", json!(UPID));
+    assert_eq!(c.delete_lxc(10_100).await.unwrap().unwrap().as_str(), UPID);
+}
+
+#[tokio::test]
+async fn prepare_stop_retries_status_reads_without_sending_a_post() {
+    let f = Fake::start().await;
+    let c = f.client();
+    f.lxc(10_100, TAG, true).pool_of("lxc", &[10_100]);
+    let status_path = "/nodes/node-1/lxc/10100/status/current";
+    for code in [404, 503] {
+        f.on_status("GET", status_path, code, json!(null));
+        assert!(matches!(c.prepare_lxc_stop(10_100).await,
+            Err(Error::Api { status, .. }) if status == code));
+        assert!(f.mutations().is_empty());
+    }
+    f.on("GET", status_path, json!({"status":"running"}));
+    f.on("POST", "/nodes/node-1/lxc/10100/status/stop", json!(UPID));
+    let stop = c.prepare_lxc_stop(10_100).await.unwrap().unwrap();
+    assert!(f.mutations().is_empty());
+    assert_eq!(stop.await.unwrap().as_str(), UPID);
     assert_eq!(f.mutations().len(), 1);
 }

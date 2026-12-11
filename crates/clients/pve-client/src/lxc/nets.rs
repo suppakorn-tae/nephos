@@ -1,6 +1,7 @@
 //! A container's network legs: `GET/PUT /nodes/{node}/lxc/{vmid}/config` `netN`.
 
 use std::collections::BTreeMap;
+use std::{future::Future, pin::Pin};
 
 use reqwest::Method;
 use serde_json::Value;
@@ -9,6 +10,9 @@ use super::{Lxc, LxcNet};
 use crate::{Error, GuardViolation, PveClient, Result};
 
 const LIVE_DELETE_INDEX_LIMIT: usize = 10;
+
+/// A guarded network update that is sent only when awaited.
+pub type PreparedLxcNets<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 impl PveClient {
     /// The container's effective `netN` values, including pending changes, by index.
@@ -22,6 +26,18 @@ impl PveClient {
     /// Set changed `netN` values and remove extra legs in one request.
     /// Returns `true` after a successful PUT. Proxmox can queue changes for later.
     pub async fn set_lxc_nets(&self, vmid: u32, nets: &[LxcNet]) -> Result<bool> {
+        match self.prepare_lxc_nets(vmid, nets).await? {
+            Some(update) => update.await.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Read and guard the config before preparing a network update.
+    pub async fn prepare_lxc_nets(
+        &self,
+        vmid: u32,
+        nets: &[LxcNet],
+    ) -> Result<Option<PreparedLxcNets<'_>>> {
         let (lxc, effective_config) = self.read_lxc_net_config(vmid).await?;
         let current_config = self
             .get_lxc_net_config(&lxc, &[("current", "1".into())])
@@ -77,18 +93,20 @@ impl PveClient {
             form.push(("delete".into(), keys));
         }
         if form.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
 
         // Tie the PUT to the configuration whose tag and legs we checked.
         form.push(("digest".into(), digest.to_owned()));
-        self.send_owned(
-            Method::PUT,
-            &["nodes", &lxc.node, "lxc", &vmid.to_string(), "config"],
-            &form,
-        )
-        .await?;
-        Ok(true)
+        Ok(Some(Box::pin(async move {
+            self.send_owned(
+                Method::PUT,
+                &["nodes", &lxc.node, "lxc", &vmid.to_string(), "config"],
+                &form,
+            )
+            .await
+            .map(drop)
+        })))
     }
 
     async fn read_lxc_net_config(&self, vmid: u32) -> Result<(Lxc, BTreeMap<String, Value>)> {

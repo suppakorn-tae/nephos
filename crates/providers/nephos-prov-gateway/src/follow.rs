@@ -8,12 +8,47 @@ use nephos_core::provider::Outcome;
 use nephos_core::resource::{Phase, Resource};
 use nephos_store::gateways;
 use pve_client::LxcNet;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::steps::remove_found;
-use crate::{GatewayCtx, GatewaySpec, GatewayStatus};
+use crate::task::{TaskKind, pve_error, task_wait, transient_pve_error};
+use crate::teardown::{self, Target};
+use crate::{GatewayCtx, GatewaySpec, GatewayStatus, TEMPLATE_PREFIX, TEMPLATE_STORAGE};
+
+pub(crate) async fn ensure_template(
+    ctx: &GatewayCtx,
+    status: &mut GatewayStatus,
+    node: &str,
+) -> Result<(), Outcome> {
+    if status.template.is_some() {
+        return Ok(());
+    }
+    match ctx
+        .pve
+        .ensure_appliance(node, TEMPLATE_STORAGE, TEMPLATE_PREFIX)
+        .await
+    {
+        Ok((_, Some(upid))) => {
+            status.template_task = Some(upid.to_string());
+            Err(task_wait(TaskKind::Download))
+        }
+        Ok((volid, None)) => {
+            status.template = Some(volid);
+            Ok(())
+        }
+        Err(error) if transient_pve_error(&error) => {
+            tracing::warn!(%error, %node, "temporarily unable to ensure gateway template");
+            Err(Outcome::Wait(
+                "waiting for Proxmox appliance storage".into(),
+                Duration::from_secs(30),
+            ))
+        }
+        Err(error) => Err(Outcome::Failed(pve_error(
+            "could not ensure the gateway template",
+            error,
+        ))),
+    }
+}
 
 /// How often a ready gateway checks its container and legs. The engine has no
 /// resync of its own, and a `Done` resource is not reconciled again until its
@@ -36,21 +71,22 @@ pub(crate) fn note_missing(status: &mut GatewayStatus) {
     }
 }
 
-/// Removes a leftover container on `old_node` before the gateway is created
-/// on its new host. When the old host is unhealthy, its node is not touched:
-/// the leftover is removed by a later reconcile once the host is back.
+/// Proves the old placement gone before reusing its VMID on the selected host.
 pub(crate) async fn clear_leftover(
     ctx: &GatewayCtx,
+    id: Uuid,
     status: &mut GatewayStatus,
     vmid: u32,
-    old_node: &str,
+    old_node: Option<&str>,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    if !node_is_healthy(&ctx.pool, old_node).await? {
-        tracing::warn!(%old_node, vmid, "old gateway host unhealthy, leaving its container");
-        return Ok(());
+    if status.fallback_vmid != Some(vmid) {
+        teardown::mark_fallback(&ctx.pool, id, vmid)
+            .await
+            .map_err(db_failed)?;
+        status.fallback_vmid = Some(vmid);
     }
-    remove_found(ctx, status, vmid, deadline).await
+    teardown::remove(ctx, id, status, vmid, Target::Fallback(old_node), deadline).await
 }
 
 /// Points the container's legs at the VPC's live subnets and bumps the host
@@ -72,14 +108,19 @@ pub(crate) async fn sync_legs(
             .fetch_one(&ctx.pool)
             .await
             .map_err(db_failed)?;
-    if !pending {
-        mark_bump(&ctx.pool, id, true).await.map_err(db_failed)?;
-    }
-    let changed = ctx
+    let prepared = ctx
         .pve
-        .set_lxc_nets(vmid, legs)
+        .prepare_lxc_nets(vmid, legs)
         .await
-        .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))?;
+        .map_err(|error| crate::task::preflight_failed("read the gateway legs", error))?;
+    let changed = prepared.is_some();
+    if let Some(send) = prepared {
+        if !pending {
+            mark_bump(&ctx.pool, id, true).await.map_err(db_failed)?;
+        }
+        send.await
+            .map_err(|error| crate::task::pve_call_failed("update the gateway legs", error))?;
+    }
     let mut tx = ctx.pool.begin().await.map_err(db_failed)?;
     if pending || changed {
         gateways::bump_host_config(&mut *tx, host_id)
@@ -116,26 +157,6 @@ pub(crate) async fn stop_without_subnets(
     vmid: u32,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let upid = ctx
-        .pve
-        .stop_lxc(vmid)
-        .await
-        .map_err(|error| crate::task::pve_call_failed("stop the gateway container", error))?;
-    crate::task::run_task(ctx.pve.as_ref(), status, upid, deadline).await
-}
-
-/// Whether to attempt cleanup on `node`. A node without a host row is tried
-/// because there is no host health record indicating it should be skipped.
-async fn node_is_healthy(pool: &PgPool, node: &str) -> Result<bool, Outcome> {
-    let host: Option<Uuid> = sqlx::query_scalar("select id from hosts where pve_node = $1")
-        .bind(node)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| Outcome::Failed(database_error(error)))?;
-    let Some(host) = host else {
-        return Ok(true);
-    };
-    gateways::host_is_healthy(pool, host)
-        .await
-        .map_err(|error| Outcome::Failed(database_error(error)))
+    let upid = crate::task::send_power("stop", ctx.pve.prepare_lxc_stop(vmid).await).await?;
+    crate::task::run_task(ctx.pve.as_ref(), &mut status.task, upid, deadline).await
 }

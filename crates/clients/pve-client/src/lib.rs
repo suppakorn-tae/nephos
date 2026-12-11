@@ -53,7 +53,7 @@ pub use firewall::{
     RuleKind, RuleSpec, SecurityGroup, VmFirewallOptions, VnetFirewallOptions,
 };
 pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
-pub use lxc::{Lxc, LxcCreate, LxcNet};
+pub use lxc::{Lxc, LxcCreate, LxcNet, PreparedLxcCreate, PreparedLxcNets, PreparedLxcTask};
 pub use occupancy::VmidOccupancy;
 pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,

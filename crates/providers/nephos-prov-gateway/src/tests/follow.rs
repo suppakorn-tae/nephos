@@ -9,11 +9,12 @@ fn running(sync: bool) -> Vec<Call> {
         Call::Find(Some("node-1")),
         Call::State("running", None),
         Call::SetNets(sync),
+        Call::Find(Some("node-1")),
     ]
 }
 
 /// A gateway built on node-1 with one subnet, `vneta`.
-async fn built(
+pub(super) async fn built(
     more: impl IntoIterator<Item = Call>,
 ) -> Option<(Fixture, uuid::Uuid, Resource<GatewaySpec, GatewayStatus>)> {
     let mut calls = create_and_start("node-1");
@@ -77,7 +78,8 @@ async fn adding_a_subnet_adds_a_leg_and_bumps_the_host() {
 
 #[tokio::test]
 async fn a_failed_bump_after_a_leg_change_bumps_on_the_next_run() {
-    let Some((f, host, mut r)) = built(running(true).into_iter().chain(running(false))).await
+    let Some((f, host, mut r)) =
+        built(running(true).into_iter().take(3).chain(running(false))).await
     else {
         return;
     };
@@ -144,8 +146,8 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
         Call::State("running", Some("backup")),
     ]
     .into_iter()
-    .chain(running(true))
-    .chain(running(false))
+    .chain(running(true).into_iter().take(3))
+    .chain(running(false).into_iter().take(3))
     .chain([Call::Stop(true), Call::Task("vzstop", Some("OK"))])
     .chain([
         Call::Find(Some("node-1")),
@@ -153,9 +155,11 @@ async fn removing_the_last_subnet_stops_the_container_until_a_subnet_returns() {
         Call::SetNets(false),
         Call::Find(Some("node-1")),
         Call::State("stopped", None),
+        Call::Find(Some("node-1")),
         Call::Start(true),
         Call::Task("vzstart", Some("OK")),
         Call::SetNets(true),
+        Call::Find(Some("node-1")),
     ]);
     let Some((f, host, mut r)) = built(calls).await else {
         return;
@@ -215,25 +219,45 @@ async fn unchanged_subnets_send_no_update() {
 }
 
 #[tokio::test]
-async fn a_deleted_container_is_recreated() {
+async fn a_pool_only_miss_rebuilds_with_a_fresh_vmid_and_retires_the_old_one() {
+    let old = DEFAULT_VMID_MIN as u32;
     let Some((f, host, mut r)) = built([
-        Call::Find(None),
+        Call::FindVmid(old, None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::FindVmid(old, None),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
+        Call::FindVmid(old, None),
+        Call::Occupancy(old, VmidOccupancy::Occupied),
+        Call::FindVmid(old + 1, Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(false),
+        Call::FindVmid(old + 1, Some("node-1")),
     ])
     .await
     else {
         return;
     };
     assert_eq!(f.config_version(host).await, 1);
+    assert!(matches!(f.reconcile(&mut r).await,
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R6'' ")));
+    assert_eq!(f.pve.created().len(), 1);
+    assert_eq!(super::stale::stored_pair(&f).await.0, Some(old as i32));
     // The container was created with its legs: no leg update.
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(f.pve.created().len(), 2);
+    assert_eq!(f.pve.created()[1].vmid, old + 1);
     assert!(f.pve.set_nets().is_empty());
     assert!(r.status.created);
     // The agent is told about the new container.
     assert_eq!(f.config_version(host).await, 2);
+    let mut ctx = f.ctx();
+    ctx.test_now = Some(f.status().await.unproven_since[&old].0 + crate::quarantine::INTENT_SETTLE);
+    assert_eq!(GatewayProvider.reconcile(&ctx, &mut r).await, watching());
+    // Pool membership is absent, but the config still owns the VMID.
+    assert_eq!(super::stale::stored_pair(&f).await.0, Some(old as i32));
     f.pve.assert_finished();
 }
 
@@ -241,11 +265,14 @@ async fn a_deleted_container_is_recreated() {
 async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     let Some((f, host1, mut r)) = built([
         Call::Ensure("node-2", false),
-        // Left on the old node: no stop, no delete.
-        Call::Find(Some("node-1")),
         Call::Create("node-2"),
         Call::Task("vzcreate", Some("OK")),
+        // Left on the old node: no stop, no delete.
+        Call::FindVmid(DEFAULT_VMID_MIN as u32, Some("node-1")),
+        Call::State("stopped", None),
+        Call::Find(Some("node-2")),
         Call::State("running", None),
+        Call::Find(Some("node-2")),
     ])
     .await
     else {
@@ -255,15 +282,20 @@ async fn an_unhealthy_host_moves_the_gateway_without_touching_the_old_node() {
     f.put_in_maintenance(host1).await;
     assert_eq!(f.reconcile(&mut r).await, watching());
     assert_eq!(r.status.node.as_deref(), Some("node-2"));
+    assert_eq!(r.status.ct_vmid, Some(DEFAULT_VMID_MIN as u32 + 1));
     assert_eq!(f.pve.created().len(), 2);
     assert_eq!(f.placement().await.map(|p| p.1), Some(Some(host2)));
     assert_eq!(f.config_version(host2).await, 1);
     assert_eq!(f.config_version(host1).await, 1);
+    assert_eq!(
+        super::stale::stored_pair(&f).await,
+        (Some(DEFAULT_VMID_MIN), Some("node-1".into()))
+    );
     f.pve.assert_finished();
 }
 
 #[tokio::test]
-async fn a_permanent_error_removing_the_leftover_fails() {
+async fn a_delete_refusal_keeps_the_leftover_reserved() {
     let Some((f, _, mut r)) = built([
         Call::Find(Some("node-2")),
         Call::State("stopped", None),
@@ -276,8 +308,12 @@ async fn a_permanent_error_removing_the_leftover_fails() {
     f.host("node-2").await;
     assert!(matches!(
         f.reconcile(&mut r).await,
-        Outcome::Failed(error) if error.reason == "could not delete the gateway container"
+        Outcome::Wait(reason, _) if reason.as_str().starts_with("R7 ")
     ));
+    assert_eq!(
+        f.status().await.removals[&(DEFAULT_VMID_MIN as u32)],
+        crate::teardown::DestroyAttempt::Submitting
+    );
     f.pve.assert_finished();
 }
 
@@ -296,7 +332,7 @@ async fn a_transient_error_removing_the_leftover_waits() {
     assert_eq!(
         f.reconcile(&mut r).await,
         Outcome::Wait(
-            "waiting for Proxmox to delete the gateway container".into(),
+            "R7 waiting to confirm gateway delete submission".into(),
             Duration::from_secs(30),
         )
     );
@@ -312,9 +348,13 @@ async fn a_leftover_on_a_node_without_a_host_row_is_removed() {
         Call::Task("vzstop", Some("OK")),
         Call::Destroy(true),
         Call::Task("vzdestroy", Some("OK")),
+        Call::Occupancy(DEFAULT_VMID_MIN as u32, VmidOccupancy::Free),
+        Call::Find(None),
         Call::Create("node-1"),
         Call::Task("vzcreate", Some("OK")),
+        Call::Find(Some("node-1")),
         Call::State("running", None),
+        Call::Find(Some("node-1")),
     ])
     .await
     else {

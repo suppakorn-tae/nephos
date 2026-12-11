@@ -8,26 +8,30 @@ use nephos_core::resource::Resource;
 use nephos_ipam::gateway_leg_address;
 use nephos_proto::VPC_MTU;
 use nephos_store::gateways;
-use pve_client::{Error as PveError, GuardViolation, LxcCreate, LxcNet, PowerState, VmStatus};
+use pve_client::{LxcCreate, LxcNet, PowerState};
 use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
-use crate::follow;
 use crate::provider::database_error;
-use crate::task::{TaskKind, pve_call_failed, run_task};
+use crate::task::{preflight_failed, run_task, submission_wait};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
+use crate::{creation, follow, quarantine, stale, teardown};
 
-/// Steps 4-7: legs, create, start and host config.
 pub(crate) async fn provision(
     ctx: &GatewayCtx,
     r: &mut Resource<GatewaySpec, GatewayStatus>,
     node: &str,
     host_id: Uuid,
+    watch_stale: bool,
     deadline: Instant,
 ) -> Outcome {
     let id = r.id.as_uuid();
-    let (Some(vmid), Some(template)) = (r.status.ct_vmid, r.status.template.clone()) else {
+    let fresh = r.status.ct_vmid.is_none();
+    if watch_stale && !fresh {
+        stale::watch(ctx, id, &mut r.status).await;
+    }
+    let Some(template) = r.status.template.clone() else {
         return Outcome::Failed(UserError::new(
             "gateway allocation is incomplete",
             Some("retry the gateway".into()),
@@ -38,67 +42,103 @@ pub(crate) async fn provision(
         Err(error) => return Outcome::Failed(error),
     };
     let has_subnets = !subnets.is_empty();
-    if !has_subnets && !r.status.created {
+    if !has_subnets && (!r.status.created || r.status.ct_vmid.is_none()) {
+        if watch_stale && fresh {
+            stale::watch(ctx, id, &mut r.status).await;
+        }
         return waiting_for_subnet();
     }
 
-    let existing = match ctx.pve.find_lxc(vmid).await {
+    let existing = match quarantine::inspect_active(ctx, r).await {
         Ok(existing) => existing,
-        Err(error) => return pve_call_failed("find the gateway container", error),
+        Err(outcome) => return outcome,
     };
-    let create = match existing {
-        Some(lxc) if lxc.node == node => false,
+    let existing_vmid = match (r.status.ct_vmid, existing) {
+        (vmid, Some(lxc)) if lxc.node == node => vmid,
         _ if !has_subnets => return waiting_for_subnet(),
-        Some(lxc) => {
-            // A leftover from an earlier host. Remove it before creating here.
+        (Some(vmid), Some(prior)) => {
+            let old_node = Some(prior.node.as_str());
             if let Err(outcome) =
-                follow::clear_leftover(ctx, &mut r.status, vmid, &lxc.node, deadline).await
+                follow::clear_leftover(ctx, id, &mut r.status, vmid, old_node, deadline).await
             {
                 return outcome;
             }
-            true
+            None
         }
-        None => {
+        (Some(vmid), None)
+            if teardown::fallback_pending(&r.status)
+                && !teardown::has_destroy_proof(&r.status, vmid) =>
+        {
+            if let Err(outcome) =
+                follow::clear_leftover(ctx, id, &mut r.status, vmid, None, deadline).await
+            {
+                return outcome;
+            }
+            None
+        }
+        _ => {
             follow::note_missing(&mut r.status);
-            true
+            None
         }
     };
-    if create {
+    let (vmid, create) = if let Some(vmid) = existing_vmid {
+        (vmid, false)
+    } else {
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
         }
-        let storage = match gateways::default_storage(&ctx.pool, host_id).await {
-            Ok(Some(storage)) => storage,
-            Ok(None) => return no_default_storage(&ctx.pool, host_id).await,
-            Err(error) => return Outcome::Failed(database_error(error)),
+        let storage = match default_storage(&ctx.pool, host_id).await {
+            Ok(storage) => storage,
+            Err(outcome) => return outcome,
         };
         let size = match container_size(&ctx.pool, id).await {
             Ok(size) => size,
             Err(error) => return Outcome::Failed(database_error(error)),
         };
-        let mut req = LxcCreate::new(node, vmid, template)
-            .hostname(format!("gw-{zone}"))
-            .resources(CORES, size.memory_mib)
-            .cpuunits(size.cpuunits)
-            .swap(size.swap_mib)
-            .rootfs(storage, ROOTFS_GIB)
-            .tag("gateway");
-        for net in legs(&subnets) {
-            req = req.net(net);
-        }
-        let upid = match ctx.pve.create_lxc(&req).await {
-            Ok(upid) => upid,
-            Err(error) => return pve_call_failed("create the gateway container", error),
+        let nets = legs(&subnets);
+        let build = |vmid| {
+            let req = LxcCreate::new(node, vmid, template)
+                .hostname(format!("gw-{zone}"))
+                .resources(CORES, size.memory_mib)
+                .cpuunits(size.cpuunits)
+                .swap(size.swap_mib)
+                .rootfs(storage, ROOTFS_GIB)
+                .tag("gateway");
+            nets.into_iter().fold(req, LxcCreate::net)
         };
-        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status, upid, deadline).await {
-            return outcome;
+        let submitted = creation::submit(
+            ctx,
+            id,
+            host_id,
+            &mut r.status,
+            size.memory_mib,
+            build,
+            deadline,
+        )
+        .await;
+        if watch_stale && fresh {
+            stale::watch(ctx, id, &mut r.status).await;
         }
+        let (vmid, create) = match submitted {
+            Ok(submitted) => submitted,
+            Err(outcome) => return outcome,
+        };
+        (vmid, create)
+    };
+    let placement = if existing_vmid.is_none() {
+        require_selected_node(ctx, vmid, node).await
+    } else {
+        Ok(())
+    };
+    let state = ctx.pve.lxc_status(vmid).await;
+    if let Err(outcome) = placement {
+        return outcome;
     }
     r.status.created = true;
 
-    let state = match container_state(ctx, vmid).await {
+    let state = match state {
         Ok(state) => state,
-        Err(outcome) => return outcome,
+        Err(error) => return preflight_failed("read the gateway container status", error),
     };
     if let Some(lock) = state.lock {
         return if has_subnets {
@@ -107,16 +147,30 @@ pub(crate) async fn provision(
             waiting_for_subnet()
         };
     }
+    if let Err(outcome) = creation::confirm(&ctx.pool, id, &mut r.status, vmid).await {
+        return outcome;
+    }
     if has_subnets && state.power() != PowerState::Running {
+        let start = match ctx.pve.prepare_lxc_start(vmid).await {
+            Ok(start) => start,
+            Err(error) => return preflight_failed("start the gateway container", error),
+        };
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
         }
-        let upid = match ctx.pve.start_lxc(vmid).await {
-            Ok(upid) => upid,
-            Err(error) => return pve_call_failed("start the gateway container", error),
-        };
-        if let Err(outcome) = run_task(ctx.pve.as_ref(), &mut r.status, upid, deadline).await {
+        if let Err(outcome) = require_selected_node(ctx, vmid, node).await {
             return outcome;
+        }
+        if let Some(start) = start {
+            let upid = match start.await {
+                Ok(upid) => upid,
+                Err(error) => return submission_wait("start", error),
+            };
+            if let Err(outcome) =
+                run_task(ctx.pve.as_ref(), &mut r.status.task, Some(upid), deadline).await
+            {
+                return outcome;
+            }
         }
     }
 
@@ -135,6 +189,9 @@ pub(crate) async fn provision(
         }
     }
 
+    if has_subnets && let Err(outcome) = require_selected_node(ctx, vmid, node).await {
+        return outcome;
+    }
     if r.status.config_bumped_generation != Some(r.generation) {
         if let Err(error) = gateways::bump_host_config(&ctx.pool, host_id).await {
             return Outcome::Failed(database_error(error));
@@ -162,15 +219,9 @@ struct Size {
     swap_mib: u32,
 }
 
-/// Records the memory setting on the gateway row if it has none, then reads
-/// it back, so a retry after the setting changed keeps the stored size.
+/// Use the size recorded with create intent, or the current setting for a new create.
 async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
     let setting = nephos_store::gateway_memory_mib(pool).await?;
-    sqlx::query("update vpc_gateways set memory_mib = $2 where id = $1 and memory_mib is null")
-        .bind(id)
-        .bind(i32::try_from(setting).unwrap_or(i32::MAX))
-        .execute(pool)
-        .await?;
     let stored: Option<i32> =
         sqlx::query_scalar("select memory_mib from vpc_gateways where id = $1")
             .bind(id)
@@ -185,48 +236,18 @@ async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
     })
 }
 
-/// Stops and deletes container `vmid`, waiting on each task. A no-op when it
-/// is already gone.
-pub(crate) async fn remove_container(
-    ctx: &GatewayCtx,
-    status: &mut GatewayStatus,
-    vmid: u32,
-    deadline: Instant,
-) -> Result<(), Outcome> {
+async fn require_selected_node(ctx: &GatewayCtx, vmid: u32, node: &str) -> Result<(), Outcome> {
     match ctx.pve.find_lxc(vmid).await {
-        Ok(Some(_)) => remove_found(ctx, status, vmid, deadline).await,
-        Ok(None) => Ok(()),
-        Err(error) => Err(pve_call_failed("find the gateway container", error)),
+        Ok(Some(lxc)) if lxc.node == node => Ok(()),
+        Ok(_) => Err(Outcome::Wait(
+            "waiting for the gateway container on the selected host".into(),
+            Duration::from_secs(5),
+        )),
+        Err(error) => Err(preflight_failed(
+            "confirm the gateway container location",
+            error,
+        )),
     }
-}
-
-/// Stops and deletes container `vmid`, which was just found.
-pub(crate) async fn remove_found(
-    ctx: &GatewayCtx,
-    status: &mut GatewayStatus,
-    vmid: u32,
-    deadline: Instant,
-) -> Result<(), Outcome> {
-    let state = container_state(ctx, vmid).await?;
-    if let Some(lock) = state.lock {
-        // A create, start or delete is still running, e.g. after a lost
-        // checkpoint. Proxmox refuses other changes until it ends.
-        return Err(locked(&lock));
-    }
-    if state.power() != PowerState::Stopped {
-        let upid = ctx
-            .pve
-            .stop_lxc(vmid)
-            .await
-            .map_err(|error| pve_call_failed("stop the gateway container", error))?;
-        run_task(ctx.pve.as_ref(), status, upid, deadline).await?;
-    }
-    let upid = ctx
-        .pve
-        .delete_lxc(vmid)
-        .await
-        .map_err(|error| pve_call_failed("delete the gateway container", error))?;
-    run_task(ctx.pve.as_ref(), status, upid, deadline).await
 }
 
 /// Whether a reconcile of gateway `id` may still be running in another job.
@@ -270,11 +291,6 @@ pub(crate) async fn reconcile_running(
     .fetch_one(pool)
     .await
     .map_err(database_error)
-}
-
-/// Whether a failed task belongs to container removal, which delete reports.
-pub(crate) fn is_removal(task: &str) -> bool {
-    matches!(TaskKind::of(task), TaskKind::Stop | TaskKind::Destroy)
 }
 
 /// One leg per subnet at `.2`; only the first leg has a default gateway.
@@ -329,49 +345,45 @@ async fn load_subnets(
 
 /// Re-reads the deletion marker just before a create or start, so a
 /// reconcile that raced a delete does not bring the container back.
-async fn ensure_wanted(pool: &PgPool, id: Uuid) -> Result<(), Outcome> {
+pub(crate) async fn ensure_wanted(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> Result<(), Outcome> {
     let live: Option<bool> =
         sqlx::query_scalar("select deleting_at is null from resources where id = $1")
             .bind(id)
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await
             .map_err(|error| Outcome::Failed(database_error(error)))?;
     if live == Some(true) {
         Ok(())
     } else {
-        Err(Outcome::Wait(
-            "gateway deletion is in progress".into(),
-            Duration::from_secs(5),
-        ))
+        Err(deletion_in_progress())
     }
 }
 
-async fn no_default_storage(pool: &PgPool, host_id: Uuid) -> Outcome {
+pub(crate) fn deletion_in_progress() -> Outcome {
+    Outcome::Wait(
+        "gateway deletion is in progress".into(),
+        Duration::from_secs(5),
+    )
+}
+
+async fn default_storage(pool: &PgPool, host_id: Uuid) -> Result<String, Outcome> {
+    match gateways::default_storage(pool, host_id).await {
+        Ok(Some(storage)) => return Ok(storage),
+        Ok(None) => {}
+        Err(error) => return Err(Outcome::Failed(database_error(error))),
+    }
     let name: String = match sqlx::query_scalar("select name from hosts where id = $1")
         .bind(host_id)
         .fetch_one(pool)
         .await
     {
         Ok(name) => name,
-        Err(error) => return Outcome::Failed(database_error(error)),
+        Err(error) => return Err(Outcome::Failed(database_error(error))),
     };
-    Outcome::Failed(UserError::new(
+    Err(Outcome::Failed(UserError::new(
         format!("no default storage class on host {name}"),
         Some("set a default storage class".into()),
-    ))
-}
-
-/// The container's status. It was just found, so a guard refusal means it
-/// went away in between (a concurrent delete): re-check on the next run.
-async fn container_state(ctx: &GatewayCtx, vmid: u32) -> Result<VmStatus, Outcome> {
-    match ctx.pve.lxc_status(vmid).await {
-        Ok(state) => Ok(state),
-        Err(PveError::Guard(GuardViolation::NotInPool { .. })) => Err(Outcome::Wait(
-            "gateway container disappeared".into(),
-            Duration::from_secs(5),
-        )),
-        Err(error) => Err(pve_call_failed("read the gateway container status", error)),
-    }
+    )))
 }
 
 fn locked(lock: &str) -> Outcome {

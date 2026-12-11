@@ -12,11 +12,14 @@ use crate::storage::valid_volume_id;
 use crate::task::Upid;
 use crate::types::{PowerState, VmStatus};
 
+mod create;
 mod net;
 mod nets;
 mod power;
 
+pub use create::{PreparedLxcCreate, PreparedLxcTask};
 pub use net::LxcNet;
+pub use nets::PreparedLxcNets;
 
 /// A Nephos container that passed the guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub struct Lxc {
 pub struct LxcCreate {
     /// Node to create it on.
     pub node: String,
-    /// Container ID, allocated by the database before this call (ARC-03).
+    /// Container ID, allocated by the database before submission (ARC-03).
     pub vmid: u32,
     /// Template volume, e.g. `local:vztmpl/debian-13-standard_amd64.tar.zst`.
     pub ostemplate: String,
@@ -205,76 +208,51 @@ impl PveClient {
         self.guest_status(GuestKind::Lxc, &lxc.node, vmid).await
     }
 
-    /// Create an unprivileged container in the Nephos pool with the Nephos tag.
-    ///
-    /// Retry-safe: `None` when the container already exists. The container is
-    /// not started; call [`Self::start_lxc`] afterwards, which is also safe to
-    /// retry.
-    pub async fn create_lxc(&self, req: &LxcCreate) -> Result<Option<Upid>> {
-        self.guard().check_vmid(req.vmid)?;
-        req.validate()?;
-        if self.find_lxc(req.vmid).await?.is_some() {
-            return Ok(None);
-        }
-        let mut tags = vec![self.guard().tag().to_owned()];
-        for tag in &req.tags {
-            if tag != self.guard().tag() && !tags.contains(tag) {
-                tags.push(tag.clone());
-            }
-        }
-        let mut form: Vec<(String, String)> = vec![
-            ("vmid".into(), req.vmid.to_string()),
-            ("ostemplate".into(), req.ostemplate.clone()),
-            ("pool".into(), self.guard().pool().to_owned()),
-            ("tags".into(), tags.join(";")),
-            // NET-11 requires an unprivileged container.
-            ("unprivileged".into(), "1".into()),
-        ];
-        for (key, value) in [
-            ("hostname", req.hostname.clone()),
-            ("cores", req.cores.map(|v| v.to_string())),
-            ("cpuunits", req.cpuunits.map(|v| v.to_string())),
-            ("memory", req.memory_mib.map(|v| v.to_string())),
-            ("swap", req.swap_mib.map(|v| v.to_string())),
-            ("storage", req.storage.clone()),
-        ] {
-            if let Some(value) = value {
-                form.push((key.to_owned(), value));
-            }
-        }
-        if let (Some(storage), Some(gib)) = (&req.storage, req.rootfs_gib) {
-            form.push(("rootfs".into(), format!("{storage}:{gib}")));
-        }
-        for (i, net) in req.nets.iter().enumerate() {
-            form.push((format!("net{i}"), net.config(i)?));
-        }
-        let upid = self
-            .send_owned(reqwest::Method::POST, &["nodes", &req.node, "lxc"], &form)
-            .await?;
-        Ok(Some(upid_from(&upid)?))
-    }
-
     /// Start a Nephos container. `None` when it is already running.
     pub async fn start_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        self.power_lxc(vmid, "start", PowerState::Running).await
+        match self.prepare_lxc_start(vmid).await? {
+            Some(start) => start.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Guard the target and read its power state before preparing a start.
+    pub async fn prepare_lxc_start(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
+        self.prepare_lxc_power(vmid, "start", PowerState::Running)
+            .await
     }
 
     /// Stop a Nephos container. `None` when it is already stopped.
     pub async fn stop_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        self.power_lxc(vmid, "stop", PowerState::Stopped).await
+        match self.prepare_lxc_stop(vmid).await? {
+            Some(stop) => stop.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Guard the target and read its power state before preparing a stop.
+    pub async fn prepare_lxc_stop(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
+        self.prepare_lxc_power(vmid, "stop", PowerState::Stopped)
+            .await
     }
 
     /// Ask a Nephos container to shut down. `None` when it is already stopped.
     pub async fn shutdown_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
-        self.power_lxc(vmid, "shutdown", PowerState::Stopped).await
+        match self
+            .prepare_lxc_power(vmid, "shutdown", PowerState::Stopped)
+            .await?
+        {
+            Some(shutdown) => shutdown.await.map(Some),
+            None => Ok(None),
+        }
     }
 
-    async fn power_lxc(
+    async fn prepare_lxc_power(
         &self,
         vmid: u32,
-        action: &str,
+        action: &'static str,
         done_when: PowerState,
-    ) -> Result<Option<Upid>> {
+    ) -> Result<Option<PreparedLxcTask<'_>>> {
         let lxc = self.require_lxc(vmid).await?;
         if self
             .guest_status(GuestKind::Lxc, &lxc.node, vmid)
@@ -284,40 +262,59 @@ impl PveClient {
         {
             return Ok(None);
         }
-        let upid = self
-            .send(
-                reqwest::Method::POST,
-                &[
-                    "nodes",
-                    &lxc.node,
-                    "lxc",
-                    &vmid.to_string(),
-                    "status",
-                    action,
-                ],
-                &[],
-                &[],
-            )
-            .await?;
-        Ok(Some(upid_from(&upid)?))
+        Ok(Some(Box::pin(async move {
+            let upid = self
+                .send(
+                    reqwest::Method::POST,
+                    &[
+                        "nodes",
+                        &lxc.node,
+                        "lxc",
+                        &vmid.to_string(),
+                        "status",
+                        action,
+                    ],
+                    &[],
+                    &[],
+                )
+                .await?;
+            upid_from(&upid)
+        })))
     }
 
     /// Delete a Nephos container and its disks. `None` when it is already gone.
     /// A running container is refused by Proxmox; stop it first so a delete
     /// never hides a live gateway.
     pub async fn delete_lxc(&self, vmid: u32) -> Result<Option<Upid>> {
+        let prepared = self
+            .prepare_lxc_delete(vmid)
+            .await
+            .map_err(|error| match error {
+                Error::Guard(_) => error,
+                _ => Error::LxcDeletePreflight(Box::new(error)),
+            })?;
+        match prepared {
+            Some(delete) => delete.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Guard the target before preparing a DELETE. Returns `None` when absent.
+    pub async fn prepare_lxc_delete(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
         let Some(lxc) = self.find_lxc(vmid).await? else {
             return Ok(None);
         };
-        let upid = self
-            .send(
-                reqwest::Method::DELETE,
-                &["nodes", &lxc.node, "lxc", &vmid.to_string()],
-                &[("purge", "1".into())],
-                &[],
-            )
-            .await?;
-        Ok(Some(upid_from(&upid)?))
+        Ok(Some(Box::pin(async move {
+            let upid = self
+                .send(
+                    reqwest::Method::DELETE,
+                    &["nodes", &lxc.node, "lxc", &vmid.to_string()],
+                    &[("purge", "1".into())],
+                    &[],
+                )
+                .await?;
+            upid_from(&upid)
+        })))
     }
 }
 

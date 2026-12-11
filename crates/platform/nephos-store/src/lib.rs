@@ -133,13 +133,9 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .expect("count tables");
-        // v0.1 (68 tables from migrations/0001_init.sql) plus the one-row
-        // sdn_apply table added by AD-05, the agent_ca table added by
-        // issue #235 and the three TOTP tables added by issue #586.
-        assert_eq!(
-            tables.0, 73,
-            "v0.1: 68 + sdn_apply + agent_ca + 3 totp tables"
-        );
+        // 68 tables from 0001, plus sdn_apply, agent_ca, three TOTP
+        // tables and quarantined_vmids.
+        assert_eq!(tables.0, 74, "all migration tables");
 
         let enums: (i64,) = sqlx::query_as(
             "SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
