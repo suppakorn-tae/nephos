@@ -75,6 +75,7 @@ impl Reconciler {
 
         let mut terminal: Option<(OperationStatus, Option<OffsetDateTime>)> = None;
         for _ in 0..MAX_STEPS {
+            let started = OffsetDateTime::now_utc();
             let (step, wait_reason) = if self.read_only() {
                 tracing::debug!(resource = %resource.id, reason = READ_ONLY_REASON, "job waits");
                 (Step::Wait(RECHECK_AFTER), READ_ONLY_REASON)
@@ -84,7 +85,6 @@ impl Reconciler {
                     PROVIDER_WAIT_REASON,
                 )
             };
-            let started = OffsetDateTime::now_utc();
             match step {
                 Step::Done => {
                     resource.mark_observed();
