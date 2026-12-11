@@ -190,7 +190,11 @@ async fn replace_password(
     Ok(())
 }
 
-async fn lock_user(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+/// Takes the per-user row lock inside `tx`, so credential changes and
+/// session issuance serialise against each other. Shared with the sibling
+/// `users::totp` module, which must take the same lock before touching a
+/// user's credential-adjacent state.
+pub(super) async fn lock_user(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
     sqlx::query_scalar::<_, Uuid>("select id from users where id = $1 for no key update")
         .bind(user_id)
         .fetch_optional(&mut **tx)
@@ -219,6 +223,10 @@ async fn require_live_session(
     Ok(())
 }
 
+/// Ends every credential of `user_id` inside the caller's transaction: all
+/// sessions except `keep`, all API tokens, and the pending TOTP state
+/// (#589, AUTH-05/AUTH-06). `keep` is the session of the user changing
+/// their own password, which survives a self-service change.
 pub(super) async fn end_credentials(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -233,8 +241,37 @@ pub(super) async fn end_credentials(
     .bind(keep)
     .execute(&mut **tx)
     .await?;
+    invalidate_pending_totp(tx, user_id).await?;
     Ok(())
 }
+
+/// Deletes the user's pending TOTP state: the login challenge, the
+/// enrolment, then the seed only that enrolment referenced. The enrolment
+/// goes before its seed so the `on delete restrict` foreign key no longer
+/// blocks the seed's deletion. The active seed behind `users.totp_secret_id`
+/// is a different row and is never touched here, so a password reset keeps
+/// the enrolled factor, its last-used step and the recovery codes.
+async fn invalidate_pending_totp(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+    sqlx::query("delete from totp_login_challenges where user_id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    let pending_seed: Option<Uuid> =
+        sqlx::query_scalar("delete from totp_enrolments where user_id = $1 returning secret_id")
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some(seed) = pending_seed {
+        sqlx::query("delete from secrets where id = $1")
+            .bind(seed)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod totp_tests;
 
 #[cfg(test)]
 mod tests {
