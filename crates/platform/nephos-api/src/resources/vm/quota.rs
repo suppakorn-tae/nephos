@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::super::spec::{SpecError, invalid};
 
 /// The values a create or a resize adds to the project's used totals.
-pub(super) struct Usage {
+pub(crate) struct Usage {
     /// vCPUs the new or resized VM has.
     pub vcpu: i64,
     /// Memory of the new or resized VM, in MiB.
@@ -36,7 +36,7 @@ impl Usage {
 /// the second waits for the first to commit and then sees its VM in the
 /// used totals (issue #202). `resource_id` is excluded from the totals, so
 /// an update counts the new values, not new minus old.
-pub(super) async fn enforce(
+pub(crate) async fn enforce(
     conn: &mut PgConnection,
     resource_id: Uuid,
     delta: Usage,

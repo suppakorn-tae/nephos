@@ -47,7 +47,7 @@ pub use cloudinit::{
     CloudInitInput, PasswordHash, cloud_init, cloud_init_applied, cloud_init_update,
 };
 pub use configure::{ConfigureInput, configure_diff};
-pub use connect::connect_pve;
+pub use connect::{AdoptionReader, connect_pve};
 pub use error::{Error, Result};
 pub(crate) use lifecycle::sync_power_state;
 pub use mac::MacAddress;

@@ -20,7 +20,7 @@ mod handlers;
 mod spec;
 mod subnet;
 mod subnet_parse;
-mod vm;
+pub(crate) mod vm;
 mod volume;
 mod vpc;
 pub(crate) mod vpc_firewall;

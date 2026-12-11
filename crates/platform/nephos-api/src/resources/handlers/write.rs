@@ -165,6 +165,25 @@ pub async fn update_resource(
     if current.deleting_at.is_some() {
         return Err(Error::Conflict("the resource is being deleted").into());
     }
+    if kind == "vm" {
+        let adoption: Option<bool> =
+            sqlx::query_scalar("select status = 'confirmed' from adoptions where vm_id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match adoption {
+            Some(false) => {
+                return Err(Error::Conflict("Virtual Machine adoption is unresolved").into());
+            }
+            Some(true) if body.spec.is_some() => {
+                return Err(Error::Conflict(
+                    "spec changes to adopted Virtual Machines are unavailable",
+                )
+                .into());
+            }
+            _ => {}
+        }
+    }
     // The name is the only column a rename changes: no generation bump, no job.
     sqlx::query("update resources set name = coalesce($2, name), updated_at = now() where id = $1")
         .bind(id)

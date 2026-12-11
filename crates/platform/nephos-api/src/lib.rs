@@ -8,6 +8,7 @@ pub mod address_map;
 pub mod admin_hosts;
 pub mod admin_overview;
 pub mod admin_settings;
+pub mod adoptions;
 pub mod agent_config;
 pub mod agents;
 pub mod auth;
@@ -65,6 +66,7 @@ pub struct AppState {
     /// How the console proxy reaches Proxmox (VM-07). `None` until the
     /// server installs one; the console route then answers `503`.
     console: Option<Arc<dyn console::ConsoleBackend>>,
+    adoption_reader: Option<Arc<dyn nephos_prov_vm::AdoptionReader>>,
     /// Signs agent certificate requests at enrolment (AD-03). `None` until
     /// the server installs one; enrolment then answers `503`.
     agent_ca: Option<Arc<dyn agents::AgentCa>>,
@@ -113,6 +115,7 @@ impl AppState {
             secrets: SecretStore::from_env().ok(),
             kind_specs: resources::KindSpecs::new(),
             console: None,
+            adoption_reader: None,
             agent_ca: None,
             cluster_gate: None,
             cloudflare_api_base,
@@ -156,6 +159,28 @@ impl AppState {
     /// The console backend, if one is installed.
     pub fn console(&self) -> Option<&Arc<dyn console::ConsoleBackend>> {
         self.console.as_ref()
+    }
+
+    /// Overrides the read-only adoption provider.
+    #[must_use]
+    pub fn with_adoption_reader(mut self, reader: Arc<dyn nephos_prov_vm::AdoptionReader>) -> Self {
+        self.adoption_reader = Some(reader);
+        self
+    }
+
+    async fn adoption_reader(
+        &self,
+    ) -> Result<Arc<dyn nephos_prov_vm::AdoptionReader>, adoptions::AdoptionError> {
+        if let Some(reader) = &self.adoption_reader {
+            return Ok(reader.clone());
+        }
+        let secrets = self
+            .secrets()
+            .ok_or(adoptions::AdoptionError::Unavailable)?;
+        let client = nephos_prov_vm::connect_pve(self.db().pool(), secrets)
+            .await
+            .map_err(adoptions::provider_unavailable)?;
+        Ok(Arc::new(client))
     }
 
     /// The database handle.
@@ -220,6 +245,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_hosts::router(state.clone()))
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
+        .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))
         .merge(agents::router(state.clone()))
         .merge(connections::router(state.clone()))

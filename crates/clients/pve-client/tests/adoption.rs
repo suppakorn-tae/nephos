@@ -34,6 +34,7 @@ async fn lists_only_qemu_members_without_the_configured_tag() {
                 "name": "workstation",
                 "tags": "example",
                 "cores": 4,
+                "sockets": 2,
                 "memory": "current=4096",
                 "scsi0": "local-lvm:vm-9001-disk-0,size=32G",
                 "efidisk0": "local-lvm:vm-9001-disk-1,size=4M",
@@ -55,6 +56,7 @@ async fn lists_only_qemu_members_without_the_configured_tag() {
     assert_eq!(candidate.node, "node-1");
     assert_eq!(candidate.status, "running");
     assert_eq!(candidate.cores, Some(4));
+    assert_eq!(candidate.vcpu, Some(8));
     assert_eq!(candidate.memory_mib, Some(4096));
     assert_eq!(candidate.disks.len(), 2);
     assert_eq!(
