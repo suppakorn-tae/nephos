@@ -1,6 +1,7 @@
 // Profile page: name, time zone, theme, SSH keys (AUTH-07, UX-07, UX-09, KEY-03).
 
 import type { Metadata } from 'next';
+import Link from 'next/link';
 import { ProfilePageClient } from './profile-client';
 import { getCurrentUser } from '@/app/(auth)/sign-in/actions';
 
@@ -17,5 +18,14 @@ export default async function ProfilePage() {
     // it here too for defense in depth.
     return null;
   }
-  return <ProfilePageClient initialUser={user} />;
+  return (
+    <div className="flex flex-col gap-4">
+      <nav aria-label="Profile">
+        <Link href="/profile/tokens" className="rounded-sm text-sm text-accent-text underline">
+          API tokens
+        </Link>
+      </nav>
+      <ProfilePageClient initialUser={user} />
+    </div>
+  );
 }
