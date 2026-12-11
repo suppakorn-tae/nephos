@@ -10,6 +10,7 @@ import { signOut } from '@/app/(auth)/sign-in/actions';
 import { ADMIN_ITEM, DASHBOARD_ITEM, type NavGroup } from './nav';
 import { useProject } from './project-provider';
 import { TOP_BAR_FOCUS } from './styles';
+import { KeyboardShortcuts } from './keyboard-shortcuts';
 
 const ADMIN_PAGES = [
   ADMIN_ITEM,
@@ -23,6 +24,7 @@ const ADMIN_PAGES = [
 
 export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGroup[]; showAdmin: boolean }) {
   const [isOpen, setOpen] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const router = useRouter();
   const { projects, setProject } = useProject();
   const { resolvedTheme, setPreference } = useTheme();
@@ -33,12 +35,18 @@ export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGrou
     { id: 'action:create', label: 'Create Virtual Machine', run: () => router.push('/compute/virtual-machines/new') },
     ...projects.map((project) => ({ id: `project:${project.id}`, label: `Switch project: ${project.name}`, run: () => setProject(project.id) })),
     { id: 'action:theme', label: 'Toggle theme', run: () => setPreference(resolvedTheme === 'dark' ? 'light' : 'dark') },
+    { id: 'action:shortcuts', label: 'Keyboard shortcuts', run: () => setShowShortcuts(true) },
     { id: 'action:sign-out', label: 'Sign out', run: () => { void signOut(); } },
   ];
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (isOpen && event.key === 'Escape') {
+      const target = event.target;
+      const editable = target instanceof HTMLElement && (target.isContentEditable || !!target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
+      if (!isOpen && !showShortcuts && event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey && !editable && !document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+        event.preventDefault();
+        setShowShortcuts(true);
+      } else if (isOpen && event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         setOpen(false);
@@ -49,13 +57,14 @@ export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGrou
     }
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen]);
+  }, [isOpen, showShortcuts]);
 
   return (
     <>
       <Button aria-label="Open command palette" onPress={() => setOpen(true)} className={`h-12 cursor-pointer px-3 text-sm text-[#f2f4f8] data-[hovered]:bg-[#192036] ${TOP_BAR_FOCUS}`}>
         Search <span aria-hidden="true" className="ml-1 text-[#b6bfd1]">⌘K</span>
       </Button>
+      <KeyboardShortcuts isOpen={showShortcuts} onOpenChange={setShowShortcuts} />
       <Modal isOpen={isOpen} onOpenChange={setOpen}>
         <Dialog aria-label="Command palette" className="outline-none">
           <Autocomplete filter={contains}>
