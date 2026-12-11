@@ -25,6 +25,9 @@ use crate::row::{self, VmRow};
 use crate::spec::{VmPowerState, VmSpec, VmStatus};
 use crate::{VmCtx, VmProvider};
 
+mod adoption_prepare;
+#[cfg(test)]
+mod adoption_prepare_tests;
 pub(crate) mod adoption_spec;
 
 /// One GiB in bytes.

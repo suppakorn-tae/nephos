@@ -46,8 +46,8 @@ mod volume_disk;
 mod volume_storage;
 
 pub use adoption::{
-    AdoptionCandidate, AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionSourceIdentity,
-    ConfirmedAdoptionSource,
+    AdoptionCandidate, AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionNetwork,
+    AdoptionSourceIdentity, ConfirmedAdoptionSource,
 };
 pub use agent::{
     AgentExec, AgentExecStatus, AgentFilesystem, AgentInterface, AgentIpAddress, AgentOsInfo,

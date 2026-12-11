@@ -23,7 +23,7 @@ pub struct ConfirmedAdoptionSource {
     pub copy_identity: AdoptionCopyIdentity,
 }
 
-fn retirement_node(pool: &Pool, vmid: u32) -> Result<&str> {
+pub(super) fn retirement_node(pool: &Pool, vmid: u32) -> Result<&str> {
     let mut members = pool.members.iter().filter(|m| m.vmid == Some(vmid));
     let member = members.next().filter(|m| m.kind == "qemu");
     if members.next().is_none()

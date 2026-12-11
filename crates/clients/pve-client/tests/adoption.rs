@@ -1,6 +1,8 @@
 //! Prove adoption discovery stays inside the configured pool and is read-only.
 
 mod common;
+#[path = "adoption/prepare.rs"]
+mod prepare;
 
 use common::{Fake, SECRET};
 use pve_client::{Config, Error, Guard, GuardViolation, PveClient};

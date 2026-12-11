@@ -1178,6 +1178,8 @@ Moving an outside VM into a project; original stays until confirmed (UC-19, ADP-
 | `source_node` | `text` |  |  |  |  |
 | `source_identity` | `text` | yes |  |  | validated source identity; NULL for legacy rows |
 | `source_task_upid` | `text` | yes |  |  | source task identifier |
+| `copy_smbios_uuid` | `text` | yes |  |  | recorded destination SMBIOS UUID |
+| `copy_vmgenid` | `text` | yes |  |  | recorded destination generation ID |
 | `decision` | `text` | yes |  |  | confirm or rollback decision |
 | `method` | `text` |  |  |  |  |
 | `vm_id` | `uuid` | yes | FK U |  |  |

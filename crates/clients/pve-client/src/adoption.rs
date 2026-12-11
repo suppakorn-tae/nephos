@@ -11,7 +11,9 @@ use crate::types::Vm;
 use crate::{Error, GuardViolation, PveClient, Result, Upid, VmidOccupancy};
 use reqwest::Method;
 
+mod prepare;
 mod retire;
+pub use prepare::AdoptionNetwork;
 pub use retire::ConfirmedAdoptionSource;
 
 const SOURCE_VMIDS: std::ops::RangeInclusive<u32> = 100..=999_999_999;
@@ -203,66 +205,50 @@ impl PveClient {
         req: &AdoptionCloneRequest,
         upid: &Upid,
     ) -> Result<(Vm, AdoptionCopyIdentity)> {
-        let vmid = req.new_vmid;
-        self.guard().check_vmid(vmid)?;
-        let refuse = |why: &str| refuse_copy(vmid, why);
-        if !SOURCE_VMIDS.contains(&vmid)
-            || req.source_vmid == vmid
-            || req.adoption_id.is_nil()
-            || !valid_name(&req.name)
+        let (vm, identity) = self.read_copy_configuration(req, upid).await?;
+        if vm
+            .config
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            != format!("nephos-adoption:{}", req.adoption_id)
+            || vm.config.get("name").and_then(Value::as_str) != Some(&req.name)
         {
-            return Err(refuse("invalid destination identity"));
+            return Err(refuse_copy(vm.vmid, "destination identity does not match"));
         }
-        let parts: Vec<_> = upid.as_str().split(':').collect();
-        if parts.get(5) != Some(&"qmclone")
-            || parts.get(6) != Some(&req.source_vmid.to_string().as_str())
-        {
-            return Err(refuse("task is not a clone of the source"));
-        }
-        let task = self.task_status(upid).await?;
-        if task.status != "stopped" || task.exitstatus.as_deref() != Some("OK") {
-            return Err(refuse("clone task did not finish successfully"));
-        }
-        let node = self
-            .pool_member_node(GuestKind::Vm, vmid)
+        Ok((vm, identity))
+    }
+
+    /// Rewire a stopped copy after checking the task, marker and recorded identity.
+    /// Returns whether the marker still needs finalizing. A finalized copy is read-only.
+    pub async fn configure_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+        network: &AdoptionNetwork<'_>,
+    ) -> Result<bool> {
+        self.prepare_copy(req, upid, identity, network, true).await
+    }
+
+    /// Verify the final network, stopped state and ownership without writing.
+    pub async fn verify_prepared_adoption_copy(
+        &self,
+        req: &AdoptionCloneRequest,
+        upid: &Upid,
+        identity: &AdoptionCopyIdentity,
+        network: &AdoptionNetwork<'_>,
+    ) -> Result<()> {
+        if self
+            .prepare_copy(req, upid, identity, network, false)
             .await?
-            .ok_or_else(|| refuse("destination is not in the pool"))?;
-        let config: BTreeMap<String, Value> = self
-            .get(
-                &["nodes", &node, "qemu", &vmid.to_string(), "config"],
-                &[("current", "1".into())],
-            )
-            .await?;
-        let text = |key: &str| config.get(key).and_then(Value::as_str).unwrap_or("");
-        if text("description") != format!("nephos-adoption:{}", req.adoption_id)
-            || text("name") != req.name
         {
-            return Err(refuse("destination identity does not match"));
-        }
-        let digest = text("digest");
-        if digest.len() != 40
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-            || config.contains_key("lock")
-        {
-            return Err(refuse(
-                "destination digest is missing or destination is locked",
+            return Err(refuse_copy(
+                req.new_vmid,
+                "destination still has its adoption marker",
             ));
         }
-        let identity = AdoptionCopyIdentity {
-            smbios_uuid: smbios_uuid(text("smbios1"))
-                .ok_or_else(|| refuse("destination SMBIOS UUID is missing or invalid"))?,
-            vmgenid: uuid::Uuid::parse_str(text("vmgenid"))
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| refuse("destination vmgenid is missing or invalid"))?,
-        };
-        let vm = Vm {
-            vmid,
-            node,
-            tags: text("tags").to_owned(),
-            config,
-        };
-        Ok((vm, identity))
+        Ok(())
     }
 
     /// List QEMU members of the configured pool that lack the Nephos tag.
