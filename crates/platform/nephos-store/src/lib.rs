@@ -14,6 +14,7 @@
 pub mod alerts;
 pub mod audit;
 pub mod cloudflare;
+pub mod devices;
 mod error;
 pub mod events;
 pub mod gateways;

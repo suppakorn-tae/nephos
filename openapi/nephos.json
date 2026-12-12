@@ -1100,6 +1100,268 @@
         }
       }
     },
+    "/api/admin/devices": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/devices` — every registered device with its holder\nproject and attached Virtual Machine. Administrator-only; the check runs\nbefore anything else.",
+        "operationId": "list_devices",
+        "responses": {
+          "200": {
+            "description": "The devices, with their holder and attached VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may list devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/devices` — register one Proxmox-mapped device.\nIdempotent: the same mapping with the same values returns the stored\ndevice; a known mapping with different values is refused `409` and never\noverwrites the stored device.",
+        "operationId": "register_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDeviceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The registered device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The mapping or the name is empty",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may register devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No host with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A device is already registered for this mapping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/devices/{device_id}/access": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`PUT /api/admin/devices/{device_id}/access` — grant the device to one\nproject (DEV-03). One holder at a time (DEV-02): a device held by\nanother project is refused `409` and nothing is written. Idempotent:\ngranting a device the project already holds answers the same result.\nThe caller check runs before any mutation.",
+        "operationId": "grant_device_access",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "description": "The device to grant",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The device and its holder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may grant devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No device or no project with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The device is already granted to another project, or the project is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/devices/{device_id}/access/{project_id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`DELETE /api/admin/devices/{device_id}/access/{project_id}` — revoke the\ngrant (DEV-03). Idempotent: revoking a grant that is not there still\nanswers `204`. The device's attachment to a Virtual Machine is not\ntouched here (#790's step). The caller check runs before any mutation.",
+        "operationId": "revoke_device_access",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "description": "The device to revoke",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "The project that holds the device",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The grant is gone, or was never there"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may revoke device access",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/drift": {
       "get": {
         "tags": [
@@ -5328,6 +5590,62 @@
         }
       }
     },
+    "/api/projects/{id}/devices": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "`GET /api/projects/{id}/devices` — the devices the project may use\n(DEV-03): the Create VM device pick lists these and places the VM on the\ndevice's host. A device with no `vm_id` is free to pick. Project members\nonly; a non-member receives `404`, so the project's existence is not\nrevealed (ACC-01).",
+        "operationId": "project_devices",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The devices the project may use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project, or the caller is not a member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/members": {
       "get": {
         "tags": [
@@ -8765,6 +9083,80 @@
           }
         }
       },
+      "DeviceKind": {
+        "type": "string",
+        "description": "The kind of mapped hardware; mirrors the `device_kind` enum.",
+        "enum": [
+          "gpu",
+          "pci",
+          "usb"
+        ]
+      },
+      "DeviceView": {
+        "type": "object",
+        "description": "One device as the API returns it: the Proxmox-mapped record, the project\nthat holds it (at most one, DEV-02) and the Virtual Machine it is\nattached to, if any. A device with no `vm_id` is free to pick (DEV-03).",
+        "required": [
+          "id",
+          "host_id",
+          "pve_mapping",
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "holder_project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project that holds the device, or null when no project holds it."
+          },
+          "holder_project_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The holder project's name, or null when no project holds it."
+          },
+          "host_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The host that carries the device; a device pins its VM to this host."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The device id."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind",
+            "description": "The kind of hardware: `gpu`, `pci` or `usb`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "pve_mapping": {
+            "type": "string",
+            "description": "The Proxmox resource mapping id, e.g. `pci_0000:06:00.0` or `usb0`."
+          },
+          "vm_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Virtual Machine the device is attached to, or null when free."
+          },
+          "vm_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attached VM's display name, or null when the device is free."
+          }
+        }
+      },
       "DisableTotpRequest": {
         "type": "object",
         "required": [
@@ -9066,6 +9458,20 @@
           "public_key": {
             "type": "string",
             "description": "The public key in OpenSSH format."
+          }
+        }
+      },
+      "GrantAccessRequest": {
+        "type": "object",
+        "description": "The body of `PUT /api/admin/devices/{device_id}/access`: the project\nthat gets the device.",
+        "required": [
+          "project_id"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project that will hold the device."
           }
         }
       },
@@ -9669,6 +10075,35 @@
             ],
             "format": "double",
             "description": "Guest uptime, seconds."
+          }
+        }
+      },
+      "NewDeviceRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/admin/devices`: one Proxmox-mapped device to\nregister.",
+        "required": [
+          "host_id",
+          "pve_mapping",
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "host_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The host whose Proxmox node carries the mapping."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind",
+            "description": "The kind of hardware: `gpu`, `pci` or `usb`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "pve_mapping": {
+            "type": "string",
+            "description": "The Proxmox resource mapping id, e.g. `pci_0000:06:00.0` or `usb0`."
           }
         }
       },

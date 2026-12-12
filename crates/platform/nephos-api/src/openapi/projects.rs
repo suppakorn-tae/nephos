@@ -14,6 +14,7 @@ use utoipa::OpenApi;
         crate::projects::add_member,
         crate::projects::change_member_role,
         crate::projects::remove_member,
+        crate::devices::project_devices,
     ),
     components(schemas(
         crate::projects::ProjectView,
