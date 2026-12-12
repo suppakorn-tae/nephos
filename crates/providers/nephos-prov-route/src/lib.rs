@@ -22,6 +22,8 @@ use uuid::Uuid;
 pub struct RouteCtx {
     pub pool: PgPool,
     pub secrets: SecretStore,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 /// The authoritative route input lives in the subtype tables.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
@@ -146,7 +148,14 @@ async fn apply_vpc(
         .await
         .map_err(|_| ())?
         .ok_or(())?;
+    #[cfg(not(test))]
     let client = CfClient::new(token).map_err(|_| ())?;
+    #[cfg(test)]
+    let client = match &ctx.test_base_url {
+        Some(base) => CfClient::with_base_url(base, token),
+        None => CfClient::new(token),
+    }
+    .map_err(|_| ())?;
     // The stored tunnel ID must still identify the VPC's named tunnel.
     let name = nephos_store::vpc_tunnel::tunnel_name(vpc);
     let owned = client.find_tunnel(&account, &name).await.map_err(|_| ())?;

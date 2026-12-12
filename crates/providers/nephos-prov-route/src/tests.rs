@@ -239,3 +239,6 @@ fn tunnel_must_match_both_stored_id_and_vpc_ownership_name() {
     assert!(!owns_tunnel(Some(&tunnel), "owned", "nephos-other"));
     assert!(!owns_tunnel(None, "owned", "nephos-vpc"));
 }
+
+#[path = "rebuild_tests.rs"]
+mod rebuild_tests;
