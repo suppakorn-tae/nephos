@@ -79,7 +79,8 @@ These numbers are a starting point; they will be replaced by measured figures.
 
 On each Proxmox host that runs `nephos-node`, install `iputils-arping` and
 `strace` before starting or updating the agent. The agent uses `strace` to
-detect signals that `arping` handles internally during a duplicate address probe.
+verify that an ARP probe completed without an interruption before reporting
+the address as free.
 
 ```sh
 apt-get install iputils-arping strace

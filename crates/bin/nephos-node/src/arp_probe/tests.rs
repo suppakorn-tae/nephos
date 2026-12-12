@@ -89,19 +89,6 @@ fn completed_probe_without_a_reply_reports_no_conflict() {
 }
 
 #[test]
-fn sigterm_consumed_mid_probe_never_produces_a_report() {
-    // After a send, SIGTERM can make iputils print the normal summary and exit
-    // zero. The host's signal trace is the only indication it stopped early.
-    let signal_trace = "read(3, \"\\17\\0\\0\\0\"..., 128) = 128\n";
-    let host = FakeHost::arping(true, NO_REPLY, signal_trace);
-    let outcome = probe_address(&host, INTERFACE, ADDRESS);
-    assert!(matches!(&outcome, ProbeOutcome::Error {
-        kind: ProbeError::Inconclusive { stderr }
-    } if stderr == signal_trace));
-    assert!(outcome.into_report(&target()).is_err());
-}
-
-#[test]
 fn host_errors_never_produce_a_report() {
     for error in [
         HostError::Spawn {

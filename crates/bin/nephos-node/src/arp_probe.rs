@@ -75,8 +75,7 @@ pub(crate) fn probe_address(host: &dyn Host, interface: &str, address: Ipv4Addr)
         }
     };
 
-    // Require a normal DAD summary and empty stderr. RealHost also reports
-    // signals handled by arping on stderr, even when the status appears clean.
+    // RealHost checks for probe completion before passing through the DAD output.
     if output.stderr.is_empty() {
         let responses = summary_count(&output.stdout, "Received ", "response(s)");
         match (output.success, responses) {
