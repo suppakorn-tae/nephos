@@ -263,9 +263,7 @@ The stock Debian gateway currently provisions dnsmasq and cloudflared. Enable Ta
 
 ### Tailscale node key tracking on removal (#741)
 
-New enrollment attempts use a node-scoped key description, recorded by `node_scoped_key`, so removal can revoke a dispatched but unused key. Legacy nodes with an enrollment checkpoint and no such marker fail closed: their random key descriptions cannot be associated with the node after dispatch. An operator must resolve those keys before removal; the provider does not infer ownership from a shared tag. Network enrollment uses the same key description.
-
-New enrollment attempts use a node-scoped key description, recorded by `node_scoped_key`, so removal can revoke a dispatched but unused key. Legacy nodes with an enrollment checkpoint and no such marker fail closed: their random key descriptions cannot be associated with the node after dispatch. An operator must resolve those keys before removal; the provider does not infer ownership from a shared tag. Network enrollment must set the marker only when it uses the same key description.
+Machine and network enrollment use the same per-attempt key marker. Recovery compares the checkpoint and marker before updating a reservation. The marker survives handoff so removal can find and revoke a dispatched but unused key. Removal also recognizes the earlier node-scoped description when `node_scoped_key` is set. For older checkpoints with neither form of ownership evidence, an operator must resolve the key before removal.
 
 ### Existing Tailscale identities (#742)
 

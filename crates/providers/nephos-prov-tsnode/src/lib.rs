@@ -122,6 +122,7 @@ struct Machine {
     oauth_client_id: String,
     device_tag: String,
     node_scoped_key: bool,
+    key_attempt_marker: Option<String>,
     adopted: bool,
     adopt_device_id: Option<String>,
     adopt_hostname: Option<String>,
@@ -137,7 +138,8 @@ async fn reconcile(
 ) -> Result<Option<&'static str>, &'static str> {
     let machine: Machine = sqlx::query_as(
         "select t.node_type::text, t.vm_id, v.vmid, (r.deleting_at is not null) as vm_deleting,
-                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag, t.node_scoped_key, t.adopted, t.adopt_device_id, t.adopt_hostname
+                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag,
+                t.node_scoped_key, t.key_attempt_marker, t.adopted, t.adopt_device_id, t.adopt_hostname
          from tailscale_nodes t join tailscale_connections c on c.id = t.connection_id
          left join virtual_machines v on v.id = t.vm_id
          left join resources r on r.id = v.id where t.id = $1",
@@ -168,7 +170,15 @@ async fn reconcile(
     let hostname = format!("nephos-{}", id.simple());
     let client = ctx.client(&machine).await?;
     let checkpoint = machine.ts_hostname.as_deref();
-    if let Some(wait) = key_attempt::recover(&ctx.pool, id, &client, checkpoint).await? {
+    if let Some(wait) = key_attempt::recover(
+        &ctx.pool,
+        id,
+        &client,
+        checkpoint,
+        machine.key_attempt_marker.as_deref(),
+    )
+    .await?
+    {
         return Ok(Some(wait));
     }
     let devices = client

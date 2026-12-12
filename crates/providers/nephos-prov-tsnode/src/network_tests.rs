@@ -1,19 +1,20 @@
 //! Exercise network enrollment with PostgreSQL and a fake tailnet.
 
 use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
 };
 use nephos_store::TestDatabase;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::{TsnodeStatus, reconcile as dispatch};
@@ -24,11 +25,14 @@ struct Tailnet {
     key_requests: Arc<AtomicUsize>,
     visible: Arc<AtomicUsize>,
     live_keys: Arc<AtomicUsize>,
-    description: String,
+    descriptions: Arc<Mutex<Vec<String>>>,
+    pause_metadata: Arc<AtomicBool>,
+    metadata_read: Arc<Notify>,
+    resume_metadata: Arc<Notify>,
 }
 
 #[tokio::test]
-async fn lost_create_is_revoked_before_another_key_is_minted() {
+async fn lost_create_recovery_cannot_overwrite_a_new_reservation() {
     let db = match TestDatabase::new().await {
         Ok(db) => db,
         Err(error) => {
@@ -106,7 +110,10 @@ async fn lost_create_is_revoked_before_another_key_is_minted() {
         key_requests: Arc::default(),
         visible: Arc::default(),
         live_keys: Arc::default(),
-        description: key_attempt::description(node),
+        descriptions: Arc::default(),
+        pause_metadata: Arc::new(AtomicBool::new(true)),
+        metadata_read: Arc::default(),
+        resume_metadata: Arc::default(),
     };
     let app = Router::new()
         .route(
@@ -116,7 +123,7 @@ async fn lost_create_is_revoked_before_another_key_is_minted() {
         .route("/api/v2/tailnet/-/devices", get(devices))
         .route("/api/v2/tailnet/-/keys", get(keys).post(key))
         .route(
-            "/api/v2/tailnet/-/keys/fixture",
+            "/api/v2/tailnet/-/keys/{id}",
             get(key_metadata).delete(revoke),
         )
         .with_state(tailnet.clone());
@@ -153,33 +160,83 @@ async fn lost_create_is_revoked_before_another_key_is_minted() {
     assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
     assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
 
-    let checkpoint: (Option<String>, bool) =
-        sqlx::query_as("select ts_hostname, node_scoped_key from tailscale_nodes where id = $1")
+    let checkpoint = || {
+        sqlx::query_as::<_, (Option<String>, Option<String>, bool)>(
+            "select ts_hostname, key_attempt_marker, node_scoped_key from tailscale_nodes where id = $1",
+        )
             .bind(node)
             .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(checkpoint, (Some(tailnet.description.clone()), true));
+    };
+    let old = tailnet.descriptions.lock().unwrap()[0].clone();
+    assert_eq!(
+        checkpoint().await.unwrap(),
+        (Some(old.clone()), Some(old.clone()), true)
+    );
 
     let mut first_status = TsnodeStatus::default();
-    assert!(
-        dispatch(&ctx, node, &mut first_status)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(pull_key().await.unwrap().is_none());
-    assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
-    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
-    assert!(
-        dispatch(&ctx, node, &mut first_status)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 0);
+    let mut stale_status = TsnodeStatus::default();
+    let advance_to_replacement = async {
+        tailnet.metadata_read.notified().await;
+        assert_eq!(
+            dispatch(&ctx, node, &mut first_status).await,
+            Ok(Some(key_attempt::KEY_PENDING))
+        );
+        let (revoke, marker, _) = checkpoint().await.unwrap();
+        assert!(pull_key().await.unwrap().is_none());
+        assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
+        assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            dispatch(&ctx, node, &mut first_status).await,
+            Ok(Some(key_attempt::KEY_PENDING))
+        );
+        assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 0);
 
-    let key = pull_key().await.unwrap().expect("replacement key");
+        let replacement = key_attempt::reserve(pool, node, Some(&placement))
+            .await
+            .unwrap()
+            .unwrap();
+        tailnet.resume_metadata.notify_one();
+        (replacement, revoke, marker)
+    };
+    // One recovery holds the old metadata response while the other revokes
+    // that key and reserves a replacement.
+    let (stale, (replacement, revoke, marker)) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                dispatch(&ctx, node, &mut stale_status),
+                advance_to_replacement
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale, Ok(Some(key_attempt::KEY_PENDING)));
+    assert_ne!(old, replacement);
+    let expected = (Some(replacement.clone()), Some(replacement.clone()), true);
+    assert_eq!(checkpoint().await.unwrap(), expected);
+
+    let client = TsClient::with_base_url(
+        ctx.api_base.as_deref().unwrap(),
+        "-",
+        "test-client",
+        "test-secret",
+    )
+    .unwrap();
+    assert_eq!(
+        key_attempt::recover(pool, node, &client, revoke.as_deref(), marker.as_deref()).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+    assert_eq!(checkpoint().await.unwrap(), expected);
+    let key = key_attempt::mint(
+        pool,
+        node,
+        &client,
+        "tag:nephos",
+        &replacement,
+        &tailnet.hostname,
+    )
+    .await
+    .unwrap()
+    .expect("replacement key");
     assert_eq!(key.key, "fixture-join-key");
     assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 2);
     assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
@@ -226,7 +283,14 @@ async fn key(State(tailnet): State<Tailnet>, Json(body): Json<Value>) -> (Status
     );
     use time::format_description::well_known::Rfc3339;
 
-    assert_eq!(body["description"], tailnet.description);
+    let description = body["description"].as_str().unwrap();
+    assert!(description.starts_with("nephos-tsnode-"));
+    assert!(description.len() <= 50);
+    tailnet
+        .descriptions
+        .lock()
+        .unwrap()
+        .push(description.to_owned());
     assert_eq!(tailnet.live_keys.fetch_add(1, Ordering::Relaxed), 0);
     if tailnet.key_requests.fetch_add(1, Ordering::Relaxed) == 0 {
         // The key exists, but the create response does not contain it.
@@ -238,7 +302,7 @@ async fn key(State(tailnet): State<Tailnet>, Json(body): Json<Value>) -> (Status
     (
         StatusCode::CREATED,
         Json(json!({
-            "id":"fixture", "key":"fixture-join-key", "expires": expires,
+            "id":"2", "key":"fixture-join-key", "expires": expires,
         })),
     )
 }
@@ -247,16 +311,26 @@ async fn keys(State(tailnet): State<Tailnet>) -> Json<Value> {
     let keys = if tailnet.live_keys.load(Ordering::Relaxed) == 0 {
         json!([])
     } else {
-        json!([{ "id": "fixture" }])
+        json!([{ "id": tailnet.key_requests.load(Ordering::Relaxed).to_string() }])
     };
     Json(json!({ "keys": keys }))
 }
 
-async fn key_metadata(State(tailnet): State<Tailnet>) -> Json<Value> {
-    Json(json!({ "description": tailnet.description }))
+async fn key_metadata(State(tailnet): State<Tailnet>, Path(id): Path<usize>) -> Json<Value> {
+    let description = tailnet.descriptions.lock().unwrap()[id - 1].clone();
+    if tailnet.pause_metadata.swap(false, Ordering::Relaxed) {
+        tailnet.metadata_read.notify_one();
+        tailnet.resume_metadata.notified().await;
+    }
+    Json(json!({ "description": description }))
 }
 
-async fn revoke(State(tailnet): State<Tailnet>) -> StatusCode {
-    assert_eq!(tailnet.live_keys.swap(0, Ordering::Relaxed), 1);
-    StatusCode::NO_CONTENT
+async fn revoke(State(tailnet): State<Tailnet>, Path(id): Path<usize>) -> StatusCode {
+    if tailnet.key_requests.load(Ordering::Relaxed) == id
+        && tailnet.live_keys.swap(0, Ordering::Relaxed) == 1
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }

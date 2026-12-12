@@ -26,7 +26,15 @@ pub(super) async fn reconcile(
     }
     let client = ctx.client(node).await?;
     let checkpoint = node.ts_hostname.as_deref();
-    if let Some(wait) = key_attempt::recover(&ctx.pool, id, &client, checkpoint).await? {
+    if let Some(wait) = key_attempt::recover(
+        &ctx.pool,
+        id,
+        &client,
+        checkpoint,
+        node.key_attempt_marker.as_deref(),
+    )
+    .await?
+    {
         return Ok(Some(wait));
     }
     let hostname = format!("nephos-{}", id.simple());
