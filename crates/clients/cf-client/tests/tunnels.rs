@@ -207,3 +207,77 @@ async fn delete_propagates_connection_errors_before_deleting_tunnel() {
         Err(Error::Api { status: 403, .. })
     ));
 }
+
+#[tokio::test]
+async fn compare_and_write_exact_ingress_for_zero_one_and_many_routes() {
+    let live = Arc::new(Mutex::new(json!([])));
+    let observed = live.clone();
+    let snapshot = live.clone();
+    let fixture = Fixture::start(
+        Router::new().route(
+            CONFIG,
+            get(move || {
+                let live = live.clone();
+                async move { success(json!({"config": {"ingress": *live.lock().unwrap()}})) }
+            })
+            .put(move |Json(body): Json<Value>| {
+                let observed = observed.clone();
+                async move {
+                    *observed.lock().unwrap() = body["config"]["ingress"].clone();
+                    success(json!({"version": 1}))
+                }
+            }),
+        ),
+    )
+    .await;
+    let routes = [
+        Ingress {
+            hostname: "a.example.com".into(),
+            service: "http://10.10.40.1:80".into(),
+        },
+        Ingress {
+            hostname: "b.example.com".into(),
+            service: "https://10.10.40.2:443".into(),
+        },
+    ];
+    for count in 0..=2 {
+        let rules = &routes[..count];
+        fixture
+            .client
+            .put_ingress(ACCOUNT, ID, rules)
+            .await
+            .unwrap();
+        let expected = match count {
+            0 => json!([{ "service": "http_status:404" }]),
+            1 => {
+                json!([{ "hostname": "a.example.com", "service": "http://10.10.40.1:80" }, { "service": "http_status:404" }])
+            }
+            _ => {
+                json!([{ "hostname": "a.example.com", "service": "http://10.10.40.1:80" }, { "hostname": "b.example.com", "service": "https://10.10.40.2:443" }, { "service": "http_status:404" }])
+            }
+        };
+        assert_eq!(*snapshot.lock().unwrap(), expected);
+        assert!(
+            fixture
+                .client
+                .ingress_matches(ACCOUNT, ID, rules)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_configuration_fails_closed() {
+    let fixture = Fixture::start(
+        Router::new().route(CONFIG, get(|| async { success(json!({"config": {}})) })),
+    )
+    .await;
+    assert!(
+        fixture
+            .client
+            .ingress_matches(ACCOUNT, ID, &[])
+            .await
+            .is_err()
+    );
+}

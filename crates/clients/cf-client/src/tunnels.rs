@@ -57,6 +57,36 @@ impl CfClient {
         Ok(token)
     }
 
+    /// Check the complete remote ingress, including the final catch-all.
+    pub async fn ingress_matches(
+        &self,
+        account_id: &str,
+        tunnel_id: &str,
+        rules: &[Ingress],
+    ) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Configuration {
+            config: Config,
+        }
+        #[derive(Deserialize)]
+        struct Config {
+            ingress: Vec<Value>,
+        }
+        let (configuration, _): (Configuration, _) = self
+            .get(
+                &[
+                    "accounts",
+                    account_id,
+                    "cfd_tunnel",
+                    tunnel_id,
+                    "configurations",
+                ],
+                &[],
+            )
+            .await?;
+        Ok(configuration.config.ingress == expected_ingress(rules))
+    }
+
     /// Replace the ingress list, appending a final catch-all 404 rule.
     pub async fn put_ingress(
         &self,
@@ -64,8 +94,7 @@ impl CfClient {
         tunnel_id: &str,
         rules: &[Ingress],
     ) -> Result<()> {
-        let mut ingress: Vec<Value> = rules.iter().map(|rule| json!(rule)).collect();
-        ingress.push(json!({"service": "http_status:404"}));
+        let ingress = expected_ingress(rules);
         let body = json!({"config": {"ingress": ingress}});
         self.request::<Value>(
             Method::PUT,
@@ -106,4 +135,10 @@ impl CfClient {
             Err(error) => Err(error),
         }
     }
+}
+
+fn expected_ingress(rules: &[Ingress]) -> Vec<Value> {
+    let mut ingress: Vec<Value> = rules.iter().map(|rule| json!(rule)).collect();
+    ingress.push(json!({"service": "http_status:404"}));
+    ingress
 }
