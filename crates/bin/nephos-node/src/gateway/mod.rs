@@ -1,5 +1,6 @@
 //! VPC gateway containers: dnsmasq reservations, DNS and MTU, written via `pct exec` (NET-11, AD-06).
 
+mod cloudflared;
 mod install;
 mod pct;
 mod render;
@@ -166,7 +167,9 @@ pub fn in_place(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayE
     let vmid = gateway.ct_vmid;
     guard(pct, vmid)?;
     let wanted = render_dnsmasq(gateway)?;
-    Ok(file_matches(pct, vmid, &wanted)? && dnsmasq_active(pct, vmid)?)
+    Ok(file_matches(pct, vmid, &wanted)?
+        && dnsmasq_active(pct, vmid)?
+        && cloudflared::installed(pct, vmid)?)
 }
 
 /// Brings the container to the config, only as far as it differs: installs dnsmasq
@@ -186,9 +189,10 @@ pub fn apply_gateway(
     guard(pct, vmid)?;
     let wanted = render_dnsmasq(gateway)?;
     install::ensure_dnsmasq(pct, host, vmid, state_root)?;
+    let cloudflared_changed = cloudflared::ensure(pct, host, vmid, state_root)?;
     let matches = file_matches(pct, vmid, &wanted)?;
     if matches && dnsmasq_active(pct, vmid)? {
-        return Ok(false);
+        return Ok(cloudflared_changed);
     }
     if !matches {
         exec_ok(

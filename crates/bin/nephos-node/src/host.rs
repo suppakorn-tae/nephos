@@ -47,6 +47,7 @@ impl Host for RealHost {
                 | "systemctl"
                 | "sysctl"
                 | "apt-get"
+                | "curl"
                 | "lxc-info"
                 | "getent"
                 | "useradd"

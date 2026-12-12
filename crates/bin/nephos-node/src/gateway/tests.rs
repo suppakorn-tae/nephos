@@ -108,6 +108,9 @@ impl Pct for FakePct {
                     );
                     ok("")
                 }
+                "dpkg-query" if args.last() == Some(&"cloudflared") => {
+                    ok("install ok installed 2025.11.1\n")
+                }
                 "dpkg-query" => {
                     if self.no_dnsmasq.lock().unwrap().contains(&vmid) {
                         fail(
