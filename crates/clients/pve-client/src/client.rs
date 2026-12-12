@@ -512,10 +512,8 @@ impl PveClient {
             .send(
                 Method::DELETE,
                 &["nodes", &vm.node, "qemu", &vmid.to_string()],
-                &[
-                    ("purge", "1".into()),
-                    ("destroy-unreferenced-disks", "1".into()),
-                ],
+                // Proxmox purge also changes hand-made backup jobs.
+                &[("destroy-unreferenced-disks", "1".into())],
                 &[],
             )
             .await?;

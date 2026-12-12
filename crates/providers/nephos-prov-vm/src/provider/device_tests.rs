@@ -119,6 +119,7 @@ async fn device_pins_vm_to_its_host() {
             serial_console: false,
             pinned_host_id: None,
             desired_power: crate::spec::DesiredPower::Stopped,
+            backup_schedule: None,
         },
         VmStatus {
             vmid: 10_001,
@@ -194,6 +195,7 @@ async fn device_on_other_host_is_refused() {
             serial_console: false,
             pinned_host_id: None,
             desired_power: crate::spec::DesiredPower::Stopped,
+            backup_schedule: None,
         },
         VmStatus {
             vmid: 10_001,
@@ -306,6 +308,7 @@ async fn no_attached_device_is_skipped() {
             serial_console: false,
             pinned_host_id: None,
             desired_power: crate::spec::DesiredPower::Stopped,
+            backup_schedule: None,
         },
         VmStatus {
             vmid: 10_001,

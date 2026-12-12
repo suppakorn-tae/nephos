@@ -190,6 +190,8 @@ pub struct VmSpec {
     /// The power state the user wants; the provider brings the observed
     /// `power_state` in line with it as an idempotent reconcile operation.
     pub desired_power: DesiredPower,
+    /// Optional Proxmox backup schedule. Null disables the per-VM job.
+    pub backup_schedule: Option<crate::VmBackupSchedule>,
 }
 
 /// What is true (the status columns of `virtual_machines`).

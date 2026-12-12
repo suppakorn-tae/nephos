@@ -973,6 +973,8 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `serial_console` | `boolean` |  |  | `true` | VM-09 |
 | `power_state` | `vm_power_state` |  |  | `'provisioning'` |  |
 | `desired_power` | `text` |  |  | `'running'` | `running`, `stopped`, `restarting`; reconcile target for start/stop/restart (VM-07) |
+| `backup_schedule` | `jsonb` | yes |  |  | Desired daily or weekly backup schedule (STO-07). NULL turns it off |
+| `backup_schedule_managed` | `boolean` |  |  | `false` | Tracks schedules and pending job cleanup after clearing |
 | `needs_restart` | `boolean` |  |  | `false` | shrink, serial port |
 | `pve_task_upid` | `text` | yes |  |  | checkpoint of a running task |
 | `restore_snapshot_id` | `uuid` | yes |  |  | snapshot selected at restore admission, retained after source removal |

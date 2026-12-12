@@ -238,6 +238,21 @@ fn next_backoff(prev: Duration) -> Duration {
     prev.checked_mul(2).unwrap_or(MAX_BACKOFF).min(MAX_BACKOFF)
 }
 
+/// Run the engine scheduler with the VM provider's guarded sync.
+pub(crate) fn start_backup_schedules(
+    ctx: nephos_prov_vm::VmCtx,
+    gate: nephos_engine::gate::ClusterGate,
+) {
+    tokio::spawn(nephos_engine::backup_schedules::run_backup_schedules(
+        ctx.pool.clone(),
+        gate,
+        move |id| {
+            let ctx = ctx.clone();
+            async move { nephos_prov_vm::sync_vm_backup_schedule(&ctx.pool, &ctx.pve, id).await }
+        },
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

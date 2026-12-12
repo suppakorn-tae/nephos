@@ -26,6 +26,7 @@ fn spec(memory_mib: u64, boot_disk_gib: u64) -> VmSpec {
         serial_console: true,
         pinned_host_id: None,
         desired_power: DesiredPower::Running,
+        backup_schedule: None,
     }
 }
 

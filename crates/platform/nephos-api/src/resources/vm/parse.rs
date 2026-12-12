@@ -99,12 +99,23 @@ pub(super) fn parse(mut map: Map<String, Value>, project_id: Uuid) -> Result<VmS
         ));
     }
     swap_cpu(&mut map, CPU_V3, CPU_V3_SERDE);
-    serde_json::from_value(Value::Object(map)).map_err(|e| {
+    let spec: VmSpec = serde_json::from_value(Value::Object(map)).map_err(|e| {
         invalid(
             format!("the spec is not valid: {e}"),
             "check the field names and values",
         )
-    })
+    })?;
+    if spec
+        .backup_schedule
+        .as_ref()
+        .is_some_and(|schedule| schedule.calendar().is_none())
+    {
+        return Err(invalid(
+            "invalid backup schedule",
+            "use HH:MM, an optional weekday (mon to sun), and a positive keep count",
+        ));
+    }
+    Ok(spec)
 }
 
 /// A string array field; absent means empty.

@@ -283,6 +283,7 @@ pub(super) fn stopped_resource(id: Uuid) -> Resource<VmSpec, VmStatus> {
             serial_console: true,
             pinned_host_id: None,
             desired_power: DesiredPower::Running,
+            backup_schedule: None,
         },
         VmStatus {
             vmid: 10001,

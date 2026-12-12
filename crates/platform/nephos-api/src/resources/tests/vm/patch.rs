@@ -165,3 +165,51 @@ async fn disk_over_64_tib_is_refused() {
         r.text
     );
 }
+
+#[tokio::test]
+async fn backup_schedule_defaults_off_and_can_be_set_changed_or_cleared() {
+    let server = TestServer::start_real()
+        .await
+        .expect("backup schedule API needs Postgres");
+    let (_u, token) = signed_in(&server, "tae", false).await;
+    let p = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), p).await;
+    let base = format!("/api/projects/{p}/vm");
+    let created = post_json(&server, &base, vm_body(&world), Some(&token)).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.text);
+    let rid = uuid_of(&created.json(), "resource_id");
+    let path = format!("{base}/{rid}");
+    let view = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(view.status, StatusCode::OK);
+    assert_eq!(
+        view.json()["spec"].get("backup_schedule"),
+        Some(&Value::Null)
+    );
+
+    for schedule in [
+        json!({"time": "01:30", "keep": 2, "weekday": null}),
+        json!({"time": "23:59", "keep": 4, "weekday": "sun"}),
+        Value::Null,
+    ] {
+        let patch = json!({"spec": {"backup_schedule": schedule}});
+        let response = patch_json(&server, &path, patch, Some(&token)).await;
+        assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
+        let view = get_json(&server, &path, Some(&token)).await;
+        assert_eq!(view.json()["spec"]["backup_schedule"], schedule);
+    }
+
+    for schedule in [
+        json!({"time": "24:00", "keep": 2}),
+        json!({"time": "01:00", "keep": 0}),
+        json!({"time": "01:00", "keep": 2, "weekday": "daily"}),
+    ] {
+        let patch = json!({"spec": {"backup_schedule": schedule}});
+        let response = patch_json(&server, &path, patch, Some(&token)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text
+        );
+    }
+}

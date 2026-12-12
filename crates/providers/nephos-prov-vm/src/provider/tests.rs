@@ -7,8 +7,7 @@ use nephos_core::condition::Condition;
 use nephos_core::ids::{ProjectId, ResourceId};
 use nephos_core::kinds::Kind;
 use nephos_sched::{ClusterLimits, Placement, PlacementError, Reason, Thresholds};
-use nephos_store::{DEFAULT_VM_MEMORY_OVERHEAD_MIB, hosts};
-use nephos_store::{Database, TestDatabase};
+use nephos_store::{DEFAULT_VM_MEMORY_OVERHEAD_MIB, Database, TestDatabase, hosts};
 use time::OffsetDateTime;
 
 fn at(s: &str) -> OffsetDateTime {
@@ -41,6 +40,7 @@ fn spec() -> VmSpec {
         serial_console: false,
         pinned_host_id: None,
         desired_power: DesiredPower::Running,
+        backup_schedule: None,
     }
 }
 
