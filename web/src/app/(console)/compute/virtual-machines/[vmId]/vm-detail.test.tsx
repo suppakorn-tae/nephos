@@ -168,4 +168,11 @@ describe('VmDetail', () => {
     expect(await screen.findByText('Virtual Machine not found')).toBeTruthy();
     expect(screen.getByText(/project switcher/)).toBeTruthy();
   });
+
+  it('opens the resize panel with the current size', async () => {
+    render(<VmDetail api={fakeApi()} />, { wrapper: Providers });
+    await userEvent.click(await screen.findByRole('button', { name: 'Resize' }));
+    expect(await screen.findByRole('dialog', { name: 'Resize dev-1' })).toBeTruthy();
+    expect(screen.getByText('2 vCPU · 2 GiB · 20 GiB')).toBeTruthy();
+  });
 });
