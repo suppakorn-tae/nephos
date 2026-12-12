@@ -56,7 +56,7 @@ impl Server {
         let db = TestDatabase::new().await.ok()?;
         let database = Database::connect(db.url()).await.ok()?;
         let pool = database.pool().clone();
-        let mut state = AppState::new(database);
+        let mut state = AppState::new(database).with_secrets_for_test(Some(test_secrets()));
         state.public_url = Some("https://cloud.example.com".into());
         state.agent_url = "https://cloud.example.com:8443".to_string();
         if with_ca {
@@ -155,4 +155,9 @@ pub(super) fn session_cookie(headers: &HeaderMap) -> Option<String> {
         .next()?
         .strip_prefix("__Host-nephos=")
         .map(str::to_owned)
+}
+
+/// Fixed test-only encryption key.
+pub(super) fn test_secrets() -> nephos_store::secrets::SecretStore {
+    nephos_store::secrets::SecretStore::from_json(br#"{"version":1,"active_key_id":"test","keys":{"test":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#).unwrap()
 }

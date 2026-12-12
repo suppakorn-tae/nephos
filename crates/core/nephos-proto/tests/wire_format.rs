@@ -79,6 +79,7 @@ fn config() -> DesiredHostConfig {
             ct_vmid: 10_500,
             dns_domain: "vpc-7.internal".to_owned(),
             dhcp_mtu: VPC_MTU,
+            tunnel: None,
             reservations: vec![DhcpReservation {
                 vm_id: id(3),
                 mac_address: "aa:bb:cc:dd:ee:ff".to_owned(),
@@ -516,7 +517,7 @@ fn unknown_fields_from_a_newer_peer_are_ignored() {
     value["protocol_version"]["minor"] = 4.into();
     value["firewall_rules"] = serde_json::json!([{ "action": "accept" }]);
     value["nat_rules"][0]["conntrack_zone"] = 17.into();
-    value["gateways"][0]["tunnel"] = serde_json::json!({ "token": "future" });
+    value["gateways"][0]["future_gateway_field"] = serde_json::json!({ "value": "future" });
 
     let decoded: DesiredHostConfig = serde_json::from_value(value).expect("forward compatible");
     let mut expected = config();

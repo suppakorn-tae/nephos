@@ -329,3 +329,43 @@ async fn a_gateway_without_a_vmid_is_left_out() {
     let config = pull(&server, &fp).await;
     assert_eq!(config["gateways"], json!([]), "{config}");
 }
+
+#[tokio::test]
+async fn tunnel_token_is_scoped_to_its_vpc_gateway() {
+    let Some(server) = Server::start(false).await else {
+        return;
+    };
+    let (host, fp) = add_enrolled_host(&server, "node-1").await;
+    let first = make_world(&server, host, 1, Some(20001)).await;
+    let second = make_world(&server, host, 2, Some(20002)).await;
+    let secrets = super::test_support::test_secrets();
+    let connection = nephos_store::cloudflare::create_connection(
+        &server.pool,
+        &secrets,
+        "cf",
+        "account",
+        "api-token",
+    )
+    .await
+    .unwrap();
+    nephos_store::vpc_tunnel::set_vpc_tunnel(
+        &server.pool,
+        &secrets,
+        first.vpc,
+        connection.id,
+        "tunnel",
+        b"gateway-token",
+    )
+    .await
+    .unwrap();
+    let config = pull(&server, &fp).await;
+    let gateways = config["gateways"].as_array().unwrap();
+    let get = |id: Uuid| {
+        gateways
+            .iter()
+            .find(|g| g["vpc_id"] == id.to_string())
+            .unwrap()
+    };
+    assert_eq!(get(first.vpc)["tunnel"]["token"], "gateway-token");
+    assert!(get(second.vpc).get("tunnel").is_none());
+}

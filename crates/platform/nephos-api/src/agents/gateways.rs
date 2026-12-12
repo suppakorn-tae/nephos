@@ -4,7 +4,8 @@ use std::net::Ipv4Addr;
 use std::str::FromStr as _;
 
 use nephos_core::ResourceId;
-use nephos_proto::{DhcpReservation, GatewayConfig, VPC_MTU};
+use nephos_proto::{DhcpReservation, GatewayConfig, TunnelConfig, TunnelToken, VPC_MTU};
+use nephos_store::{secrets::SecretStore, vpc_tunnel};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -17,6 +18,7 @@ use super::AgentError;
 pub(super) async fn gateways_for_host(
     pool: &PgPool,
     host_id: Uuid,
+    secrets: Option<&SecretStore>,
 ) -> Result<Vec<GatewayConfig>, AgentError> {
     let placed: Vec<(Uuid, Uuid, i32, String)> = sqlx::query_as(
         "select g.id, g.vpc_id, g.ct_vmid, r.name as vpc_name \
@@ -32,6 +34,22 @@ pub(super) async fn gateways_for_host(
         let ct_vmid = u32::try_from(ct_vmid).map_err(|_| {
             AgentError::Internal(format!("gateway {gateway_id} has vmid {ct_vmid}"))
         })?;
+        let secrets = secrets.ok_or(AgentError::Unavailable("secret store unavailable"))?;
+        let tunnel = vpc_tunnel::vpc_tunnel(pool, secrets, vpc_id)
+            .await
+            .map_err(|_| AgentError::Internal("could not read VPC tunnel".into()))?
+            .map(|tunnel| {
+                let token = std::str::from_utf8(tunnel.token.expose()).map_err(|_| {
+                    AgentError::Internal("invalid VPC tunnel token encoding".into())
+                })?;
+                if token.is_empty() {
+                    return Err(AgentError::Internal("empty VPC tunnel token".into()));
+                }
+                Ok(TunnelConfig {
+                    token: TunnelToken::new(token.to_owned()),
+                })
+            })
+            .transpose()?;
         gateways.push(GatewayConfig {
             gateway_id: ResourceId::from_uuid(gateway_id),
             vpc_id: ResourceId::from_uuid(vpc_id),
@@ -39,6 +57,7 @@ pub(super) async fn gateways_for_host(
             dns_domain: format!("{vpc_name}.internal"),
             dhcp_mtu: VPC_MTU,
             reservations: reservations_for_vpc(pool, vpc_id).await?,
+            tunnel,
         });
     }
     Ok(gateways)

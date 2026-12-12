@@ -115,7 +115,8 @@ impl Server {
         .await
         .unwrap();
         let reader = Arc::new(Reader::default());
-        let mut state = AppState::new(db.clone());
+        let secrets = nephos_store::secrets::SecretStore::from_json(br#"{"version":1,"active_key_id":"test","keys":{"test":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#).unwrap();
+        let mut state = AppState::new(db.clone()).with_secrets_for_test(Some(secrets));
         if mock {
             state = state.with_adoption_reader(reader.clone());
         }

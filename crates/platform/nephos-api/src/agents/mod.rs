@@ -275,7 +275,7 @@ async fn config(
         nat_rules: Vec::new(),
         vrf_routes: Vec::new(),
         keepalived_instances: Vec::new(),
-        gateways: gateways::gateways_for_host(state.db().pool(), host_id).await?,
+        gateways: gateways::gateways_for_host(state.db().pool(), host_id, state.secrets()).await?,
         arp_probes: Vec::new(),
         agent_release: None,
     };
