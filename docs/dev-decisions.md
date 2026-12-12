@@ -206,3 +206,5 @@ The volume provider clears the attachment and keeps the disk, resource and volum
 ### Gateway cloudflared package (#714)
 
 Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian package from the host, after verifying its built-in SHA-256. This follows the x86_64 node deployment; unsupported guest architectures, download failures, and checksum mismatches fail reconciliation rather than accepting another package. A gateway already reporting the exact installed package version needs no download. Installation does not configure or start a tunnel; #715 owns that lifecycle.
+
+- Tailscale node specs use `node_type` with exactly one matching `vm_id` or `vpc_id`; targets are immutable. The project connection takes precedence over the global connection; absent connections and unavailable or deleting targets are refused. Provisioning remains a separate provider issue (#737).

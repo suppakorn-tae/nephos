@@ -121,12 +121,12 @@ async fn serve() -> anyhow::Result<()> {
                 role = config.role.as_str(),
                 "HTTP API listening"
             );
-            // Generic create and PATCH need one spec store per kind
-            // (#21, #177, #188).
+            // Generic create and PATCH need one spec store per kind (#21).
             let kind_specs = KindSpecs::new()
                 .with(Arc::new(VmSpecStore::new(db.pool().clone())))
                 .with(Arc::new(VpcSpecStore::new(db.pool().clone())))
-                .with(Arc::new(SubnetSpecStore::new(db.pool().clone())));
+                .with(Arc::new(SubnetSpecStore::new(db.pool().clone())))
+                .with(Arc::new(nephos_api::resources::TsnodeSpecStore));
             let state = AppState::new(db).with_kind_specs(kind_specs);
             let mut agent_ca: Option<Arc<RcgenCa>> = None;
             // Console (VM-07, VM-09) uses the guarded stored Proxmox connection (ARC-01).
