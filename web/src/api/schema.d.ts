@@ -2312,7 +2312,11 @@ export interface components {
         };
         /** @description A project member as the API returns it. */
         MemberView: {
-            /** @description Their role: `owner`, `member` or `viewer`. */
+            /**
+             * @description Their role: `owner`, `member` or `viewer` — the effective role,
+             *     i.e. the highest role from any source (manual grant or OIDC group
+             *     mapping), not necessarily the manually granted role.
+             */
             role: string;
             /**
              * Format: uuid
@@ -7696,7 +7700,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The project members */
+            /** @description The project members, each with their effective role: the highest role from any source (manual grant or OIDC group mapping) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7743,7 +7747,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The member was added */
+            /** @description The member was added with a manual grant. The returned role is the member's highest effective role, which may be higher than the manually granted role (for example an OIDC-mapped Owner) */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -7752,7 +7756,7 @@ export interface operations {
                     "application/json": components["schemas"]["MemberView"];
                 };
             };
-            /** @description The role is invalid or the user is already a member */
+            /** @description The role is invalid, or the user is already a member (a manual grant already exists; an OIDC-only user without a manual grant may still be added) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7813,14 +7817,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The member was removed */
+            /** @description The member's manual grant was removed. Any OIDC group-mapping grant still in effect keeps the user's access */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description The last Owner cannot leave the project */
+            /** @description The last manual Owner cannot leave the project */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7847,7 +7851,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Not a member of the project, or the user or project does not exist */
+            /** @description No manual grant for the user in the project (an OIDC-only user has none to remove), or the user or project does not exist */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -7885,7 +7889,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The member's role was changed */
+            /** @description The member's manual role was changed. The returned role is the member's highest effective role, which may be higher than the manually granted role */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7894,7 +7898,7 @@ export interface operations {
                     "application/json": components["schemas"]["MemberView"];
                 };
             };
-            /** @description The role is invalid or the last Owner would be demoted */
+            /** @description The role is invalid, or the last manual Owner would be demoted */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7921,7 +7925,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Not a member of the project, or the user or project does not exist */
+            /** @description No manual grant for the user in the project (an OIDC-only user has none to change), or the user or project does not exist */
             404: {
                 headers: {
                     [name: string]: unknown;

@@ -5220,7 +5220,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The project members",
+            "description": "The project members, each with their effective role: the highest role from any source (manual grant or OIDC group mapping)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5296,7 +5296,7 @@
         },
         "responses": {
           "201": {
-            "description": "The member was added",
+            "description": "The member was added with a manual grant. The returned role is the member's highest effective role, which may be higher than the manually granted role (for example an OIDC-mapped Owner)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5306,7 +5306,7 @@
             }
           },
           "400": {
-            "description": "The role is invalid or the user is already a member",
+            "description": "The role is invalid, or the user is already a member (a manual grant already exists; an OIDC-only user without a manual grant may still be added)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5387,10 +5387,10 @@
         ],
         "responses": {
           "204": {
-            "description": "The member was removed"
+            "description": "The member's manual grant was removed. Any OIDC group-mapping grant still in effect keeps the user's access"
           },
           "400": {
-            "description": "The last Owner cannot leave the project",
+            "description": "The last manual Owner cannot leave the project",
             "content": {
               "application/json": {
                 "schema": {
@@ -5420,7 +5420,7 @@
             }
           },
           "404": {
-            "description": "Not a member of the project, or the user or project does not exist",
+            "description": "No manual grant for the user in the project (an OIDC-only user has none to remove), or the user or project does not exist",
             "content": {
               "application/json": {
                 "schema": {
@@ -5481,7 +5481,7 @@
         },
         "responses": {
           "200": {
-            "description": "The member's role was changed",
+            "description": "The member's manual role was changed. The returned role is the member's highest effective role, which may be higher than the manually granted role",
             "content": {
               "application/json": {
                 "schema": {
@@ -5491,7 +5491,7 @@
             }
           },
           "400": {
-            "description": "The role is invalid or the last Owner would be demoted",
+            "description": "The role is invalid, or the last manual Owner would be demoted",
             "content": {
               "application/json": {
                 "schema": {
@@ -5521,7 +5521,7 @@
             }
           },
           "404": {
-            "description": "Not a member of the project, or the user or project does not exist",
+            "description": "No manual grant for the user in the project (an OIDC-only user has none to change), or the user or project does not exist",
             "content": {
               "application/json": {
                 "schema": {
@@ -8216,7 +8216,7 @@
         "properties": {
           "role": {
             "type": "string",
-            "description": "Their role: `owner`, `member` or `viewer`."
+            "description": "Their role: `owner`, `member` or `viewer` — the effective role,\ni.e. the highest role from any source (manual grant or OIDC group\nmapping), not necessarily the manually granted role."
           },
           "user_id": {
             "type": "string",

@@ -29,7 +29,9 @@ pub struct MemberView {
     pub user_id: Uuid,
     /// The member's username.
     pub username: String,
-    /// Their role: `owner`, `member` or `viewer`.
+    /// Their role: `owner`, `member` or `viewer` — the effective role,
+    /// i.e. the highest role from any source (manual grant or OIDC group
+    /// mapping), not necessarily the manually granted role.
     pub role: String,
 }
 
@@ -79,7 +81,7 @@ async fn member_view(
     tag = "projects",
     params(("id" = Uuid, Path, description = "The project's id")),
     responses(
-        (status = 200, description = "The project members", body = Vec<MemberView>),
+        (status = 200, description = "The project members, each with their effective role: the highest role from any source (manual grant or OIDC group mapping)", body = Vec<MemberView>),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 404, description = "Not a member of the project, or it does not exist", body = crate::auth::ErrorView)
     )
@@ -106,8 +108,8 @@ pub async fn list_members(
     ),
     request_body = ChangeMemberRoleRequest,
     responses(
-        (status = 201, description = "The member was added", body = MemberView),
-        (status = 400, description = "The role is invalid or the user is already a member", body = crate::auth::ErrorView),
+        (status = 201, description = "The member was added with a manual grant. The returned role is the member's highest effective role, which may be higher than the manually granted role (for example an OIDC-mapped Owner)", body = MemberView),
+        (status = 400, description = "The role is invalid, or the user is already a member (a manual grant already exists; an OIDC-only user without a manual grant may still be added)", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may add members", body = crate::auth::ErrorView),
         (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView),
@@ -141,11 +143,11 @@ pub async fn add_member(
     ),
     request_body = ChangeMemberRoleRequest,
     responses(
-        (status = 200, description = "The member's role was changed", body = MemberView),
-        (status = 400, description = "The role is invalid or the last Owner would be demoted", body = crate::auth::ErrorView),
+        (status = 200, description = "The member's manual role was changed. The returned role is the member's highest effective role, which may be higher than the manually granted role", body = MemberView),
+        (status = 400, description = "The role is invalid, or the last manual Owner would be demoted", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may change roles", body = crate::auth::ErrorView),
-        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView),
+        (status = 404, description = "No manual grant for the user in the project (an OIDC-only user has none to change), or the user or project does not exist", body = crate::auth::ErrorView),
         (status = 409, description = "The project is being deleted", body = crate::auth::ErrorView)
     )
 )]
@@ -175,11 +177,11 @@ pub async fn change_member_role(
         ("user_id" = Uuid, Path, description = "The user's id")
     ),
     responses(
-        (status = 204, description = "The member was removed"),
-        (status = 400, description = "The last Owner cannot leave the project", body = crate::auth::ErrorView),
+        (status = 204, description = "The member's manual grant was removed. Any OIDC group-mapping grant still in effect keeps the user's access"),
+        (status = 400, description = "The last manual Owner cannot leave the project", body = crate::auth::ErrorView),
         (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
         (status = 403, description = "Only an owner may remove members", body = crate::auth::ErrorView),
-        (status = 404, description = "Not a member of the project, or the user or project does not exist", body = crate::auth::ErrorView),
+        (status = 404, description = "No manual grant for the user in the project (an OIDC-only user has none to remove), or the user or project does not exist", body = crate::auth::ErrorView),
         (status = 409, description = "The project is being deleted", body = crate::auth::ErrorView)
     )
 )]
