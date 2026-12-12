@@ -351,7 +351,7 @@ async fn lost_clone_reply_recovers_a_failed_task_and_releases_after_disk_cleanup
 }
 
 #[tokio::test]
-async fn unobserved_clone_submission_expires_without_resubmitting() {
+async fn expired_clone_retries_failed_disk_cleanup_before_releasing() {
     let Some((_test, db)) = test_db().await else {
         assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
         return;
@@ -371,10 +371,57 @@ async fn unobserved_clone_submission_expires_without_resubmitting() {
     }
     sqlx::query("update virtual_machines set restore_clone_submitted_at = now() - interval '3 minutes' where id = $1")
         .bind(dest).execute(db.pool()).await.unwrap();
+    let disk = "local-lvm:vm-10001-disk-0";
+    let disk_path = format!("{DISKS}/{disk}");
+    let failed = "UPID:node-1:0003A2F3:00F4B5C2:6750A1B3:imgdel:10001@local-lvm:nephos@pve!panel:";
+    let succeeded =
+        "UPID:node-1:0003A2F4:00F4B5C2:6750A1B3:imgdel:10001@local-lvm:nephos@pve!panel:";
+    let present = json!([{"vmid":10001,"volid":disk,"content":"images"}]);
+    f.on_seq("GET", DISKS, vec![present.clone(), present, json!([])])
+        .on("GET", "/cluster/resources", json!([]))
+        .on("GET", "/access/permissions", json!({"/vms":{"VM.Audit":1}}))
+        .on_seq("DELETE", &disk_path, vec![json!(failed), json!(succeeded)])
+        .on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{failed}/status"),
+            json!({"status":"stopped","exitstatus":"storage temporarily unavailable"}),
+        )
+        .on(
+            "GET",
+            &format!("/nodes/{NODE}/tasks/{succeeded}/status"),
+            json!({"status":"stopped","exitstatus":"OK"}),
+        );
+
+    let outcome = VmProvider.reconcile(&ctx, &mut r).await;
+    assert!(
+        matches!(outcome, Outcome::Wait(_, delay) if !delay.is_zero()),
+        "{outcome:?}"
+    );
+    let reserved: bool = sqlx::query_scalar(
+        "select exists (select 1 from virtual_machines v join vmids i on i.vmid = v.vmid
+         where v.id = $1 and v.private_ip is not null and v.pve_task_upid is null)",
+    )
+    .bind(dest)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(reserved);
+    assert_eq!(f.mutations().len(), 2);
+
     assert!(matches!(
         VmProvider.reconcile(&ctx, &mut r).await,
         Outcome::Failed(_)
     ));
     assert_released(db.pool(), dest, source, snapshot).await;
-    assert_eq!(f.mutation_count(), 1);
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].path, CLONE);
+    assert!(writes[1..].iter().all(|request| request.path == disk_path));
+    assert!(
+        ctx.pve
+            .storage_content(NODE, "local-lvm", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

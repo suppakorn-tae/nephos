@@ -326,7 +326,9 @@ impl VmProvider {
             .await?
             .is_some_and(|row| row.restore_snapshot_id.is_some())
         {
-            self.delete_inner(ctx, r.id.as_uuid()).await?;
+            self.delete_inner(ctx, r.id.as_uuid())
+                .await
+                .map_err(|error| Error::SnapshotRestoreCleanup(Box::new(error)))?;
             crate::gateway_bump::bump_gateway(&ctx.pool, r.spec.subnet_id).await;
             return Ok(());
         }

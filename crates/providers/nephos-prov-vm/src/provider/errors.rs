@@ -106,7 +106,9 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
                     .to_owned(),
             ),
         ),
-        Error::SnapshotRestore(_) | Error::Device(_) => (e.to_string(), None),
+        Error::SnapshotRestore(_) | Error::SnapshotRestoreCleanup(_) | Error::Device(_) => {
+            (e.to_string(), None)
+        }
         Error::BackupMissing { .. } => (
             "Proxmox finished the backup but lists no backup file for it".to_owned(),
             Some("check the backup storage and try again".to_owned()),
@@ -132,7 +134,9 @@ pub(crate) fn transient(e: &Error) -> bool {
 pub(crate) fn retry_cleanup(error: &Error) -> Option<Outcome> {
     matches!(
         error,
-        Error::ActiveDeleteTask(_) | Error::Pve(pve_client::Error::TaskTimeout { .. })
+        Error::SnapshotRestoreCleanup(_)
+            | Error::ActiveDeleteTask(_)
+            | Error::Pve(pve_client::Error::TaskTimeout { .. })
     )
     .then(|| wait("waiting for VM failure cleanup", TASK_WAIT_AFTER))
 }

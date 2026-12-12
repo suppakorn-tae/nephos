@@ -116,6 +116,9 @@ pub enum Error {
     /// A snapshot restore cannot safely use the snapshot or its destination.
     #[error("{0}")]
     SnapshotRestore(&'static str),
+    /// The restore reservation still needs to be cleaned up.
+    #[error("snapshot restore cleanup: {0}")]
+    SnapshotRestoreCleanup(#[source] Box<Error>),
     /// A `vzdump` backup finished, but Proxmox lists no backup file for the
     /// Virtual Machine on the storage (STO-07).
     #[error("VM {vmid} has no backup file in Proxmox after the backup task")]
