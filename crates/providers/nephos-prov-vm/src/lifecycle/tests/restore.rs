@@ -112,7 +112,7 @@ async fn restore_checks_reserved_vmid_after_a_lost_reply_and_configures_only_the
         "GET",
         "/cluster/nextid",
         400,
-        json!({"data":null,"errors":{"vmid":"VM 10001 already exists"}}),
+        json!({"data":null,"message":"Parameter verification failed.","errors":{"vmid":"VM 10001 already exists"}}),
     );
     assert!(matches!(
         VmProvider.reconcile(&ctx, &mut r).await,

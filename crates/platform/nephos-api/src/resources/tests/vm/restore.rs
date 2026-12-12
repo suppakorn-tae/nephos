@@ -95,6 +95,7 @@ async fn restore_admission_reserves_one_vmid_address_and_quota_under_concurrency
         .execute(f.server.pool())
         .await
         .unwrap();
+    let (vmids, resources, vms, operations, jobs) = f.counts().await;
     let (a, b) = tokio::join!(
         f.post(f.project, "restore-a"),
         f.post(f.project, "restore-b")
@@ -144,7 +145,10 @@ async fn restore_admission_reserves_one_vmid_address_and_quota_under_concurrency
     .await
     .unwrap();
     assert!(queued);
-    assert_eq!(f.counts().await, (2, 4, 2, 2, 2));
+    assert_eq!(
+        f.counts().await,
+        (vmids + 1, resources + 1, vms + 1, operations + 1, jobs + 1)
+    );
     let path = format!(
         "/api/projects/{}/vm/{}/snapshots/{}",
         f.project, f.vm, f.snapshot
