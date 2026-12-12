@@ -239,3 +239,7 @@ container stderr so credentials cannot enter agent logs.
 ### Route ingress repair safety (#745)
 
 Rebuild replaces the complete ingress of the VPC's Cloudflare tunnel, including foreign rules, only after the stored tunnel ID matches its VPC ownership name. Missing or inconsistent identity, unreadable configuration, or an unavailable route address prevents a write. A per-VPC advisory lock serializes Nephos route snapshots and writes; external Cloudflare edits do not take this lock.
+
+### Node state permissions (#854)
+
+Startup fails if the state directory or private files cannot be secured, or if a private file is not a regular file. Private files include the saved desired config, client identity, and rendered gateway snapshot, which serializes the tunnel token. Startup restricts their existing temporary copies, and writes replace those copies before storing secret bytes. The remaining rendered sections and keepalived configuration carry no credentials and keep their existing modes.

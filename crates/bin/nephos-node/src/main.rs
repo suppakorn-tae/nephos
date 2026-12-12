@@ -112,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     let state = StateDir::new(cli.state_dir);
+    state.initialize().context("secure state directory")?;
     match cli.command {
         Command::Enrol {
             panel_url,
