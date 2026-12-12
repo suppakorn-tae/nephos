@@ -212,3 +212,7 @@ Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian packa
 - Tailscale node specs use `node_type` with exactly one matching `vm_id` or `vpc_id`; targets are immutable. The project connection takes precedence over the global connection; absent connections and unavailable or deleting targets are refused. Provisioning remains a separate provider issue (#737).
 
 - **VPC tunnel reconciliation (#711):** use the existing #710 global-default allowed-zone selection; there is no project default in the current schema. Serialize provisioning per VPC with a transaction advisory lock, adopt the stable name on retry, and fail closed if stored tunnel ownership conflicts with the selected connection or credentials are unavailable. A missing connection is recorded as skipped and checked again on a later reconcile.
+
+### VPC tunnel deletion: DNS ownership and incomplete information
+
+Delete only CNAMEs marked `nephos` whose target matches the stored tunnel, in the project’s currently allowed zones on its stored connection. Missing pagination, credentials, or incomplete tunnel state fails closed and leaves the stored tunnel intact for retry. Zone permissions must retain access to previously created records until cleanup.

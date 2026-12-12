@@ -1,20 +1,17 @@
 //! Provider for kind vpc: EVPN zone + VRF per VPC, short SDN IDs, several
 //! VPCs per project (NET-01, NET-03, NET-04, NET-05, NET-08, NET-11, NET-14,
 //! UC-14).
-//!
 //! Every VPC becomes a Proxmox SDN `evpn` zone with its own VRF VXLAN ID.
 //! The zone ID is a short SDN ID (`nx` + 6 hex chars) unique across the
 //! cluster. The VRF VNI is unique per VPC. All steps are idempotent
 //! (ARC-03): a retry finds the zone and VRF already allocated and adopts
 //! them instead of creating duplicates.
-//!
 //! IPAM integration: the VPC's address range (`VpcSpec::range`) is validated
 //! as a /16 network; the actual per-VPC /24 allocation is the subnet
 //! provider's job (issue #34). The API writes the `vpcs` row (VRF VNI + SDN
 //! zone) inside its create transaction (issue #188); reconcile adopts it.
 //! When the row is missing (a project's default VPC, created by the engine),
 //! the provider derives the zone and allocates the VNI itself.
-//!
 //! Once the zone is applied, the VPC's gateway becomes its child resource
 //! (NET-11, ARC-08): the provider ensures it once, the engine reconciles it.
 
@@ -334,6 +331,12 @@ impl Provider for VpcProvider {
     /// Remove what this VPC created: delete the EVPN zone and release the
     /// VRF VNI. Children (subnets, gateway) are already gone (ARC-08).
     async fn delete(&self, ctx: &Self::Ctx, r: &mut Resource<Self::Spec, Self::Status>) -> Outcome {
+        if tunnel::delete(ctx, r).await.is_err() {
+            return Outcome::Failed(UserError::new(
+                "failed to delete the Cloudflare tunnel",
+                Some("check the Cloudflare connection and database, then retry".into()),
+            ));
+        }
         if let Some(zone) = &r.status.sdn_zone {
             match ctx.sdn.delete_zone(zone).await {
                 Ok(true) => {

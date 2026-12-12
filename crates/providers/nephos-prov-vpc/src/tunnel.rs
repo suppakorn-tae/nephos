@@ -79,6 +79,84 @@ async fn ensure(
     Ok("ready")
 }
 
+pub(crate) async fn delete(ctx: &VpcCtx, r: &Resource<VpcSpec, VpcStatus>) -> Result<(), ()> {
+    delete_with_client(ctx, r, None).await
+}
+
+async fn delete_with_client(
+    ctx: &VpcCtx,
+    r: &Resource<VpcSpec, VpcStatus>,
+    override_client: Option<&CfClient>,
+) -> Result<(), ()> {
+    let pool = ctx.pool.as_ref().ok_or(())?;
+    let vpc = r.id.as_uuid();
+    let mut lock = pool.begin().await.map_err(|_| ())?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("vpc-tunnel:{vpc}"))
+        .execute(&mut *lock)
+        .await
+        .map_err(|_| ())?;
+    let state: (Option<Uuid>, Option<String>, Option<Uuid>) = sqlx::query_as(
+        "select cf_connection_id, cf_tunnel_id, cf_tunnel_token_id from vpcs where id = $1",
+    )
+    .bind(vpc)
+    .fetch_one(pool)
+    .await
+    .map_err(|_| ())?;
+    if state == (None, None, None) {
+        return Ok(());
+    }
+    let secrets = ctx.secrets.as_ref().ok_or(())?;
+    let tunnel = vpc_tunnel::vpc_tunnel(pool, secrets, vpc)
+        .await
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let account: String =
+        sqlx::query_scalar("select account_id from cloudflare_connections where id = $1")
+            .bind(tunnel.connection_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|_| ())?;
+    let token = cloudflare::connection_token(pool, secrets, tunnel.connection_id)
+        .await
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let client = match override_client {
+        Some(client) => client.clone(),
+        None => CfClient::new(token).map_err(|_| ())?,
+    };
+    let zones = cloudflare::project_zones(pool, r.project_id.as_uuid())
+        .await
+        .map_err(|_| ())?;
+    for zone in zones
+        .iter()
+        .filter(|z| z.connection_id == tunnel.connection_id)
+    {
+        let records = client.list_cnames(&zone.cf_zone_id).await.map_err(|_| ())?;
+        let target = format!("{}.cfargotunnel.com", tunnel.tunnel_id);
+        for record in records.iter().filter(|record| {
+            record.comment.as_deref() == Some("nephos")
+                && record
+                    .content
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&target)
+        }) {
+            client
+                .delete_dns_record(&zone.cf_zone_id, &record.id)
+                .await
+                .map_err(|_| ())?;
+        }
+    }
+    client
+        .delete_tunnel(&account, &tunnel.tunnel_id)
+        .await
+        .map_err(|_| ())?;
+    vpc_tunnel::clear_vpc_tunnel(pool, vpc)
+        .await
+        .map_err(|_| ())?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 trait TunnelClient {
     async fn find(&self, account: &str, name: &str) -> Result<Option<String>, ()>;
