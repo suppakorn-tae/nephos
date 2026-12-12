@@ -13,7 +13,7 @@ const snapshot = { id: 'snap-1', name: 'before-upgrade', vm: 'vm-1', created_at:
 const json = (data: unknown, status = 200) => Response.json(data, { status });
 
 function setup(handler: (request: Request) => Response | Promise<Response>) {
-  const fetcher = vi.fn((input: RequestInfo | URL) => handler(input as Request));
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => handler(input as Request));
   const api = createSnapshotApi(createNephosClient({ baseUrl: 'http://nephos.example.com', fetch: fetcher }));
   render(<SnapshotsSection projectId="project-1" vmId="vm-1" canEdit running api={api} />);
   return { fetcher, user: userEvent.setup() };
@@ -62,7 +62,8 @@ describe('SnapshotsSection', () => {
     await user.click(dialog.getByRole('checkbox', { name: 'Include memory (RAM)' }));
     await user.click(confirm);
     await waitFor(() => expect(fetcher.mock.calls.filter(([request]) => (request as Request).method === 'GET')).toHaveLength(2), { timeout: 4000 });
-    const write = fetcher.mock.calls[1][0] as Request;
+    const write = fetcher.mock.calls.at(1)?.[0];
+    if (!(write instanceof Request)) throw new Error('No snapshot write was sent.');
     expect(new URL(write.url).pathname).toBe(path);
     expect(write.method).toBe('POST');
     expect(await write.json()).toEqual({ name: 'after-upgrade', description: 'Upgrade complete', vmstate: true });
@@ -102,7 +103,8 @@ describe('SnapshotsSection', () => {
     await user.click(confirm);
     expect(await screen.findByText('Restoring as a new Virtual Machine…')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Open Virtual Machine' })).toBeNull();
-    const write = fetcher.mock.calls[1][0] as Request;
+    const write = fetcher.mock.calls.at(1)?.[0];
+    if (!(write instanceof Request)) throw new Error('No snapshot write was sent.');
     expect(new URL(write.url).pathname).toBe(cases.restore.url);
     expect(write.method).toBe('POST');
     expect(await write.json()).toEqual({ name: 'recovered-machine' });
