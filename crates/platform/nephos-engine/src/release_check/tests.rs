@@ -229,6 +229,42 @@ async fn failed_release_insert_discards_published_files() {
 }
 
 #[tokio::test]
+async fn lost_insert_acknowledgement_keeps_committed_release_files() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("data dir");
+    let cache = seed_cache(dir.path());
+    let entry = serde_json::from_str(FEED).expect("recorded feed");
+    let version = "1.2.3";
+    let release =
+        verify_and_cache(entry, version.to_owned(), &cache, None, TEST_KEY).expect("verify output");
+
+    let pool = db.pool();
+    let lock = PgAdvisoryLock::new(LOCK_KEY);
+    let mut conn = lock
+        .acquire(pool.acquire().await.expect("session"))
+        .await
+        .expect("lock");
+    insert_release(&mut *conn, &release)
+        .await
+        .expect("Postgres commits the insert");
+    let disconnected = sqlx::Error::Io(io::ErrorKind::ConnectionReset.into());
+    let outcome = Err(Error::Store(disconnected.into()));
+    let error = finish_cache_write(pool, &lock, conn, version, &cache, outcome)
+        .await
+        .expect_err("the check saw the lost acknowledgement");
+    assert!(matches!(error, Error::Store(_)), "{error}");
+
+    let stored = latest_verified_release(pool)
+        .await
+        .expect("query")
+        .expect("committed release");
+    assert_eq!(stored.agent_path, release.agent_path);
+    verify_stored_release(&stored, "v1.2.3", &cache, TEST_KEY).expect("committed files survive");
+}
+
+#[tokio::test]
 async fn recovery_discards_corrupt_files_and_missing_sidecars() {
     let Some((_test, db)) = test_db().await else {
         return;
@@ -266,7 +302,7 @@ async fn recovery_discards_corrupt_files_and_missing_sidecars() {
 }
 
 #[tokio::test]
-async fn recovery_refuses_incomplete_feed_even_with_valid_cache() {
+async fn incomplete_feed_is_rejected_with_or_without_a_stored_release() {
     let Some((_test, db)) = test_db().await else {
         return;
     };
@@ -277,26 +313,59 @@ async fn recovery_refuses_incomplete_feed_even_with_valid_cache() {
         .as_array_mut()
         .expect("recorded assets")
         .retain(|asset| asset["name"] != SIGNATURE);
-    let replay = Replay::start_with_feed(
+    let incomplete = Replay::start_with_feed(
         feed.to_string(),
         SIGNED_CHECKSUM.to_owned(),
         VALID_SIGNATURE.to_owned(),
     )
     .await;
 
-    let error = replay
+    assert_missing_asset(incomplete.check(&db, dir.path()).await);
+    assert_discarded(&db, dir.path()).await;
+
+    let complete = Replay::start(SIGNED_CHECKSUM.to_owned(), VALID_SIGNATURE.to_owned()).await;
+    let release = complete
         .check(&db, dir.path())
         .await
-        .expect_err("incomplete feed");
-    assert!(
-        matches!(
-            error,
-            Error::InvalidRelease("missing a required uploaded agent asset")
-        ),
-        "{error}"
-    );
-    assert_eq!(replay.downloads(), 0);
-    assert_discarded(&db, dir.path()).await;
+        .expect("cache a valid release")
+        .expect("release");
+    assert_missing_asset(incomplete.check(&db, dir.path()).await);
+    assert_eq!(incomplete.downloads(), 0);
+    assert!(Path::new(&release.agent_path).is_file());
+}
+
+fn assert_missing_asset(outcome: Result<Option<Release>, Error>) {
+    let error = outcome.expect_err("incomplete feed");
+    assert!(matches!(
+        error,
+        Error::InvalidRelease("missing a required uploaded agent asset")
+    ));
+}
+
+#[tokio::test]
+async fn stored_release_refuses_corrupt_or_missing_sidecars() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("data dir");
+    let replay = Replay::start(SIGNED_CHECKSUM.to_owned(), VALID_SIGNATURE.to_owned()).await;
+    replay
+        .check(&db, dir.path())
+        .await
+        .expect("cache a release");
+    let cache = dir.path().join("releases/v1.2.3");
+
+    fs::write(cache.join(CHECKSUM), "bad checksum").expect("corrupt checksum");
+    let outcome = replay.check(&db, dir.path()).await;
+    assert!(matches!(outcome, Err(Error::Checksum)), "{outcome:?}");
+    fs::write(cache.join(CHECKSUM), SIGNED_CHECKSUM).expect("restore checksum");
+    fs::write(cache.join(SIGNATURE), "bad signature").expect("corrupt signature");
+    let outcome = replay.check(&db, dir.path()).await;
+    assert!(matches!(outcome, Err(Error::Signature)), "{outcome:?}");
+    fs::remove_file(cache.join(SIGNATURE)).expect("remove signature");
+    let outcome = replay.check(&db, dir.path()).await;
+    assert!(matches!(outcome, Err(Error::Cache(e)) if e.kind() == io::ErrorKind::NotFound));
+    assert_eq!(replay.downloads(), 3);
 }
 
 fn seed_cache(dir: &Path) -> PathBuf {

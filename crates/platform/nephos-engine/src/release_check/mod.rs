@@ -14,7 +14,11 @@ use std::{
 use minisign_verify::{PublicKey, Signature};
 use nephos_store::updates::{Release, get_release, insert_release};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, postgres::PgAdvisoryLock};
+use sqlx::{
+    PgConnection, PgPool, Postgres,
+    pool::PoolConnection,
+    postgres::{PgAdvisoryLock, PgAdvisoryLockGuard},
+};
 use time::OffsetDateTime;
 
 use self::feed::{AGENT, CHECKSUM, Entry, Feed, Files, SIGNATURE};
@@ -22,6 +26,7 @@ use self::feed::{AGENT, CHECKSUM, Entry, Feed, Files, SIGNATURE};
 const PUBLIC_KEY: &str = include_str!("../../../../../deploy/nephos-release.pub");
 const LATEST_URL: &str = "https://api.github.com/repos/suppakorn-tae/nephos/releases/latest";
 const DOWNLOAD_BASE: &str = "https://github.com/suppakorn-tae/nephos/releases/download";
+const LOCK_KEY: &str = "nephos:agent-release";
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A failed release check. Failed verification never publishes an agent.
@@ -39,10 +44,10 @@ pub enum Error {
     Signature,
     #[error("release cache: {0}")]
     Cache(#[from] io::Error),
-    #[error("could not discard the release cache after {check}: {source}")]
+    #[error("could not reconcile the release cache after {check}: {source}")]
     Cleanup {
         check: Box<Error>,
-        source: io::Error,
+        source: Box<Error>,
     },
     #[error("release database: {0}")]
     Database(#[from] sqlx::Error),
@@ -102,36 +107,93 @@ async fn check(
     data_dir: &Path,
     public_key: &'static str,
 ) -> Result<Option<Release>, Error> {
-    // Hold the session lock through cleanup even when PostgreSQL rejects the insert.
-    let lock = PgAdvisoryLock::new("nephos:agent-release");
+    let lock = PgAdvisoryLock::new(LOCK_KEY);
     let mut conn = lock.acquire(pool.acquire().await?).await?;
     let Some(entry) = feed.latest().await? else {
         return Ok(None);
     };
     let version = version(&entry.tag_name)?;
     let cache = data_dir.join("releases").join(&entry.tag_name);
-    let agent_path = cache.join(AGENT);
+    let required_assets = entry.require_agent_assets();
     if let Some(release) = get_release(&mut *conn, &version).await? {
-        if release.verified_at.is_some()
-            && Path::new(&release.agent_path) == agent_path
-            && tokio::fs::metadata(&agent_path).await?.is_file()
-        {
-            return Ok(Some(release));
-        }
-        return Err(Error::InvalidRelease("stored agent cache is unavailable"));
+        required_assets?;
+        return tokio::task::spawn_blocking(move || {
+            verify_stored_release(&release, &entry.tag_name, &cache, public_key)?;
+            Ok(Some(release))
+        })
+        .await?;
     }
 
-    match cache_release(&mut conn, feed, entry, version, &cache, public_key).await {
-        Ok(release) => Ok(Some(release)),
-        Err(check) => match tokio::fs::remove_dir_all(&cache).await {
-            Ok(()) => Err(check),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Err(check),
-            Err(source) => Err(Error::Cleanup {
-                check: Box::new(check),
-                source,
-            }),
-        },
+    let outcome = match required_assets {
+        Ok(()) => cache_release(&mut conn, feed, entry, version.clone(), &cache, public_key).await,
+        Err(error) => Err(error),
+    };
+    finish_cache_write(pool, &lock, conn, &version, &cache, outcome).await
+}
+
+async fn finish_cache_write(
+    pool: &PgPool,
+    lock: &PgAdvisoryLock,
+    conn: PgAdvisoryLockGuard<PoolConnection<Postgres>>,
+    version: &str,
+    cache: &Path,
+    outcome: Result<Release, Error>,
+) -> Result<Option<Release>, Error> {
+    let check = match outcome {
+        Ok(release) => return Ok(Some(release)),
+        Err(error) => error,
+    };
+    match discard_unrecorded_cache(pool, lock, conn, version, cache).await {
+        Ok(()) => Err(check),
+        Err(source) => Err(Error::Cleanup {
+            check: Box::new(check),
+            source: Box::new(source),
+        }),
     }
+}
+
+async fn discard_unrecorded_cache(
+    pool: &PgPool,
+    lock: &PgAdvisoryLock,
+    conn: PgAdvisoryLockGuard<PoolConnection<Postgres>>,
+    version: &str,
+    cache: &Path,
+) -> Result<(), Error> {
+    // An insert can commit even when its acknowledgement is lost. Close the old
+    // session and wait for its lock on a new one before checking and removing files.
+    conn.leak().close_on_drop();
+    let mut conn = lock.acquire(pool.acquire().await?).await?;
+    if get_release(&mut *conn, version).await?.is_none() {
+        match tokio::fs::remove_dir_all(cache).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn verify_stored_release(
+    release: &Release,
+    tag: &str,
+    cache: &Path,
+    public_key: &str,
+) -> Result<(), Error> {
+    let agent_path = cache.join(AGENT);
+    if release.verified_at.is_none()
+        || Path::new(&release.agent_path) != agent_path
+        || !fs::metadata(&agent_path)?.is_file()
+    {
+        return Err(Error::InvalidRelease("stored agent cache is unavailable"));
+    }
+    let files = read_cached_files(cache)?;
+    let (checksum, signature) = verify_files(tag, &files, public_key)?;
+    if release.agent_sha256 != checksum || release.agent_minisig != signature {
+        return Err(Error::InvalidRelease(
+            "stored agent metadata does not match the cache",
+        ));
+    }
+    Ok(())
 }
 
 async fn cache_release(
@@ -142,7 +204,6 @@ async fn cache_release(
     cache: &Path,
     public_key: &'static str,
 ) -> Result<Release, Error> {
-    entry.require_agent_assets()?;
     // Recover a directory published before the process could record the release.
     let downloaded = if tokio::fs::try_exists(cache).await? {
         None
@@ -182,28 +243,9 @@ fn verify_and_cache(
     let is_new = downloaded.is_some();
     let files = match downloaded {
         Some(files) => files,
-        None => Files {
-            agent: fs::read(cache.join(AGENT))?,
-            checksum: fs::read(cache.join(CHECKSUM))?,
-            signature: fs::read(cache.join(SIGNATURE))?,
-        },
+        None => read_cached_files(cache)?,
     };
-    let checksum = hex::encode(Sha256::digest(&files.agent));
-    let checksum_file = std::str::from_utf8(&files.checksum).map_err(|_| Error::Checksum)?;
-    if !checksum_file
-        .trim_end()
-        .eq_ignore_ascii_case(&format!("{checksum}  {AGENT}"))
-    {
-        return Err(Error::Checksum);
-    }
-    let signature = std::str::from_utf8(&files.signature).map_err(|_| Error::Signature)?;
-    let parsed = Signature::decode(signature).map_err(|_| Error::Signature)?;
-    let key = PublicKey::decode(public_key).map_err(|_| Error::Signature)?;
-    if parsed.trusted_comment() != format!("nephos-node {}", entry.tag_name) {
-        return Err(Error::Signature);
-    }
-    key.verify(&files.agent, &parsed, false)
-        .map_err(|_| Error::Signature)?;
+    let (checksum, signature) = verify_files(&entry.tag_name, &files, public_key)?;
 
     let path = cache.join(AGENT);
     let agent_path = path
@@ -237,4 +279,36 @@ fn verify_and_cache(
         agent_path: agent_path.to_owned(),
         verified_at: Some(OffsetDateTime::now_utc()),
     })
+}
+
+fn read_cached_files(cache: &Path) -> Result<Files, io::Error> {
+    Ok(Files {
+        agent: fs::read(cache.join(AGENT))?,
+        checksum: fs::read(cache.join(CHECKSUM))?,
+        signature: fs::read(cache.join(SIGNATURE))?,
+    })
+}
+
+fn verify_files<'a>(
+    tag: &str,
+    files: &'a Files,
+    public_key: &str,
+) -> Result<(String, &'a str), Error> {
+    let checksum = hex::encode(Sha256::digest(&files.agent));
+    let checksum_file = std::str::from_utf8(&files.checksum).map_err(|_| Error::Checksum)?;
+    if !checksum_file
+        .trim_end()
+        .eq_ignore_ascii_case(&format!("{checksum}  {AGENT}"))
+    {
+        return Err(Error::Checksum);
+    }
+    let signature = std::str::from_utf8(&files.signature).map_err(|_| Error::Signature)?;
+    let parsed = Signature::decode(signature).map_err(|_| Error::Signature)?;
+    let key = PublicKey::decode(public_key).map_err(|_| Error::Signature)?;
+    if parsed.trusted_comment() != format!("nephos-node {tag}") {
+        return Err(Error::Signature);
+    }
+    key.verify(&files.agent, &parsed, false)
+        .map_err(|_| Error::Signature)?;
+    Ok((checksum, signature))
 }
