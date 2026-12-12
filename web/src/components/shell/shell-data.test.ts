@@ -167,3 +167,20 @@ describe('shell data fetch wrapper', () => {
     expect(requests[0]?.cookie).toBeUndefined();
   });
 });
+describe('project loading', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('loads visible projects with the session cookie', async () => {
+    cookieJar.set(SESSION_COOKIE, 'session-token');
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('cookie')).toBe(`${SESSION_COOKIE}=session-token`);
+      return Response.json([{ id: '01953e66-7a14-7088-9a3c-2f4b6d8e0a12', name: 'Project' }, { id: 'old', name: 'Old', deleting_at: '2026-01-01' }]);
+    }));
+    const { loadProjects } = await import('./shell-data');
+    expect(await loadProjects()).toEqual([{ id: '01953e66-7a14-7088-9a3c-2f4b6d8e0a12', name: 'Project' }]);
+  });
+  it('returns no projects when access expires', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 401 })));
+    const { loadProjects } = await import('./shell-data');
+    expect(await loadProjects()).toEqual([]);
+  });
+});
