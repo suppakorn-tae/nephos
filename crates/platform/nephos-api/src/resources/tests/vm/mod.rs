@@ -8,6 +8,7 @@ mod login;
 mod patch;
 mod quota;
 mod regressions;
+mod tsnode;
 mod volume_attachment;
 
 /// What a VM spec points at: a subnet, a finished image build and a storage class.

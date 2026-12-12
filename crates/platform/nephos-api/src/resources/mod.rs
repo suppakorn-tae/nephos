@@ -22,6 +22,7 @@ pub(crate) mod snapshot;
 mod spec;
 mod subnet;
 mod subnet_parse;
+mod tsnode;
 pub(crate) mod vm;
 mod volume;
 mod vpc;
@@ -48,6 +49,7 @@ pub use handlers::{
 };
 pub use spec::{KindSpecStore, KindSpecs, SpecError};
 pub use subnet::SubnetSpecStore;
+pub use tsnode::TsnodeSpecStore;
 pub use vm::VmSpecStore;
 pub use volume::VolumeSpecStore;
 pub use vpc::VpcSpecStore;
