@@ -6233,6 +6233,59 @@
         }
       }
     },
+    "/api/projects/{id}/usage": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Returns the active project's allocated resources and configured limits.",
+        "operationId": "get_project_usage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project usage and quota",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectUsageView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project is unavailable or the caller is not a member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vm/{vm}/backups": {
       "get": {
         "tags": [
@@ -10724,6 +10777,7 @@
           "disk_gib",
           "vpcs",
           "subnets",
+          "pseudo_public_ips",
           "quota"
         ],
         "properties": {
@@ -10745,6 +10799,11 @@
           "name": {
             "type": "string",
             "description": "Project name."
+          },
+          "pseudo_public_ips": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Allocated pseudo-public IPs, including those pending release."
           },
           "quota": {
             "oneOf": [

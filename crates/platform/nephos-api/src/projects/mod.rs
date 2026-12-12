@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use crate::AppState;
 
 mod handlers;
+pub(crate) mod usage;
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,7 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .delete(handlers::delete_project),
         )
         .route(handlers::LIST_MEMBERS_PATH, get(handlers::list_members))
+        .route(usage::PROJECT_USAGE_PATH, get(usage::get_project_usage))
         .route(
             handlers::MEMBERS_PATH,
             post(handlers::add_member)

@@ -90,6 +90,8 @@ pub struct ProjectUsageView {
     pub vpcs: i64,
     /// Live subnets.
     pub subnets: i64,
+    /// Allocated pseudo-public IPs, including those pending release.
+    pub pseudo_public_ips: i64,
     /// Null when the project has no quota row.
     #[schema(required = true)]
     #[sqlx(json(nullable))]
@@ -242,7 +244,7 @@ pub async fn admin_project_usage(
     Ok(Json(usage))
 }
 
-const PROJECT_USAGE_SQL: &str = "with vm_usage as (
+pub(crate) const PROJECT_USAGE_SQL: &str = "with vm_usage as (
              select r.project_id, count(*) as vms, sum(v.vcpu::bigint)::bigint as vcpu,
                     sum(v.memory_mib::bigint)::bigint as memory_mib,
                     sum(v.boot_disk_gib::bigint)::bigint as disk_gib
@@ -262,6 +264,8 @@ const PROJECT_USAGE_SQL: &str = "with vm_usage as (
                 coalesce(v.vms, 0) as vms, coalesce(v.vcpu, 0) as vcpu,
                 coalesce(v.memory_mib, 0) as memory_mib, coalesce(v.disk_gib, 0) as disk_gib,
                 coalesce(n.vpcs, 0) as vpcs, coalesce(n.subnets, 0) as subnets,
+                (select count(*) from pseudo_public_ips i join resources r on r.id = i.id
+                 where r.project_id = p.id) as pseudo_public_ips,
                 case when q.project_id is not null then json_build_object(
                     'max_vcpu', q.max_vcpu, 'max_memory_mib', q.max_memory_mib,
                     'max_disk_gib', q.max_disk_gib, 'max_vpcs', q.max_vpcs,

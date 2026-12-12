@@ -1,4 +1,4 @@
-// Projects page: list projects, create new project.
+// Projects page: show selected project usage and manage projects.
 
 'use client';
 
@@ -11,6 +11,7 @@ import { Dialog, DialogTrigger, Modal } from '@/components/ui/dialog';
 import { PlusIcon } from '@/components/ui/icons';
 import { createNephosClient } from '@/api/client';
 import { useProject } from '@/components/shell/project-provider';
+import { ProjectUsage } from './project-usage';
 
 interface ProjectRow {
   id: string;
@@ -210,7 +211,7 @@ const emptyState: EmptyStateProps = {
 };
 
 export default function ProjectsPage() {
-  const { projects } = useProject();
+  const { projects, project } = useProject();
   const [rows, setRows] = useState<ProjectRow[]>([]);
   const router = useRouter();
 
@@ -234,6 +235,8 @@ export default function ProjectsPage() {
         </div>
         <CreateProjectDialog onCreated={handleCreate} />
       </div>
+
+      {project && <ProjectUsage key={project.id} project={project} />}
 
       <DataTable<ProjectRow>
         aria-label="Projects"

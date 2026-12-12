@@ -67,6 +67,7 @@ const project: components['schemas']['ProjectUsageView'] = {
   disk_gib: 80,
   vpcs: 1,
   subnets: 2,
+  pseudo_public_ips: 0,
   quota: {
     max_vcpu: 12,
     max_memory_mib: 4096,
