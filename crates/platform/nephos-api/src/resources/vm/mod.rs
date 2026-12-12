@@ -32,6 +32,7 @@ use crate::auth::ProjectMember;
 mod login;
 mod parse;
 pub(crate) mod quota;
+mod room;
 
 use login::*;
 use parse::*;
@@ -348,12 +349,25 @@ impl KindSpecStore for VmSpecStore {
         {
             quota::enforce(conn, resource_id, quota::Usage::of(&new)).await?;
         }
+        // CAP-04 (VM-05): a live resize may only grow what the VM's host
+        // still has room for, checked under the host row lock. An unplaced
+        // VM has no host yet; its placement runs the room check.
+        if (new.vcpu > current.spec.vcpu || new.memory_mib > current.spec.memory_mib)
+            && let Some(host_id) = current.status.host_id
+        {
+            room::check_growth(conn, host_id, &current.spec, &new).await?;
+        }
+        // VM-05: hotplug grows, but a CPU or memory shrink only takes
+        // effect after a restart. The flag is set with the spec — before
+        // the provider applies the change — and stays set (a later edit
+        // does not clear a restart the shrink still needs).
+        let shrunk = new.vcpu < current.spec.vcpu || new.memory_mib < current.spec.memory_mib;
         // Only the columns a user may edit; identity columns never change here.
         sqlx::query(
             "update virtual_machines set shape_id = $2, vcpu = $3, memory_mib = $4, \
              boot_disk_gib = $5, cpu_type = $6::cpu_type, cpu_limit = $7::float8::numeric, \
              cpu_units = $8, login_user = $9, password_login = $10, package_upgrade = $11, \
-             serial_console = $12, desired_power = $13, \
+             serial_console = $12, desired_power = $13, needs_restart = needs_restart OR $14, \
              password_hash = case when $10 then password_hash end \
              where id = $1",
         )
@@ -370,6 +384,7 @@ impl KindSpecStore for VmSpecStore {
         .bind(new.package_upgrade)
         .bind(new.serial_console)
         .bind(new.desired_power.as_str())
+        .bind(shrunk)
         .execute(&mut *conn)
         .await?;
         Ok(())

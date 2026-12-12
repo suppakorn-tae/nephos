@@ -8,6 +8,7 @@ mod login;
 mod patch;
 mod quota;
 mod regressions;
+mod resize;
 mod route;
 mod tsnode;
 mod volume_attachment;

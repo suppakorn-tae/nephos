@@ -2077,6 +2077,7 @@ dependencies = [
  "nephos-proto",
  "nephos-prov-image",
  "nephos-prov-vm",
+ "nephos-sched",
  "nephos-store",
  "openidconnect",
  "pve-client",
