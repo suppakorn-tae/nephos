@@ -325,7 +325,9 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    // A thread-local dispatcher can miss events when parallel tests register
+    // the same callsites. Capture logs across the test binary instead.
+    tracing::subscriber::set_global_default(subscriber).unwrap();
 
     for _ in 0..3 {
         let result = reconcile(&ctx, id, &mut status).await;
@@ -380,7 +382,6 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
     .unwrap();
     assert!(!status_json.contains(KEY));
     assert!(!stored.contains(KEY));
-    drop(guard);
     let logs = logs.0.lock().unwrap();
     assert!(!logs.is_empty());
     assert!(!String::from_utf8_lossy(&logs).contains(KEY));
