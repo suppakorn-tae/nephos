@@ -1,4 +1,5 @@
-//! OpenAPI paths and schemas for authentication, profiles, and SSH keys.
+//! OpenAPI paths and schemas for authentication, profiles, notifications,
+//! and SSH keys.
 
 use utoipa::OpenApi;
 
@@ -35,6 +36,9 @@ use utoipa::OpenApi;
         crate::ssh_keys::list_ssh_keys,
         crate::ssh_keys::remove_ssh_key,
         crate::profile::update_profile,
+        crate::notifications::list_notifications,
+        crate::notifications::get_unread_count,
+        crate::notifications::mark_read,
     ),
     components(schemas(
         crate::auth::TotpLoginRequest,
@@ -56,6 +60,8 @@ use utoipa::OpenApi;
         crate::ssh_keys::SshKeyView,
         crate::profile::ProfileView,
         crate::profile::UpdateProfileRequest,
+        crate::notifications::NotificationView,
+        crate::notifications::UnreadCountView,
         nephos_store::users::ThemeMode,
     ))
 )]
