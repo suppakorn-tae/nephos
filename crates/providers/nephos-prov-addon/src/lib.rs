@@ -1,5 +1,7 @@
 //! Provider for add-ons: manifest catalog, version lists, install via cloud-init / guest agent.
 
+pub mod versions;
+
 use nephos_core::addon::{Manifest, ManifestError};
 use sqlx::PgPool;
 
