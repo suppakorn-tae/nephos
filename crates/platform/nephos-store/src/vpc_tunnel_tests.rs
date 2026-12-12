@@ -14,10 +14,10 @@ async fn project(pool: &PgPool) -> Uuid {
         .unwrap()
 }
 
-async fn vpc(pool: &PgPool, project: Uuid) -> Uuid {
-    sqlx::query_scalar("with r as (insert into resources (project_id, kind, name) values ($1, 'vpc', 'test') returning id)
-        insert into vpcs (id, vrf_vni, sdn_zone) select id, 6000, 'testvpc' from r returning id")
-        .bind(project).fetch_one(pool).await.unwrap()
+async fn vpc(pool: &PgPool, project: Uuid, name: &str, vni: i32) -> Uuid {
+    sqlx::query_scalar("with r as (insert into resources (project_id, kind, name) values ($1, 'vpc', $2) returning id)
+        insert into vpcs (id, vrf_vni, sdn_zone) select id, $3, $2 from r returning id")
+        .bind(project).bind(name).bind(vni).fetch_one(pool).await.unwrap()
 }
 
 #[tokio::test]
@@ -80,7 +80,7 @@ async fn tunnel_round_trip_replace_clear_and_redaction() {
     };
     let pool = db.pool();
     let secrets = secrets();
-    let id = vpc(pool, project(pool).await).await;
+    let id = vpc(pool, project(pool).await, "testvpc", 6000).await;
     let connection = cloudflare::create_connection(pool, &secrets, "a", "a", "api-token")
         .await
         .unwrap();
@@ -133,7 +133,7 @@ async fn missing_vpc_and_incomplete_state_fail_closed() {
             .await
             .is_err()
     );
-    let id = vpc(pool, project(pool).await).await;
+    let id = vpc(pool, project(pool).await, "testvpc", 6000).await;
     sqlx::query("update vpcs set cf_tunnel_id = 'orphan' where id = $1")
         .bind(id)
         .execute(pool)
@@ -145,4 +145,59 @@ async fn missing_vpc_and_incomplete_state_fail_closed() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn setting_and_clearing_a_tunnel_leaves_the_other_vpc_unchanged() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    let secrets = secrets();
+    let project = project(pool).await;
+    let first = vpc(pool, project, "first", 6000).await;
+    let second = vpc(pool, project, "second", 6001).await;
+    let connection = cloudflare::create_connection(pool, &secrets, "a", "a", "api-token")
+        .await
+        .unwrap();
+
+    set_vpc_tunnel(
+        pool,
+        &secrets,
+        second,
+        connection.id,
+        "second-tunnel",
+        b"second-token",
+    )
+    .await
+    .unwrap();
+    let second_secret = || {
+        sqlx::query_scalar::<_, Uuid>("select cf_tunnel_token_id from vpcs where id = $1")
+            .bind(second)
+            .fetch_one(pool)
+    };
+    let original_secret = second_secret().await.unwrap();
+
+    set_vpc_tunnel(
+        pool,
+        &secrets,
+        first,
+        connection.id,
+        "first-tunnel",
+        b"first-token",
+    )
+    .await
+    .unwrap();
+    let check_second = || async {
+        let tunnel = vpc_tunnel(pool, &secrets, second).await.unwrap().unwrap();
+        assert_eq!(tunnel.connection_id, connection.id);
+        assert_eq!(tunnel.tunnel_id, "second-tunnel");
+        assert_eq!(tunnel.token.expose(), b"second-token");
+        assert_eq!(second_secret().await.unwrap(), original_secret);
+    };
+    check_second().await;
+
+    clear_vpc_tunnel(pool, first).await.unwrap();
+    assert!(vpc_tunnel(pool, &secrets, first).await.unwrap().is_none());
+    check_second().await;
 }
