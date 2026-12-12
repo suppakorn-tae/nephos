@@ -330,3 +330,20 @@ Production registration with the Proxmox provider belongs to #724. Until that
 lands, the console surfaces API write errors and blocks edits and deletion
 when the detail response lacks a readable rule set. A 202 response confirms
 that a change was requested. The resource phase shows reconciliation progress.
+
+## Virtual Machine security group attachments (#725)
+
+The VM spec accepts an ordered `security_group_ids` UUID array. Omission leaves
+existing associations alone on PATCH, and an empty array detaches all groups.
+Only existing, non-deleting security groups in the VM's project can be attached.
+The write transaction locks the target groups and stores the array order in
+`vm_security_groups.position`.
+
+The VM provider uses each group's stored `pve_group` name and waits for it to
+appear in Proxmox before changing firewall rules or proceeding to boot. Rules
+inside a cluster group take effect through its references. The guest firewall
+and QEMU NIC firewall stay enabled after detach. The attachment step preserves
+guest policies and rules outside its own markers. Proxmox prepends new rules,
+so the provider uses digest-guarded rule moves to reconcile their order.
+[Proxmox firewall rule API](https://github.com/proxmox/pve-firewall/blob/master/src/PVE/API2/Firewall/Rules.pm)
+[Proxmox QEMU NIC configuration](https://github.com/proxmox/pve-docs/blob/master/generated/qm.1-synopsis.adoc)

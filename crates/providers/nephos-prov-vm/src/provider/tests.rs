@@ -1,8 +1,7 @@
 //! Unit tests for the VM provider's helpers.
 
 use super::*;
-use crate::CpuType;
-use crate::spec::DesiredPower;
+use crate::{CpuType, spec::DesiredPower};
 use nephos_core::condition::Condition;
 use nephos_core::ids::{ProjectId, ResourceId};
 use nephos_core::kinds::Kind;
@@ -41,6 +40,7 @@ fn spec() -> VmSpec {
         pinned_host_id: None,
         desired_power: DesiredPower::Running,
         backup_schedule: None,
+        security_group_ids: Vec::new(),
     }
 }
 

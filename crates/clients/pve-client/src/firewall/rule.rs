@@ -289,7 +289,7 @@ pub struct Rule {
     pub id: Option<String>,
     /// The listed fields as strings (`type`, `action`, `dport`, ...).
     pub fields: BTreeMap<String, String>,
-    digest: Option<String>,
+    pub(crate) digest: Option<String>,
 }
 
 fn parse_rules(raw: Vec<BTreeMap<String, Value>>) -> Result<Vec<Rule>> {

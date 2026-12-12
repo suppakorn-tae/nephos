@@ -16,6 +16,7 @@ pub(crate) struct FakePveInner {
     /// A guest that ignores ACPI: `status/shutdown` does not flip the power state.
     hold_shutdown: bool,
     volume_storage: Option<MockVolumeStorage>,
+    firewall: Option<super::firewall::MockFirewall>,
 }
 
 #[derive(Clone)]
@@ -87,6 +88,11 @@ impl FakePve {
             body: body.clone(),
         });
         let mut guard = state.lock().unwrap();
+        if let Some(firewall) = &mut guard.firewall
+            && let Some(data) = firewall.request(&method, &path, &body, uri.query())
+        {
+            return axum::Json(json!({"data": data})).into_response();
+        }
         // Model Proxmox: a power POST flips what `status/current` reports.
         if method == Method::POST
             && let Some(base) = path
@@ -181,6 +187,10 @@ impl FakePve {
             )
                 .into_response(),
         }
+    }
+
+    pub(super) fn firewall(&self, firewall: super::firewall::MockFirewall) {
+        self.inner.lock().unwrap().firewall = Some(firewall);
     }
 
     pub(super) fn volume_storage(&self, disks: Vec<Value>, lose_on_destroy: Option<u32>) {
