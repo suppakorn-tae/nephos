@@ -8,6 +8,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// An error while moving a VM toward its spec.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Install-only vendor data could not be attached safely.
+    #[error("cannot configure Tailscale cloud-init: {0}")]
+    TailscaleCloudInit(&'static str),
     /// A database query failed.
     #[error("database: {0}")]
     Db(#[from] sqlx::Error),

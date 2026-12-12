@@ -288,8 +288,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
             },
         )));
         worker::register_route(&mut r, &pool, secrets);
-        worker::register_volume(&mut r, &vm_ctx);
-        worker::register_vm(&mut r, vm_ctx);
+        worker::register_compute(&mut r, vm_ctx, secrets);
         r
     };
     let gate = ClusterGate::new();

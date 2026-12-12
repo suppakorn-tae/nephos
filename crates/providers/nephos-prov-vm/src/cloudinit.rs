@@ -11,6 +11,9 @@ use std::net::Ipv4Addr;
 
 use pve_client::{Vm, VmConfigUpdate};
 
+pub(crate) const TAILSCALE_STORAGE: &str = "nephos-snippets";
+pub(crate) const TAILSCALE_VOLUME: &str = "nephos-snippets:snippets/tailscale-vendor.yaml";
+
 /// A salted SHA-512 crypt hash of the login password (KEY-04). Its `Debug`
 /// output is redacted so it never reaches a log line.
 #[derive(Clone, PartialEq, Eq)]
@@ -43,6 +46,8 @@ pub struct CloudInitInput {
     pub package_upgrade: bool,
     /// A serial console (VM-07).
     pub serial_console: bool,
+    /// Attach the static, install-only Tailscale vendor data.
+    pub install_tailscale: bool,
 }
 
 /// Percent-encodes `text` the way Proxmox's `urlencoded` format expects
@@ -103,6 +108,9 @@ pub fn cloud_init(input: &CloudInitInput) -> (BTreeMap<String, String>, Vec<Stri
     } else {
         delete.push("serial0".into());
     }
+    if input.install_tailscale {
+        set.insert("cicustom".into(), format!("vendor={TAILSCALE_VOLUME}"));
+    }
     (set, delete)
 }
 
@@ -149,6 +157,7 @@ mod tests {
             search_domain: Some("vpc-1.internal".into()),
             package_upgrade: true,
             serial_console: true,
+            install_tailscale: false,
         }
     }
 
@@ -252,6 +261,22 @@ mod tests {
         let mut no_serial = all.clone();
         no_serial.config.remove("serial0");
         assert!(cloud_init_applied(&i2, &no_serial));
+    }
+
+    #[test]
+    fn tailscale_is_opt_in_and_vendor_data_only_installs() {
+        let mut input = input();
+        assert!(!cloud_init(&input).0.contains_key("cicustom"));
+        input.install_tailscale = true;
+        assert_eq!(
+            cloud_init(&input).0["cicustom"],
+            format!("vendor={TAILSCALE_VOLUME}")
+        );
+        let data = include_str!("tailscale-vendor.yaml");
+        assert!(data.contains("https://tailscale.com/install.sh"));
+        for forbidden in ["tailscale up", "--auth", "tskey-", "tailscale set"] {
+            assert!(!data.contains(forbidden));
+        }
     }
 
     #[test]

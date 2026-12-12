@@ -286,3 +286,54 @@ async fn delete_retry_never_touches_a_vm_that_reused_the_vmid() {
         "the new VM keeps its VMID"
     );
 }
+
+#[tokio::test]
+async fn opted_in_vm_attaches_the_install_only_vendor_snippet() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (id, vmid) = seed_vm(pool).await;
+    sqlx::query("with secret as (insert into secrets (purpose, key_id, nonce, ciphertext)
+         values ('test', 'test', decode(repeat('00',24), 'hex'), decode('00', 'hex')) returning id),
+       connection as (insert into tailscale_connections (name, tailnet, oauth_client_id, oauth_secret_id)
+         select 'test', 'example.com', 'client', id from secret returning id),
+       node as (insert into resources (project_id, kind, name, parent_id)
+         select project_id, 'tsnode', 'test-node', id from resources where id = $1 returning id)
+       insert into tailscale_nodes (id, connection_id, node_type, vm_id)
+       select node.id, connection.id, 'machine', $1 from node cross join connection")
+        .bind(id).execute(pool).await.unwrap();
+    let (fake, addr) = FakePve::start().await;
+    pool_member(&fake, vmid);
+    vm_config(&fake, vmid);
+    let content = "/nodes/node-1/storage/nephos-snippets/content";
+    fake.on("GET", content, json!([]))
+        .on("PUT", "/nodes/node-1/qemu/10001/config", Value::Null);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let vm = ctx.pve.find_vm(vmid).await.unwrap().unwrap();
+    let mut row = row::load(pool, id).await.unwrap().unwrap();
+    let mut resource = stopped_resource(id);
+    assert!(matches!(
+        VmProvider
+            .step_cloud_init(&ctx, &mut resource, &mut row, &vm, now())
+            .await,
+        Err(crate::Error::TailscaleCloudInit(_))
+    ));
+    assert!(fake.mutations().is_empty());
+
+    fake.on(
+        "GET",
+        content,
+        json!([{"volid": crate::cloudinit::TAILSCALE_VOLUME}]),
+    );
+    VmProvider
+        .step_cloud_init(&ctx, &mut resource, &mut row, &vm, now())
+        .await
+        .unwrap();
+    let writes = fake.mutations();
+    assert_eq!(writes.len(), 1);
+    let body = &writes[0].body;
+    assert!(body.contains("cicustom=vendor%3Dnephos-snippets%3Asnippets%2Ftailscale-vendor.yaml"));
+    assert!(body.contains("ciuser=ubuntu"));
+    assert!(!body.contains("tskey-"));
+}

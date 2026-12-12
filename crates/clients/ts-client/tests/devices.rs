@@ -115,6 +115,7 @@ async fn find_by_hostname() {
         request.uri.path(),
         "/api/v2/tailnet/example%2Ftail%20net/devices"
     );
+    assert_eq!(request.uri.query(), Some("fields=all"));
     assert_eq!(request.bearer, "Bearer fixture-token-1");
 }
 

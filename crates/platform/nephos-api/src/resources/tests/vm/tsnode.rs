@@ -63,7 +63,7 @@ async fn tsnode_targets_connections_and_duplicates() {
         missing.text
     );
     assert!(missing.text.contains("no Tailscale connection"));
-    sqlx::query("with secret as (insert into secrets (purpose, key_id, nonce, ciphertext) values ('test', 'test', decode(repeat('00',24), 'hex'), '\\x00') returning id) insert into tailscale_connections (name, tailnet, oauth_client_id, oauth_secret_id) select 'test', 'example.com', 'client', id from secret").execute(server.pool()).await.unwrap();
+    sqlx::query("with secret as (insert into secrets (purpose, key_id, nonce, ciphertext) values ('test', 'test', decode(repeat('00',24), 'hex'), decode('00', 'hex')) returning id) insert into tailscale_connections (name, tailnet, oauth_client_id, oauth_secret_id) select 'test', 'example.com', 'client', id from secret").execute(server.pool()).await.unwrap();
     for (index, spec) in specs.iter().enumerate() {
         let first = post_json(
             &server,
@@ -85,4 +85,64 @@ async fn tsnode_targets_connections_and_duplicates() {
         .await;
         assert_eq!(duplicate.status, StatusCode::CONFLICT, "{}", duplicate.text);
     }
+}
+
+#[tokio::test]
+async fn vm_create_queues_a_machine_node_only_on_opt_in() {
+    let Some(server) = TestServer::start_with_specs(|pool| {
+        KindSpecs::new()
+            .with(Arc::new(VmSpecStore::new(pool.clone())))
+            .with(Arc::new(TsnodeSpecStore))
+    })
+    .await
+    else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "tae", false).await;
+    let project = project(&server, &token).await;
+    let world = seed_vm_world(server.pool(), project).await;
+    let path = format!("/api/projects/{project}/vm");
+    let mut body = vm_body(&world);
+    body["spec"]["tailscale"] = json!(true);
+    let absent = post_json(&server, &path, body.clone(), Some(&token)).await;
+    assert_eq!(
+        absent.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        absent.text
+    );
+
+    // Reuse the same name to prove the refused write rolled back the VM.
+    let default_vm = post_json(&server, &path, vm_body(&world), Some(&token)).await;
+    assert_eq!(
+        default_vm.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        default_vm.text
+    );
+    let default_id = uuid_of(&default_vm.json(), "resource_id");
+    sqlx::query(
+        "with secret as (insert into secrets (purpose, key_id, nonce, ciphertext)
+        values ('test', 'test', decode(repeat('00',24), 'hex'), decode('00', 'hex')) returning id)
+        insert into tailscale_connections (name, tailnet, oauth_client_id, oauth_secret_id)
+        select 'test', 'example.com', 'client', id from secret",
+    )
+    .execute(server.pool())
+    .await
+    .unwrap();
+    body["name"] = json!("tailscale-vm");
+    let opted_in = post_json(&server, &path, body, Some(&token)).await;
+    assert_eq!(opted_in.status, StatusCode::ACCEPTED, "{}", opted_in.text);
+    let vm = uuid_of(&opted_in.json(), "resource_id");
+    let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "select t.vm_id, r.parent_id, o.status::text from tailscale_nodes t
+         join resources r on r.id = t.id join operations o on o.resource_id = t.id
+         join jobs j on j.operation_id = o.id where t.vm_id in ($1, $2)",
+    )
+    .bind(default_id)
+    .bind(vm)
+    .fetch_all(server.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, [(vm, vm, "queued".into())]);
 }

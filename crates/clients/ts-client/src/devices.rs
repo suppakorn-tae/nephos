@@ -27,7 +27,8 @@ struct DevicesResponse {
 impl TsClient {
     /// List the devices on the configured tailnet.
     pub async fn list_devices(&self) -> Result<Vec<Device>> {
-        let url = self.devices_endpoint()?;
+        let mut url = self.devices_endpoint()?;
+        url.query_pairs_mut().append_pair("fields", "all");
         let response = self.authenticated_request(Method::GET, url, None).await?;
         require_success(response.status())?;
         let body: DevicesResponse = response.json().await.map_err(|error| {

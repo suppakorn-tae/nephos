@@ -1,6 +1,7 @@
 //! Boot path: cloud-init, start, ready, rollback.
 
 use super::*;
+use crate::cloudinit::{TAILSCALE_STORAGE, TAILSCALE_VOLUME};
 
 impl VmProvider {
     // ---- step 4: cloud-init ------------------------------------------------
@@ -26,6 +27,34 @@ impl VmProvider {
                 name: "cloud-init",
                 outcome: StepOutcome::Skipped,
             }));
+        }
+        if input.install_tailscale {
+            let expected = format!("vendor={TAILSCALE_VOLUME}");
+            if vm
+                .config_str("cicustom")
+                .is_some_and(|value| value != expected)
+            {
+                return Err(Error::TailscaleCloudInit(
+                    "the image already has custom cloud-init data",
+                ));
+            }
+            let volumes = ctx
+                .pve
+                .storage_content(&vm.node, TAILSCALE_STORAGE, None)
+                .await
+                .map_err(|_| {
+                    Error::TailscaleCloudInit(
+                        "cannot read the nephos-snippets storage on the VM host",
+                    )
+                })?;
+            if !volumes
+                .iter()
+                .any(|volume| volume.volid == TAILSCALE_VOLUME)
+            {
+                return Err(Error::TailscaleCloudInit(
+                    "tailscale-vendor.yaml is missing from nephos-snippets",
+                ));
+            }
         }
         let update = cloud_init_update(&input);
         ctx.pve.set_vm_config(row.status.vmid, &update).await?;
@@ -80,6 +109,13 @@ impl VmProvider {
         .bind(r.id.as_uuid())
         .fetch_one(&ctx.pool)
         .await?;
+        let install_tailscale = sqlx::query_scalar(
+            "select exists (select 1 from tailscale_nodes t join resources r on r.id = t.id
+             where t.vm_id = $1 and t.node_type = 'machine' and r.deleting_at is null)",
+        )
+        .bind(r.id.as_uuid())
+        .fetch_one(&ctx.pool)
+        .await?;
         Ok(CloudInitInput {
             login_user: row.spec.login_user.clone(),
             ssh_keys,
@@ -90,6 +126,7 @@ impl VmProvider {
             search_domain: vpc_name.map(|n| format!("{n}.internal")),
             package_upgrade: row.spec.package_upgrade,
             serial_console: row.spec.serial_console,
+            install_tailscale,
         })
     }
 
