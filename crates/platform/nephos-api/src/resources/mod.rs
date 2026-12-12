@@ -18,6 +18,7 @@ use crate::AppState;
 
 pub(crate) mod backup;
 mod handlers;
+mod ip;
 mod route;
 mod secgroup;
 pub(crate) mod snapshot;
@@ -49,6 +50,7 @@ pub use handlers::{
     create_resource, delete_resource, get_operation, get_resource, list_kinds, list_resources,
     update_resource,
 };
+pub use ip::IpSpecStore;
 pub use route::RouteSpecStore;
 pub use secgroup::SecgroupSpecStore;
 pub use spec::{KindSpecStore, KindSpecs, SpecError};

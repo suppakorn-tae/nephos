@@ -15,7 +15,7 @@ use nephos_api::agents::RcgenCa;
 use nephos_api::agents::load_or_create;
 use nephos_api::agents::mtls::serve_agent_tls;
 use nephos_api::console::PveConsole;
-use nephos_api::resources::{KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
+use nephos_api::resources::{IpSpecStore, KindSpecs, SubnetSpecStore, VmSpecStore, VpcSpecStore};
 use nephos_api::{AppState, Config, Role};
 use nephos_engine::alerts::{ALERT_INTERVAL, MetricsSource, run_alert_checks};
 use nephos_engine::drift::{DRIFT_INTERVAL, ProxmoxSource, run_drift_detector};
@@ -121,8 +121,8 @@ async fn serve() -> anyhow::Result<()> {
                 role = config.role.as_str(),
                 "HTTP API listening"
             );
-            // Generic create and PATCH need one spec store per kind (#21).
             let kind_specs = KindSpecs::new()
+                .with(Arc::new(IpSpecStore))
                 .with(Arc::new(VmSpecStore::new(db.pool().clone())))
                 .with(Arc::new(VpcSpecStore::new(db.pool().clone())))
                 .with(Arc::new(SubnetSpecStore::new(db.pool().clone())))

@@ -219,6 +219,12 @@ Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian packa
 
 Delete only CNAMEs marked `nephos` whose target matches the stored tunnel, in the project’s currently allowed zones on its stored connection. Missing pagination, credentials, or incomplete tunnel state fails closed and leaves the stored tunnel intact for retry. Zone permissions must retain access to previously created records until cleanup.
 
+### Pseudo-public IP resources (#733)
+
+- Tae approved option 2. The IPAM allocator shares its picker between the pool and caller-owned connection entry points, so the API reserves an address in the same transaction as the new resource.
+- Create requires an explicit enabled pool. The project quota counts detached addresses and addresses pending deletion until the worker removes their records. The project owns the IP directly. PATCH accepts only a same-project Virtual Machine ID or null, and refuses unavailable targets. DELETE uses the generic worker path and the subtype's foreign key cascade to release the address.
+- Create and PATCH persist desired database state through the generic resource API. Until the follow-up provider registers kind `ip`, the worker reports that it cannot reconcile those operations. ARP checks and NAT publication belong to that provider.
+
 - #760: Project loading fails closed to an empty project list if the API is unavailable or the session has expired; an unavailable saved project falls back to the first visible project. Volume attachment displays the desired Virtual Machine from the API, and conflicting actions are disabled while the volume is not ready. The volume API does not expose observed attachment separately.
 
 ### Gateway tunnel service (#715)

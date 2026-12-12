@@ -11,11 +11,13 @@
 mod error;
 mod gateway;
 mod network;
+mod pool_address;
 mod vm_address;
 mod vmid;
 pub use error::{Error, Result};
 pub use gateway::gateway_leg_address;
 pub use network::*;
+pub use pool_address::{allocate_pool_address, allocate_pool_address_in, release_pool_address};
 use sqlx::PgPool;
 use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use std::net::Ipv4Addr;
@@ -304,97 +306,9 @@ pub(crate) fn lost_fk(e: &sqlx::Error) -> bool {
         .is_some_and(|d| matches!(d.code().as_deref(), Some("23001" | "23503")))
 }
 
-/// Allocates the lowest free address of pool `pool_id`'s range, minus its
-/// exclusions, to the IP resource `ip_id` (IP-01). The address stays with
-/// the resource until it is deleted (IP-04). Returns the existing address if
-/// `ip_id` already has one. The picker looks only at the held and excluded
-/// addresses, not every address of the range, so it stays fast for large
-/// pools.
-pub async fn allocate_pool_address(pool: &PgPool, pool_id: Uuid, ip_id: Uuid) -> Result<Ipv4Addr> {
-    for _ in 0..MAX_ATTEMPTS {
-        let current: Option<IpNet> =
-            sqlx::query_scalar("select address from pseudo_public_ips where id = $1")
-                .bind(ip_id)
-                .fetch_optional(pool)
-                .await?;
-        if let Some(ip) = current {
-            return host_v4(ip.addr());
-        }
-        let inserted = sqlx::query_scalar::<_, IpNet>(
-            "with bounds as ( \
-                 select p.id, p.range_start, p.range_end \
-                   from ip_pools p \
-                  where p.id = $2 and p.enabled \
-             ), \
-              taken as ( \
-                 select b.id, i.address \
-                   from bounds b join pseudo_public_ips i \
-                    on i.address between b.range_start and b.range_end \
-                 union \
-                 select b.id, x.address \
-                   from bounds b join ip_pool_exclusions x \
-                    on x.pool_id = b.id and x.address between b.range_start and b.range_end \
-             ), \
-              runs as ( \
-                 select t.id, t.address, \
-                    lead(t.address) over (partition by t.id order by t.address) as nxt \
-                   from taken t \
-             ), \
-              free as ( \
-                 select b.id, \
-                    case \
-                      when not exists (select 1 from taken t \
-                                        where t.id = b.id and t.address = b.range_start) \
-                        then b.range_start \
-                      else (select min(r.address + 1) from runs r \
-                              where r.id = b.id and (r.nxt is null or r.nxt - r.address > 1) \
-                                and r.address + 1 <= b.range_end) \
-                    end as address \
-                   from bounds b \
-             ) \
-             insert into pseudo_public_ips (id, pool_id, address) \
-             select $1, f.id, f.address \
-               from free f \
-              where f.address is not null \
-              returning address",
-        )
-        .bind(ip_id)
-        .bind(pool_id)
-        .fetch_optional(pool)
-        .await;
-        match inserted {
-            Ok(Some(ip)) => return host_v4(ip.addr()),
-            Ok(None) => {
-                let exists: bool = sqlx::query_scalar(
-                    "select exists (select 1 from ip_pools where id = $1 and enabled)",
-                )
-                .bind(pool_id)
-                .fetch_one(pool)
-                .await?;
-                return Err(if exists {
-                    Error::Exhausted("pool addresses")
-                } else {
-                    Error::NotFound("enabled ip pool")
-                });
-            }
-            Err(e) if lost_race(&e, "address") || lost_race(&e, "pkey") => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(Error::Contended("pool addresses"))
-}
-
-/// Frees a pseudo-public address (when the IP is deleted). Returns whether
-/// one was held.
-pub async fn release_pool_address(pool: &PgPool, ip_id: Uuid) -> Result<bool> {
-    let done = sqlx::query("delete from pseudo_public_ips where id = $1")
-        .bind(ip_id)
-        .execute(pool)
-        .await?;
-    Ok(done.rows_affected() > 0)
-}
-
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_pool_address_in;
 #[cfg(test)]
 mod tests_vmid_in;
