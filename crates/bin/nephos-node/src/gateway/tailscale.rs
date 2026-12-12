@@ -18,7 +18,8 @@ trap 'rm -f -- "$key"' EXIT
 dd of="$key" conv=excl status=none
 test "$(stat -c %u:%a "$key")" = 0:600
 tailscale up --auth-key "file:$key" --hostname="$1" --advertise-routes="$2" --accept-dns=false --timeout=20s
-rm -f -- "$key"#;
+rm -f -- "$key"
+"#;
 const NO_KEY: &str = "test ! -e /etc/nephos/.tailscale-key && test ! -L /etc/nephos/.tailscale-key";
 const CLEAN_KEY: &str = r#"test ! -L /etc/nephos && rm -f -- /etc/nephos/.tailscale-key"#;
 

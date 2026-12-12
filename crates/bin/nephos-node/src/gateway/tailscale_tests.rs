@@ -156,6 +156,12 @@ fn failed_join_discards_key_and_command_output() {
     std::fs::write(gateway.path("fail"), "").unwrap();
     let error = apply(&gateway, 10500, Some(&config())).unwrap_err();
     assert!(error.to_string().contains("join Tailscale"));
+    assert!(
+        gateway
+            .read("calls")
+            .lines()
+            .any(|line| line.starts_with("up "))
+    );
     assert!(!format!("{error} {error:?}").contains(KEY));
     assert!(!gateway.path("etc/nephos/.tailscale-key").exists());
 }
