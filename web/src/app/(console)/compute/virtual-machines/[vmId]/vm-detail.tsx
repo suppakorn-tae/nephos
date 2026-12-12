@@ -35,6 +35,7 @@ import { useLiveRefresh } from '../use-live-refresh';
 import { Volumes } from '../../../storage/block-volumes/volumes';
 import { MakePublic } from './make-public';
 import { ResizePanel } from './resize-panel';
+import { VmMetricsPanel } from './vm-metrics-panel';
 
 const defaultApi = createVmApi();
 
@@ -316,7 +317,13 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
         </p>
       ) : null}
 
-      {vm && !gone ? <><Overview vm={vm} /><Volumes machineId={vmId} /></> : null}
+      {vm && !gone ? (
+        <>
+          <Overview vm={vm} />
+          <VmMetricsPanel projectId={projectId} vmId={vmId} />
+          <Volumes machineId={vmId} />
+        </>
+      ) : null}
 
       {vm ? (
         <ResizePanel vm={vm} open={resizeOpen} onOpenChange={setResizeOpen} onApplied={resized} />
