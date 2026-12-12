@@ -1,0 +1,16 @@
+{
+  "name": "nodejs",
+  "icon": "nodejs",
+  "category": "runtime",
+  "version": {
+    "upstream": {
+      "url": "https://nodejs.org/dist/index.json"
+    }
+  },
+  "scripts": {
+    "ubuntu": {
+      "install": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(id -u) != 0 ]]\ntmp=$(mktemp -d)\ntrap 'rm -rf \"$tmp\"' EXIT\nexport NVM_DIR=\"$HOME/.nvm\"\nmkdir -p \"$NVM_DIR\"\ncurl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh -o \"$tmp/install.sh\"\nbash \"$tmp/install.sh\"\nset +u\n. \"$NVM_DIR/nvm.sh\" --no-use\nnvm install \"$version\"\nnvm alias default \"$version\"\n",
+      "verify": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(id -u) != 0 ]]\nexport NVM_DIR=\"$HOME/.nvm\"\nset +u\n. \"$NVM_DIR/nvm.sh\" --no-use\n[[ $(nvm exec --silent \"$version\" node --version) == \"v$version\" ]]\n"
+    }
+  }
+}

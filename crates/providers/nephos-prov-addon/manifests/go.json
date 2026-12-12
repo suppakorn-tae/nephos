@@ -1,0 +1,16 @@
+{
+  "name": "go",
+  "icon": "go",
+  "category": "language",
+  "version": {
+    "upstream": {
+      "url": "https://go.dev/dl/?mode=json&include=all"
+    }
+  },
+  "scripts": {
+    "ubuntu": {
+      "install": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\ntmp=$(mktemp -d)\ntrap 'rm -rf \"$tmp\"' EXIT\narchive=go${version}.linux-amd64.tar.gz\ncurl -fsSL 'https://go.dev/dl/?mode=json&include=all' -o \"$tmp/releases.json\"\nchecksum=$(python3 -c 'import json, sys; print(next(f[\"sha256\"] for release in json.load(sys.stdin) for f in release[\"files\"] if f[\"filename\"] == sys.argv[1]))' \"$archive\" < \"$tmp/releases.json\")\n[[ $checksum =~ ^[a-f0-9]{64}$ ]]\ncurl -fsSL \"https://go.dev/dl/$archive\" -o \"$tmp/$archive\"\n(cd \"$tmp\"; printf '%s  %s\\n' \"$checksum\" \"$archive\" | sha256sum -c -)\ninstall -d \"/opt/nephos/go/$version\"\ntar -xzf \"$tmp/$archive\" -C \"/opt/nephos/go/$version\" --strip-components=1\nln -sfn \"/opt/nephos/go/$version/bin/go\" /usr/local/bin/go\nln -sfn \"/opt/nephos/go/$version/bin/gofmt\" /usr/local/bin/gofmt\n",
+      "verify": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(/usr/local/bin/go version) == \"go version go$version linux/amd64\" ]]\n"
+    }
+  }
+}

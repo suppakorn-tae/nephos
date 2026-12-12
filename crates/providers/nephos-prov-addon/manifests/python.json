@@ -1,0 +1,16 @@
+{
+  "name": "python",
+  "icon": "python",
+  "category": "language",
+  "version": {
+    "upstream": {
+      "url": "https://api.github.com/repos/astral-sh/python-build-standalone/releases"
+    }
+  },
+  "scripts": {
+    "ubuntu": {
+      "install": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(id -u) != 0 ]]\ntmp=$(mktemp -d)\ntrap 'rm -rf \"$tmp\"' EXIT\ncurl -fsSL https://astral.sh/uv/install.sh -o \"$tmp/install.sh\"\nUV_UNMANAGED_INSTALL=\"$HOME/.local/bin\" sh \"$tmp/install.sh\"\n\"$HOME/.local/bin/uv\" python install \"$version\"\n",
+      "verify": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(id -u) != 0 ]]\npython=$(\"$HOME/.local/bin/uv\" python find --managed-python \"$version\")\n[[ $(\"$python\" --version) == \"Python $version\" ]]\n"
+    }
+  }
+}
