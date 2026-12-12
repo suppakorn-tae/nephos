@@ -47,6 +47,7 @@ pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileO
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let config: DesiredHostConfig =
         serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    config.check_supported_by(nephos_proto::PROTOCOL_VERSION)?;
     config.validate()?;
 
     let mut plan = Vec::new();
@@ -86,7 +87,7 @@ mod tests {
     use crate::keepalived::KeepalivedPlane;
 
     /// A config with one entry in every section except `gateways`: applied once
-    /// on a fresh state dir it must apply all five sections, in `SECTIONS` order.
+    /// on a fresh state dir it must apply all sections, in `SECTIONS` order.
     const CONFIG: &str = r#"{
         "protocol_version": {"major": 1, "minor": 0},
         "host_id": "01936f8a-0000-7000-8000-000000000007",

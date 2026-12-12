@@ -66,3 +66,43 @@ impl GatewayConfig {
         Ok(())
     }
 }
+
+/// One DHCP reservation: a MAC address and the address it always gets (AD-06).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DhcpReservation {
+    /// The VM the reservation is for (`virtual_machines.id`), for error reporting.
+    pub vm_id: ResourceId,
+    /// The NIC's MAC address, six hex groups `aa:bb:cc:dd:ee:ff`. A string
+    /// because `std` has no MAC type and the docs only need dnsmasq's textual
+    /// form; it is compared case-insensitively and written lower-case.
+    pub mac_address: String,
+    /// The address the VM gets (NET-03); inside the VPC's subnet.
+    pub address: Ipv4Addr,
+    /// The name in `<hostname>.<vpc>.internal` (ARC-09).
+    pub hostname: String,
+}
+
+impl DhcpReservation {
+    fn validate(&self) -> Result<()> {
+        require_non_empty("hostname", &self.hostname)?;
+        require_mac(&self.mac_address)?;
+        Ok(())
+    }
+}
+
+/// A MAC address as dnsmasq takes it: six two-digit hex groups, `:` separated,
+/// case-insensitive (it is written lower-case).
+fn require_mac(value: &str) -> Result<()> {
+    let groups: Vec<&str> = value.split(':').collect();
+    let shaped = groups.len() == 6
+        && groups
+            .iter()
+            .all(|group| group.len() == 2 && group.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if !shaped {
+        return Err(ProtocolError::Invalid {
+            field: "mac_address",
+            value: value.to_owned(),
+        });
+    }
+    Ok(())
+}

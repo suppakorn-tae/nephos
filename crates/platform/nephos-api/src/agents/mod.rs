@@ -269,7 +269,8 @@ async fn config(
     // The per-host sections are filled in by the network providers as they land; a host
     // with nothing assigned gets the complete, empty config (empty means "none of these").
     let config = DesiredHostConfig {
-        protocol_version: PROTOCOL_VERSION,
+        // Keep serving 1.0 until #722 rolls out firewall snapshots to upgraded nodes.
+        protocol_version: nephos_proto::ProtocolVersion::new(1, 0),
         host_id: ResourceId::from_uuid(host_id),
         version: u64::try_from(version).unwrap_or_default(),
         nat_rules: Vec::new(),
@@ -277,6 +278,7 @@ async fn config(
         keepalived_instances: Vec::new(),
         gateways: gateways::gateways_for_host(&state, host_id).await?,
         arp_probes: Vec::new(),
+        vpc_firewalls: None,
         agent_release: None,
     };
     // A config that does not validate must not reach an agent: it keeps its last

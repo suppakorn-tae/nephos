@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use nephos_proto::{AgentReport, ApplyOutcome, ConfigSection, DesiredHostConfig};
 
 use crate::cycle::{Agent, CycleOutcome};
-use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane};
+use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, SECTIONS};
 use crate::panel::{Panel, PanelError};
 use crate::state::StateDir;
 
@@ -107,7 +107,7 @@ async fn applying_the_same_config_twice_changes_nothing() {
 
     let first = agent.run_once(false).await.unwrap();
     assert!(
-        matches!(first, CycleOutcome::Done { ref changed, outcome: ApplyOutcome::Applied } if changed.len() == 5)
+        matches!(first, CycleOutcome::Done { ref changed, outcome: ApplyOutcome::Applied } if changed.len() == SECTIONS.len())
     );
     let writes_after_first = plane.writes();
 
@@ -204,7 +204,7 @@ async fn dry_run_plans_but_writes_and_reports_nothing() {
     let CycleOutcome::DryRun(plan) = agent.run_once(true).await.unwrap() else {
         panic!("expected a plan");
     };
-    assert_eq!(plan.len(), 5);
+    assert_eq!(plan.len(), SECTIONS.len());
     assert_eq!(plane.writes(), 0);
     assert!(agent.state.load_last_config().unwrap().is_none());
     assert!(agent.panel.reports.lock().unwrap().is_empty());

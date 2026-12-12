@@ -12,7 +12,7 @@ use nephos_api::agents::{
 use nephos_core::ResourceId;
 use nephos_proto::{
     AgentReport, ApplyOutcome, DesiredHostConfig, EnrolmentRequest, EnrolmentResponse,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, ProtocolVersion,
 };
 use nephos_store::{Database, TestDatabase};
 use sha2::{Digest as _, Sha256};
@@ -138,6 +138,8 @@ async fn token_enrol_pull_report() {
     let config: DesiredHostConfig = response.json().await.unwrap();
     assert_eq!(config.host_id.as_uuid(), host_id);
     assert_eq!(config.version, 4);
+    assert_eq!(config.protocol_version, ProtocolVersion::new(1, 0));
+    assert!(config.vpc_firewalls.is_none());
 
     // Enrolment and pull also record a heartbeat. Clear it to prove that the
     // report independently writes one.

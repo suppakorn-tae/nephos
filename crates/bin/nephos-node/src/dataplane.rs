@@ -9,7 +9,8 @@ use thiserror::Error;
 use crate::state::{StateError, io, restrict_private_file, write_atomic};
 
 /// Every section the agent owns, in the order they are applied.
-pub const SECTIONS: [ConfigSection; 5] = [
+pub const SECTIONS: [ConfigSection; 6] = [
+    ConfigSection::VpcFirewalls,
     ConfigSection::NatRules,
     ConfigSection::VrfRoutes,
     ConfigSection::Keepalived,
@@ -29,6 +30,12 @@ pub enum DataPlaneError {
     /// A host command could not be run or exited unsuccessfully.
     #[error(transparent)]
     Host(#[from] crate::host::HostError),
+    /// Invalid VPC firewall input.
+    #[error(transparent)]
+    FirewallConfig(#[from] nephos_proto::ProtocolError),
+    /// nft accepted the VPC firewall transaction but the loaded table differs.
+    #[error("VPC firewall table did not match desired state after replace")]
+    FirewallReadBack,
     /// The section could not be rendered.
     #[error("render {section}: {source}")]
     Render {
@@ -42,6 +49,7 @@ pub enum DataPlaneError {
 /// Short stable name of a section, used in file names and logs.
 pub fn section_name(section: ConfigSection) -> &'static str {
     match section {
+        ConfigSection::VpcFirewalls => "vpc_firewalls",
         ConfigSection::NatRules => "nat_rules",
         ConfigSection::VrfRoutes => "vrf_routes",
         ConfigSection::Keepalived => "keepalived",
@@ -67,6 +75,9 @@ pub fn render(
     config: &DesiredHostConfig,
     section: ConfigSection,
 ) -> Result<String, DataPlaneError> {
+    if section == ConfigSection::VpcFirewalls {
+        return crate::vpc_firewall::render(config);
+    }
     let name = section_name(section);
     let value = match section {
         ConfigSection::NatRules => serde_json::to_string_pretty(&config.nat_rules),
@@ -188,6 +199,7 @@ pub(crate) mod testutil {
             keepalived_instances: Vec::new(),
             gateways: Vec::new(),
             arp_probes: Vec::new(),
+            vpc_firewalls: None,
             agent_release: None,
         }
     }

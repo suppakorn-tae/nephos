@@ -10,6 +10,7 @@ mod host;
 mod keepalived;
 mod panel;
 mod state;
+mod vpc_firewall;
 
 #[cfg(test)]
 mod tests;
@@ -94,12 +95,12 @@ enum Command {
 /// file underneath is written; the cycle applies the sections in
 /// [`SECTIONS`](crate::dataplane::SECTIONS) order.
 fn data_plane(rendered: PathBuf) -> impl DataPlane {
-    GatewayPlane::new(
+    vpc_firewall::VpcFirewallPlane::new(GatewayPlane::new(
         EgressPlane::new(RoutePlane::new(KeepalivedPlane::new(FileDataPlane::new(
             rendered,
         )))),
         RealPct,
-    )
+    ))
 }
 
 #[tokio::main]
