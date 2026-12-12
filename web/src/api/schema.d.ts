@@ -267,6 +267,78 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/admin/devices` — every registered device with its holder
+         *     project and attached Virtual Machine. Administrator-only; the check runs
+         *     before anything else.
+         */
+        get: operations["list_devices"];
+        put?: never;
+        /**
+         * `POST /api/admin/devices` — register one Proxmox-mapped device.
+         *     Idempotent: the same mapping with the same values returns the stored
+         *     device; a known mapping with different values is refused `409` and never
+         *     overwrites the stored device.
+         */
+        post: operations["register_device"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/devices/{device_id}/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * `PUT /api/admin/devices/{device_id}/access` — grant the device to one
+         *     project (DEV-03). One holder at a time (DEV-02): a device held by
+         *     another project is refused `409` and nothing is written. Idempotent:
+         *     granting a device the project already holds answers the same result.
+         *     The caller check runs before any mutation.
+         */
+        put: operations["grant_device_access"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/devices/{device_id}/access/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/admin/devices/{device_id}/access/{project_id}` — revoke the
+         *     grant (DEV-03). Idempotent: revoking a grant that is not there still
+         *     answers `204`. The device's attachment to a Virtual Machine is not
+         *     touched here (#790's step). The caller check runs before any mutation.
+         */
+        delete: operations["revoke_device_access"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/drift": {
         parameters: {
             query?: never;
@@ -1314,6 +1386,29 @@ export interface paths {
         patch: operations["update_project"];
         trace?: never;
     };
+    "/api/projects/{id}/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/devices` — the devices the project may use
+         *     (DEV-03): the Create VM device pick lists these and places the VM on the
+         *     device's host. A device with no `vm_id` is free to pick. Project members
+         *     only; a non-member receives `404`, so the project's existence is not
+         *     revealed (ACC-01).
+         */
+        get: operations["project_devices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/members": {
         parameters: {
             query?: never;
@@ -2252,6 +2347,48 @@ export interface components {
             /** @description The new user. */
             user: components["schemas"]["UserView"];
         };
+        /**
+         * @description The kind of mapped hardware; mirrors the `device_kind` enum.
+         * @enum {string}
+         */
+        DeviceKind: "gpu" | "pci" | "usb";
+        /**
+         * @description One device as the API returns it: the Proxmox-mapped record, the project
+         *     that holds it (at most one, DEV-02) and the Virtual Machine it is
+         *     attached to, if any. A device with no `vm_id` is free to pick (DEV-03).
+         */
+        DeviceView: {
+            /**
+             * Format: uuid
+             * @description The project that holds the device, or null when no project holds it.
+             */
+            holder_project_id?: string | null;
+            /** @description The holder project's name, or null when no project holds it. */
+            holder_project_name?: string | null;
+            /**
+             * Format: uuid
+             * @description The host that carries the device; a device pins its VM to this host.
+             */
+            host_id: string;
+            /**
+             * Format: uuid
+             * @description The device id.
+             */
+            id: string;
+            /** @description The kind of hardware: `gpu`, `pci` or `usb`. */
+            kind: components["schemas"]["DeviceKind"];
+            /** @description The display name. */
+            name: string;
+            /** @description The Proxmox resource mapping id, e.g. `pci_0000:06:00.0` or `usb0`. */
+            pve_mapping: string;
+            /**
+             * Format: uuid
+             * @description The Virtual Machine the device is attached to, or null when free.
+             */
+            vm_id?: string | null;
+            /** @description The attached VM's display name, or null when the device is free. */
+            vm_name?: string | null;
+        };
         DisableTotpRequest: {
             /** @description A fresh six-digit authenticator code; a recovery code cannot disable. */
             code: string;
@@ -2404,6 +2541,17 @@ export interface components {
             private_key: string;
             /** @description The public key in OpenSSH format. */
             public_key: string;
+        };
+        /**
+         * @description The body of `PUT /api/admin/devices/{device_id}/access`: the project
+         *     that gets the device.
+         */
+        GrantAccessRequest: {
+            /**
+             * Format: uuid
+             * @description The project that will hold the device.
+             */
+            project_id: string;
         };
         /** @description One group-to-project role mapping, in a request or a response. */
         GroupMapping: {
@@ -2723,6 +2871,23 @@ export interface components {
              * @description Guest uptime, seconds.
              */
             uptime?: number | null;
+        };
+        /**
+         * @description The body of `POST /api/admin/devices`: one Proxmox-mapped device to
+         *     register.
+         */
+        NewDeviceRequest: {
+            /**
+             * Format: uuid
+             * @description The host whose Proxmox node carries the mapping.
+             */
+            host_id: string;
+            /** @description The kind of hardware: `gpu`, `pci` or `usb`. */
+            kind: components["schemas"]["DeviceKind"];
+            /** @description The display name. */
+            name: string;
+            /** @description The Proxmox resource mapping id, e.g. `pci_0000:06:00.0` or `usb0`. */
+            pve_mapping: string;
         };
         /** @description An operation with its steps. */
         OperationView: {
@@ -4705,6 +4870,217 @@ export interface operations {
             };
             /** @description The secrets store is not configured */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_devices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The devices, with their holder and attached VM */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may list devices */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    register_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewDeviceRequest"];
+            };
+        };
+        responses: {
+            /** @description The registered device */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceView"];
+                };
+            };
+            /** @description The mapping or the name is empty */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may register devices */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No host with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A device is already registered for this mapping */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    grant_device_access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The device to grant */
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GrantAccessRequest"];
+            };
+        };
+        responses: {
+            /** @description The device and its holder */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may grant devices */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No device or no project with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The device is already granted to another project, or the project is being deleted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    revoke_device_access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The device to revoke */
+                device_id: string;
+                /** @description The project that holds the device */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The grant is gone, or was never there */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may revoke device access */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8226,6 +8602,47 @@ export interface operations {
             };
             /** @description The project name is already taken, or the project is being deleted */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    project_devices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The devices the project may use */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No such project, or the caller is not a member */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

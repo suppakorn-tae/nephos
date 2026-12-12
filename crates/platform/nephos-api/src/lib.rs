@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod config;
 mod connections;
 pub mod console;
+pub mod devices;
 pub mod drift;
 pub mod health;
 pub mod images;
@@ -364,6 +365,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
         .merge(backup_job::router(state.clone()))
+        .merge(devices::router(state.clone()))
         .merge(drift::router(state.clone()))
         .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))
