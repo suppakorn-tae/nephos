@@ -43,6 +43,7 @@ nephos-store = { path = "crates/platform/nephos-store" }
 nephos-api = { path = "crates/platform/nephos-api" }
 nephos-prov-gateway = { path = "crates/providers/nephos-prov-gateway" }
 nephos-prov-image = { path = "crates/providers/nephos-prov-image" }
+nephos-prov-secgroup = { path = "crates/providers/nephos-prov-secgroup" }
 nephos-prov-subnet = { path = "crates/providers/nephos-prov-subnet" }
 nephos-prov-vm = { path = "crates/providers/nephos-prov-vm" }
 nephos-prov-vpc = { path = "crates/providers/nephos-prov-vpc" }

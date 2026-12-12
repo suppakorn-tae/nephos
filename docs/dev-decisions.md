@@ -331,7 +331,27 @@ The snapshot list exposes recorded snapshots without a task status. The section 
 
 The console uses the generic project resource routes and submits ordered rules
 from the security group spec. Main contains the spec store and generic routes.
-Production registration with the Proxmox provider belongs to #724. Until that
+Proxmox firewall programming belongs to #724. Until that
 lands, the console surfaces API write errors and blocks edits and deletion
 when the detail response lacks a readable rule set. A 202 response confirms
 that a change was requested. The resource phase shows reconciliation progress.
+
+### Security group peer reconciliation (#877)
+
+The worker registers `secgroup` with a no-op provider. API intake stays disabled
+until #724 implements firewall reconciliation.
+
+For #724, resolve group peers from a complete snapshot of live groups in the
+rule owner's project and the current IPv4 addresses of their attached member
+VMs. Each reference uses the same IP set keyed by the peer group ID. Replace
+the set contents with the deduplicated snapshot so adds, removals, and address
+changes converge on retry. A live group with no addresses keeps its references
+and matches no addresses. Membership changes leave CIDR peers and rules with
+both peer columns null alone.
+
+An unavailable peer group, including one marked for deletion, removes its
+referencing firewall rules before its IP set is removed. This matches the
+`peer_group_id` foreign key's `ON DELETE CASCADE` and prevents a stale rule from
+becoming unrestricted. Reconcile affected rule owners before finalizing deletion
+while reverse references are still available. Retry a failed snapshot read and
+reserve removal for absence confirmed by a successful read.
