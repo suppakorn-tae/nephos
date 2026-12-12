@@ -165,7 +165,7 @@ pub async fn replace(
     validate(rules)?;
     let mut tx = pool.begin().await?;
     lock_vpc(&mut tx, vpc_id).await?;
-    if replace_direction(&mut tx, vpc_id, direction, rules).await? {
+    if replace_direction(&mut tx, vpc_id, direction, rules).await? == RuleChange::Enforcement {
         bump_hosts(&mut tx).await?;
     }
     tx.commit().await?;
@@ -179,21 +179,22 @@ pub async fn replace(
 /// This runs in one transaction the caller controls: a failure part-way leaves
 /// nothing changed, and the VPC's generation bump and reconcile job can commit
 /// together. The VPC row is locked once, serialising concurrent writers.
+/// Returns true if either stored list changed, including comment edits.
 pub async fn replace_both(
     conn: &mut PgConnection,
     vpc_id: Uuid,
     inbound: &[Rule],
     outbound: &[Rule],
-) -> Result<()> {
+) -> Result<bool> {
     validate(inbound)?;
     validate(outbound)?;
     lock_vpc(conn, vpc_id).await?;
-    let inbound_changed = replace_direction(conn, vpc_id, Direction::In, inbound).await?;
-    let outbound_changed = replace_direction(conn, vpc_id, Direction::Out, outbound).await?;
-    if inbound_changed || outbound_changed {
+    let inbound_change = replace_direction(conn, vpc_id, Direction::In, inbound).await?;
+    let outbound_change = replace_direction(conn, vpc_id, Direction::Out, outbound).await?;
+    if inbound_change == RuleChange::Enforcement || outbound_change == RuleChange::Enforcement {
         bump_hosts(conn).await?;
     }
-    Ok(())
+    Ok(inbound_change != RuleChange::Unchanged || outbound_change != RuleChange::Unchanged)
 }
 
 /// Locks the VPC row (`for no key update`), serialising writers even when a
@@ -215,14 +216,21 @@ async fn bump_hosts(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-/// Replace one direction in order and report whether enforcement changed. The caller
-/// has validated `rules` and holds the VPC lock.
+#[derive(PartialEq, Eq)]
+enum RuleChange {
+    Unchanged,
+    Comments,
+    Enforcement,
+}
+
+/// Replace one direction in order and report what changed. The caller has
+/// validated `rules` and holds the VPC lock.
 async fn replace_direction(
     conn: &mut PgConnection,
     vpc_id: Uuid,
     direction: Direction,
     rules: &[Rule],
-) -> Result<bool> {
+) -> Result<RuleChange> {
     let existing = get(&mut *conn, vpc_id).await?;
     let existing = match direction {
         Direction::In => existing.inbound,
@@ -237,7 +245,7 @@ async fn replace_direction(
         })
         .collect();
     if rules == existing {
-        return Ok(false);
+        return Ok(RuleChange::Unchanged);
     }
     let enforcement_changed = rules.len() != existing.len()
         || rules.iter().zip(&existing).any(|(a, b)| {
@@ -272,7 +280,11 @@ async fn replace_direction(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(enforcement_changed)
+    Ok(if enforcement_changed {
+        RuleChange::Enforcement
+    } else {
+        RuleChange::Comments
+    })
 }
 
 #[cfg(test)]

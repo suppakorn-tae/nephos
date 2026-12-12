@@ -59,6 +59,7 @@ sha-crypt = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]
 chrono = "0.4"
+nephos-prov-vpc = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 x509-parser = "0.18"
