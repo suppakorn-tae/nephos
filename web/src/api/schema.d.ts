@@ -1326,6 +1326,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vm/{vm}/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/vm/{vm}/metrics` the CPU, memory, disk and network
+         *     series of one Virtual Machine for one timeframe, read live from Proxmox.
+         */
+        get: operations["get_vm_metrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vpcs": {
         parameters: {
             query?: never;
@@ -2194,6 +2214,68 @@ export interface components {
             /** @description The member's username. */
             username: string;
         };
+        /**
+         * @description One RRD sample: a timestamp and the values Proxmox reported for it. Every
+         *     metric is its own field, so the charts of #765 can read each series
+         *     straight; a field is `null` when Proxmox had no value for the sample.
+         */
+        MetricPointView: {
+            /**
+             * Format: double
+             * @description CPU in use, 0.0 to 1.0.
+             */
+            cpu?: number | null;
+            /**
+             * Format: double
+             * @description Disk in use, bytes.
+             */
+            disk?: number | null;
+            /**
+             * Format: double
+             * @description Disk read, bytes/s over the bucket.
+             */
+            diskread?: number | null;
+            /**
+             * Format: double
+             * @description Disk write, bytes/s over the bucket.
+             */
+            diskwrite?: number | null;
+            /**
+             * Format: double
+             * @description Disk assigned, bytes.
+             */
+            maxdisk?: number | null;
+            /**
+             * Format: double
+             * @description Memory assigned, bytes.
+             */
+            maxmem?: number | null;
+            /**
+             * Format: double
+             * @description Memory in use, bytes.
+             */
+            mem?: number | null;
+            /**
+             * Format: double
+             * @description Network in, bytes/s over the bucket.
+             */
+            netin?: number | null;
+            /**
+             * Format: double
+             * @description Network out, bytes/s over the bucket.
+             */
+            netout?: number | null;
+            /**
+             * Format: int64
+             * @description The sample time, Unix seconds (UTC).
+             */
+            time: number;
+            /**
+             * Format: double
+             * @description Guest uptime, seconds.
+             */
+            uptime?: number | null;
+        };
         /** @description An operation with its steps. */
         OperationView: {
             /** @description `create`, `update`, `delete`, ... */
@@ -3053,6 +3135,25 @@ export interface components {
              * @description All live Virtual Machines.
              */
             total: number;
+        };
+        /** @description The series of one Virtual Machine over one timeframe. */
+        VmMetricsView: {
+            /** @description The consolidation function asked for, when one was. */
+            cf?: string | null;
+            /** @description The samples, in the order Proxmox returned them (oldest first). */
+            points: components["schemas"]["MetricPointView"][];
+            /** @description The timeframe the series covers: hour, day, week, month or year. */
+            timeframe: string;
+            /**
+             * Format: uuid
+             * @description The Virtual Machine's id.
+             */
+            vm: string;
+            /**
+             * Format: int32
+             * @description The Proxmox VMID the series belongs to.
+             */
+            vmid: number;
         };
         VpcDetailView: components["schemas"]["VpcView"] & {
             /** @description Name of the gateway's assigned host, when placed. */
@@ -7714,6 +7815,81 @@ export interface operations {
             };
             /** @description Not a member of the project */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_vm_metrics: {
+        parameters: {
+            query?: {
+                /** @description The time frame: `hour` (the default), `day`, `week`, `month` or `year`. */
+                timeframe?: string;
+                /** @description The consolidation function: `average` or `max`. */
+                cf?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The metric series */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmMetricsView"];
+                };
+            };
+            /** @description Unknown timeframe or consolidation function */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached or answered unexpectedly */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The metrics are not set up */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

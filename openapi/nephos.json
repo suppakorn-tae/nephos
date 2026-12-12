@@ -5533,6 +5533,117 @@
         }
       }
     },
+    "/api/projects/{id}/vm/{vm}/metrics": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/vm/{vm}/metrics` the CPU, memory, disk and network\nseries of one Virtual Machine for one timeframe, read live from Proxmox.",
+        "operationId": "get_vm_metrics",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "timeframe",
+            "in": "query",
+            "description": "The time frame: `hour` (the default), `day`, `week`, `month` or `year`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cf",
+            "in": "query",
+            "description": "The consolidation function: `average` or `max`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The metric series",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmMetricsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown timeframe or consolidation function",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox could not be reached or answered unexpectedly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The metrics are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vpcs": {
       "get": {
         "tags": [
@@ -7906,6 +8017,100 @@
           }
         }
       },
+      "MetricPointView": {
+        "type": "object",
+        "description": "One RRD sample: a timestamp and the values Proxmox reported for it. Every\nmetric is its own field, so the charts of #765 can read each series\nstraight; a field is `null` when Proxmox had no value for the sample.",
+        "required": [
+          "time"
+        ],
+        "properties": {
+          "cpu": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "CPU in use, 0.0 to 1.0."
+          },
+          "disk": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Disk in use, bytes."
+          },
+          "diskread": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Disk read, bytes/s over the bucket."
+          },
+          "diskwrite": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Disk write, bytes/s over the bucket."
+          },
+          "maxdisk": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Disk assigned, bytes."
+          },
+          "maxmem": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Memory assigned, bytes."
+          },
+          "mem": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Memory in use, bytes."
+          },
+          "netin": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Network in, bytes/s over the bucket."
+          },
+          "netout": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Network out, bytes/s over the bucket."
+          },
+          "time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sample time, Unix seconds (UTC)."
+          },
+          "uptime": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Guest uptime, seconds."
+          }
+        }
+      },
       "OperationView": {
         "type": "object",
         "description": "An operation with its steps.",
@@ -9716,6 +9921,47 @@
             "type": "integer",
             "format": "int64",
             "description": "All live Virtual Machines."
+          }
+        }
+      },
+      "VmMetricsView": {
+        "type": "object",
+        "description": "The series of one Virtual Machine over one timeframe.",
+        "required": [
+          "vm",
+          "vmid",
+          "timeframe",
+          "points"
+        ],
+        "properties": {
+          "cf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The consolidation function asked for, when one was."
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricPointView"
+            },
+            "description": "The samples, in the order Proxmox returned them (oldest first)."
+          },
+          "timeframe": {
+            "type": "string",
+            "description": "The timeframe the series covers: hour, day, week, month or year."
+          },
+          "vm": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Virtual Machine's id."
+          },
+          "vmid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The Proxmox VMID the series belongs to.",
+            "minimum": 0
           }
         }
       },
