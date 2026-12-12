@@ -315,3 +315,12 @@ HA or replication references to be removed before the VM can be deleted.
 ## Snapshot section (#761)
 
 The snapshot list exposes recorded snapshots without a task status. The section polls it while a write is pending and follows the returned operation ID for restore. A timeout, a lost write response, or a restore without an operation ID keeps the list polling and leaves snapshot actions disabled for that visit because the list cannot establish the write's outcome.
+
+## Security groups console (#727)
+
+The console uses the generic project resource routes and submits ordered rules
+from the security group spec. Main contains the spec store and generic routes.
+Production registration with the Proxmox provider belongs to #724. Until that
+lands, the console surfaces API write errors and blocks edits and deletion
+when the detail response lacks a readable rule set. A 202 response confirms
+that a change was requested. The resource phase shows reconciliation progress.
