@@ -48,6 +48,10 @@ struct Mock {
     hide_key: bool,
     lose_create_response: bool,
     lose_revoke_response: bool,
+    device_deletes: usize,
+    route_clears: usize,
+    key_deletes: usize,
+    fail_device_delete: bool,
 }
 
 async fn upstream(
@@ -70,6 +74,24 @@ async fn upstream(
             };
             json!({"devices":devices})
         }
+        "/api/v2/device/n-123/routes" if method == Method::POST => {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"routes":[]})
+            );
+            mock.route_clears += 1;
+            return (StatusCode::OK, Json(json!({})));
+        }
+        "/api/v2/device/n-123" if method == Method::DELETE => {
+            if std::mem::take(&mut mock.fail_device_delete) {
+                return (StatusCode::BAD_GATEWAY, Json(json!({})));
+            }
+            if mock.device {
+                mock.device_deletes += 1;
+                mock.device = false;
+            }
+            return (StatusCode::NO_CONTENT, Json(Value::Null));
+        }
         "/api/v2/tailnet/example.com/keys" if method == Method::GET => {
             if mock.live_key.is_some() && !mock.hide_key {
                 json!({"keys":[{"id":"key-id"}]})
@@ -82,6 +104,9 @@ async fn upstream(
         }
         "/api/v2/tailnet/example.com/keys/key-id" if method == Method::DELETE => {
             let existed = mock.live_key.take().is_some();
+            if existed {
+                mock.key_deletes += 1;
+            }
             let status = if std::mem::take(&mut mock.lose_revoke_response) {
                 StatusCode::BAD_GATEWAY
             } else if existed {
@@ -103,7 +128,6 @@ async fn upstream(
             );
             let description = key["description"].as_str().unwrap().to_owned();
             assert!(description.starts_with("nephos-tsnode-"));
-            assert!(!mock.descriptions.contains(&description));
             mock.descriptions.push(description.clone());
             mock.live_key = Some(description);
             mock.mint += 1;
@@ -266,6 +290,10 @@ async fn fixture() -> Option<(TestDatabase, TsnodeCtx, Uuid, Arc<Mutex<Mock>>)> 
         hide_key: false,
         lose_create_response: false,
         lose_revoke_response: false,
+        device_deletes: 0,
+        route_clears: 0,
+        key_deletes: 0,
+        fail_device_delete: false,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -408,7 +436,7 @@ async fn lost_key_creation_response_revokes_before_another_key_can_be_minted() {
     );
     let mock = mock.lock().unwrap();
     assert_eq!((mock.mint, mock.joins), (2, 1));
-    assert_ne!(mock.descriptions[0], mock.descriptions[1]);
+    assert_eq!(mock.descriptions[0], mock.descriptions[1]);
 }
 
 #[test]
@@ -422,4 +450,119 @@ fn refuses_a_conflicting_hostname_or_ambiguous_match() {
     assert!(matching_device(std::slice::from_ref(&device), "machine", TAG).is_err());
     device.tags.push(TAG.into());
     assert!(matching_device(&[device.clone(), device], "machine", TAG).is_err());
+}
+
+#[tokio::test]
+async fn removal_retries_after_partial_failure_and_revokes_key() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    // A network record uses the same device and key checkpoints.
+    sqlx::query("update tailscale_nodes set node_type = 'network', vpc_id = (select vpc_id from subnets limit 1), vm_id = null, ts_hostname = $2, ts_device_id = 'n-123', node_scoped_key = true where id = $1")
+        .bind(id).bind(format!("nephos-{}", id.simple())).execute(&ctx.pool).await.unwrap();
+    {
+        let mut state = mock.lock().unwrap();
+        state.device = true;
+        state.live_key = Some(key_attempt::description(id));
+        state.fail_device_delete = true;
+    }
+    assert!(removal::delete(&ctx, id).await.is_err());
+    assert_eq!(removal::delete(&ctx, id).await, Ok(None));
+    assert_eq!(removal::delete(&ctx, id).await, Ok(None));
+    let state = mock.lock().unwrap();
+    assert_eq!(
+        (state.key_deletes, state.device_deletes, state.route_clears),
+        (1, 1, 2)
+    );
+}
+
+#[tokio::test]
+async fn removal_missing_device_and_foreign_hostname() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    let hostname = format!("nephos-{}", id.simple());
+    sqlx::query(
+        "update tailscale_nodes set ts_hostname = $2, node_scoped_key = true where id = $1",
+    )
+    .bind(id)
+    .bind(&hostname)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    // A differently named device must survive discovery.
+    {
+        let mut state = mock.lock().unwrap();
+        state.device = true;
+        state.hostname = "foreign".into();
+    }
+    assert_eq!(removal::delete(&ctx, id).await, Ok(None));
+    let state = mock.lock().unwrap();
+    assert!(state.device);
+    assert_eq!(state.device_deletes, 0);
+}
+
+#[tokio::test]
+async fn removal_never_revokes_an_unmarked_legacy_key() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    // A legacy checkpoint can contain either its random description or the
+    // key ID queued for revocation. Neither establishes node-scoped ownership.
+    let description = key_attempt::description(Uuid::now_v7());
+    mock.lock().unwrap().live_key = Some(description.clone());
+    for checkpoint in [&description, "revoke-key:key-id"] {
+        sqlx::query("update tailscale_nodes set ts_hostname = $2 where id = $1")
+            .bind(id)
+            .bind(checkpoint)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        assert!(removal::delete(&ctx, id).await.is_err());
+        let stored: String =
+            sqlx::query_scalar("select ts_hostname from tailscale_nodes where id = $1")
+                .bind(id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, checkpoint);
+    }
+    let state = mock.lock().unwrap();
+    assert_eq!(state.key_deletes, 0);
+    assert_eq!(state.live_key.as_deref(), Some(description.as_str()));
+}
+
+#[tokio::test]
+async fn removal_releases_an_expired_reservation_without_a_key() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    let attempt = key_attempt::reserve(&ctx.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        removal::delete(&ctx, id).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+    let checkpoint = || {
+        sqlx::query_scalar::<_, Option<String>>(
+            "select ts_hostname from tailscale_nodes where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&ctx.pool)
+    };
+    assert_eq!(checkpoint().await.unwrap(), Some(attempt));
+
+    sqlx::query(
+        "update tailscale_nodes set key_reserved_at = now() - interval '61 minutes' where id = $1",
+    )
+    .bind(id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        removal::delete(&ctx, id).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+    assert_eq!(checkpoint().await.unwrap(), None);
+    assert_eq!(removal::delete(&ctx, id).await, Ok(None));
+    assert_eq!(mock.lock().unwrap().key_deletes, 0);
 }

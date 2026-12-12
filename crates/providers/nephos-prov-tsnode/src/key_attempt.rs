@@ -9,14 +9,19 @@ use crate::DB_ERROR;
 
 // A normal hostname in this checkpoint means guest exec may have run.
 // These prefixes distinguish the earlier key creation and revocation stages.
+const KEY_LIFETIME: Duration = Duration::hours(1);
 const MINT: &str = "nephos-tsnode-";
+pub(crate) fn description(id: Uuid) -> String {
+    format!("{MINT}{}", id.simple())
+}
 const REVOKE: &str = "revoke-key:";
 pub(crate) const KEY_PENDING: &str = "waiting to resolve a Tailscale enrollment key attempt";
 
 pub(crate) async fn reserve(pool: &PgPool, id: Uuid) -> Result<Option<String>, &'static str> {
-    let attempt = format!("{MINT}{}", Uuid::now_v7().simple());
+    let attempt = description(id);
     let reserved = sqlx::query(
-        "update tailscale_nodes t set ts_hostname = $2 from resources own, resources vm
+        "update tailscale_nodes t set ts_hostname = $2, node_scoped_key = true, key_reserved_at = now()
+         from resources own, resources vm
          where t.id = $1 and own.id = t.id and vm.id = t.vm_id and t.ts_hostname is null
            and t.ts_device_id is null and own.deleting_at is null and vm.deleting_at is null",
     )
@@ -43,7 +48,7 @@ pub(crate) async fn mint(
         Err(_) => return Ok(None),
     };
     let now = OffsetDateTime::now_utc();
-    if key.expires <= now || key.expires > now + Duration::hours(1) || key.key.is_empty() {
+    if key.expires <= now || key.expires > now + KEY_LIFETIME || key.key.is_empty() {
         // Recovery will find and revoke this key by its description.
         return Ok(None);
     }
@@ -74,12 +79,29 @@ pub(crate) async fn recover(
     if !checkpoint.starts_with(MINT) {
         return Ok(None);
     }
-    if let Ok(Some(key_id)) = client.find_auth_key_by_description(checkpoint).await {
-        let revoke = format!("{REVOKE}{key_id}");
-        advance(pool, id, checkpoint, Some(&revoke)).await?;
+    let expired_before = OffsetDateTime::now_utc() - KEY_LIFETIME;
+    match client.find_auth_key_by_description(checkpoint).await {
+        Ok(Some(key_id)) => {
+            let revoke = format!("{REVOKE}{key_id}");
+            advance(pool, id, checkpoint, Some(&revoke)).await?;
+        }
+        Ok(None) => {
+            // A fresh empty list can race key creation or visibility. Once
+            // the lifetime has elapsed, a successful lookup can release it.
+            sqlx::query(
+                "update tailscale_nodes set ts_hostname = null, key_reserved_at = null
+                 where id = $1 and ts_hostname = $2 and ts_device_id is null
+                   and node_scoped_key and key_reserved_at <= $3",
+            )
+            .bind(id)
+            .bind(checkpoint)
+            .bind(expired_before)
+            .execute(pool)
+            .await
+            .map_err(|_| DB_ERROR)?;
+        }
+        Err(_) => {}
     }
-    // An empty list can race an in-flight create or its visibility. Keep the
-    // reservation unless a matching key was positively identified.
     Ok(Some(KEY_PENDING))
 }
 
@@ -90,7 +112,7 @@ async fn advance(
     next: Option<&str>,
 ) -> Result<bool, &'static str> {
     sqlx::query(
-        "update tailscale_nodes set ts_hostname = $3
+        "update tailscale_nodes set ts_hostname = $3, key_reserved_at = null
          where id = $1 and ts_hostname = $2 and ts_device_id is null",
     )
     .bind(id)

@@ -806,6 +806,8 @@ Subtype tsnode: a VM (add this machine) or a VPC's gateway (add this network) on
 | `vpc_id` | `uuid` | yes | FK U |  |  |
 | `ts_device_id` | `text` | yes | U |  | NULL until joined |
 | `ts_hostname` | `text` | yes |  |  |  |
+| `node_scoped_key` | `boolean` | no | `false` |  | Whether enrollment keys use the node-scoped description. |
+| `key_reserved_at` | `timestamptz` | yes |  |  | Start of an outstanding key creation attempt. |
 | `tailnet_ip` | `inet` | yes |  |  |  |
 | `adopted` | `boolean` |  |  | `false` | kept identity (ADP-05) |
 
