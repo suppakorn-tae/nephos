@@ -262,3 +262,13 @@ New enrollment attempts use a node-scoped key description, recorded by `node_sco
 ### Existing Tailscale identities (#742)
 
 - A machine spec may supply exactly one existing device ID or hostname. Exact, unambiguous tailnet discovery, the connection tag, and an address are required; the existing unique device constraint prevents concurrent links. Missing or ambiguous evidence fails closed. Linked devices are never deleted or re-enrolled by Nephos, and their selector remains in the immutable spec.
+
+## Snapshot restore (#754)
+
+The restore endpoint queues a new Virtual Machine in the source project. Admission reserves quota using the source's current VM spec, a new VMID, and a DHCP address in the source subnet in one transaction. The worker full-clones the named snapshot on the source host, configures the copy's Nephos identity and DHCP settings, and leaves it stopped. Guest disk contents, including guest-side credentials and any manually configured network settings, are copied from the snapshot.
+
+Restore requires an image-backed source with a managed boot disk and standard cloud-init, and checks the historical configuration against the reservation. It refuses snapshots with extra disks, NICs, host devices, custom cloud-init, automatic boot, or a boot-disk size different from the reservation. These copies would need additional storage accounting, device ownership, or guest configuration rules. The reservation is released after a definitive failure if Proxmox confirms the VMID is free. A clone that may still be running or whose ownership cannot be confirmed keeps the VMID reserved.
+
+A snapshot queued for restore cannot be deleted through Nephos until the clone finishes. The worker looks up the destination by VMID before sending a clone and accepts an existing VM only with its own resource marker, Nephos pool, and tag. Proxmox adds the clone to the pool after copying the disks, so the worker checks cluster-wide occupancy while the clone is outside the pool. [Proxmox QEMU clone implementation](https://git.proxmox.com/?p=qemu-server.git;a=blob;f=src/PVE/API2/Qemu.pm)
+
+The worker records submission before calling Proxmox and never submits that restore again. It searches two minutes of tasks from its token and matches the destination in the clone log because Proxmox indexes clone tasks by source VMID. If no task appears in that window and no source task is active, it fails the restore. The worker releases the reservation only after checking VMID vacancy and finishing guarded cleanup of stray clone disks on the reserved storage. Cleanup uses the existing disk reference checks across all nodes because the restore storage can be shared. [Proxmox node task API](https://git.proxmox.com/?p=pve-manager.git;a=blob;f=PVE/API2/Tasks.pm)

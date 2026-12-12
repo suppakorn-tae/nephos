@@ -10,6 +10,7 @@ mod patch;
 mod quota;
 mod regressions;
 mod resize;
+mod restore;
 mod route;
 mod tsnode;
 mod volume_attachment;

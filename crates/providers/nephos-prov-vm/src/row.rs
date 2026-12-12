@@ -23,6 +23,8 @@ pub struct VmRow {
     pub name: String,
     pub spec: VmSpec,
     pub status: VmStatus,
+    /// Selected source snapshot for a restored VM.
+    pub restore_snapshot_id: Option<Uuid>,
 }
 
 const SELECT: &str = "select v.id, r.name, r.project_id, v.vmid, v.subnet_id, v.host_id, \
@@ -33,7 +35,7 @@ const SELECT: &str = "select v.id, r.name, r.project_id, v.vmid, v.subnet_id, v.
                       v.private_ip::text as private_ip, v.login_user, v.password_login, \
                       v.package_upgrade, v.serial_console, \
                       v.power_state::text as power_state, v.needs_restart, v.pve_task_upid, \
-                      v.desired_power \
+                      v.desired_power, v.restore_snapshot_id \
                       from virtual_machines v \
                       join resources r on r.id = v.id \
                       where v.id = $1";
@@ -62,6 +64,7 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
     Ok(VmRow {
         id,
         name: r.get("name"),
+        restore_snapshot_id: r.get("restore_snapshot_id"),
         spec: VmSpec {
             project_id: ProjectId::from_uuid(r.get("project_id")),
             image_build_id: r.try_get("image_build_id")?,

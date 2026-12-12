@@ -75,6 +75,26 @@ pub fn requested(input: &ConfigureInput) -> BTreeMap<String, String> {
 /// requested adds nothing, and a disk that is larger is a [`crate::Error`],
 /// not a diff: shrinking a cloned disk is not supported.
 pub fn configure_diff(input: &ConfigureInput) -> Option<BTreeMap<String, String>> {
+    diff_for(input, requested(input))
+}
+
+pub(crate) fn restore_diff(input: &ConfigureInput) -> Option<BTreeMap<String, String>> {
+    let mut wanted = requested(input);
+    wanted.insert(
+        "net0".into(),
+        format!(
+            "virtio={},bridge={}",
+            input.status.mac_address.to_ascii_uppercase(),
+            input.vnet_id
+        ),
+    );
+    diff_for(input, wanted)
+}
+
+fn diff_for(
+    input: &ConfigureInput,
+    wanted: BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
     let current_get = |key: &str| -> Option<String> {
         input.config.get(key).and_then(|v| match v {
             serde_json::Value::String(s) => Some(s.clone()),
@@ -84,7 +104,7 @@ pub fn configure_diff(input: &ConfigureInput) -> Option<BTreeMap<String, String>
         })
     };
     let mut diff: BTreeMap<String, String> = BTreeMap::new();
-    for (key, value) in requested(input) {
+    for (key, value) in wanted {
         if current_get(&key).as_deref() != Some(value.as_str()) {
             diff.insert(key, value);
         }

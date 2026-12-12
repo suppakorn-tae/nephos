@@ -255,3 +255,28 @@ async fn refuses_unverified_owner_and_shared_storage_without_mutation() {
     assert!(f.client().create_volume_disk(&owner(), 10).await.is_err());
     assert!(f.mutations().is_empty());
 }
+
+#[tokio::test]
+async fn snapshot_clone_cleanup_cannot_free_a_disk_referenced_on_another_node() {
+    let f = storage().await;
+    existing(&f);
+    f.on(
+        "GET",
+        RESOURCES,
+        json!([{"type":"qemu","node":"node-2","vmid":101}]),
+    );
+    f.on(
+        "GET",
+        "/nodes/node-2/qemu/101/config",
+        json!({"scsi0":VOLID}),
+    );
+    let error = f
+        .client()
+        .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Guard(ref guard) if guard.to_string().contains("references the disk"))
+    );
+    assert!(f.mutations().is_empty());
+}

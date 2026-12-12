@@ -243,6 +243,7 @@ pub async fn create_vm_snapshot(
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Viewers cannot delete snapshots", body = ErrorView),
         (status = 404, description = "Not a member, no such Virtual Machine or snapshot", body = ErrorView),
+        (status = 409, description = "The snapshot is in use by a restore", body = ErrorView),
         (status = 502, description = "Proxmox refused or failed the delete", body = ErrorView),
         (status = 503, description = "Proxmox could not be reached, or snapshots are not set up", body = ErrorView),
         (status = 504, description = "The delete task is still running on Proxmox", body = ErrorView),
@@ -257,18 +258,42 @@ pub async fn delete_vm_snapshot(
     let member = project_member(pool, &caller, project).await?;
     member.require_write()?;
     let vmid = vm_vmid(pool, project, vm).await?;
-    let row = snapshot_row(pool, vm, snapshot).await?;
-    let source = state.vm_snapshots_source().await?;
-    // An already-gone snapshot is a clean no-op (pve-client: 404 -> None).
-    source
-        .delete_snapshot(vmid, &row.pve_name)
+    let source = state.vm_snapshots_source().await;
+    let mut tx = pool.begin().await?;
+    // Serialize with restore admission. Once queued, a restore keeps the
+    // snapshot name from being deleted and reused until its clone completes.
+    let name: String = sqlx::query_scalar(
+        "select pve_name from snapshots where id = $1 and vm_id = $2 for update",
+    )
+    .bind(snapshot)
+    .bind(vm)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(SnapshotError::NotFound)?;
+    let in_use: bool = sqlx::query_scalar(
+        "select exists (
+            select 1 from virtual_machines v join resources r on r.id = v.id
+            where v.restore_snapshot_id = $1 and r.phase <> 'error' and not exists (
+                select 1 from resource_conditions c where c.resource_id = v.id
+                and c.type = 'Cloned' and c.status = 'true'
+            )
+        )",
+    )
+    .bind(snapshot)
+    .fetch_one(&mut *tx)
+    .await?;
+    if in_use {
+        return Err(SnapshotError::Conflict("this snapshot is being restored"));
+    }
+    source?
+        .delete_snapshot(vmid, &name)
         .await
         .map_err(provider_error)?;
-    sqlx::query("delete from snapshots where id = $1 and vm_id = $2")
+    sqlx::query("delete from snapshots where id = $1")
         .bind(snapshot)
-        .bind(vm)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

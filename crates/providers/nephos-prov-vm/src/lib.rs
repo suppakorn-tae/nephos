@@ -153,7 +153,12 @@ impl Provider for VmProvider {
                 // VM-06: free what the failed step allocated (address; a
                 // half-cloned VM). The resource goes to Error with the
                 // reason and hint.
-                let _ = self.rollback(ctx, r).await;
+                if let Err(error) = self.rollback(ctx, r).await {
+                    tracing::warn!(%error, "VM failure cleanup could not finish");
+                    if let Some(outcome) = provider::retry_cleanup(&error) {
+                        return outcome;
+                    }
+                }
                 let (reason, hint) = provider::user_message(&e);
                 Outcome::Failed(UserError::new(reason, hint))
             }

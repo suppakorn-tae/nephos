@@ -974,6 +974,9 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `desired_power` | `text` |  |  | `'running'` | `running`, `stopped`, `restarting`; reconcile target for start/stop/restart (VM-07) |
 | `needs_restart` | `boolean` |  |  | `false` | shrink, serial port |
 | `pve_task_upid` | `text` | yes |  |  | checkpoint of a running task |
+| `restore_snapshot_id` | `uuid` | yes |  |  | snapshot selected at restore admission, retained after source removal |
+| `restore_clone_submitted_at` | `timestamptz` | yes |  |  | recorded before submitting a snapshot clone |
+| `restore_clone_source_vmid` | `integer` | yes |  |  | Proxmox source VMID used to recover the clone task |
 
 - **PK** `(id)`
 - **Unique** `(vmid)`
@@ -994,10 +997,12 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 - **Check** `boot_disk_gib > 0`
 - **Check** `cpu_limit > 0`
 - **Check** `cpu_units between 1 and 10000`
+- **Check** The clone submission timestamp and positive source VMID must be present together and refer to a restore row (`vm_restore_clone_submission`).
 - **Check** `desired_power in ('running', 'stopped', 'restarting')`
 - **Check** `password_hash like '$6$%'`
 - **Check** `masklen(private_ip) = 32`
 - **Check** `login_user ~ '^[a-z_][a-z0-9_-]{0,31}$'`
+- **Index** `(restore_snapshot_id)` — where `restore_snapshot_id is not null`
 - **Index** `(host_id) include (vcpu, memory_mib, power_state)` — — placement and resize: vCPU and memory per host from the index alone (CAP-01..04)
 - **Index** `(subnet_id)` — — FK: joins, and delete checks on subnets
 - **Index** `(pinned_host_id)` — — FK: joins, and delete checks on hosts

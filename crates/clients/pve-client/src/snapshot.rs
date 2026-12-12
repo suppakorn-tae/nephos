@@ -12,6 +12,8 @@
 //! (delete returns `None` when the snapshot is already gone, so it is safe to
 //! retry).
 
+mod recovery;
+
 use serde::Deserialize;
 
 use crate::client::{PveClient, upid_from};
@@ -161,4 +163,114 @@ fn validate_snapname(snapname: &str) -> Result<()> {
         return Err(Error::Config(format!("invalid snapshot name `{snapname}`")));
     }
     Ok(())
+}
+
+impl PveClient {
+    /// Read a snapshot's hardware configuration through the source VM guard.
+    pub async fn snapshot_config(
+        &self,
+        vmid: u32,
+        snapname: &str,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+        validate_snapname(snapname)?;
+        let source = self.require_vm(vmid).await?;
+        self.get(
+            &[
+                "nodes",
+                &source.node,
+                "qemu",
+                &vmid.to_string(),
+                "snapshot",
+                snapname,
+                "config",
+            ],
+            &[],
+        )
+        .await
+    }
+
+    /// Locate a restored clone by its reserved VMID and the marker set at clone submission.
+    pub async fn find_snapshot_clone(
+        &self,
+        vmid: u32,
+        id: uuid::Uuid,
+    ) -> Result<Option<crate::Vm>> {
+        let vm = self.find_vm(vmid).await?;
+        if let Some(vm) = &vm
+            && vm.config_str("description").as_deref() != Some(&format!("nephos-uid-{id}"))
+        {
+            return Err(crate::GuardViolation::NotOwned {
+                kind: "snapshot clone",
+                id: vmid.to_string(),
+                why: "the restore marker does not match".into(),
+            }
+            .into());
+        }
+        Ok(vm)
+    }
+
+    /// Full-clone a snapshot on its source node into the Nephos pool.
+    /// An existing destination must pass the guard and have this restore's marker.
+    pub async fn clone_snapshot(
+        &self,
+        req: &crate::CloneRequest,
+        snapname: &str,
+        source_id: uuid::Uuid,
+        destination_id: uuid::Uuid,
+    ) -> Result<Option<Upid>> {
+        validate_snapname(snapname)?;
+        if req.new_vmid == req.source_vmid {
+            return Err(Error::Config("snapshot clone requires a new VMID".into()));
+        }
+        if self
+            .find_snapshot_clone(req.new_vmid, destination_id)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let source = self.require_vm(req.source_vmid).await?;
+        if req.target_node.as_ref() != Some(&source.node)
+            || source.config_str("description").as_deref()
+                != Some(&format!("nephos-uid-{source_id}"))
+        {
+            return Err(crate::GuardViolation::NotOwned {
+                kind: "snapshot source",
+                id: req.source_vmid.to_string(),
+                why: "the source identity or placement changed".into(),
+            }
+            .into());
+        }
+        let mut form = vec![
+            ("newid", req.new_vmid.to_string()),
+            ("full", "1".into()),
+            ("pool", self.config.guard.pool().to_owned()),
+            ("snapname", snapname.to_owned()),
+            ("description", format!("nephos-uid-{destination_id}")),
+        ];
+        if let Some(name) = &req.name {
+            form.push(("name", name.clone()));
+        }
+        if let Some(storage) = &req.storage {
+            if !crate::guard::valid_name(storage) {
+                return Err(Error::Config("invalid snapshot clone storage".into()));
+            }
+            form.push(("storage", storage.clone()));
+        }
+        let data = self
+            .send(
+                Method::POST,
+                &[
+                    "nodes",
+                    &source.node,
+                    "qemu",
+                    &req.source_vmid.to_string(),
+                    "clone",
+                ],
+                &[],
+                &form,
+            )
+            .await?;
+        Ok(Some(upid_from(&data)?))
+    }
 }
