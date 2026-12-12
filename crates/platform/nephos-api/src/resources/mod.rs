@@ -18,6 +18,7 @@ use crate::AppState;
 
 pub(crate) mod backup;
 mod handlers;
+mod route;
 pub(crate) mod snapshot;
 mod spec;
 mod subnet;
@@ -47,6 +48,7 @@ pub use handlers::{
     create_resource, delete_resource, get_operation, get_resource, list_kinds, list_resources,
     update_resource,
 };
+pub use route::RouteSpecStore;
 pub use spec::{KindSpecStore, KindSpecs, SpecError};
 pub use subnet::SubnetSpecStore;
 pub use tsnode::TsnodeSpecStore;
