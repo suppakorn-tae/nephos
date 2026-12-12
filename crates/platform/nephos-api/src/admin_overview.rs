@@ -244,12 +244,19 @@ pub async fn admin_project_usage(
     Ok(Json(usage))
 }
 
+// Aggregate block volumes independently so attachments do not multiply VM usage.
 pub(crate) const PROJECT_USAGE_SQL: &str = "with vm_usage as (
              select r.project_id, count(*) as vms, sum(v.vcpu::bigint)::bigint as vcpu,
                     sum(v.memory_mib::bigint)::bigint as memory_mib,
                     sum(v.boot_disk_gib::bigint)::bigint as disk_gib
              from resources r join virtual_machines v on v.id = r.id
              where r.kind = 'vm' and r.deleting_at is null
+                 and ($1::uuid is null or r.project_id = $1)
+             group by r.project_id
+         ), volume_usage as (
+             select r.project_id, sum(b.size_gib) as disk_gib
+             from resources r join volumes b on b.id = r.id
+             where r.kind = 'volume' and r.deleting_at is null
                  and ($1::uuid is null or r.project_id = $1)
              group by r.project_id
          ), network_usage as (
@@ -262,7 +269,8 @@ pub(crate) const PROJECT_USAGE_SQL: &str = "with vm_usage as (
          )
          select p.id, p.name,
                 coalesce(v.vms, 0) as vms, coalesce(v.vcpu, 0) as vcpu,
-                coalesce(v.memory_mib, 0) as memory_mib, coalesce(v.disk_gib, 0) as disk_gib,
+                coalesce(v.memory_mib, 0) as memory_mib,
+                coalesce(v.disk_gib, 0) + coalesce(b.disk_gib, 0) as disk_gib,
                 coalesce(n.vpcs, 0) as vpcs, coalesce(n.subnets, 0) as subnets,
                 (select count(*) from pseudo_public_ips i join resources r on r.id = i.id
                  where r.project_id = p.id) as pseudo_public_ips,
@@ -274,6 +282,7 @@ pub(crate) const PROJECT_USAGE_SQL: &str = "with vm_usage as (
                 ) end as quota
          from projects p
          left join vm_usage v on v.project_id = p.id
+         left join volume_usage b on b.project_id = p.id
          left join network_usage n on n.project_id = p.id
          left join project_quotas q on q.project_id = p.id
          where p.deleting_at is null and ($1::uuid is null or p.id = $1) order by p.name";

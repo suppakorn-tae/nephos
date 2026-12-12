@@ -434,8 +434,8 @@ async fn scoped_usage_obeys_project_membership() {
     .await;
     exec(
         &server.pool,
-        "insert into project_quotas (project_id, max_pseudo_public_ips) \
-         select id, 2 from projects where name = 'p1'",
+        "insert into project_quotas (project_id, max_pseudo_public_ips, max_disk_gib) \
+         select id, 2, 100 from projects where name = 'p1'",
     )
     .await;
     exec(&server.pool, "with pool as (\
@@ -458,6 +458,26 @@ async fn scoped_usage_obeys_project_membership() {
     assert_eq!(body["pseudo_public_ips"], 1);
     assert_eq!(body["quota"]["max_pseudo_public_ips"], 2);
     assert_eq!(body["quota"]["max_vcpu"], Value::Null);
+
+    exec(
+        &server.pool,
+        "with fixture(project, name, size_gib, deleting) as (values
+             ('p1', 'live-volume', 100, false), ('p1', 'deleting-volume', 200, true),
+             ('p2', 'other-volume', 300, false)
+         ), disks as (
+             insert into resources (project_id, kind, name, deleting_at)
+             select p.id, 'volume', f.name, case when f.deleting then now() end
+             from fixture f join projects p on p.name = f.project returning id, name
+         ) insert into volumes (id, size_gib, storage_class_id, serial)
+         select d.id, f.size_gib, c.id, f.name
+         from disks d join fixture f on f.name = d.name cross join storage_classes c
+         where c.name = 'c'",
+    )
+    .await;
+    let (status, _, body) = send(&server.app, Method::GET, &path, Some(&member), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["disk_gib"], 110);
+    assert_eq!(body["quota"]["max_disk_gib"], 100);
 
     let (status, _, _) = send(&server.app, Method::GET, &path, None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
