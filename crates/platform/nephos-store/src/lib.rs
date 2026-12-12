@@ -33,6 +33,7 @@ mod testdb;
 pub mod updates;
 pub mod users;
 pub mod vpc_firewall;
+pub mod vpc_tunnel;
 
 pub use error::{Error, Result};
 pub use settings::{

@@ -203,6 +203,8 @@ The volume provider clears the attachment and keeps the disk, resource and volum
 - The sole decision operation uses the adoption UUID as its ID. A same-decision retry reads that receipt even during a Proxmox outage and after rollback clears the VM reference. A conflicting decision or a legacy decision without a receipt is refused.
 - Ordinary image-based reconciliation cannot safely apply spec writes to an image-less copy. The API refuses those writes after confirmation and the provider bypasses image provisioning and create-failure cleanup until an adopted VM lifecycle is implemented.
 
+- **VPC tunnel zone selection (#710):** the schema has no per-project default zone. Until one exists, use the global default only when the project has no zone limits or explicitly allows it; otherwise select no connection. Incomplete tunnel state fails closed, and replacing a different tunnel requires an explicit clear to avoid losing its remote identity.
+
 ### Gateway cloudflared package (#714)
 
 Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian package from the host, after verifying its built-in SHA-256. This follows the x86_64 node deployment; unsupported guest architectures, download failures, and checksum mismatches fail reconciliation rather than accepting another package. A gateway already reporting the exact installed package version needs no download. Installation does not configure or start a tunnel; #715 owns that lifecycle.
