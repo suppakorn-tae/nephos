@@ -12,6 +12,7 @@ pub mod adoptions;
 pub mod agent_config;
 pub mod agents;
 pub mod auth;
+pub mod backup_job;
 pub mod catalog;
 pub mod config;
 mod connections;
@@ -95,6 +96,10 @@ pub struct AppState {
     /// snapshot routes then connect through the configured Proxmox
     /// connection, and answer `503` when there is none.
     vm_snapshots: Option<Arc<dyn nephos_prov_vm::VmSnapshots>>,
+    /// The pool backup job source (STO-06). `None` until a test installs
+    /// one; the route then connects through the configured Proxmox
+    /// connection, and answers `503` when there is none.
+    backup_job: Option<Arc<dyn backup_job::BackupJobSource>>,
 }
 
 impl AppState {
@@ -140,6 +145,7 @@ impl AppState {
             vm_metrics: None,
             vm_guest: None,
             vm_snapshots: None,
+            backup_job: None,
         }
     }
 
@@ -351,6 +357,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_hosts::router(state.clone()))
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
+        .merge(backup_job::router(state.clone()))
         .merge(drift::router(state.clone()))
         .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))

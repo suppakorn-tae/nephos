@@ -433,6 +433,136 @@
         }
       }
     },
+    "/api/admin/backup-job": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/backup-job` — the pool backup job, or the defaults\n(weekly, keep two) when no job is stored yet. Administrator-only; the\ncheck runs before anything else.",
+        "operationId": "get_backup_job",
+        "responses": {
+          "200": {
+            "description": "The pool backup job, or its defaults",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupJobView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may view the backup job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`PUT /api/admin/backup-job` — validate the edit, apply it to Proxmox\nexactly once (`update_backup_job` replaces the job, so a second apply\ngives the same result), then store the desired state. Administrator-only;\nan invalid schedule or retention is refused before any database write or\nProxmox call.",
+        "operationId": "put_backup_job",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The updated pool backup job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupJobView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The schedule is not a valid cron expression, or the retention is below one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may edit the backup job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Proxmox does not have the pool backup job yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox answered unexpectedly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or the job is not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/cloudflare-zones/{id}/default": {
       "put": {
         "tags": [
@@ -7406,6 +7536,78 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "BackupJobRequest": {
+        "type": "object",
+        "description": "The replacement for the pool backup job.",
+        "required": [
+          "schedule",
+          "retention",
+          "storage",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the job runs."
+          },
+          "retention": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many backups to keep, at least one."
+          },
+          "schedule": {
+            "type": "string",
+            "description": "The cron schedule, e.g. `0 1 * * 1` (weekly)."
+          },
+          "storage": {
+            "type": "string",
+            "description": "The backup storage the job writes to."
+          }
+        }
+      },
+      "BackupJobView": {
+        "type": "object",
+        "description": "The pool backup job as an administrator sees it: the stored desired\nstate, or the defaults (weekly, keep two) when no job is stored yet\n(`is_default`).",
+        "required": [
+          "schedule",
+          "retention",
+          "enabled",
+          "is_default"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the job runs."
+          },
+          "is_default": {
+            "type": "boolean",
+            "description": "True when this is the default job, not a stored one."
+          },
+          "pve_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Proxmox job id, or null until the job has been applied."
+          },
+          "retention": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many backups are kept (retention), at least one."
+          },
+          "schedule": {
+            "type": "string",
+            "description": "The cron schedule, e.g. `0 1 * * 1` (weekly)."
+          },
+          "storage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The backup storage, or null when unset."
           }
         }
       },
