@@ -32,7 +32,7 @@ function QuotaMetric({ label, used, limit, unit = '' }: {
   const percent = limit === 0 ? 100 : (used / limit) * 100;
   const status = used > limit ? 'Over limit' : used === limit ? 'At limit' :
     percent >= nearLimitPercent ? 'Near limit' : null;
-  const fill = used > limit ? 'bg-(--ui-danger)' : status ? 'bg-(--ui-warning)' : 'bg-(--ui-btn)';
+  const fill = used > limit ? 'bg-(--ui-danger)' : status ? 'bg-(--ui-warning)' : 'bg-accent';
   const amount = `${number.format(used)} / ${number.format(limit)}${unit}`;
 
   return (
