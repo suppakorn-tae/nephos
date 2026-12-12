@@ -89,4 +89,11 @@ pub enum Error {
     /// The guest agent is not answering yet; retry after a pause.
     #[error("guest agent not answering: {0}")]
     AgentNotReady(String),
+    /// The Virtual Machine is still running and could not be stopped for a
+    /// roll back (STO-05): a running VM is never rolled back.
+    #[error("VM {vmid} is still running; it could not be stopped for the roll back")]
+    VmNotStopped {
+        /// The VMID.
+        vmid: u32,
+    },
 }

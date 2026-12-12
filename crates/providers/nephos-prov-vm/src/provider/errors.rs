@@ -91,6 +91,10 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
             ),
         ),
         Error::AgentNotReady(_) => ("the guest agent is not answering yet".to_owned(), None),
+        Error::VmNotStopped { .. } => (
+            "the virtual machine is still running and could not be stopped".to_owned(),
+            Some("stop the virtual machine, then roll back again".to_owned()),
+        ),
     }
 }
 
