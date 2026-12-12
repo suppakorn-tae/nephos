@@ -155,6 +155,9 @@ impl Provider for VmProvider {
                 // reason and hint.
                 if let Err(error) = self.rollback(ctx, r).await {
                     tracing::warn!(%error, "VM failure cleanup could not finish");
+                    if let Some(outcome) = provider::retry_cleanup(&error) {
+                        return outcome;
+                    }
                 }
                 let (reason, hint) = provider::user_message(&e);
                 Outcome::Failed(UserError::new(reason, hint))

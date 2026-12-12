@@ -127,3 +127,12 @@ pub(crate) fn transient(e: &Error) -> bool {
         _ => false,
     }
 }
+
+/// An in-flight restore cleanup must finish before the restore can fail.
+pub(crate) fn retry_cleanup(error: &Error) -> Option<Outcome> {
+    matches!(
+        error,
+        Error::ActiveDeleteTask(_) | Error::Pve(pve_client::Error::TaskTimeout { .. })
+    )
+    .then(|| wait("waiting for VM failure cleanup", TASK_WAIT_AFTER))
+}

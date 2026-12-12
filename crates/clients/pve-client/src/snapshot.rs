@@ -12,6 +12,8 @@
 //! (delete returns `None` when the snapshot is already gone, so it is safe to
 //! retry).
 
+mod recovery;
+
 use serde::Deserialize;
 
 use crate::client::{PveClient, upid_from};

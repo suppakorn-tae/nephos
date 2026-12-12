@@ -335,8 +335,8 @@ impl VmProvider {
 mod boot;
 mod create;
 mod errors;
-mod restore;
-pub(crate) use errors::{transient, user_message};
+pub(crate) mod restore;
+pub(crate) use errors::{retry_cleanup, transient, user_message};
 
 #[cfg(test)]
 mod device_tests;

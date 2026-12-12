@@ -153,6 +153,17 @@ impl PveClient {
         volid: &str,
         guests: Vec<ResourceEntry>,
     ) -> Result<()> {
+        self.check_disk_references(owner, volid, guests, Some(&owner.node))
+            .await
+    }
+
+    pub(crate) async fn check_disk_references(
+        &self,
+        owner: &VolumeOwner,
+        volid: &str,
+        guests: Vec<ResourceEntry>,
+        local_node: Option<&str>,
+    ) -> Result<()> {
         let permissions: Value = self
             .get(&["access", "permissions"], &[("path", "/vms".into())])
             .await?;
@@ -170,7 +181,7 @@ impl PveClient {
                 .vm
                 .node
                 .ok_or_else(|| owner.refuse("guest inventory is missing a node"))?;
-            if node != owner.node {
+            if local_node.is_some_and(|local| node != local) {
                 continue;
             }
             let vmid = guest

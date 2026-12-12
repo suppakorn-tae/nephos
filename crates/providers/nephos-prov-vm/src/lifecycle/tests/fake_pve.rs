@@ -49,6 +49,16 @@ impl FakePve {
         self.on_status(method, path, 200, json!({ "data": data }))
     }
 
+    pub(super) fn on_seq(&self, method: &str, path: &str, data: Vec<Value>) -> &Self {
+        self.inner.lock().unwrap().routes.insert(
+            (method.to_owned(), path.to_owned()),
+            data.into_iter()
+                .map(|data| (200, json!({"data": data})))
+                .collect(),
+        );
+        self
+    }
+
     pub(super) fn on_status(&self, method: &str, path: &str, status: u16, body: Value) -> &Self {
         self.inner.lock().unwrap().routes.insert(
             (method.to_owned(), path.to_owned()),

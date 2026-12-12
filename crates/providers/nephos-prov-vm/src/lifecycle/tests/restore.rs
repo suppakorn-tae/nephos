@@ -5,6 +5,7 @@ use nephos_core::condition::ConditionType;
 use nephos_core::provider::Provider as _;
 use sqlx::PgPool;
 
+const DISKS: &str = "/nodes/node-1/storage/local-lvm/content";
 const CLONE: &str = "/nodes/node-1/qemu/10002/clone";
 const CLONE_TASK: &str = "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:10002:nephos@pve!panel:";
 
@@ -51,6 +52,8 @@ async fn seed_restore(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
 
 fn source_pve(f: &FakePve, source: Uuid) {
     pool_member(f, 10002);
+    f.on("GET", DISKS, json!([]))
+        .on("GET", "/nodes/node-1/tasks", json!([]));
     active_tasks(f, 10002, json!([]));
     f.on(
         "GET",
@@ -219,6 +222,11 @@ async fn restore_failure_releases_the_vmid_address_and_quota_reservation() {
         Outcome::Failed(_)
     ));
 
+    assert_released(db.pool(), dest, source, snapshot).await;
+    assert_eq!(f.mutation_count(), 1);
+}
+
+async fn assert_released(pool: &PgPool, dest: Uuid, source: Uuid, snapshot: Uuid) {
     let (allocated, counts_quota, original_snapshot): (bool, bool, bool) = sqlx::query_as(
         "select exists (select 1 from vmids where vmid = 10001),
                 exists (select 1 from virtual_machines where id = $1),
@@ -227,9 +235,146 @@ async fn restore_failure_releases_the_vmid_address_and_quota_reservation() {
     .bind(dest)
     .bind(snapshot)
     .bind(source)
-    .fetch_one(db.pool())
+    .fetch_one(pool)
     .await
     .unwrap();
     assert!(!allocated && !counts_quota && original_snapshot);
+}
+
+#[tokio::test]
+async fn lost_clone_reply_recovers_a_failed_task_and_releases_after_disk_cleanup() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let (dest, source, snapshot) = seed_restore(db.pool()).await;
+    let (f, addr) = FakePve::start().await;
+    source_pve(&f, source);
+    active_tasks(&f, 10001, json!([]));
+    f.on_status("POST", CLONE, 200, Value::Null);
+    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let mut r = stopped_resource(dest);
+
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Wait(..)
+    ));
+    let (submitted, source_vmid, checkpoint): (OffsetDateTime, i32, Option<String>) =
+        sqlx::query_as(
+            "select restore_clone_submitted_at, restore_clone_source_vmid, pve_task_upid
+                        from virtual_machines where id = $1",
+        )
+        .bind(dest)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!((source_vmid, checkpoint), (10002, None));
+    assert_eq!(f.mutation_count(), 1);
+    let time = submitted.unix_timestamp();
+    let clone = format!("UPID:{NODE}:0003A2F1:00F4B5C2:{time:X}:qmclone:10002:nephos@pve!panel:");
+    let other = format!("UPID:{NODE}:0003A2F2:00F4B5C2:{time:X}:qmclone:10002:nephos@pve!panel:");
+    f.on(
+        "GET",
+        "/nodes/node-1/tasks",
+        json!([{"upid":other}, {"upid":clone}]),
+    )
+    .on(
+        "GET",
+        &format!("/nodes/{NODE}/tasks/{other}/log"),
+        json!([{"t":"creating a clone of VM 10002 with ID 10003"}]),
+    )
+    .on(
+        "GET",
+        &format!("/nodes/{NODE}/tasks/{clone}/log"),
+        json!([{"t":"creating a clone of VM 10002 with ID 10001"}]),
+    )
+    .on(
+        "GET",
+        &format!("/nodes/{NODE}/tasks/{clone}/status"),
+        json!({"status":"stopped","exitstatus":"clone failed"}),
+    );
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Wait(..)
+    ));
+    let checkpoint: String =
+        sqlx::query_scalar("select pve_task_upid from virtual_machines where id = $1")
+            .bind(dest)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(checkpoint, clone);
+
+    let disk = "local-lvm:vm-10001-disk-0";
+    let delete_task =
+        format!("UPID:{NODE}:0003A2F3:00F4B5C2:{time:X}:imgdel:10001@local-lvm:nephos@pve!panel:");
+    f.on_seq(
+        "GET",
+        DISKS,
+        vec![
+            json!([{"vmid":10001,"volid":disk,"content":"images"}]),
+            json!([]),
+        ],
+    )
+    .on(
+        "GET",
+        "/cluster/resources",
+        json!([
+            {"node":"node-2","type":"qemu","vmid":10002,"id":"qemu/10002"}
+        ]),
+    )
+    .on("GET", "/access/permissions", json!({"/vms":{"VM.Audit":1}}))
+    .on("GET", "/nodes/node-2/qemu/10002/config", json!({}))
+    .on("DELETE", &format!("{DISKS}/{disk}"), json!(delete_task))
+    .on(
+        "GET",
+        &format!("/nodes/{NODE}/tasks/{delete_task}/status"),
+        json!({"status":"stopped","exitstatus":"OK"}),
+    );
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Failed(_)
+    ));
+    assert_released(db.pool(), dest, source, snapshot).await;
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].path, CLONE);
+    assert_eq!(writes[1].path, format!("{DISKS}/{disk}"));
+    assert!(
+        !f.inner
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|req| { req.path == format!("/nodes/{NODE}/tasks/{other}/status") })
+    );
+}
+
+#[tokio::test]
+async fn unobserved_clone_submission_expires_without_resubmitting() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let (dest, source, snapshot) = seed_restore(db.pool()).await;
+    let (f, addr) = FakePve::start().await;
+    source_pve(&f, source);
+    active_tasks(&f, 10001, json!([]));
+    f.on_status("POST", CLONE, 200, Value::Null);
+    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let mut r = stopped_resource(dest);
+    for _ in 0..2 {
+        assert!(matches!(
+            VmProvider.reconcile(&ctx, &mut r).await,
+            Outcome::Wait(..)
+        ));
+    }
+    sqlx::query("update virtual_machines set restore_clone_submitted_at = now() - interval '3 minutes' where id = $1")
+        .bind(dest).execute(db.pool()).await.unwrap();
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Failed(_)
+    ));
+    assert_released(db.pool(), dest, source, snapshot).await;
     assert_eq!(f.mutation_count(), 1);
 }

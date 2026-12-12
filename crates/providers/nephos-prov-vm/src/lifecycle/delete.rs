@@ -1,6 +1,7 @@
 //! Delete a VM while preserving independently owned data disks.
 
 use super::*;
+use crate::provider::restore::RestoreAttempt;
 
 impl VmProvider {
     pub(crate) async fn delete_outcome(&self, ctx: &VmCtx, id: uuid::Uuid) -> Outcome {
@@ -52,15 +53,28 @@ impl VmProvider {
                 value: vmid.to_string(),
             })?;
 
+            let attempt = if restored {
+                RestoreAttempt::load(&mut *tx, id).await?
+            } else {
+                None
+            };
             if let Some(upid) = checkpoint.as_deref()
                 && restored
-                && task_kind(upid) == Some("qmclone")
+                && matches!(task_kind(upid), Some("qmclone" | "imgdel"))
             {
                 match ctx.pve.wait_task(&Upid::parse(upid)?, TASK_WAIT).await {
-                    Ok(()) | Err(pve_client::Error::TaskFailed { .. }) => {}
+                    Ok(()) => {}
+                    Err(pve_client::Error::TaskFailed { .. })
+                        if task_kind(upid) == Some("qmclone") => {}
+                    Err(error @ pve_client::Error::TaskFailed { .. }) => {
+                        row::set_task_upid(&mut *tx, id, None).await?;
+                        tx.commit().await?;
+                        return Err(error.into());
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
+            let has_checkpoint = checkpoint.is_some();
             let volumes = if let Some(checkpoint) =
                 checkpoint.filter(|upid| task_kind(upid) == Some("qmdestroy"))
             {
@@ -81,24 +95,20 @@ impl VmProvider {
                 } else {
                     ctx.pve.find_vm(guest_vmid).await?
                 };
-                if restored && guest.is_none() {
-                    // PVE records a qmclone task under its source VMID,
-                    // before the destination is visible in the pool.
-                    let source: Option<(i32, String)> = sqlx::query_as(
-                        "select src.vmid, h.pve_node from virtual_machines dest
-                         join snapshots s on s.id = dest.restore_snapshot_id
-                         join virtual_machines src on src.id = s.vm_id
-                         join hosts h on h.id = src.host_id where dest.id = $1",
-                    )
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    if let Some((source, node)) = source {
-                        let source = u32::try_from(source)
-                            .map_err(|_| Error::SnapshotRestore("invalid source VMID"))?;
-                        if ctx.pve.node_has_active_tasks(&node, source).await? {
-                            return Err(Error::ActiveDeleteTask(source));
-                        }
+                if guest.is_none()
+                    && !has_checkpoint
+                    && let Some(attempt) = &attempt
+                {
+                    if let Some(upid) = attempt.recover(ctx, guest_vmid).await? {
+                        row::set_task_upid(&mut *tx, id, Some(upid.as_str())).await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                    if attempt
+                        .may_still_be_running(ctx, OffsetDateTime::now_utc())
+                        .await?
+                    {
+                        return Err(Error::ActiveDeleteTask(guest_vmid));
                     }
                 }
                 let node = guest
@@ -139,6 +149,17 @@ impl VmProvider {
                 volumes
             };
             volumes.finish(&mut tx, &ctx.pve).await?;
+
+            if let Some(attempt) = attempt
+                && let Some(upid) = attempt.free_disk(ctx, guest_vmid).await?
+            {
+                if task_kind(upid.as_str()) != Some("imgdel") {
+                    return Err(pve_client::Error::InvalidUpid(upid.to_string()).into());
+                }
+                row::set_task_upid(&mut *tx, id, Some(upid.as_str())).await?;
+                tx.commit().await?;
+                continue;
+            }
 
             sqlx::query("delete from virtual_machines where id = $1")
                 .bind(id)
