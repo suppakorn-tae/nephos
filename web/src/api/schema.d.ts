@@ -1552,6 +1552,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns the active project's allocated resources and configured limits. */
+        get: operations["get_project_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vm/{vm}/backups": {
         parameters: {
             query?: never;
@@ -3163,6 +3180,11 @@ export interface components {
             memory_mib: number;
             /** @description Project name. */
             name: string;
+            /**
+             * Format: int64
+             * @description Allocated pseudo-public IPs, including those pending release.
+             */
+            pseudo_public_ips: number;
             quota: components["schemas"]["QuotaView"] | null;
             /**
              * Format: int64
@@ -9270,6 +9292,47 @@ export interface operations {
                 };
             };
             /** @description Not a member of the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_project_usage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project usage and quota */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectUsageView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project is unavailable or the caller is not a member */
             404: {
                 headers: {
                     [name: string]: unknown;

@@ -76,7 +76,7 @@ const PROJECT_GROUPS: NavGroup[] = [
     id: 'project',
     title: 'Project',
     items: [
-      { id: 'quotas', label: 'Quotas', href: '/quotas' },
+      { id: 'quotas', label: 'Quotas', href: '/projects' },
       { id: 'settings', label: 'Settings', href: '/settings' },
     ],
   },

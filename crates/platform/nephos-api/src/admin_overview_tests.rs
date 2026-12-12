@@ -348,7 +348,7 @@ async fn project_usage_sums_live_vms() {
         json!([
             {
                 "id": p1, "name": "p1", "vms": 2, "vcpu": 4, "memory_mib": 1536,
-                "disk_gib": 30, "vpcs": 1, "subnets": 2,
+                "disk_gib": 30, "vpcs": 1, "subnets": 2, "pseudo_public_ips": 0,
                 "quota": {
                     "max_vcpu": 8, "max_memory_mib": 4_294_967_296_i64, "max_disk_gib": 100,
                     "max_vpcs": 3, "max_subnets_per_vpc": 4, "max_pseudo_public_ips": 2,
@@ -356,7 +356,7 @@ async fn project_usage_sums_live_vms() {
             },
             {
                 "id": p2, "name": "p2", "vms": 1, "vcpu": 1, "memory_mib": 512,
-                "disk_gib": 10, "vpcs": 1, "subnets": 1, "quota": null,
+                "disk_gib": 10, "vpcs": 1, "subnets": 1, "pseudo_public_ips": 0, "quota": null,
             },
         ])
     );
@@ -379,7 +379,15 @@ async fn project_without_quota_row_has_null_quota() {
     let body = get_as_admin(&server, PROJECT_USAGE_PATH).await;
     assert_eq!(body[0]["name"], "empty");
     assert_eq!(body[0].get("quota"), Some(&Value::Null));
-    for field in ["vms", "vcpu", "memory_mib", "disk_gib", "vpcs", "subnets"] {
+    for field in [
+        "vms",
+        "vcpu",
+        "memory_mib",
+        "disk_gib",
+        "vpcs",
+        "subnets",
+        "pseudo_public_ips",
+    ] {
         assert_eq!(body[0][field], 0, "{field}");
     }
     assert_eq!(body[1]["name"], "unlimited");
@@ -407,6 +415,91 @@ async fn project_usage_is_admin_only() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn scoped_usage_obeys_project_membership() {
+    let Some(server) = start().await else { return };
+    let member = sign_in(&server, "member", false).await;
+    let (project, vpc) = add_vpc(&server.pool, 1, false).await;
+    let (other, _) = add_vpc(&server.pool, 2, false).await;
+    let subnet = add_subnet(&server.pool, project, vpc, 10).await;
+    add_vm(&server.pool, project, subnet, 0, "stopped").await;
+    exec(
+        &server.pool,
+        "insert into project_members (project_id, user_id, role) \
+         select p.id, u.id, 'member' from projects p cross join users u \
+         where p.name = 'p1' and u.username = 'member'",
+    )
+    .await;
+    exec(
+        &server.pool,
+        "insert into project_quotas (project_id, max_pseudo_public_ips, max_disk_gib) \
+         select id, 2, 100 from projects where name = 'p1'",
+    )
+    .await;
+    exec(&server.pool, "with pool as (\
+         insert into ip_pools (name, subnet, range_start, range_end, gateway) \
+         values ('test', '192.0.2.0/24', '192.0.2.10', '192.0.2.20', '192.0.2.1') returning id\
+         ), ips as (\
+         insert into resources (project_id, kind, name, deleting_at) \
+         select id, 'ip', 'test-ip', now() from projects returning id, project_id\
+         ) insert into pseudo_public_ips (id, pool_id, address) \
+         select ips.id, pool.id, case p.name when 'p1' then '192.0.2.10'::inet else '192.0.2.11'::inet end \
+         from ips join projects p on p.id = ips.project_id cross join pool").await;
+
+    let path = format!("/api/projects/{project}/usage");
+    let (status, _, body) = send(&server.app, Method::GET, &path, Some(&member), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], json!(project));
+    assert_eq!(body["vcpu"], 1);
+    assert_eq!(body["memory_mib"], 512);
+    assert_eq!(body["disk_gib"], 10);
+    assert_eq!(body["pseudo_public_ips"], 1);
+    assert_eq!(body["quota"]["max_pseudo_public_ips"], 2);
+    assert_eq!(body["quota"]["max_vcpu"], Value::Null);
+
+    exec(
+        &server.pool,
+        "with fixture(project, name, size_gib, deleting) as (values
+             ('p1', 'live-volume', 100, false), ('p1', 'deleting-volume', 200, true),
+             ('p2', 'other-volume', 300, false)
+         ), disks as (
+             insert into resources (project_id, kind, name, deleting_at)
+             select p.id, 'volume', f.name, case when f.deleting then now() end
+             from fixture f join projects p on p.name = f.project returning id, name
+         ) insert into volumes (id, size_gib, storage_class_id, serial)
+         select d.id, f.size_gib, c.id, f.name
+         from disks d join fixture f on f.name = d.name cross join storage_classes c
+         where c.name = 'c'",
+    )
+    .await;
+    let (status, _, body) = send(&server.app, Method::GET, &path, Some(&member), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["disk_gib"], 110);
+    assert_eq!(body["quota"]["max_disk_gib"], 100);
+
+    let (status, _, _) = send(&server.app, Method::GET, &path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send(
+        &server.app,
+        Method::GET,
+        PROJECT_USAGE_PATH,
+        Some(&member),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    exec(
+        &server.pool,
+        "update projects set deleting_at = now() where name = 'p1'",
+    )
+    .await;
+    for id in [other, Uuid::now_v7(), project] {
+        let path = format!("/api/projects/{id}/usage");
+        let (status, _, body) = send(&server.app, Method::GET, &path, Some(&member), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
 }
 
 async fn put_quota(
@@ -441,7 +534,7 @@ async fn sets_a_quota() {
         body,
         json!({
             "id": project, "name": "p1", "vms": 0, "vcpu": 0, "memory_mib": 0,
-            "disk_gib": 0, "vpcs": 1, "subnets": 0, "quota": quota,
+            "disk_gib": 0, "vpcs": 1, "subnets": 0, "pseudo_public_ips": 0, "quota": quota,
         })
     );
 

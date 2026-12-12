@@ -236,6 +236,16 @@ Delete only CNAMEs marked `nephos` whose target matches the stored tunnel, in th
 
 - #760: Project loading fails closed to an empty project list if the API is unavailable or the session has expired; an unavailable saved project falls back to the first visible project. Volume attachment displays the desired Virtual Machine from the API, and conflicting actions are disabled while the volume is not ready. The volume API does not expose observed attachment separately.
 
+### Project usage versus quota (#769)
+
+The Projects page shows quota for the selected project. A capped metric is near
+its limit at 85% or higher, at its limit when usage equals the cap (including
+zero), and over its limit when usage exceeds the cap. Only a successful usage
+response with an absent quota or a null cap shows Unlimited. The project usage
+read follows existing project access: non-members, missing projects and deleting
+projects return 404. Pseudo-public IPs count toward usage until their allocation
+is released, matching admission.
+
 ### Gateway tunnel service (#715)
 
 The gateway stops cloudflared before replacing its token, then starts it after the
