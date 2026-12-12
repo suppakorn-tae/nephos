@@ -14,10 +14,22 @@ use crate::error::{Error, Result};
 use crate::types::flexible_bool;
 
 /// A command to run in the guest with `agent_exec`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentExec {
     command: Vec<String>,
     input_data: Option<String>,
+}
+
+impl std::fmt::Debug for AgentExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentExec")
+            .field("command", &self.command)
+            .field(
+                "input_data",
+                &self.input_data.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 impl AgentExec {
@@ -211,7 +223,14 @@ impl PveClient {
                 &[],
                 &form,
             )
-            .await?;
+            .await
+            .map_err(|error| match (error, &exec.input_data) {
+                (Error::Api { status, .. }, Some(_)) => Error::Api {
+                    status,
+                    message: "guest exec with stdin failed".into(),
+                },
+                (error, _) => error,
+            })?;
         data.get("pid")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| Error::Decode("guest agent exec returned no pid".into()))

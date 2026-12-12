@@ -2041,6 +2041,7 @@ dependencies = [
  "nephos-prov-image",
  "nephos-prov-route",
  "nephos-prov-subnet",
+ "nephos-prov-tsnode",
  "nephos-prov-vm",
  "nephos-prov-volume",
  "nephos-prov-vpc",
@@ -2276,6 +2277,24 @@ dependencies = [
 [[package]]
 name = "nephos-prov-tsnode"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "nephos-core",
+ "nephos-store",
+ "pve-client",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ts-client",
+ "url",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-vm"

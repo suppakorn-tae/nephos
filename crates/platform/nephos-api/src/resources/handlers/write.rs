@@ -33,9 +33,10 @@ pub async fn create_resource(
     member.require_write()?;
     require_kind(pool, &kind).await?;
     let store = store_for(&state, &kind)?;
-    let spec = body
+    let mut spec = body
         .spec
         .ok_or(Error::BadRequest("a spec is required to create a resource"))?;
+    let add_tailscale = kind == "vm" && take_tailscale_opt_in(&mut spec)?;
     let id = Uuid::now_v7();
     let name = match body.name.filter(|n| !n.is_empty()) {
         Some(name) => name,
@@ -91,6 +92,9 @@ pub async fn create_resource(
     store.insert(&mut tx, id, &spec).await?;
     let operation_id = insert_operation(&mut tx, &member, &resource, "create", 1).await?;
     enqueue_reconcile(&mut tx, id, operation_id).await?;
+    if add_tailscale {
+        create_machine_node(&state, &mut tx, &member, id).await?;
+    }
     tx.commit().await?;
     Ok((
         StatusCode::ACCEPTED,
@@ -99,6 +103,49 @@ pub async fn create_resource(
             operation_id: Some(operation_id),
         }),
     ))
+}
+
+fn take_tailscale_opt_in(spec: &mut Value) -> ApiResult<bool> {
+    match spec
+        .as_object_mut()
+        .and_then(|spec| spec.remove("tailscale"))
+    {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        _ => Err(Error::BadRequest("tailscale must be a boolean").into()),
+    }
+}
+
+async fn create_machine_node(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    member: &ProjectMember,
+    vm: Uuid,
+) -> ApiResult<()> {
+    let store = store_for(state, "tsnode")?;
+    let node = Uuid::now_v7();
+    let resource: ResourceView = sqlx::query_as(concat!(
+        "insert into resources (id, project_id, kind, name, parent_id, created_by)
+         values ($1, $2, 'tsnode', $3, $4, $5) returning ",
+        cols!()
+    ))
+    .bind(node)
+    .bind(member.project_id)
+    .bind(format!("nephos-{}", vm.simple()))
+    .bind(vm)
+    .bind(member.caller.id())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(name_error)?;
+    store
+        .insert(
+            conn,
+            node,
+            &serde_json::json!({"node_type": "machine", "vm_id": vm}),
+        )
+        .await?;
+    let operation = insert_operation(conn, member, &resource, "create", 1).await?;
+    enqueue_reconcile(conn, node, operation).await
 }
 
 /// `PATCH /api/projects/{id}/{kind}/{resource_id}` rename and/or change the spec.

@@ -5,6 +5,10 @@ use super::*;
 /// Turns a provider error into the user-facing text (UX-03).
 pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
     match e {
+        Error::TailscaleCloudInit(reason) => (
+            (*reason).to_owned(),
+            Some("check the install-only Tailscale vendor snippet on the VM host".to_owned()),
+        ),
         Error::Placement(nephos_sched::PlacementError::NoCapacity(reasons)) => {
             let detail = reasons
                 .iter()

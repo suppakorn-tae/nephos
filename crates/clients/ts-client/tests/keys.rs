@@ -148,3 +148,61 @@ fn debug_redacts_key() {
     assert!(debug.contains("[redacted]"));
     assert!(!debug.contains(KEY));
 }
+
+#[tokio::test]
+async fn finds_an_exact_description_from_key_metadata() {
+    let description = "nephos-tsnode-unique-attempt";
+    let fake = Fake::start(
+        "-",
+        vec![
+            (
+                StatusCode::OK,
+                json!({"keys":[{"id":"gone"},{"id":"other"},{"id":"match"}]}),
+            ),
+            (StatusCode::NOT_FOUND, Value::Null),
+            (StatusCode::OK, json!({"description":"nephos-tsnode-other"})),
+            (StatusCode::OK, json!({"description":description})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        fake.client
+            .find_auth_key_by_description(description)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("match")
+    );
+    let script = fake.script.lock().unwrap();
+    assert!(
+        script
+            .requests
+            .iter()
+            .all(|request| request.method == Method::GET)
+    );
+    assert_eq!(
+        script
+            .requests
+            .iter()
+            .map(|request| request.uri.path())
+            .collect::<Vec<_>>(),
+        [
+            "/api/v2/tailnet/-/keys",
+            "/api/v2/tailnet/-/keys/gone",
+            "/api/v2/tailnet/-/keys/other",
+            "/api/v2/tailnet/-/keys/match",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn named_key_creation_is_never_replayed_after_401() {
+    let fake = Fake::start("-", vec![(StatusCode::UNAUTHORIZED, Value::Null)]).await;
+    let error = fake
+        .client
+        .create_auth_key_with_description("tag:nephos", "nephos-tsnode-unique-attempt")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ts_client::Error::Api { status: 401, .. }));
+    assert_eq!(fake.script.lock().unwrap().requests.len(), 1);
+}

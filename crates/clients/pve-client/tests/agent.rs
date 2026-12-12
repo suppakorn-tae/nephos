@@ -150,3 +150,19 @@ async fn set_user_password_is_sent_but_never_debug_printed() {
     ));
     assert_eq!(f.mutations().len(), 1);
 }
+
+#[tokio::test]
+async fn rejected_stdin_is_redacted_from_exec_errors_and_debug() {
+    let f = ready().await;
+    let key = "tskey-auth-example";
+    f.on_status(
+        "POST",
+        "/nodes/node-1/qemu/10001/agent/exec",
+        400,
+        json!({"message": key, "errors":{"input-data": key}}),
+    );
+    let exec = AgentExec::new(["cat"]).input(key);
+    let error = f.client().agent_exec(10_001, &exec).await.unwrap_err();
+    assert!(matches!(error, Error::Api { status: 400, .. }));
+    assert!(!format!("{exec:?} {error:?} {error}").contains(key));
+}

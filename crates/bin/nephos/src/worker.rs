@@ -72,11 +72,24 @@ pub(crate) fn register_volume(
     ));
 }
 
-/// Register the VM provider and its adoption steps under the same resource kind.
-pub(crate) fn register_vm(
+/// Register the providers that share the guarded Virtual Machine client.
+pub(crate) fn register_compute(
     registry: &mut nephos_engine::operations::Registry,
-    ctx: nephos_prov_vm::VmCtx,
+    vm: nephos_prov_vm::VmCtx,
+    secrets: &nephos_store::secrets::SecretStore,
 ) {
+    register_volume(registry, &vm);
+    registry.register(Box::new(
+        nephos_engine::operations::adapter::TypedProvider::new(
+            nephos_prov_tsnode::TsnodeProvider,
+            nephos_prov_tsnode::TsnodeCtx::new(vm.pool.clone(), secrets.clone(), vm.pve.clone()),
+        ),
+    ));
+    register_vm(registry, vm);
+}
+
+/// Register the VM provider and its adoption steps under the same resource kind.
+fn register_vm(registry: &mut nephos_engine::operations::Registry, ctx: nephos_prov_vm::VmCtx) {
     use nephos_engine::operations::adapter::TypedProvider;
     use nephos_prov_vm::VmProvider;
 

@@ -1,0 +1,13 @@
+#cloud-config
+runcmd:
+  - - sh
+    - -c
+    - |
+      command -v tailscale >/dev/null && exit 0
+      url=https://tailscale.com/install.sh
+      if command -v curl >/dev/null; then
+          installer=$(curl --fail --silent --show-error --location --proto-redir =https --max-time 60 "$url") || exit 1
+      else
+          installer=$(wget --quiet --https-only --timeout=60 --output-document=- "$url") || exit 1
+      fi
+      timeout 300 sh -c "$installer" </dev/null

@@ -20,6 +20,7 @@ nephos-prov-subnet = { workspace = true }
 nephos-prov-vm = { workspace = true }
 nephos-prov-volume = { path = "../../providers/nephos-prov-volume" }
 nephos-prov-vpc = { workspace = true }
+nephos-prov-tsnode = { path = "../../providers/nephos-prov-tsnode" }
 nephos-prov-route = { path = "../../providers/nephos-prov-route" }
 nephos-store = { workspace = true }
 sqlx = { workspace = true }
