@@ -74,7 +74,7 @@ impl VmProvider {
         debug!(
             host = ?row.status.host_id,
             storage = ?row.status.boot_storage_id,
-            ip = ?row.status.private_ip,
+            %ip,
             "placed the VM"
         );
         Ok(Outcome::Progress(Step {
