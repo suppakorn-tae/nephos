@@ -17,6 +17,7 @@ use utoipa::OpenApi;
         crate::resources::vpc_firewall::get_firewall,
         crate::resources::vpc_firewall::put_firewall,
         crate::vm_metrics::get_vm_metrics,
+        crate::vm_guest::get_vm_guest,
         crate::console::open_console,
     ),
     components(schemas(
@@ -38,6 +39,12 @@ use utoipa::OpenApi;
         crate::resources::vpc_firewall::ProtocolView,
         crate::vm_metrics::VmMetricsView,
         crate::vm_metrics::MetricPointView,
+        crate::vm_guest::VmGuestView,
+        crate::vm_guest::GuestAgentState,
+        crate::vm_guest::GuestFilesystemView,
+        crate::vm_guest::GuestInterfaceView,
+        crate::vm_guest::GuestIpAddressView,
+        crate::vm_guest::GuestOsView,
         crate::console::ConsoleKind,
     ))
 )]
