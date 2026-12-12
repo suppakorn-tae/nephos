@@ -51,10 +51,23 @@ async fn lost_create_reply_is_adopted_on_retry() {
 
 #[tokio::test]
 async fn stores_the_fetched_token_encrypted_and_skips_without_connection() {
+    assert_tunnel_stored(true).await;
+}
+
+#[tokio::test]
+async fn creates_missing_tunnel_and_stores_its_token() {
+    assert_tunnel_stored(false).await;
+}
+
+async fn assert_tunnel_stored(already_exists: bool) {
     use crate::tests::{FakeSdn, insert_vpc_rows, make_ctx, resource, setup_db};
     use axum::{Json, Router, routing::get};
     use nephos_store::{cloudflare, secrets::SecretStore, vpc_tunnel};
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     let Some((_db, pool)) = setup_db().await else {
         return;
@@ -82,30 +95,57 @@ async fn stores_the_fetched_token_encrypted_and_skips_without_connection() {
     let zone = cloudflare::list_zones(&pool).await.unwrap().remove(0);
     cloudflare::set_default_zone(&pool, zone.id).await.unwrap();
     let name = vpc_tunnel::tunnel_name(r.id.as_uuid());
-    let app =
-        Router::new()
-            .route(
-                "/accounts/account/cfd_tunnel",
-                get(move || {
-                    let name = name.clone();
-                    async move {
-                        Json(json!({"success":true,"result":[{"id":"tunnel-id","name":name}]}))
-                    }
-                }),
-            )
-            .route(
-                "/accounts/account/cfd_tunnel/tunnel-id/token",
-                get(|| async { Json(json!({"success":true,"result":"connector-secret"})) }),
-            );
+    let requests = Arc::new(AtomicUsize::new(0));
+    let lookup = requests.clone();
+    let create = requests.clone();
+    let fetch = requests.clone();
+    let expected_name = name.clone();
+    let app = Router::new()
+        .route(
+            "/accounts/account/cfd_tunnel",
+            get(move || async move {
+                assert_eq!(lookup.fetch_add(1, Ordering::Relaxed), 0);
+                let result = if already_exists {
+                    json!([{"id": "tunnel-id", "name": name}])
+                } else {
+                    json!([])
+                };
+                Json(json!({"success": true, "result": result}))
+            })
+            .post(move |Json(body): Json<Value>| async move {
+                assert!(!already_exists);
+                assert_eq!(create.fetch_add(1, Ordering::Relaxed), 1);
+                assert_eq!(
+                    body,
+                    json!({"name": expected_name, "config_src": "cloudflare"})
+                );
+                Json(json!({"success": true, "result": {"id": "tunnel-id", "name": expected_name}}))
+            }),
+        )
+        .route(
+            "/accounts/account/cfd_tunnel/tunnel-id/token",
+            get(move || async move {
+                assert_eq!(
+                    fetch.fetch_add(1, Ordering::Relaxed),
+                    if already_exists { 1 } else { 2 }
+                );
+                Json(json!({"success": true, "result": "connector-secret"}))
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = CfClient::with_base_url(&base, "api-token").unwrap();
     assert_eq!(ensure(&ctx, &r, Some(&client)).await.unwrap(), "ready");
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        if already_exists { 2 } else { 3 }
+    );
     let stored = vpc_tunnel::vpc_tunnel(&pool, &secrets, r.id.as_uuid())
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(stored.connection_id, connection.id);
     assert_eq!(stored.tunnel_id, "tunnel-id");
     assert_eq!(stored.token.expose(), b"connector-secret");
     assert!(!format!("{stored:?}").contains("connector-secret"));
