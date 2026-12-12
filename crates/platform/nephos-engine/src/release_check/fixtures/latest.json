@@ -1,0 +1,21 @@
+{
+  "tag_name": "v1.2.3",
+  "body": "Recorded release notes.",
+  "published_at": "2026-11-22T22:59:48Z",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "nephos-node-x86_64-linux",
+      "state": "uploaded"
+    },
+    {
+      "name": "nephos-node-x86_64-linux.sha256",
+      "state": "uploaded"
+    },
+    {
+      "name": "nephos-node-x86_64-linux.minisig",
+      "state": "uploaded"
+    }
+  ]
+}

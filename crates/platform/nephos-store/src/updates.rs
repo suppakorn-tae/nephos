@@ -1,7 +1,7 @@
 //! Persistence for release metadata and update run progress.
 
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -33,12 +33,25 @@ pub struct UpdateRun {
 }
 
 /// Insert release metadata. Existing versions cannot be overwritten.
-pub async fn insert_release(pool: &PgPool, release: &Release) -> Result<()> {
+pub async fn insert_release<'e>(executor: impl PgExecutor<'e>, release: &Release) -> Result<()> {
     sqlx::query("INSERT INTO releases (version, notes, published_at, agent_sha256, agent_minisig, agent_path, verified_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
         .bind(&release.version).bind(&release.notes).bind(release.published_at)
         .bind(&release.agent_sha256).bind(&release.agent_minisig).bind(&release.agent_path)
-        .bind(release.verified_at).execute(pool).await?;
+        .bind(release.verified_at).execute(executor).await?;
     Ok(())
+}
+
+/// Read one release by version.
+pub async fn get_release<'e>(
+    executor: impl PgExecutor<'e>,
+    version: &str,
+) -> Result<Option<Release>> {
+    Ok(
+        sqlx::query_as::<_, Release>("SELECT * FROM releases WHERE version = $1")
+            .bind(version)
+            .fetch_optional(executor)
+            .await?,
+    )
 }
 
 /// Read the newest verified release by publication time, with a stable tie-break.

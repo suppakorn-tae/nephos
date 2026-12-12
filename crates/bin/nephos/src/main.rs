@@ -94,6 +94,7 @@ async fn serve() -> anyhow::Result<()> {
     nephos_prov_addon::seed_builtins(db.pool()).await?;
     if matches!(config.role, Role::All | Role::Worker) {
         tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
+        tokio::spawn(nephos_engine::release_check::run(db.pool().clone()));
     }
     match config.role {
         Role::All | Role::Api => {

@@ -1989,6 +1989,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "minisign-verify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beec7eed7f5c4e28fcd0d431e33deda1cc005573e05cf652d00039e7a8877075"
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2129,13 +2135,20 @@ name = "nephos-engine"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "hex",
+ "minisign-verify",
  "nephos-core",
  "nephos-ipam",
  "nephos-store",
  "pve-client",
+ "reqwest 0.13.5",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",

@@ -30,6 +30,7 @@ services:
       NEPHOS_BOOTSTRAP_ADMIN: ${NEPHOS_BOOTSTRAP_ADMIN:-}
       NEPHOS_DEFAULT_TZ: ${NEPHOS_DEFAULT_TZ:-Asia/Bangkok}
     ports: ["8443:8443"]
+    volumes: [nephos_data:/var/lib/nephos]
     secrets: [master_key]
     depends_on: { postgres: { condition: service_healthy } }
     restart: unless-stopped
@@ -47,4 +48,4 @@ services:
     restart: unless-stopped
 secrets:
   master_key: { file: ./master.key }
-volumes: { pgdata: {}, caddy_data: {}, caddy_config: {} }
+volumes: { pgdata: {}, nephos_data: {}, caddy_data: {}, caddy_config: {} }
