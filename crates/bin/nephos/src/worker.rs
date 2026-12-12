@@ -50,8 +50,12 @@ pub(crate) fn volume_specs(
     specs.with(Arc::new(nephos_api::resources::VolumeSpecStore))
 }
 
-pub(crate) fn enable_volume(state: nephos_api::AppState) -> nephos_api::AppState {
-    let specs = volume_specs(state.kind_specs().clone());
+fn secgroup_specs(specs: nephos_api::resources::KindSpecs) -> nephos_api::resources::KindSpecs {
+    specs.with(Arc::new(nephos_api::resources::SecgroupSpecStore))
+}
+
+pub(crate) fn enable_pve_specs(state: nephos_api::AppState) -> nephos_api::AppState {
+    let specs = secgroup_specs(volume_specs(state.kind_specs().clone()));
     state.with_kind_specs(specs)
 }
 
@@ -70,6 +74,36 @@ pub(crate) fn register_volume(
             ctx,
         ),
     ));
+}
+
+/// Register the security group reconciler and refresh shared peer membership.
+pub(crate) fn register_secgroup(
+    registry: &mut nephos_engine::operations::Registry,
+    vm: &nephos_prov_vm::VmCtx,
+    gate: nephos_engine::gate::ClusterGate,
+) {
+    let ctx = nephos_prov_secgroup::SecgroupCtx {
+        pool: vm.pool.clone(),
+        pve: vm.pve.clone(),
+    };
+    registry.register(Box::new(
+        nephos_engine::operations::adapter::TypedProvider::new(
+            nephos_prov_secgroup::SecgroupProvider,
+            ctx.clone(),
+        ),
+    ));
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(5));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if !gate.is_read_only()
+                && let Err(error) = ctx.refresh_membership().await
+            {
+                warn!(%error, "security group peer membership refresh failed");
+            }
+        }
+    });
 }
 
 /// Register the providers that share the guarded Virtual Machine client.
@@ -258,7 +292,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn volume_registration_matches_intake_availability() {
+    async fn pve_provider_registration_matches_intake_availability() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/nephos")
             .expect("lazy pool");
@@ -271,10 +305,17 @@ mod tests {
         };
         let mut registry = nephos_engine::operations::Registry::new();
         register_volume(&mut registry, &vm);
+        let gate = nephos_engine::gate::ClusterGate::new();
+        gate.set_quorate(false);
+        register_secgroup(&mut registry, &vm, gate);
         assert!(registry.get("volume").is_some());
+        assert!(registry.get("secgroup").is_some());
         let specs = nephos_api::resources::KindSpecs::new();
         assert!(specs.get("volume").is_none());
-        assert!(volume_specs(specs).get("volume").is_some());
+        assert!(specs.get("secgroup").is_none());
+        let specs = secgroup_specs(volume_specs(specs));
+        assert!(specs.get("volume").is_some());
+        assert!(specs.get("secgroup").is_some());
     }
 
     #[test]

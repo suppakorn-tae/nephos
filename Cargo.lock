@@ -2277,9 +2277,16 @@ name = "nephos-prov-secgroup"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
  "ipnet",
  "nephos-core",
+ "nephos-store",
+ "pve-client",
  "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

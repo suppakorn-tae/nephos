@@ -28,7 +28,6 @@ use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
 use nephos_prov_image::security::{SECURITY_PULL_INTERVAL, run_security_pull};
-use nephos_prov_secgroup::SecgroupProvider;
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::VmCtx;
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
@@ -137,7 +136,7 @@ async fn serve() -> anyhow::Result<()> {
                 Ok(secrets) => {
                     let state = match nephos_prov_vm::connect_pve(state.db().pool(), &secrets).await
                     {
-                        Ok(client) => worker::enable_volume(state)
+                        Ok(client) => worker::enable_pve_specs(state)
                             .with_console(Arc::new(PveConsole::new(client))),
                         Err(nephos_prov_vm::Error::NoProxmoxConnection) => {
                             info!("no Proxmox connection yet; the console is off");
@@ -265,6 +264,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         .context("build the guarded Proxmox client (proxmox_connections)")?;
     let pve = vm_ctx.pve.clone();
     let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
+    let gate = ClusterGate::new();
     let registry = {
         let mut r = Registry::new();
         r.register(Box::new(TypedProvider::new(
@@ -288,10 +288,9 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         )));
         worker::register_route(&mut r, &pool, secrets);
         worker::register_compute(&mut r, vm_ctx.clone(), secrets);
-        r.register(Box::new(TypedProvider::new(SecgroupProvider, ())));
+        worker::register_secgroup(&mut r, &vm_ctx, gate.clone());
         r
     };
-    let gate = ClusterGate::new();
     let quorum_source: Arc<dyn QuorumSource> = Arc::new(pve.clone());
     let gate_poller = gate.clone();
     tokio::spawn(async move {
