@@ -110,7 +110,8 @@
 //!   "vrf_routes": [],
 //!   "keepalived_instances": [],
 //!   "gateways": [],
-//!   "arp_probes": []
+//!   "arp_probes": [],
+//!   "vpc_firewalls": []
 //! }"#)?;
 //!
 //! assert_eq!(config.protocol_version, PROTOCOL_VERSION);

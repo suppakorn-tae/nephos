@@ -191,11 +191,12 @@ empty, so it still gets the defaults. Each entry carries:
 
 Send a complete snapshot and bump `hosts.config_version` on every policy or
 placement change for all affected hosts, including hosts losing assignments.
-An explicit `[]` clears the table. Omission leaves the live table in place
-for compatibility with older panels. Dispatch firewall revisions only to
-agents that support 1.1 and use their applied revisions to confirm
-convergence. The panel continues serving its existing 1.0 config until
-the #722 producer supplies these snapshots.
+Protocol 1.1 requires an explicit array. `[]` clears the table. A missing
+or `null` field causes the agent to reject the revision before touching the
+table. Protocol 1.0 omits the field and leaves the table in place. Dispatch
+firewall revisions only to agents that support 1.1 and use their applied
+revisions to confirm convergence. The panel continues serving its existing
+1.0 config until the #722 producer supplies these snapshots.
 
 ## The calls, in order — per guest (the VM-level layer)
 

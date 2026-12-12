@@ -67,14 +67,21 @@ pub enum FirewallProtocol {
 impl DesiredHostConfig {
     /// Refuse a snapshot that cannot be rendered without weakening its policy.
     pub fn validate_vpc_firewalls(&self) -> Result<()> {
-        let Some(vpcs) = &self.vpc_firewalls else {
-            return Ok(());
+        let legacy = VPC_FIREWALL_VERSION.is_newer_than(self.protocol_version);
+        let vpcs = match (&self.vpc_firewalls, legacy) {
+            (None, true) => return Ok(()),
+            (None, false) => {
+                return Err(ProtocolError::Inconsistent(
+                    "protocol 1.1 or later requires a vpc_firewalls array",
+                ));
+            }
+            (Some(_), true) => {
+                return Err(ProtocolError::Inconsistent(
+                    "vpc_firewalls requires protocol 1.1 or later",
+                ));
+            }
+            (Some(vpcs), false) => vpcs,
         };
-        if VPC_FIREWALL_VERSION.is_newer_than(self.protocol_version) {
-            return Err(ProtocolError::Inconsistent(
-                "vpc_firewalls requires protocol 1.1 or later",
-            ));
-        }
 
         let mut ids = BTreeSet::new();
         let mut subnets = BTreeSet::new();

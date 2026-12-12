@@ -94,7 +94,7 @@ fn config() -> DesiredHostConfig {
             interface: "vmbr0.40".to_owned(),
             interval_seconds: 3,
         }],
-        vpc_firewalls: None,
+        vpc_firewalls: Some(Vec::new()),
         agent_release: None,
     }
 }
@@ -292,7 +292,8 @@ const CONFIG_JSON: &str = r#"{
       "interface": "vmbr0.40",
       "interval_seconds": 3
     }
-  ]
+  ],
+  "vpc_firewalls": []
 }"#;
 
 const REPORT_JSON: &str = r#"{

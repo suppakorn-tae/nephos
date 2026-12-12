@@ -48,7 +48,8 @@ pub struct DesiredHostConfig {
     pub gateways: Vec<GatewayConfig>,
     /// Pseudo-public addresses to probe for conflicts before use (IP-06).
     pub arp_probes: Vec<ArpProbeTarget>,
-    /// Complete VPC firewall snapshot. Omission leaves the table untouched.
+    /// Complete VPC firewall snapshot, required as an array in protocol 1.1 and later.
+    /// An empty array clears the table. Protocol 1.0 omits this section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpc_firewalls: Option<Vec<VpcFirewall>>,
     /// Agent release to install when an update is requested.

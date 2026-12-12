@@ -1,8 +1,13 @@
 //! FakeHost coverage of the desired-config path and nft reconciliation.
 
+use nephos_proto::ApplyOutcome;
+
 use super::*;
+use crate::cycle::{Agent, CycleOutcome};
 use crate::dataplane::{FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, HostError, Output};
+use crate::state::StateDir;
+use crate::tests::FakePanel;
 
 const RULESET: &str = r#"table ip nephos_vpc {
     chain forward_out {
@@ -101,21 +106,82 @@ fn desired_config_installs_then_verifies_and_skips_identical_live_table() {
     );
 }
 
-#[test]
-fn explicit_empty_replaces_previous_table_with_empty_table() {
+#[tokio::test]
+async fn explicit_empty_replaces_previous_table_with_empty_table() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = config();
+    let previous = config();
+    let mut config = previous.clone();
+    config.version += 1;
     config.vpc_firewalls = Some(vec![]);
-    let plane = VpcFirewallPlane {
-        inner: FileDataPlane::new(directory.path().to_owned()),
-        host: FakeHost::new([ok(RULESET), ok(""), ok(EMPTY)]),
+    let state = StateDir::new(directory.path());
+    state.save_last_config(&previous).unwrap();
+    let agent = Agent {
+        panel: FakePanel::serving(Some(serde_json::to_vec(&config).unwrap())),
+        dataplane: VpcFirewallPlane {
+            inner: FileDataPlane::new(state.rendered_dir()),
+            host: FakeHost::new([ok(RULESET), ok(""), ok(EMPTY)]),
+        },
+        state,
     };
-    assert_eq!(plane.current(SECTION, &config).unwrap(), None);
-    plane.apply(SECTION, EMPTY, &config).unwrap();
+    assert!(matches!(
+        agent.run_once(false).await.unwrap(),
+        CycleOutcome::Done { changed, outcome: ApplyOutcome::Applied } if changed.contains(&SECTION)
+    ));
     assert_eq!(
-        plane.host.calls()[1].stdin.as_deref(),
+        agent.dataplane.host.calls()[1].stdin.as_deref(),
         Some(b"destroy table ip nephos_vpc\ntable ip nephos_vpc {\n}\n".as_slice())
     );
+    assert_eq!(
+        agent.state.load_last_config().unwrap(),
+        Some(config.clone())
+    );
+    let reports = agent.panel.reports.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].outcome, ApplyOutcome::Applied);
+    assert_eq!(reports[0].applied_version, config.version);
+}
+
+#[tokio::test]
+async fn firewall_snapshot_missing_or_null_is_rejected_without_advancing_revision() {
+    let previous = config();
+    let next_version = previous.version + 1;
+    let mut next = serde_json::to_value(&previous).unwrap();
+    next["version"] = next_version.into();
+    next.as_object_mut().unwrap().remove("vpc_firewalls");
+    let mut null = next.clone();
+    null["vpc_firewalls"] = serde_json::Value::Null;
+
+    for (case, body) in [("missing", next), ("null", null)] {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::new(directory.path());
+        state.save_last_config(&previous).unwrap();
+        let agent = Agent {
+            panel: FakePanel::serving(Some(serde_json::to_vec(&body).unwrap())),
+            dataplane: VpcFirewallPlane {
+                inner: FileDataPlane::new(state.rendered_dir()),
+                host: FakeHost::new([]),
+            },
+            state,
+        };
+        assert_eq!(
+            agent.run_once(false).await.unwrap(),
+            CycleOutcome::Rejected,
+            "{case}"
+        );
+        assert!(agent.dataplane.host.calls().is_empty(), "{case}");
+        assert_eq!(
+            agent.state.load_last_config().unwrap().as_ref(),
+            Some(&previous)
+        );
+        let reports = agent.panel.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.outcome, ApplyOutcome::Rejected);
+        assert_eq!(report.applied_version, previous.version);
+        assert_eq!(report.refused_version, Some(next_version));
+        assert_eq!(report.messages[0].section, ConfigSection::Protocol);
+        assert!(report.messages[0].message.contains("vpc_firewalls"));
+    }
 }
 
 #[test]
