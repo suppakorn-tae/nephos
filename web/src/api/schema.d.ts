@@ -105,6 +105,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/backup-job": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/admin/backup-job` — the pool backup job, or the defaults
+         *     (weekly, keep two) when no job is stored yet. Administrator-only; the
+         *     check runs before anything else.
+         */
+        get: operations["get_backup_job"];
+        /**
+         * `PUT /api/admin/backup-job` — validate the edit, apply it to Proxmox
+         *     exactly once (`update_backup_job` replaces the job, so a second apply
+         *     gives the same result), then store the desired state. Administrator-only;
+         *     an invalid schedule or retention is refused before any database write or
+         *     Proxmox call.
+         */
+        put: operations["put_backup_job"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/cloudflare-zones/{id}/default": {
         parameters: {
             query?: never;
@@ -1758,6 +1786,42 @@ export interface components {
             name: string;
             /** Format: date-time */
             revoked_at: string | null;
+        };
+        /** @description The replacement for the pool backup job. */
+        BackupJobRequest: {
+            /** @description Whether the job runs. */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description How many backups to keep, at least one.
+             */
+            retention: number;
+            /** @description The cron schedule, e.g. `0 1 * * 1` (weekly). */
+            schedule: string;
+            /** @description The backup storage the job writes to. */
+            storage: string;
+        };
+        /**
+         * @description The pool backup job as an administrator sees it: the stored desired
+         *     state, or the defaults (weekly, keep two) when no job is stored yet
+         *     (`is_default`).
+         */
+        BackupJobView: {
+            /** @description Whether the job runs. */
+            enabled: boolean;
+            /** @description True when this is the default job, not a stored one. */
+            is_default: boolean;
+            /** @description The Proxmox job id, or null until the job has been applied. */
+            pve_job_id?: string | null;
+            /**
+             * Format: int32
+             * @description How many backups are kept (retention), at least one.
+             */
+            retention: number;
+            /** @description The cron schedule, e.g. `0 1 * * 1` (weekly). */
+            schedule: string;
+            /** @description The backup storage, or null when unset. */
+            storage?: string | null;
         };
         /** @description A tested image build as the API returns it. */
         BuildView: {
@@ -3933,6 +3997,122 @@ export interface operations {
             };
             /** @description Only administrators may create tokens */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_backup_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The pool backup job, or its defaults */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupJobView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may view the backup job */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    put_backup_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackupJobRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated pool backup job */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupJobView"];
+                };
+            };
+            /** @description The schedule is not a valid cron expression, or the retention is below one */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may edit the backup job */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox does not have the pool backup job yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox answered unexpectedly */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or the job is not set up */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
