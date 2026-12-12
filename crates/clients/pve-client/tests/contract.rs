@@ -35,6 +35,8 @@ use pve_client::{
 
 #[path = "contract/adoption_cases.rs"]
 mod adoption_cases;
+#[path = "contract/volume_cases.rs"]
+mod volume_cases;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("contract tests need {name}"))
@@ -63,6 +65,11 @@ fn vmid(name: &str) -> u32 {
 }
 
 const WAIT: Duration = Duration::from_secs(300);
+
+#[tokio::test]
+async fn volume_survives_reattach() {
+    volume_cases::run().await;
+}
 
 #[tokio::test]
 async fn reads() {
