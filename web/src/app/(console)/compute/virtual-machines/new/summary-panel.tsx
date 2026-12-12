@@ -6,6 +6,7 @@
 import { Button } from '@/components/ui/button';
 import type { ShapeView } from './create-vm-api';
 import {
+  deviceFor,
   eolDateLabel,
   formatMib,
   isPastEol,
@@ -67,6 +68,7 @@ export function SummaryPanel({
 }) {
   const eol = data.families.find((family) => family.id === form.releaseId)?.eol_standard ?? null;
   const eolDate = eol && isPastEol(eol) ? eolDateLabel(eol) : null;
+  const device = deviceFor(data, form);
   return (
     <aside
       aria-label="Summary"
@@ -80,6 +82,8 @@ export function SummaryPanel({
         <Row label="Boot disk" value={`${form.bootDiskGib} GiB`} />
         <Row label="Image" value={imageLabel(data, form)} />
         <Row label="Subnet" value={subnetLabel(data, form)} />
+        {/* The device row appears only when a device is picked (DEV-03). */}
+        {device ? <Row label="Device" value={device.name} /> : null}
       </dl>
       {eolDate ? (
         <p className="text-sm text-fg-secondary">
