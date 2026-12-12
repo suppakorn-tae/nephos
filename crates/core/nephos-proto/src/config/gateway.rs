@@ -26,6 +26,9 @@ pub struct GatewayConfig {
     /// Cloudflare tunnel credentials for this VPC, when provisioned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelConfig>,
+    /// Tailscale subnet router settings, when enabled for this VPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<crate::TailscaleConfig>,
 }
 
 impl GatewayConfig {

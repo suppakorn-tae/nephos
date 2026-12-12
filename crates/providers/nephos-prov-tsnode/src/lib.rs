@@ -1,4 +1,4 @@
-//! Reconciles a Tailscale machine node through its managed Virtual Machine.
+//! Reconciles Tailscale machine and VPC network nodes.
 
 use std::{net::IpAddr, time::Duration};
 
@@ -10,7 +10,7 @@ use nephos_core::{
 use nephos_store::{secrets::SecretStore, tailscale};
 use pve_client::PveClient;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use ts_client::{Device, TsClient};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod adopt;
 mod agent_join;
 mod key_attempt;
+mod network;
 mod removal;
 
 const POLL: Duration = Duration::from_secs(10);
@@ -144,7 +145,7 @@ async fn reconcile(
     .await
     .map_err(|_| DB_ERROR)?;
     if machine.node_type != "machine" {
-        return Err("only Tailscale machine enrollment is available");
+        return network::reconcile(ctx, id).await;
     }
     if machine.ts_device_id.is_some() {
         return Ok(None);
@@ -249,8 +250,8 @@ fn matching_device<'a>(
     }
 }
 
-async fn record_device(
-    pool: &PgPool,
+async fn record_device<'a>(
+    executor: impl PgExecutor<'a>,
     id: Uuid,
     device: &Device,
     checkpoint: Option<&str>,
@@ -270,7 +271,7 @@ async fn record_device(
     .bind(&device.hostname)
     .bind(ip.to_string())
     .bind(checkpoint)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(|_| DB_ERROR)
     .map(|result| result.rows_affected() == 1)

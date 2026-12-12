@@ -4,8 +4,11 @@ use std::net::Ipv4Addr;
 use std::str::FromStr as _;
 
 use nephos_core::ResourceId;
-use nephos_proto::{DhcpReservation, GatewayConfig, TunnelConfig, TunnelToken, VPC_MTU};
-use nephos_store::{secrets::SecretStore, vpc_tunnel};
+use nephos_proto::{
+    DhcpReservation, GatewayConfig, TailscaleAuthKey, TailscaleConfig, TunnelConfig, TunnelToken,
+    VPC_MTU,
+};
+use nephos_store::{secrets::SecretStore, tailscale, vpc_tunnel};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -30,10 +33,9 @@ pub(super) async fn gateways_for_host(
     .await?;
 
     let mut gateways = Vec::with_capacity(placed.len());
-    for (gateway_id, vpc_id, ct_vmid, vpc_name) in placed {
-        let ct_vmid = u32::try_from(ct_vmid).map_err(|_| {
-            AgentError::Internal(format!("gateway {gateway_id} has vmid {ct_vmid}"))
-        })?;
+    for (gateway_id, vpc_id, vmid, vpc_name) in placed {
+        let ct_vmid = u32::try_from(vmid)
+            .map_err(|_| AgentError::Internal(format!("gateway {gateway_id} has vmid {vmid}")))?;
         let secrets = secrets.ok_or(AgentError::Unavailable("secret store unavailable"))?;
         let tunnel = vpc_tunnel::vpc_tunnel(pool, secrets, vpc_id)
             .await
@@ -58,6 +60,7 @@ pub(super) async fn gateways_for_host(
             dhcp_mtu: VPC_MTU,
             reservations: reservations_for_vpc(pool, vpc_id).await?,
             tunnel,
+            tailscale: tailscale_for_gateway(pool, secrets, gateway_id, host_id, vmid).await?,
         });
     }
     Ok(gateways)
@@ -95,4 +98,76 @@ async fn reservations_for_vpc(
         });
     }
     Ok(reservations)
+}
+
+#[derive(sqlx::FromRow)]
+struct TailscaleEnrollment {
+    node: Uuid,
+    hostname: String,
+    tag: String,
+    device_id: Option<String>,
+    routes: Vec<String>,
+}
+
+/// Read the enrollment, key and routes from one snapshot while the worker may
+/// be recording a device and deleting its spent key.
+async fn tailscale_for_gateway(
+    pool: &PgPool,
+    secrets: &SecretStore,
+    gateway_id: Uuid,
+    host_id: Uuid,
+    vmid: i32,
+) -> Result<Option<TailscaleConfig>, AgentError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read read only")
+        .execute(&mut *tx)
+        .await?;
+    let enrollment: Option<TailscaleEnrollment> = sqlx::query_as(
+        "select t.id as node, t.ts_hostname as hostname, c.device_tag as tag,
+                t.ts_device_id as device_id,
+                array(select s.cidr::text from subnets s join resources r on r.id = s.id
+                      where s.vpc_id = t.vpc_id and r.deleting_at is null order by s.cidr) as routes
+         from tailscale_nodes t join tailscale_connections c on c.id = t.connection_id
+         join resources r on r.id = t.id
+         join vpc_gateways g on g.vpc_id = t.vpc_id
+         where g.id = $1 and g.host_id = $2 and g.ct_vmid = $3 and t.node_type = 'network' and t.ts_hostname is not null
+           and r.deleting_at is null",
+    )
+    .bind(gateway_id)
+    .bind(host_id)
+    .bind(vmid)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(TailscaleEnrollment {
+        node,
+        hostname,
+        tag,
+        device_id,
+        routes,
+    }) = enrollment
+    else {
+        return Ok(None);
+    };
+    let auth_key = if device_id.is_none() {
+        tailscale::gateway::gateway_key(&mut tx, secrets, node)
+            .await
+            .map_err(|_| AgentError::Internal("could not read gateway Tailscale key".into()))?
+            .map(|key| {
+                let text = std::str::from_utf8(key.expose()).map_err(|_| {
+                    AgentError::Internal("invalid gateway Tailscale key encoding".into())
+                })?;
+                Ok::<_, AgentError>(TailscaleAuthKey::new(text.to_owned()))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(Some(TailscaleConfig {
+        hostname,
+        tag,
+        routes,
+        device_id,
+        auth_key,
+    }))
 }

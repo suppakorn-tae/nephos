@@ -369,3 +369,89 @@ async fn tunnel_token_is_scoped_to_its_vpc_gateway() {
     assert_eq!(get(first.vpc)["tunnel"]["token"], "gateway-token");
     assert!(get(second.vpc).get("tunnel").is_none());
 }
+
+#[tokio::test]
+async fn tailscale_gateway_key_and_routes_follow_the_vpc() {
+    let Some(server) = Server::start(false).await else {
+        return;
+    };
+    let (host, fp) = add_enrolled_host(&server, "node-1").await;
+    let other = add_enrolled_host(&server, "node-2").await;
+    let world = make_world(&server, host, 40, Some(20040)).await;
+    make_world(&server, other.0, 41, Some(20041)).await;
+    let secrets = super::test_support::test_secrets();
+    let connection = nephos_store::tailscale::create_connection(
+        &server.pool,
+        &secrets,
+        "fixture",
+        "-",
+        "test-client",
+        "test-secret",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let node: Uuid = sqlx::query_scalar(
+        "insert into resources (project_id, kind, name) values ($1, 'tsnode', 'fixture') returning id",
+    ).bind(world.project).fetch_one(&server.pool).await.unwrap();
+    sqlx::query(
+        "insert into tailscale_nodes (id, connection_id, node_type, vpc_id, ts_hostname)
+         values ($1, $2, 'network', $3, 'nephos-example')",
+    )
+    .bind(node)
+    .bind(connection.id)
+    .bind(world.vpc)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    secrets
+        .put(
+            &server.pool,
+            &nephos_store::tailscale::gateway::key_purpose(node),
+            b"fixture-gateway-key",
+        )
+        .await
+        .unwrap();
+
+    let config = pull(&server, &fp).await;
+    assert_eq!(
+        config["gateways"][0]["tailscale"]["auth_key"],
+        "fixture-gateway-key"
+    );
+    assert_eq!(
+        config["gateways"][0]["tailscale"]["routes"],
+        json!(["172.16.40.0/24"])
+    );
+    assert!(
+        pull(&server, &other.1).await["gateways"][0]
+            .get("tailscale")
+            .is_none()
+    );
+
+    let added: Uuid = sqlx::query_scalar(
+        "insert into resources (project_id, kind, name) values ($1, 'subnet', 'added') returning id",
+    ).bind(world.project).fetch_one(&server.pool).await.unwrap();
+    sqlx::query("insert into subnets (id, vpc_id, cidr, vni, vnet_id) values ($1, $2, '172.16.42.0/24', 6200, 'nxadded')")
+        .bind(added).bind(world.vpc).execute(&server.pool).await.unwrap();
+    assert_eq!(
+        pull(&server, &fp).await["gateways"][0]["tailscale"]["routes"],
+        json!(["172.16.40.0/24", "172.16.42.0/24"])
+    );
+
+    sqlx::query("update resources set deleting_at = now() where id = $1")
+        .bind(world.subnet)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("update tailscale_nodes set ts_device_id = 'n-fixture' where id = $1")
+        .bind(node)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let config = pull(&server, &fp).await;
+    let tailscale = &config["gateways"][0]["tailscale"];
+    assert_eq!(tailscale["routes"], json!(["172.16.42.0/24"]));
+    assert_eq!(tailscale["device_id"], "n-fixture");
+    assert!(tailscale.get("auth_key").is_none());
+}
