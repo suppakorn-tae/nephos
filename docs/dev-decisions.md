@@ -8,6 +8,11 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 - Seeds preserve custom rows with the same name. New built-ins start disabled. A changed built-in manifest clears its test status and disables the entry until it is verified again. An unchanged manifest keeps its test and enablement state.
 - Guest scripts require an exact `NEPHOS_ADDON_VERSION` and currently target Ubuntu 24.04 on x86-64. Node, Python and Rust require a non-root guest user. The NVIDIA entry pins the selected CUDA toolkit and installs the repository's open GPU driver, which must be loaded before verification succeeds.
 
+## 2026-12-13 — Signed agent release cache (#693)
+
+- Check GitHub's latest stable Nephos release and treat an empty feed as a no-op. Store its version without the workflow's `v` prefix so it matches versions reported by agents. Verify the SHA-256 and built-in minisign key, including the signed release tag in the workflow's trusted comment. Log failed checks and return the error to the on-demand caller. Only verified releases enter the store.
+- Cache the binary, checksum and signature under `NEPHOS_DATA_DIR/releases/<tag>` using an absolute data directory (`/var/lib/nephos` by default). Compose mounts a persistent volume there. Split API and worker deployments must share the data directory at the same path. A Postgres lock serializes checks, and a verified directory left before a database commit is reverified and adopted on retry. A stored release with an unavailable agent file returns an error.
+
 ## 2026-12-12 — Block volume growth (#665)
 
 - A size PATCH can only maintain or increase the locked desired size. The provider uses the exact backing disk size for the increment and checks that storage's CAP-07 threshold and CAP-09 limit. Pending growth counts against room until Proxmox confirms the size. The realized increment remains reserved until a newer inventory sample.

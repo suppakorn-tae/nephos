@@ -9,4 +9,5 @@ pub mod operations;
 pub mod project;
 pub mod queue;
 pub mod reconcile;
+pub mod release_check;
 pub mod sdn_applier;
