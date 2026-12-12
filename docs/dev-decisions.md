@@ -451,3 +451,18 @@ packet time. The pair policy's installation and lifecycle belong to #894.
 ## SDN zone drift (#880)
 
 Compare the ownership-filtered running Proxmox zone configuration against the VPC allocation and the provider's zone specification. Compare node membership as sets and check optional EVPN settings against the provider's defaults. Proxmox generates the anycast MAC and Nephos has no stored baseline for it. Compare VPC state before and after the Proxmox reads to suppress findings during lifecycle transitions. A ready zone becomes eligible again when a delete operation fails. Missing findings require visibility at the exact zone ACL path, and partial rows establish presence only. A failed listing yields no zone findings, and zone findings never enter repair. #811 already checks Virtual Machine membership in the Nephos pool through its ownership filter.
+
+## Add-on version cache (#775)
+
+The existing `addon_versions` key is one row per add-on and tag. Exact
+version strings serve as keys for the list. The `latest` alias selects the
+highest installable release, Node's `LTS` selects the highest release marked
+LTS upstream, and the Rust and Docker `stable` defaults resolve to their latest
+stable releases. GitHub-backed lists use the upstream first release page.
+
+The server checks on startup and hourly, refreshing caches at least 24 hours
+old. Only bundled upstream manifests with a known parser are fetched.
+User-configured upstream URLs need a defined feed format and trust policy.
+Transport errors, invalid feeds, and feeds missing the default tag leave all
+existing rows and timestamps intact. A successful refresh replaces rows for
+one add-on in a transaction.
