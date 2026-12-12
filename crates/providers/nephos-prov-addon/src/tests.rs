@@ -30,7 +30,7 @@ fn every_builtin_validates() {
     assert_eq!(names, NAMES);
 }
 
-async fn fresh_database() -> Option<(TestDatabase, Database)> {
+pub(super) async fn fresh_database() -> Option<(TestDatabase, Database)> {
     let test = match TestDatabase::new().await {
         Ok(test) => test,
         Err(error) if std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none() => {

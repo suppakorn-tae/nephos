@@ -330,3 +330,18 @@ Production registration with the Proxmox provider belongs to #724. Until that
 lands, the console surfaces API write errors and blocks edits and deletion
 when the detail response lacks a readable rule set. A 202 response confirms
 that a change was requested. The resource phase shows reconciliation progress.
+
+## Add-on version cache (#775)
+
+The existing `addon_versions` key is one row per add-on and tag. Exact
+version strings serve as keys for the list. The `latest` alias selects the
+highest installable release, Node's `LTS` selects the highest release marked
+LTS upstream, and the Rust and Docker `stable` defaults resolve to their latest
+stable releases. GitHub-backed lists use the upstream first release page.
+
+The `all` and `worker` roles check on startup and hourly, refreshing caches at least 24 hours
+old. Only bundled upstream manifests with a known parser are fetched.
+User-configured upstream URLs need a defined feed format and trust policy.
+Transport errors, invalid feeds, and feeds missing the default tag leave all
+existing rows and timestamps intact. A successful refresh replaces rows for
+one add-on in a transaction.

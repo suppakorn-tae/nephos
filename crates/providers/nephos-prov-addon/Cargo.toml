@@ -8,13 +8,21 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+flate2 = "1"
 nephos-core = { workspace = true }
+reqwest = { workspace = true }
+semver = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 nephos-store = { workspace = true }
-tokio = { workspace = true }
+time = { workspace = true }
 
 [lints]
 workspace = true
