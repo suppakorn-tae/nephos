@@ -9,6 +9,7 @@ export type FamilyView = components['schemas']['FamilyView'];
 export type BuildView = components['schemas']['BuildView'];
 export type SubnetView = components['schemas']['SubnetView'];
 export type HostView = components['schemas']['HostView'];
+export type DeviceView = components['schemas']['DeviceView'];
 export type SshKeyView = components['schemas']['SshKeyView'];
 export type GenerateSshKeyResponse = components['schemas']['GenerateSshKeyResponse'];
 export type WriteResourceRequest = components['schemas']['WriteResourceRequest'];
@@ -30,6 +31,8 @@ export interface CreateVmApi {
   subnets(projectId: string): Promise<ApiResult<SubnetView[]>>;
   /** Admin-only; a 403 answers an empty list, so non-admins just get no pin. */
   hosts(): Promise<ApiResult<HostView[]>>;
+  /** The devices the project may use for its Virtual Machines (DEV-03). */
+  devices(projectId: string): Promise<ApiResult<DeviceView[]>>;
   savedKeys(): Promise<ApiResult<SshKeyView[]>>;
   /** The private key comes back once (KEY-02); it is never logged or stored. */
   generateKey(): Promise<ApiResult<GenerateSshKeyResponse>>;
@@ -97,6 +100,15 @@ export function createCreateVmApi(client = createNephosClient({ baseUrl: '' })):
         // Not an administrator: pinning is simply not offered (VM-10).
         if (response.status === 403) return ok([]);
         return failure(response.status, error, 'The hosts could not be loaded.');
+      }),
+    devices: (projectId) =>
+      guard(async () => {
+        const { data, error, response } = await client.GET('/api/projects/{id}/devices', {
+          params: { path: { id: projectId } },
+        });
+        return data
+          ? ok(data)
+          : failure(response.status, error, 'The devices could not be loaded.');
       }),
     savedKeys: () =>
       guard(async () => {

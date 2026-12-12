@@ -21,6 +21,7 @@ import {
   type CreateVmForm as CreateVmFormState,
 } from './create-vm-model';
 import { AdvancedSection } from './advanced-section';
+import { DeviceSection } from './device-section';
 import { ImageSection } from './image-section';
 import { LoginSection } from './login-section';
 import { NetworkSection } from './network-section';
@@ -43,8 +44,9 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
   const [data, setData] = useState<CreateVmData | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [form, setForm] = useState<CreateVmFormState | null>(null);
-  // Hosts are admin-only and saved keys may simply be empty; a failure here
-  // degrades to "no options" instead of blocking the page.
+  // Hosts are admin-only, the device list may fail and saved keys may simply
+  // be empty; a failure here degrades to "no options" instead of blocking the
+  // page.
   const [hosts, setHosts] = useState<HostView[]>([]);
   const [savedKeys, setSavedKeys] = useState<SshKeyView[]>([]);
   const loadSeq = useRef(0);
@@ -53,12 +55,13 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
     if (!projectId) return;
     const seq = ++loadSeq.current;
     setStatus('loading');
-    const [shapes, families, builds, subnets, hostList, keyList] = await Promise.all([
+    const [shapes, families, builds, subnets, hostList, deviceList, keyList] = await Promise.all([
       api.shapes(),
       api.families(),
       api.builds(),
       api.subnets(projectId),
       api.hosts(),
+      api.devices(projectId),
       api.savedKeys(),
     ]);
     if (seq !== loadSeq.current) return;
@@ -72,6 +75,7 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       families: families.data,
       builds: builds.data,
       subnets: subnets.data,
+      devices: deviceList.error ? [] : deviceList.data,
     };
     setData(loaded);
     setHosts(hostList.error ? [] : hostList.data);
@@ -156,6 +160,11 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
           <ShapeSection data={data} form={form} onChange={setForm} />
           <ImageSection data={data} form={form} onChange={setForm} />
           <NetworkSection data={data} form={form} onChange={setForm} />
+          {/* The device pick places the Virtual Machine on the device's host,
+              which needs the host pin; the pin is admin-only (VM-10, #190), so
+              the pick is offered only where it can be honoured — the same
+              signal (the hosts) the Advanced section uses. */}
+          {hosts.length > 0 ? <DeviceSection data={data} form={form} onChange={setForm} /> : null}
           <LoginSection
             form={form}
             onChange={setForm}

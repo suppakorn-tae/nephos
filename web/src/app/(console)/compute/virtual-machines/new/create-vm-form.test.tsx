@@ -98,6 +98,7 @@ function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
     builds: vi.fn(async () => ({ data: BUILDS, error: null })),
     subnets: vi.fn(async () => ({ data: SUBNETS, error: null })),
     hosts: vi.fn(async () => ({ data: [], error: null })),
+    devices: vi.fn(async () => ({ data: [], error: null })),
     savedKeys: vi.fn(async () => ({ data: [], error: null })),
     generateKey: vi.fn(async () => ({ data: null, error: { status: 500, message: 'unused' } })),
     create: vi.fn(async () => ({ data: null, error: { status: 500, message: 'unused' } })),

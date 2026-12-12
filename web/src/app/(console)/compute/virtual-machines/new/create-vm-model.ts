@@ -2,6 +2,7 @@
 
 import type {
   BuildView,
+  DeviceView,
   FamilyView,
   ShapeSeriesView,
   ShapeView,
@@ -32,14 +33,17 @@ export interface CreateVmForm {
   password: string;
   cpuType: 'x86-64-v3' | 'host';
   pinnedHostId: string | null;
+  /** A DeviceView id; a picked device places the VM on the device's host (DEV-03). */
+  deviceId: string | null;
 }
 
-/** Everything the form needs, loaded once (VM-01, VM-02, IMG-17, IMG-19). */
+/** Everything the form needs, loaded once (VM-01, VM-02, IMG-17, IMG-19, DEV-03). */
 export interface CreateVmData {
   series: ShapeSeriesView[];
   families: FamilyView[];
   builds: BuildView[];
   subnets: SubnetView[];
+  devices: DeviceView[];
 }
 
 /** Compare the UTC calendar date sent by the API with the user's local day. */
@@ -103,14 +107,16 @@ export function defaultsFrom(data: CreateVmData): CreateVmForm {
     password: '',
     cpuType: 'x86-64-v3',
     pinnedHostId: null,
+    deviceId: null,
   };
 }
 
 /**
  * The builds offered for a release (IMG-17): full and basic only — failed and
- * pending builds are hidden — newest first.
+ * pending builds are hidden — newest first. With a device picked the offer is
+ * Full builds only (DEV-03: a device needs a Full image).
  */
-export function buildsFor(data: CreateVmData, releaseId: string): BuildView[] {
+export function buildsFor(data: CreateVmData, releaseId: string, fullOnly = false): BuildView[] {
   const pulledAt = (build: BuildView) => {
     const t = Date.parse(build.pulled_at);
     return Number.isNaN(t) ? 0 : t;
@@ -118,14 +124,15 @@ export function buildsFor(data: CreateVmData, releaseId: string): BuildView[] {
   return data.builds
     .filter(
       (b) =>
-        b.release_id === releaseId && (b.test_result === 'full' || b.test_result === 'basic'),
+        b.release_id === releaseId &&
+        (b.test_result === 'full' || (!fullOnly && b.test_result === 'basic')),
     )
     .sort((a, b) => pulledAt(b) - pulledAt(a));
 }
 
 /** The build a form means: `latest` resolves to the newest offered build. */
 export function resolvedBuild(data: CreateVmData, form: CreateVmForm): BuildView | null {
-  const offered = buildsFor(data, form.releaseId);
+  const offered = buildsFor(data, form.releaseId, form.deviceId !== null);
   if (form.buildId === 'latest') return offered[0] ?? null;
   return offered.find((b) => b.id === form.buildId) ?? null;
 }
@@ -146,8 +153,41 @@ export function applyShape(form: CreateVmForm, shape: ShapeView): CreateVmForm {
 }
 
 /**
- * The `POST /api/projects/{id}/vm` body (VM-01, KEY-01..04). The spec keys must
- * match the `FIELDS` the API accepts; empty arrays and nulls are left out.
+ * The devices the project may use for its Virtual Machines (DEV-03): the free
+ * ones, a device with no Virtual Machine attached. A device that holds a VM is
+ * not offered.
+ */
+export function freeDevices(data: CreateVmData): DeviceView[] {
+  return data.devices.filter((device) => device.vm_id == null);
+}
+
+/** The device a form means: the picked one, or `null` when none is picked. */
+export function deviceFor(data: CreateVmData, form: CreateVmForm): DeviceView | null {
+  if (form.deviceId === null) return null;
+  return data.devices.find((device) => device.id === form.deviceId) ?? null;
+}
+
+/**
+ * Picks (or clears, with `null`) the device (DEV-03). A device needs a Full
+ * image, so a picked device whose build is no longer offered — a Basic build —
+ * falls back to `latest`; a Full build stays picked.
+ */
+export function applyDevice(
+  form: CreateVmForm,
+  data: CreateVmData,
+  deviceId: string | null,
+): CreateVmForm {
+  const next = { ...form, deviceId };
+  if (deviceId !== null && resolvedBuild(data, next) === null) {
+    next.buildId = 'latest';
+  }
+  return next;
+}
+
+/**
+ * The `POST /api/projects/{id}/vm` body (VM-01, KEY-01..04, DEV-03). The spec
+ * keys must match the `FIELDS` the API accepts; empty arrays and nulls are
+ * left out.
  */
 export function toCreateBody(
   form: CreateVmForm,
@@ -177,7 +217,11 @@ export function toCreateBody(
     spec.password = form.password;
     spec.password_login = true;
   }
-  if (form.pinnedHostId !== null) spec.pinned_host_id = form.pinnedHostId;
+  // A picked device places the Virtual Machine on the device's host (DEV-03);
+  // the device's host wins over the Advanced pin, which writes the same field.
+  const device = deviceFor(data, form);
+  if (device) spec.pinned_host_id = device.host_id;
+  else if (form.pinnedHostId !== null) spec.pinned_host_id = form.pinnedHostId;
 
   // An empty name is generated server-side.
   return form.name ? { name: form.name, spec } : { spec };

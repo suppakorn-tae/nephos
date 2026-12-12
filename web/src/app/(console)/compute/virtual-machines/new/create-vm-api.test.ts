@@ -21,6 +21,32 @@ describe('createCreateVmApi', () => {
     expect(result.data).toEqual([]);
   });
 
+  it('devices lists the devices the project may use (DEV-03)', async () => {
+    let method: string | undefined;
+    let url: string | undefined;
+    const device = {
+      id: 'd-gpu',
+      host_id: 'h-1',
+      pve_mapping: 'pci_0000_06_00',
+      kind: 'gpu',
+      name: 'NVIDIA GPU',
+      holder_project_id: 'p-1',
+      holder_project_name: 'demo',
+      vm_id: null,
+      vm_name: null,
+    };
+    const { api } = apiWith(async (request) => {
+      method = request.method;
+      url = request.url;
+      return json(200, [device]);
+    });
+    const result = await api.devices('p-1');
+    expect(method).toBe('GET');
+    expect(url).toBe('http://x/api/projects/p-1/devices');
+    expect(result.data).toEqual([device]);
+    expect(result.error).toBeNull();
+  });
+
   it('create posts to /api/projects/{id}/vm', async () => {
     let method: string | undefined;
     let url: string | undefined;

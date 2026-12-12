@@ -137,7 +137,8 @@ export function ImageSection({ data, form, onChange }: ImageSectionProps) {
   const zone = useTimeZone();
   const offered = data.families.filter((family) => family.offered);
   const groups = groupByDistro(offered);
-  const builds = buildsFor(data, form.releaseId);
+  // A picked device needs a Full image (DEV-03): the build offer narrows.
+  const builds = buildsFor(data, form.releaseId, form.deviceId !== null);
   const options = buildOptions(builds, zone);
   const basic = isBasic(resolvedBuild(data, form));
 

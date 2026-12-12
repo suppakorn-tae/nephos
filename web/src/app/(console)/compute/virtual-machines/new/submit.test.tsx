@@ -13,7 +13,9 @@ import type {
   ApiResult,
   BuildView,
   CreateVmApi,
+  DeviceView,
   FamilyView,
+  HostView,
   ShapeSeriesView,
   ShapeView,
   SshKeyView,
@@ -86,6 +88,24 @@ const SAVED_KEYS: SshKeyView[] = [
   },
 ];
 
+/** The admin signal (VM-10) and one free device on host `h-1` (DEV-03). */
+const HOSTS: HostView[] = [
+  { id: 'h-1', name: 'node-1', maintenance: false, cpu_threads: 16, memory_mib: 65536 },
+];
+const DEVICES: DeviceView[] = [
+  {
+    id: 'd-gpu',
+    host_id: 'h-1',
+    pve_mapping: 'pci_0000_06_00',
+    kind: 'gpu',
+    name: 'NVIDIA GPU',
+    holder_project_id: PROJECT.id,
+    holder_project_name: PROJECT.name,
+    vm_id: null,
+    vm_name: null,
+  },
+];
+
 type Created = { resourceId: string; operationId: null };
 
 function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
@@ -95,6 +115,7 @@ function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
     builds: vi.fn(async () => ({ data: BUILDS, error: null })),
     subnets: vi.fn(async () => ({ data: SUBNETS, error: null })),
     hosts: vi.fn(async () => ({ data: [], error: null })),
+    devices: vi.fn(async () => ({ data: [], error: null })),
     savedKeys: vi.fn(async () => ({ data: [], error: null })),
     generateKey: vi.fn(async () => ({ data: KEY, error: null })),
     create: vi.fn(async () => ({ data: { resourceId: 'vm-9', operationId: null }, error: null })),
@@ -285,6 +306,33 @@ describe('Create Virtual Machine submit', () => {
     expect(api.generateKey).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(push).toHaveBeenCalledWith('/compute/virtual-machines/vm-9');
+  });
+
+  it('picking a device places the Virtual Machine on the device host (DEV-03)', async () => {
+    const user = userEvent.setup();
+    const create = vi.fn(
+      async (
+        _projectId: string,
+        _body: WriteResourceRequest,
+      ): Promise<ApiResult<Created>> => ({
+        data: { resourceId: 'vm-9', operationId: null },
+        error: null,
+      }),
+    );
+    const api = fakeApi({
+      create,
+      hosts: vi.fn(async () => ({ data: HOSTS, error: null })),
+      devices: vi.fn(async () => ({ data: DEVICES, error: null })),
+    });
+    await renderForm(api);
+    await user.click(screen.getByRole('button', { name: /Device/ }));
+    await user.click(await screen.findByRole('option', { name: 'NVIDIA GPU · GPU' }));
+    await user.click(screen.getByRole('button', { name: 'Create Virtual Machine' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    const body = create.mock.calls[0]![1] as { spec: Record<string, unknown> };
+    // The create body carries the device's host as the pin (DEV-03).
+    expect(body.spec.pinned_host_id).toBe('h-1');
   });
 
   it('password shorter than 8 is refused before submit', async () => {

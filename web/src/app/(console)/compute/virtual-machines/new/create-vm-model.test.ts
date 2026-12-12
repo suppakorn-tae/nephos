@@ -1,11 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import type { BuildView, FamilyView, ShapeSeriesView, ShapeView, SubnetView } from './create-vm-api';
+import type {
+  BuildView,
+  DeviceView,
+  FamilyView,
+  ShapeSeriesView,
+  ShapeView,
+  SubnetView,
+} from './create-vm-api';
 import {
+  applyDevice,
   applyShape,
   buildsFor,
   defaultsFrom,
+  deviceFor,
   eolDateLabel,
   formatMib,
+  freeDevices,
   isBasic,
   isPastEol,
   resolvedBuild,
@@ -128,11 +138,50 @@ const SUBNETS: SubnetView[] = [
   },
 ];
 
+// Two free devices on different hosts and one already attached to a Virtual
+// Machine (DEV-03: only the free ones are pickable).
+const DEVICES: DeviceView[] = [
+  {
+    id: 'd-gpu',
+    host_id: 'h-1',
+    pve_mapping: 'pci_0000_06_00',
+    kind: 'gpu',
+    name: 'NVIDIA GPU',
+    holder_project_id: 'p-1',
+    holder_project_name: 'demo',
+    vm_id: null,
+    vm_name: null,
+  },
+  {
+    id: 'd-usb',
+    host_id: 'h-2',
+    pve_mapping: 'usb0',
+    kind: 'usb',
+    name: 'USB stick',
+    holder_project_id: 'p-1',
+    holder_project_name: 'demo',
+    vm_id: null,
+    vm_name: null,
+  },
+  {
+    id: 'd-busy',
+    host_id: 'h-1',
+    pve_mapping: 'pci_0000_09_00',
+    kind: 'pci',
+    name: 'NVMe bridge',
+    holder_project_id: 'p-1',
+    holder_project_name: 'demo',
+    vm_id: 'vm-9',
+    vm_name: 'db-1',
+  },
+];
+
 const DATA: CreateVmData = {
   series: SERIES,
   families: FAMILIES,
   builds: BUILDS,
   subnets: SUBNETS,
+  devices: DEVICES,
 };
 
 describe('create-vm-model', () => {
@@ -168,6 +217,7 @@ describe('create-vm-model', () => {
     expect(form.password).toBe('');
     expect(form.cpuType).toBe('x86-64-v3');
     expect(form.pinnedHostId).toBeNull();
+    expect(form.deviceId).toBeNull();
   });
 
   it('buildsFor hides failed and pending builds, newest first', () => {
@@ -185,6 +235,57 @@ describe('create-vm-model', () => {
     expect(full?.id).toBe('b-full-old');
     expect(isBasic(full)).toBe(false);
     expect(isBasic(null)).toBe(false);
+  });
+
+  it('freeDevices lists only the devices with no Virtual Machine (DEV-03)', () => {
+    expect(freeDevices(DATA).map((d) => d.id)).toEqual(['d-gpu', 'd-usb']);
+    expect(deviceFor(DATA, { ...defaultsFrom(DATA), deviceId: 'd-busy' })?.name).toBe(
+      'NVMe bridge',
+    );
+    expect(deviceFor(DATA, defaultsFrom(DATA))).toBeNull();
+    // An id that is not in the list resolves to null, never a throw.
+    expect(deviceFor(DATA, { ...defaultsFrom(DATA), deviceId: 'd-gone' })).toBeNull();
+  });
+
+  it('a picked device places the VM on the device host and wins over the Advanced pin', () => {
+    const form = { ...defaultsFrom(DATA), name: 'gpu-1', deviceId: 'd-gpu', pinnedHostId: 'h-2' };
+    const spec = toCreateBody(form, DATA, null).spec as Record<string, unknown>;
+    expect(spec.pinned_host_id).toBe('h-1');
+    // Without a device the Advanced pin still goes out (VM-10).
+    const pinned = { ...defaultsFrom(DATA), name: 'gpu-1', pinnedHostId: 'h-2' };
+    expect((toCreateBody(pinned, DATA, null).spec as Record<string, unknown>).pinned_host_id).toBe(
+      'h-2',
+    );
+    // With neither, no pin key at all.
+    expect('pinned_host_id' in (toCreateBody(defaultsFrom(DATA), DATA, null).spec as object)).toBe(
+      false,
+    );
+  });
+
+  it('a picked device narrows the builds to Full (DEV-03)', () => {
+    // Without a device both Full and Basic are offered (IMG-17).
+    expect(buildsFor(DATA, 'f-2604').map((b) => b.id)).toEqual(['b-basic-new', 'b-full-old']);
+    // With a device only Full builds are offered, newest first.
+    expect(buildsFor(DATA, 'f-2604', true).map((b) => b.id)).toEqual(['b-full-old']);
+    const withDevice = resolvedBuild(DATA, { ...defaultsFrom(DATA), deviceId: 'd-gpu' });
+    expect(withDevice?.id).toBe('b-full-old');
+    expect(isBasic(withDevice)).toBe(false);
+  });
+
+  it('applyDevice resets a build that a device no longer offers and keeps a Full one', () => {
+    // A Basic build is not offered with a device: the pick falls back to latest.
+    const basic = { ...defaultsFrom(DATA), buildId: 'b-basic-new' };
+    const moved = applyDevice(basic, DATA, 'd-gpu');
+    expect(moved.deviceId).toBe('d-gpu');
+    expect(moved.buildId).toBe('latest');
+    // A Full build survives the pick.
+    const full = { ...defaultsFrom(DATA), buildId: 'b-full-old' };
+    expect(applyDevice(full, DATA, 'd-gpu').buildId).toBe('b-full-old');
+    // Clearing the device keeps the build and the rest of the form.
+    const cleared = applyDevice(moved, DATA, null);
+    expect(cleared.deviceId).toBeNull();
+    expect(cleared.buildId).toBe('latest');
+    expect(basic.buildId).toBe('b-basic-new');
   });
 
   it('applyShape fills vCPU and memory', () => {
