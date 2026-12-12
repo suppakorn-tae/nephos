@@ -53,10 +53,20 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) async fn start(with_ca: bool) -> Option<Self> {
+        Self::start_with_tailscale(with_ca, None).await
+    }
+
+    pub(super) async fn start_with_tailscale(
+        with_ca: bool,
+        api_base: Option<String>,
+    ) -> Option<Self> {
         let db = TestDatabase::new().await.ok()?;
         let database = Database::connect(db.url()).await.ok()?;
         let pool = database.pool().clone();
         let mut state = AppState::new(database).with_secrets_for_test(Some(test_secrets()));
+        if let Some(base) = api_base {
+            state.tailscale_api_base = Some(base);
+        }
         state.public_url = Some("https://cloud.example.com".into());
         state.agent_url = "https://cloud.example.com:8443".to_string();
         if with_ca {

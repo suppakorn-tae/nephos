@@ -21,6 +21,8 @@ mod key_attempt;
 mod network;
 mod removal;
 
+pub use network::{GatewayPlacement, gateway_auth_key};
+
 const POLL: Duration = Duration::from_secs(10);
 
 /// Services used by the worker.
@@ -145,7 +147,7 @@ async fn reconcile(
     .await
     .map_err(|_| DB_ERROR)?;
     if machine.node_type != "machine" {
-        return network::reconcile(ctx, id).await;
+        return network::reconcile(ctx, id, &machine).await;
     }
     if machine.ts_device_id.is_some() {
         return Ok(None);
@@ -200,7 +202,7 @@ async fn reconcile(
         return Ok(Some(reason));
     }
 
-    let Some(attempt) = key_attempt::reserve(&ctx.pool, id).await? else {
+    let Some(attempt) = key_attempt::reserve(&ctx.pool, id, None).await? else {
         return Ok(Some(DEVICE_PENDING));
     };
     let Some(key) = key_attempt::mint(
@@ -263,8 +265,12 @@ async fn record_device<'a>(
         .min()
         .ok_or("the Tailscale device has no valid tailnet address")?;
     sqlx::query(
-        "update tailscale_nodes set ts_device_id = $2, ts_hostname = $3, tailnet_ip = $4::inet
-         where id = $1 and ts_device_id is null and ts_hostname is not distinct from $5",
+        "update tailscale_nodes set ts_device_id = $2, ts_hostname = $3, tailnet_ip = $4::inet,
+             node_scoped_key = node_scoped_key or (node_type = 'network' and ts_hostname is null)
+         where id = $1 and ts_device_id is null and ts_hostname is not distinct from $5
+           and (node_type = 'machine' or exists (
+             select 1 from resources r where r.id = $1 and r.deleting_at is null for share
+           ))",
     )
     .bind(id)
     .bind(&device.id)

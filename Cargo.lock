@@ -2078,6 +2078,7 @@ dependencies = [
  "nephos-ipam",
  "nephos-proto",
  "nephos-prov-image",
+ "nephos-prov-tsnode",
  "nephos-prov-vm",
  "nephos-sched",
  "nephos-store",

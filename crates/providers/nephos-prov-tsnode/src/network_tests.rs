@@ -13,6 +13,7 @@ use axum::{
 };
 use nephos_store::TestDatabase;
 use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
 
 use super::*;
 use crate::{TsnodeStatus, reconcile as dispatch};
@@ -22,10 +23,12 @@ struct Tailnet {
     hostname: String,
     key_requests: Arc<AtomicUsize>,
     visible: Arc<AtomicUsize>,
+    live_keys: Arc<AtomicUsize>,
+    description: String,
 }
 
 #[tokio::test]
-async fn retry_reuses_the_pending_key_and_records_the_existing_device() {
+async fn lost_create_is_revoked_before_another_key_is_minted() {
     let db = match TestDatabase::new().await {
         Ok(db) => db,
         Err(error) => {
@@ -102,6 +105,8 @@ async fn retry_reuses_the_pending_key_and_records_the_existing_device() {
         hostname: format!("nephos-{}", node.simple()),
         key_requests: Arc::default(),
         visible: Arc::default(),
+        live_keys: Arc::default(),
+        description: key_attempt::description(node),
     };
     let app = Router::new()
         .route(
@@ -109,7 +114,11 @@ async fn retry_reuses_the_pending_key_and_records_the_existing_device() {
             post(|| async { Json(json!({"access_token":"fixture-token","expires_in":3600})) }),
         )
         .route("/api/v2/tailnet/-/devices", get(devices))
-        .route("/api/v2/tailnet/-/keys", post(key))
+        .route("/api/v2/tailnet/-/keys", get(keys).post(key))
+        .route(
+            "/api/v2/tailnet/-/keys/fixture",
+            get(key_metadata).delete(revoke),
+        )
         .with_state(tailnet.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pve = pve_client::PveClient::new(
@@ -124,20 +133,62 @@ async fn retry_reuses_the_pending_key_and_records_the_existing_device() {
     };
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let mut first_status = TsnodeStatus::default();
-    let mut second_status = TsnodeStatus::default();
-    let (first, second) = tokio::join!(
-        dispatch(&ctx, node, &mut first_status),
-        dispatch(&ctx, node, &mut second_status),
-    );
-    assert!(first.unwrap().is_some());
-    assert!(second.unwrap().is_some());
+    let placement = GatewayPlacement {
+        gateway_id: gateway,
+        host_id: host,
+        vmid: 10500,
+    };
+    let pull_key = || {
+        gateway_auth_key(
+            pool,
+            &ctx.secrets,
+            ctx.api_base.as_deref(),
+            node,
+            &placement,
+        )
+    };
+    let (first, concurrent) = tokio::join!(pull_key(), pull_key());
+    assert!(first.unwrap().is_none());
+    assert!(concurrent.unwrap().is_none());
     assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
+
+    let checkpoint: (Option<String>, bool) =
+        sqlx::query_as("select ts_hostname, node_scoped_key from tailscale_nodes where id = $1")
+            .bind(node)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(checkpoint, (Some(tailnet.description.clone()), true));
+
+    let mut first_status = TsnodeStatus::default();
+    assert!(
+        dispatch(&ctx, node, &mut first_status)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(pull_key().await.unwrap().is_none());
+    assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
+    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
+    assert!(
+        dispatch(&ctx, node, &mut first_status)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 0);
+
+    let key = pull_key().await.unwrap().expect("replacement key");
+    assert_eq!(key.key, "fixture-join-key");
+    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(tailnet.live_keys.load(Ordering::Relaxed), 1);
+    assert!(pull_key().await.unwrap().is_none());
 
     tailnet.visible.store(1, Ordering::Relaxed);
     assert_eq!(dispatch(&ctx, node, &mut first_status).await.unwrap(), None);
     assert_eq!(dispatch(&ctx, node, &mut first_status).await.unwrap(), None);
-    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 2);
     let stored: (String, String) =
         sqlx::query_as("select ts_device_id, host(tailnet_ip) from tailscale_nodes where id = $1")
             .bind(node)
@@ -145,13 +196,6 @@ async fn retry_reuses_the_pending_key_and_records_the_existing_device() {
             .await
             .unwrap();
     assert_eq!(stored, ("n-fixture".into(), "100.64.0.5".into()));
-    let pending: i64 = sqlx::query_scalar("select count(*) from secrets where purpose = $1")
-        .bind(key_purpose(node))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(pending, 0);
-
     // A previously enrolled device is discovered before any new key is issued.
     sqlx::query("update tailscale_nodes set ts_hostname = null, ts_device_id = null where id = $1")
         .bind(node)
@@ -159,7 +203,7 @@ async fn retry_reuses_the_pending_key_and_records_the_existing_device() {
         .await
         .unwrap();
     assert_eq!(dispatch(&ctx, node, &mut first_status).await.unwrap(), None);
-    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(tailnet.key_requests.load(Ordering::Relaxed), 2);
 }
 
 async fn devices(State(tailnet): State<Tailnet>) -> Json<Value> {
@@ -182,7 +226,12 @@ async fn key(State(tailnet): State<Tailnet>, Json(body): Json<Value>) -> (Status
     );
     use time::format_description::well_known::Rfc3339;
 
-    tailnet.key_requests.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(body["description"], tailnet.description);
+    assert_eq!(tailnet.live_keys.fetch_add(1, Ordering::Relaxed), 0);
+    if tailnet.key_requests.fetch_add(1, Ordering::Relaxed) == 0 {
+        // The key exists, but the create response does not contain it.
+        return (StatusCode::CREATED, Json(json!({})));
+    }
     let expires = (OffsetDateTime::now_utc() + Duration::minutes(59))
         .format(&Rfc3339)
         .unwrap();
@@ -192,4 +241,22 @@ async fn key(State(tailnet): State<Tailnet>, Json(body): Json<Value>) -> (Status
             "id":"fixture", "key":"fixture-join-key", "expires": expires,
         })),
     )
+}
+
+async fn keys(State(tailnet): State<Tailnet>) -> Json<Value> {
+    let keys = if tailnet.live_keys.load(Ordering::Relaxed) == 0 {
+        json!([])
+    } else {
+        json!([{ "id": "fixture" }])
+    };
+    Json(json!({ "keys": keys }))
+}
+
+async fn key_metadata(State(tailnet): State<Tailnet>) -> Json<Value> {
+    Json(json!({ "description": tailnet.description }))
+}
+
+async fn revoke(State(tailnet): State<Tailnet>) -> StatusCode {
+    assert_eq!(tailnet.live_keys.swap(0, Ordering::Relaxed), 1);
+    StatusCode::NO_CONTENT
 }

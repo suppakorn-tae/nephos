@@ -1,13 +1,13 @@
-//! Durable enrollment key recovery before guest dispatch.
+//! Durable enrollment key recovery before a key is handed to the machine or gateway.
 
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 use ts_client::{AuthKey, TsClient};
 use uuid::Uuid;
 
-use crate::DB_ERROR;
+use crate::{DB_ERROR, GatewayPlacement};
 
-// A normal hostname in this checkpoint means guest exec may have run.
+// A normal hostname means the one-time key may have been handed off.
 // These prefixes distinguish the earlier key creation and revocation stages.
 const KEY_LIFETIME: Duration = Duration::hours(1);
 const MINT: &str = "nephos-tsnode-";
@@ -17,16 +17,34 @@ pub(crate) fn description(id: Uuid) -> String {
 const REVOKE: &str = "revoke-key:";
 pub(crate) const KEY_PENDING: &str = "waiting to resolve a Tailscale enrollment key attempt";
 
-pub(crate) async fn reserve(pool: &PgPool, id: Uuid) -> Result<Option<String>, &'static str> {
+pub(crate) async fn reserve(
+    pool: &PgPool,
+    id: Uuid,
+    gateway: Option<&GatewayPlacement>,
+) -> Result<Option<String>, &'static str> {
     let attempt = description(id);
     let reserved = sqlx::query(
         "update tailscale_nodes t set ts_hostname = $2, node_scoped_key = true, key_reserved_at = now()
-         from resources own, resources vm
-         where t.id = $1 and own.id = t.id and vm.id = t.vm_id and t.ts_hostname is null
-           and t.ts_device_id is null and own.deleting_at is null and vm.deleting_at is null",
+         where t.id = $1 and t.ts_hostname is null and t.ts_device_id is null
+           and exists (select 1 from resources own where own.id = t.id
+                       and own.deleting_at is null for share)
+           and (
+             (t.node_type = 'machine' and $3::uuid is null and exists (
+               select 1 from resources vm where vm.id = t.vm_id and vm.deleting_at is null
+             )) or
+             (t.node_type = 'network' and exists (
+               select 1 from vpc_gateways g join resources gr on gr.id = g.id
+               join resources v on v.id = g.vpc_id
+               where g.vpc_id = t.vpc_id and g.id = $3 and g.host_id = $4 and g.ct_vmid = $5
+                 and gr.phase = 'ready' and gr.deleting_at is null and v.deleting_at is null
+             ))
+           )",
     )
     .bind(id)
     .bind(&attempt)
+    .bind(gateway.map(|g| g.gateway_id))
+    .bind(gateway.map(|g| g.host_id))
+    .bind(gateway.map(|g| g.vmid))
     .execute(pool)
     .await
     .map_err(|_| DB_ERROR)?;

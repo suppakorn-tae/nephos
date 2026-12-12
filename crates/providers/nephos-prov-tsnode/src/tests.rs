@@ -540,7 +540,10 @@ async fn removal_releases_an_expired_reservation_without_a_key() {
     let Some((_test, ctx, id, mock)) = fixture().await else {
         return;
     };
-    let attempt = key_attempt::reserve(&ctx.pool, id).await.unwrap().unwrap();
+    let attempt = key_attempt::reserve(&ctx.pool, id, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         removal::delete(&ctx, id).await,
         Ok(Some(key_attempt::KEY_PENDING))

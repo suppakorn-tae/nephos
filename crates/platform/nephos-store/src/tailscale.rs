@@ -4,7 +4,6 @@ use crate::secrets::{self, SecretId, SecretStore};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
-pub mod gateway;
 
 /// Encryption purpose for Tailscale OAuth client secrets.
 pub const SECRET_PURPOSE: &str = "ts_oauth";
