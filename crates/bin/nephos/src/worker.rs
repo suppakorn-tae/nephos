@@ -19,6 +19,30 @@ use tracing::{info, warn};
 
 use crate::{Engine, shutdown_signal};
 
+/// Register route intake alongside the worker provider.
+pub(crate) fn route_specs(
+    specs: nephos_api::resources::KindSpecs,
+) -> nephos_api::resources::KindSpecs {
+    specs.with(Arc::new(nephos_api::resources::RouteSpecStore))
+}
+
+/// Register the Cloudflare route reconciler.
+pub(crate) fn register_route(
+    registry: &mut nephos_engine::operations::Registry,
+    pool: &PgPool,
+    secrets: &nephos_store::secrets::SecretStore,
+) {
+    registry.register(Box::new(
+        nephos_engine::operations::adapter::TypedProvider::new(
+            nephos_prov_route::RouteProvider,
+            nephos_prov_route::RouteCtx {
+                pool: pool.clone(),
+                secrets: secrets.clone(),
+            },
+        ),
+    ));
+}
+
 /// Enable volume intake only when a guarded Proxmox client can be built.
 pub(crate) fn volume_specs(
     specs: nephos_api::resources::KindSpecs,

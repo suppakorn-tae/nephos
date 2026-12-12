@@ -215,6 +215,8 @@ Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian packa
 
 - **VPC tunnel reconciliation (#711):** use the existing #710 global-default allowed-zone selection; there is no project default in the current schema. Serialize provisioning per VPC with a transaction advisory lock, adopt the stable name on retry, and fail closed if stored tunnel ownership conflicts with the selected connection or credentials are unavailable. A missing connection is recorded as skipped and checked again on a later reconcile.
 
+- **Route reconciliation safety (#744)**: serialize ingress replacement per VPC. A route waits for a complete tunnel and all active Virtual Machine addresses; incomplete tunnel state, a zone on another Cloudflare connection, or a publish attempt with a conflicting CNAME fails closed. Publication adopts only a proxied CNAME pointing to this tunnel with the exact `nephos-route:<route id>` comment. Unpublish always removes the ingress entry and deletes DNS only when the comment matches the route.
+
 ### VPC tunnel deletion: DNS ownership and incomplete information
 
 Delete only CNAMEs marked `nephos` whose target matches the stored tunnel, in the project’s currently allowed zones on its stored connection. Missing pagination, credentials, or incomplete tunnel state fails closed and leaves the stored tunnel intact for retry. Zone permissions must retain access to previously created records until cleanup.
