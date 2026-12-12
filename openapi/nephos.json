@@ -5590,6 +5590,63 @@
         }
       }
     },
+    "/api/projects/{id}/backups/uncovered-volumes": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/backups/uncovered-volumes` lists the project's\nblock volumes that no backup covers: a volume is covered only while a\nVirtual Machine is attached to it, because `vzdump` backs the Virtual\nMachines' disks; an unattached one is in no Virtual Machine's backup.",
+        "description": "The list reflects the requesting project's own volumes; a non-member\nreceives the same `404` before any work is done (ACC-01).",
+        "operationId": "list_uncovered_volumes",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The uncovered volumes, by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/UncoveredVolumeView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member of the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/devices": {
       "get": {
         "tags": [
@@ -11580,6 +11637,31 @@
           "enabled": {
             "type": "boolean",
             "description": "An active encrypted seed is linked: the factor is on."
+          }
+        }
+      },
+      "UncoveredVolumeView": {
+        "type": "object",
+        "description": "One block volume no backup covers (STO-08): a volume of the project that\nis not attached to a Virtual Machine, so no `vzdump` of a Virtual Machine\nincludes it.",
+        "required": [
+          "id",
+          "name",
+          "size_gib"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The volume's id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The volume's name in the project."
+          },
+          "size_gib": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The volume's size in GiB."
           }
         }
       },

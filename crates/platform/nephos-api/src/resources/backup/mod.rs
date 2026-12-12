@@ -15,6 +15,11 @@
 //! * `POST /api/projects/{id}/vm/{vm}/backups/restore` restores one backup
 //!   as a **new** Virtual Machine at a fresh VMID (pve-client refuses a VMID
 //!   that is already a Nephos Virtual Machine); the original is untouched.
+//! * `GET /api/projects/{id}/backups/uncovered-volumes` warns (STO-08) about
+//!   the project's block volumes that no backup covers: `vzdump` backs the
+//!   Virtual Machines' disks, so a volume is covered only while a Virtual
+//!   Machine is attached to it. This one is project-scoped and read-only —
+//!   it never asks Proxmox.
 //!
 //! A non-member — or a Virtual Machine the project does not have — receives
 //! `404` before Proxmox is asked (ACC-01); a Proxmox failure is a sanitized
@@ -34,18 +39,24 @@ mod errors;
 mod handlers;
 mod state;
 mod store;
+mod uncovered;
 
 pub use errors::BackupError;
 pub use handlers::{back_up_vm, list_vm_backups, restore_vm_backup};
+pub use uncovered::list_uncovered_volumes;
 // The utoipa path docs live next to the handlers; the OpenApi derive in
 // `crate::openapi` reaches them through this module's re-exports.
 #[allow(unused_imports)]
 pub use handlers::{__path_back_up_vm, __path_list_vm_backups, __path_restore_vm_backup};
+#[allow(unused_imports)]
+pub use uncovered::__path_list_uncovered_volumes;
 
 /// Path of `GET|POST /api/projects/{id}/vm/{vm}/backups`.
 pub const BACKUP_LIST_PATH: &str = "/api/projects/{id}/vm/{vm}/backups";
 /// Path of `POST /api/projects/{id}/vm/{vm}/backups/restore`.
 pub const BACKUP_RESTORE_PATH: &str = "/api/projects/{id}/vm/{vm}/backups/restore";
+/// Path of `GET /api/projects/{id}/backups/uncovered-volumes`.
+pub const BACKUP_UNCOVERED_VOLUMES_PATH: &str = "/api/projects/{id}/backups/uncovered-volumes";
 
 /// One backup of a Virtual Machine, as the API returns it: a stored `backups`
 /// row, a file found in Proxmox, or both merged into this one record.
@@ -68,6 +79,19 @@ pub struct BackupView {
     pub finished_at: Option<OffsetDateTime>,
     /// True when Nephos stores this backup (a `backups` row).
     pub stored: bool,
+}
+
+/// One block volume no backup covers (STO-08): a volume of the project that
+/// is not attached to a Virtual Machine, so no `vzdump` of a Virtual Machine
+/// includes it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UncoveredVolumeView {
+    /// The volume's id.
+    pub id: Uuid,
+    /// The volume's name in the project.
+    pub name: String,
+    /// The volume's size in GiB.
+    pub size_gib: i32,
 }
 
 /// The body of the back up now route: the storage to write to and an
@@ -116,6 +140,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(BACKUP_LIST_PATH, get(list_vm_backups).post(back_up_vm))
         .route(BACKUP_RESTORE_PATH, post(restore_vm_backup))
+        .route(BACKUP_UNCOVERED_VOLUMES_PATH, get(list_uncovered_volumes))
         .layer(middleware::from_fn_with_state(
             state,
             crate::auth::resolve_caller,

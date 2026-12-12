@@ -25,6 +25,7 @@ use utoipa::OpenApi;
         crate::resources::backup::list_vm_backups,
         crate::resources::backup::back_up_vm,
         crate::resources::backup::restore_vm_backup,
+        crate::resources::backup::list_uncovered_volumes,
         crate::console::open_console,
     ),
     components(schemas(
@@ -59,6 +60,7 @@ use utoipa::OpenApi;
         crate::resources::backup::BackUpNowRequest,
         crate::resources::backup::RestoreBackupRequest,
         crate::resources::backup::RestoreView,
+        crate::resources::backup::UncoveredVolumeView,
         crate::console::ConsoleKind,
     ))
 )]
