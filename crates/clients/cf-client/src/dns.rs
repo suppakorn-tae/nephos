@@ -64,12 +64,24 @@ impl CfClient {
         hostname: &str,
         tunnel_id: &str,
     ) -> Result<DnsRecord> {
+        self.create_tunnel_cname_with_comment(zone_id, hostname, tunnel_id, "nephos")
+            .await
+    }
+
+    /// Create a proxied tunnel CNAME with an explicit ownership comment.
+    pub async fn create_tunnel_cname_with_comment(
+        &self,
+        zone_id: &str,
+        hostname: &str,
+        tunnel_id: &str,
+        comment: &str,
+    ) -> Result<DnsRecord> {
         let body = json!({
             "type": "CNAME",
             "name": hostname,
             "content": format!("{tunnel_id}.cfargotunnel.com"),
             "proxied": true,
-            "comment": "nephos",
+            "comment": comment,
         });
         let (record, _) = self
             .request(

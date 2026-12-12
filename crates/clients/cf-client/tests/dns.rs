@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 
 const ZONE_ID: &str = "zone-fixture";
 const RECORD_ID: &str = "record-fixture";
+const OWNER: &str = "nephos-route:route-fixture";
 const TUNNEL_ID: &str = "tunnel-fixture";
 const HOSTNAME: &str = "app.example.com";
 const TARGET: &str = "tunnel-fixture.cfargotunnel.com";
@@ -73,19 +74,27 @@ async fn create_points_at_cfargotunnel_and_is_proxied() {
                 body,
                 json!({
                     "type": "CNAME", "name": HOSTNAME, "content": TARGET,
-                    "proxied": true, "comment": "nephos"
+                    "proxied": true, "comment": OWNER
                 })
             );
-            success(record_json())
+            let mut record = record_json();
+            record["comment"] = json!(OWNER);
+            success(record)
         }),
     ))
     .await;
     let record = fixture
         .client
-        .create_tunnel_cname(ZONE_ID, HOSTNAME, TUNNEL_ID)
+        .create_tunnel_cname_with_comment(ZONE_ID, HOSTNAME, TUNNEL_ID, OWNER)
         .await
         .unwrap();
-    assert_eq!(record, expected_record());
+    assert_eq!(
+        record,
+        DnsRecord {
+            comment: Some(OWNER.into()),
+            ..expected_record()
+        }
+    );
 }
 
 #[tokio::test]

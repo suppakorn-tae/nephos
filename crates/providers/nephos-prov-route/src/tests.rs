@@ -27,7 +27,7 @@ impl Cloudflare for Mock {
             .find(|r| r.name == hostname)
             .cloned())
     }
-    async fn create(&self, _: &str, hostname: &str, tunnel: &str) -> Result<(), ()> {
+    async fn create(&self, _: &str, hostname: &str, tunnel: &str, comment: &str) -> Result<(), ()> {
         let mut state = self.0.lock().unwrap();
         if state.fail_create {
             state.fail_create = false;
@@ -39,6 +39,7 @@ impl Cloudflare for Mock {
             name: hostname.into(),
             content: format!("{tunnel}.cfargotunnel.com"),
             proxied: true,
+            comment: Some(comment.into()),
         });
         Ok(())
     }
@@ -58,6 +59,7 @@ async fn publish_unpublish_and_retry_converge() {
     let mock = Mock::default();
     let a = rule("a.example.com");
     let b = rule("b.example.com");
+    let (a_id, b_id) = (Uuid::now_v7(), Uuid::now_v7());
     mock.0.lock().unwrap().fail_create = true;
     assert!(
         sync(
@@ -65,7 +67,10 @@ async fn publish_unpublish_and_retry_converge() {
             "account",
             "tunnel",
             "zone",
-            &a.hostname,
+            RouteDns {
+                id: a_id,
+                hostname: &a.hostname
+            },
             std::slice::from_ref(&a),
             false
         )
@@ -78,7 +83,10 @@ async fn publish_unpublish_and_retry_converge() {
             "account",
             "tunnel",
             "zone",
-            &a.hostname,
+            RouteDns {
+                id: a_id,
+                hostname: &a.hostname,
+            },
             std::slice::from_ref(&a),
             false,
         )
@@ -90,7 +98,10 @@ async fn publish_unpublish_and_retry_converge() {
         "account",
         "tunnel",
         "zone",
-        &b.hostname,
+        RouteDns {
+            id: b_id,
+            hostname: &b.hostname,
+        },
         &[a.clone(), b.clone()],
         false,
     )
@@ -100,6 +111,14 @@ async fn publish_unpublish_and_retry_converge() {
         let state = mock.0.lock().unwrap();
         assert_eq!(state.rules, vec![a.clone(), b.clone()]);
         assert_eq!(state.creates, 2);
+        assert_eq!(
+            state.records[0].comment,
+            Some(format!("nephos-route:{a_id}"))
+        );
+        assert_eq!(
+            state.records[1].comment,
+            Some(format!("nephos-route:{b_id}"))
+        );
     }
     for _ in 0..2 {
         sync(
@@ -107,7 +126,10 @@ async fn publish_unpublish_and_retry_converge() {
             "account",
             "tunnel",
             "zone",
-            &a.hostname,
+            RouteDns {
+                id: a_id,
+                hostname: &a.hostname,
+            },
             std::slice::from_ref(&b),
             true,
         )
@@ -120,28 +142,63 @@ async fn publish_unpublish_and_retry_converge() {
     assert_eq!(state.records[0].name, "b.example.com");
 }
 #[tokio::test]
-async fn foreign_record_is_not_modified() {
-    let mock = Mock::default();
-    mock.0.lock().unwrap().records.push(DnsRecord {
-        id: "other".into(),
-        name: "a.example.com".into(),
-        content: "other.example.com".into(),
-        proxied: true,
-    });
-    assert!(
+async fn foreign_cname_to_same_tunnel_blocks_publish_and_survives_unpublish() {
+    let id = Uuid::now_v7();
+    let a = rule("a.example.com");
+    let b = rule("b.example.com");
+    for comment in [
+        None,
+        Some("nephos".into()),
+        Some(format!("nephos-route:{}", Uuid::now_v7())),
+    ] {
+        let record = DnsRecord {
+            id: "other".into(),
+            name: a.hostname.clone(),
+            content: "tunnel.cfargotunnel.com".into(),
+            proxied: true,
+            comment,
+        };
+        let mock = Mock(Mutex::new(State {
+            rules: vec![b.clone()],
+            records: vec![record.clone()],
+            ..State::default()
+        }));
+        let route = || RouteDns {
+            id,
+            hostname: &a.hostname,
+        };
+        assert_eq!(
+            sync(
+                &mock,
+                "account",
+                "tunnel",
+                "zone",
+                route(),
+                &[a.clone(), b.clone()],
+                false
+            )
+            .await,
+            Err(RouteError::DnsConflict),
+        );
+        assert_eq!(mock.0.lock().unwrap().rules, vec![b.clone()]);
+
+        mock.0.lock().unwrap().rules.push(a.clone());
         sync(
             &mock,
             "account",
             "tunnel",
             "zone",
-            "a.example.com",
-            &[],
-            true
+            route(),
+            std::slice::from_ref(&b),
+            true,
         )
         .await
-        .is_err()
-    );
-    assert_eq!(mock.0.lock().unwrap().records.len(), 1);
+        .unwrap();
+        let state = mock.0.lock().unwrap();
+        assert_eq!(state.rules, vec![b.clone()]);
+        assert_eq!(state.records, vec![record]);
+        assert_eq!(state.creates, 0);
+    }
 }
 
 #[test]

@@ -57,14 +57,30 @@ async fn run(ctx: &RouteCtx, id: Uuid, deleting: bool) -> Outcome {
             WaitReason::new("waiting for the VPC tunnel or Virtual Machine address"),
             Duration::from_secs(10),
         ),
-        Err(()) => Outcome::Failed(UserError::new(
+        Err(RouteError::DnsConflict) => Outcome::Failed(UserError::new(
+            "a conflicting Cloudflare CNAME already exists for this hostname",
+            Some("use another hostname or ask an administrator to resolve the DNS conflict".into()),
+        )),
+        Err(RouteError::Reconcile) => Outcome::Failed(UserError::new(
             "failed to publish or unpublish the route",
             Some("check Cloudflare, route DNS ownership and the database, then retry".into()),
         )),
     }
 }
 
-async fn apply(ctx: &RouteCtx, id: Uuid, deleting: bool) -> Result<bool, ()> {
+#[derive(Debug, PartialEq, Eq)]
+enum RouteError {
+    DnsConflict,
+    Reconcile,
+}
+
+impl From<()> for RouteError {
+    fn from(_: ()) -> Self {
+        Self::Reconcile
+    }
+}
+
+async fn apply(ctx: &RouteCtx, id: Uuid, deleting: bool) -> Result<bool, RouteError> {
     let pool = &ctx.pool;
     let vpc: Uuid = sqlx::query_scalar("select s.vpc_id from public_routes p join endpoints e on e.id = p.endpoint_id join virtual_machines v on v.id = e.resource_id join subnets s on s.id = v.subnet_id where p.id = $1")
         .bind(id).fetch_one(pool).await.map_err(|_| ())?;
@@ -88,7 +104,7 @@ async fn apply(ctx: &RouteCtx, id: Uuid, deleting: bool) -> Result<bool, ()> {
     let (zone, zone_connection, hostname): (String, Uuid, String) = sqlx::query_as("select z.cf_zone_id, z.connection_id, p.hostname from public_routes p join cloudflare_zones z on z.id = p.zone_id where p.id = $1")
         .bind(id).fetch_one(&mut *tx).await.map_err(|_| ())?;
     if zone_connection != connection {
-        return Err(());
+        return Err(RouteError::Reconcile);
     }
     let account: String =
         sqlx::query_scalar("select account_id from cloudflare_connections where id = $1")
@@ -114,7 +130,16 @@ async fn apply(ctx: &RouteCtx, id: Uuid, deleting: bool) -> Result<bool, ()> {
         .ok_or(())?;
     let client = CfClient::new(token).map_err(|_| ())?;
     sync(
-        &client, &account, &tunnel_id, &zone, &hostname, &rules, deleting,
+        &client,
+        &account,
+        &tunnel_id,
+        &zone,
+        RouteDns {
+            id,
+            hostname: &hostname,
+        },
+        &rules,
+        deleting,
     )
     .await?;
     tx.commit().await.map_err(|_| ())?;
@@ -135,7 +160,13 @@ fn tunnel_identity(
 trait Cloudflare {
     async fn ingress(&self, account: &str, tunnel: &str, rules: &[Ingress]) -> Result<(), ()>;
     async fn find(&self, zone: &str, hostname: &str) -> Result<Option<DnsRecord>, ()>;
-    async fn create(&self, zone: &str, hostname: &str, tunnel: &str) -> Result<(), ()>;
+    async fn create(
+        &self,
+        zone: &str,
+        hostname: &str,
+        tunnel: &str,
+        comment: &str,
+    ) -> Result<(), ()>;
     async fn delete(&self, zone: &str, id: &str) -> Result<(), ()>;
 }
 #[async_trait]
@@ -146,8 +177,8 @@ impl Cloudflare for CfClient {
     async fn find(&self, z: &str, h: &str) -> Result<Option<DnsRecord>, ()> {
         self.find_cname(z, h).await.map_err(|_| ())
     }
-    async fn create(&self, z: &str, h: &str, t: &str) -> Result<(), ()> {
-        self.create_tunnel_cname(z, h, t)
+    async fn create(&self, z: &str, h: &str, t: &str, comment: &str) -> Result<(), ()> {
+        self.create_tunnel_cname_with_comment(z, h, t, comment)
             .await
             .map(|_| ())
             .map_err(|_| ())
@@ -156,25 +187,35 @@ impl Cloudflare for CfClient {
         self.delete_dns_record(z, id).await.map_err(|_| ())
     }
 }
+struct RouteDns<'a> {
+    id: Uuid,
+    hostname: &'a str,
+}
+
 async fn sync(
     client: &impl Cloudflare,
     account: &str,
     tunnel: &str,
     zone: &str,
-    hostname: &str,
+    route: RouteDns<'_>,
     rules: &[Ingress],
     deleting: bool,
-) -> Result<(), ()> {
-    let record = client.find(zone, hostname).await?;
-    if let Some(record) = &record
-        && (record.content != format!("{tunnel}.cfargotunnel.com") || !record.proxied)
+) -> Result<(), RouteError> {
+    let marker = format!("nephos-route:{}", route.id);
+    let record = client.find(zone, route.hostname).await?;
+    let owned = |record: &DnsRecord| record.comment.as_deref() == Some(marker.as_str());
+    if !deleting
+        && let Some(record) = &record
+        && (!owned(record)
+            || record.content != format!("{tunnel}.cfargotunnel.com")
+            || !record.proxied)
     {
-        return Err(());
+        return Err(RouteError::DnsConflict);
     }
     client.ingress(account, tunnel, rules).await?;
     match (deleting, record) {
-        (true, Some(record)) => client.delete(zone, &record.id).await?,
-        (false, None) => client.create(zone, hostname, tunnel).await?,
+        (true, Some(record)) if owned(&record) => client.delete(zone, &record.id).await?,
+        (false, None) => client.create(zone, route.hostname, tunnel, &marker).await?,
         _ => {}
     }
     Ok(())
