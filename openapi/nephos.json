@@ -5729,6 +5729,375 @@
         }
       }
     },
+    "/api/projects/{id}/vm/{vm}/backups": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/vm/{vm}/backups?storage=…` the backups of one\nVirtual Machine: the stored rows plus the files Proxmox holds on the\nstorage, merged without duplicates, newest first.",
+        "operationId": "list_vm_backups",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "storage",
+            "in": "query",
+            "description": "The backup storage to scan in Proxmox, e.g. `nas-backup`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The backups, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BackupView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The storage query is missing or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox refused or failed the list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or backups are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`POST /api/projects/{id}/vm/{vm}/backups` back one Virtual Machine up\nnow: exactly one Proxmox `vzdump` task, answered `201` once Proxmox\nfinished, with one `backups` row recorded for the file it created. A\nfailed action records nothing, so a retry is clean.",
+        "operationId": "back_up_vm",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackUpNowRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The backup; Proxmox finished it and Nephos stored the row",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot back up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Virtual Machine is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The storage or the mode is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox refused or failed the backup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or backups are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The backup task is still running on Proxmox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{id}/vm/{vm}/backups/restore": {
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`POST /api/projects/{id}/vm/{vm}/backups/restore` restore one backup as\na **new** Virtual Machine: a fresh VMID from the Nephos range is\nallocated and the restore runs once (pve-client refuses a VMID that is\nalready a Nephos Virtual Machine); the original is untouched.",
+        "operationId": "restore_vm_backup",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Restored as a new Virtual Machine at `new_vmid`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot restore",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Virtual Machine is busy, or no VMID is free",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The backup volume id is invalid or belongs to another Virtual Machine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox refused or failed the restore",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or backups are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The restore task is still running on Proxmox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vm/{vm}/guest": {
       "get": {
         "tags": [
@@ -7539,6 +7908,26 @@
           }
         }
       },
+      "BackUpNowRequest": {
+        "type": "object",
+        "description": "The body of the back up now route: the storage to write to and an\noptional backup mode.",
+        "required": [
+          "storage"
+        ],
+        "properties": {
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The backup mode: `snapshot`, `suspend` or `stop`; unset leaves the\nProxmox default."
+          },
+          "storage": {
+            "type": "string",
+            "description": "The backup storage to write to, e.g. `nas-backup`."
+          }
+        }
+      },
       "BackupJobRequest": {
         "type": "object",
         "description": "The replacement for the pool backup job.",
@@ -7608,6 +7997,69 @@
               "null"
             ],
             "description": "The backup storage, or null when unset."
+          }
+        }
+      },
+      "BackupView": {
+        "type": "object",
+        "description": "One backup of a Virtual Machine, as the API returns it: a stored `backups`\nrow, a file found in Proxmox, or both merged into this one record.",
+        "required": [
+          "vm",
+          "vmid",
+          "volid",
+          "stored"
+        ],
+        "properties": {
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the backup finished (UTC), when known."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Nephos's row id; `null` for a backup found only in Proxmox."
+          },
+          "size_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The size in bytes, when known."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the backup started (UTC), for a stored backup."
+          },
+          "stored": {
+            "type": "boolean",
+            "description": "True when Nephos stores this backup (a `backups` row)."
+          },
+          "vm": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Virtual Machine's id."
+          },
+          "vmid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The VMID at backup time.",
+            "minimum": 0
+          },
+          "volid": {
+            "type": "string",
+            "description": "The backup's volume id (`storage:file`); the restore action's\nidentifier."
           }
         }
       },
@@ -9931,6 +10383,50 @@
             "type": "string",
             "format": "date-time",
             "description": "Last change, UTC."
+          }
+        }
+      },
+      "RestoreBackupRequest": {
+        "type": "object",
+        "description": "The body of the restore route: the backup to restore as a new Virtual\nMachine.",
+        "required": [
+          "volid"
+        ],
+        "properties": {
+          "volid": {
+            "type": "string",
+            "description": "The backup's volume id (`storage:file`), as the list returns it."
+          }
+        }
+      },
+      "RestoreView": {
+        "type": "object",
+        "description": "What a restore did: one new Virtual Machine at a fresh VMID.",
+        "required": [
+          "vm",
+          "volid",
+          "new_vmid",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What happened, in user words."
+          },
+          "new_vmid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The fresh VMID the new Virtual Machine was restored at.",
+            "minimum": 0
+          },
+          "vm": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The source Virtual Machine's id."
+          },
+          "volid": {
+            "type": "string",
+            "description": "The backup that was restored."
           }
         }
       },
