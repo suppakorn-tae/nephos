@@ -219,6 +219,8 @@ Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian packa
 
 Delete only CNAMEs marked `nephos` whose target matches the stored tunnel, in the project’s currently allowed zones on its stored connection. Missing pagination, credentials, or incomplete tunnel state fails closed and leaves the stored tunnel intact for retry. Zone permissions must retain access to previously created records until cleanup.
 
+- #760: Project loading fails closed to an empty project list if the API is unavailable or the session has expired; an unavailable saved project falls back to the first visible project. Volume attachment displays the desired Virtual Machine from the API, and conflicting actions are disabled while the volume is not ready. The volume API does not expose observed attachment separately.
+
 ### Gateway tunnel service (#715)
 
 The gateway stops cloudflared before replacing its token, then starts it after the

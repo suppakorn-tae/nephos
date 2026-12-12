@@ -9,13 +9,28 @@ import { SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
 // Re-export for server components that import from this module
 export { PROJECT_COOKIE, SESSION_COOKIE, type Project, type ShellUser } from './shell-types';
 
-/**
- * SEAM: projects the viewer can see. There is no projects endpoint yet, so this
- * is one placeholder project; replace it with the generated client call
- * (`GET /api/projects`) once the endpoint exists.
- */
+/** Load only projects visible to the authenticated viewer. */
 export async function loadProjects(): Promise<readonly Project[]> {
-  return [{ id: 'default', name: 'default' }];
+  try {
+    const client = await shellClient();
+    const { data, error } = await client.GET('/api/projects');
+    return error || !data ? [] : data.filter((project) => !project.deleting_at && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(project.id)).map(({ id, name }) => ({ id, name }));
+  } catch {
+    return [];
+  }
+}
+
+async function shellClient() {
+  const cookieStore = await cookies();
+  const session = cookieStore.get(SESSION_COOKIE);
+  return createNephosClient({
+    baseUrl: DEFAULT_API_URL,
+    fetch: async (input, init) => {
+      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+      if (session) headers.set('Cookie', `${SESSION_COOKIE}=${session.value}`);
+      return fetch(input as RequestInfo | URL, { ...init, headers });
+    },
+  });
 }
 
 /**
@@ -24,26 +39,7 @@ export async function loadProjects(): Promise<readonly Project[]> {
  */
 export async function loadCurrentUser(): Promise<ShellUser> {
   try {
-    const cookieStore = await cookies();
-    const session = cookieStore.get(SESSION_COOKIE);
-    const client = createNephosClient({
-      baseUrl: DEFAULT_API_URL,
-      fetch: async (input, init) => {
-        // openapi-fetch calls this wrapper as fetch(request, undefined): the
-        // real headers (Content-Type, Accept, …) live on the Request object.
-        // Per the fetch spec, init.headers REPLACES that list, so building the
-        // headers from init alone would strip them (axum's Json extractor
-        // answers 415 without Content-Type). Source the effective headers from
-        // the Request when the input is one.
-        const headers = new Headers(
-          input instanceof Request ? input.headers : init?.headers,
-        );
-        if (session) {
-          headers.set('Cookie', `${SESSION_COOKIE}=${session.value}`);
-        }
-        return fetch(input as RequestInfo | URL, { ...init, headers });
-      },
-    });
+    const client = await shellClient();
     const { data, error } = await client.GET('/api/auth/me');
     if (error || !data) {
       return { name: 'Nephos user', email: 'user@example.com', isAdmin: true };

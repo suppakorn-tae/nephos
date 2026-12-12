@@ -32,6 +32,7 @@ import {
 } from '../vm-model';
 import { LoadError, ReasonPanel, VmStatusBadge } from '../vm-status';
 import { useLiveRefresh } from '../use-live-refresh';
+import { Volumes } from '../../../storage/block-volumes/volumes';
 
 const defaultApi = createVmApi();
 
@@ -288,7 +289,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
         </p>
       ) : null}
 
-      {vm && !gone ? <Overview vm={vm} /> : null}
+      {vm && !gone ? <><Overview vm={vm} /><Volumes machineId={vmId} /></> : null}
 
       {vm ? (
         <ConfirmDialog
