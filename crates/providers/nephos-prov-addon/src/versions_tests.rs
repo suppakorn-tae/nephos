@@ -125,7 +125,7 @@ fn upstream_fixtures_resolve_exact_versions_and_aliases() {
 async fn snapshot(pool: &PgPool) -> Vec<(String, String, String, OffsetDateTime)> {
     sqlx::query_as(
         "SELECT a.name, v.tag, v.version, v.resolved_at FROM addon_versions v
-         JOIN addons a ON a.id = v.addon_id ORDER BY a.name, v.tag",
+         JOIN addons a ON a.id = v.addon_id ORDER BY a.name, v.tag COLLATE \"C\"",
     )
     .fetch_all(pool)
     .await

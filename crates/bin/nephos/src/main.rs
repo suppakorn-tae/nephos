@@ -87,7 +87,6 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .context("connect to PostgreSQL; check NEPHOS_DATABASE_URL")?;
     nephos_prov_addon::seed_builtins(db.pool()).await?;
-    tokio::spawn(nephos_prov_addon::versions::run(db.pool().clone()));
     if matches!(config.role, Role::All | Role::Worker) {
         tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
         tokio::spawn(nephos_engine::release_check::run(db.pool().clone()));
@@ -303,6 +302,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     worker::start_backup_schedules(vm_ctx, gate.clone());
     let alert_source = Arc::new(pve.clone()) as Arc<dyn MetricsSource>;
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
+    tokio::spawn(nephos_prov_addon::versions::run(pool.clone()));
     // The one batched SDN applier (AD-05): applies staged SDN edits once for
     // everything requested and records how far it got.
     tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
