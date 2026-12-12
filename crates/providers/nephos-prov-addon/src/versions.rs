@@ -7,7 +7,7 @@ use std::time::Duration;
 use flate2::read::MultiGzDecoder;
 use nephos_core::addon::{Manifest, ManifestError, VersionSource};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -38,6 +38,14 @@ enum RefreshError {
     Unsupported,
     #[error("upstream index has no matching versions for tag {0}")]
     Empty(&'static str),
+    #[error("skipped package stanza {0} with a missing, duplicate or invalid {1} field")]
+    PackageField(usize, &'static str),
+    #[error("skipped unparseable upstream version {0:?}")]
+    Version(String),
+    #[error("skipped Node.js version {0:?} with an invalid LTS marker")]
+    Lts(String),
+    #[error("upstream index would roll back tag {0} from {1}")]
+    AliasRollback(String, Version),
 }
 
 /// Refreshes on startup and checks hourly for caches at least 24 hours old.
@@ -111,6 +119,7 @@ where
     let Some(id) = candidate else { return Ok(()) };
 
     let body = fetch(url).await?;
+    // A skipped malformed entry makes the snapshot unsafe to replace as a whole.
     let versions = parse(&manifest.name, builtin.default_tag, &body)?;
 
     let mut tx = pool.begin().await?;
@@ -123,29 +132,37 @@ where
     .bind(&manifest.name)
     .fetch_optional(&mut *tx)
     .await?;
-    if locked.is_none() {
-        return Ok(());
-    }
-
-    // Another process may have finished the refresh while this one fetched.
-    let fresh: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT FROM addon_versions WHERE addon_id = $1
-             AND resolved_at > now() - interval '24 hours'
-         )",
+    let Some(id) = locked else { return Ok(()) };
+    let cached: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT tag, version, resolved_at > now() - interval '24 hours' AS fresh
+         FROM addon_versions WHERE addon_id = $1
+         AND (tag IN ('latest', 'stable', 'LTS') OR resolved_at > now() - interval '24 hours')",
     )
     .bind(id)
-    .fetch_one(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    if fresh {
+    // Another process may have finished the refresh while this one fetched.
+    if cached.iter().any(|(_, _, fresh)| *fresh) {
         return Ok(());
+    }
+    // A well-formed prefix of an index can still be missing newer releases.
+    for (tag, value, _) in cached {
+        if !versions.is_empty()
+            && let Ok(cached) = Version::parse(&value)
+            && versions.get(&tag) < Some(&cached)
+        {
+            return Err(RefreshError::AliasRollback(tag, cached));
+        }
     }
 
     sqlx::query("DELETE FROM addon_versions WHERE addon_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let (tags, values): (Vec<_>, Vec<_>) = versions.into_iter().unzip();
+    let (tags, values): (Vec<_>, Vec<_>) = versions
+        .into_iter()
+        .map(|(tag, version)| (tag, version.to_string()))
+        .unzip();
     sqlx::query(
         "INSERT INTO addon_versions (addon_id, tag, version)
          SELECT $1, tag, version FROM unnest($2::text[], $3::text[]) AS v(tag, version)",
@@ -194,69 +211,82 @@ struct GitHubRelease {
     assets: Vec<Asset>,
 }
 
+fn json_releases<T: DeserializeOwned>(
+    body: &[u8],
+    visit: impl FnMut(T) -> Result<(), RefreshError>,
+) -> Result<bool, RefreshError> {
+    let releases: Vec<T> = serde_json::from_slice(body)?;
+    let empty = releases.is_empty();
+    releases.into_iter().try_for_each(visit)?;
+    Ok(empty)
+}
+
 fn parse(
     addon: &str,
     default_tag: &'static str,
     body: &[u8],
-) -> Result<BTreeMap<String, String>, RefreshError> {
+) -> Result<BTreeMap<String, Version>, RefreshError> {
     let mut lts = None;
-    let versions: BTreeSet<_> = match addon {
-        "go" => serde_json::from_slice::<Vec<GoRelease>>(body)?
-            .into_iter()
-            .filter(|release| {
-                let filename = format!("{}.linux-amd64.tar.gz", release.version);
-                release.stable && release.files.iter().any(|asset| asset.name == filename)
-            })
-            .filter_map(|release| release.version.strip_prefix("go").and_then(stable_version))
-            .collect(),
-        "nodejs" => serde_json::from_slice::<Vec<NodeRelease>>(body)?
-            .into_iter()
-            .filter(|release| release.files.iter().any(|file| file == "linux-x64"))
-            .filter_map(|release| {
-                let version = stable_version(release.version.strip_prefix('v')?)?;
+    let mut versions = BTreeSet::new();
+    let empty = match addon {
+        "go" => json_releases(body, |release: GoRelease| {
+            let filename = format!("{}.linux-amd64.tar.gz", release.version);
+            if release.stable && release.files.iter().any(|asset| asset.name == filename) {
+                let version = strip_prefix(&release.version, "go")?;
+                // Go used short names for initial releases through 1.20.
+                if version != "1" && Version::parse(&format!("{version}.0")).is_err() {
+                    versions.extend(stable_version(version)?);
+                }
+            }
+            Ok(())
+        })?,
+        "nodejs" => json_releases(body, |release: NodeRelease| {
+            if release.files.iter().any(|file| file == "linux-x64")
+                && let Some(version) = stable_version(strip_prefix(&release.version, "v")?)?
+            {
                 match release.lts {
                     NodeLts::Codename(name) if !name.is_empty() => {
                         lts = lts.take().max(Some(version.clone()));
                     }
                     NodeLts::Flag(false) => {}
-                    _ => return None,
+                    _ => return Err(RefreshError::Lts(release.version)),
                 }
-                Some(version)
-            })
-            .collect(),
-        "rust" | "python" => serde_json::from_slice::<Vec<GitHubRelease>>(body)?
-            .into_iter()
-            .filter(|release| !release.draft && !release.prerelease)
-            .flat_map(|release| {
+                versions.insert(version);
+            }
+            Ok(())
+        })?,
+        "rust" | "python" => json_releases(body, |release: GitHubRelease| {
+            if !release.draft && !release.prerelease {
                 if addon == "rust" {
-                    return stable_version(&release.tag_name).into_iter().collect();
+                    versions.extend(stable_version(&release.tag_name)?);
+                } else {
+                    for asset in release.assets {
+                        versions.extend(python_version(&asset.name)?);
+                    }
                 }
-                release
-                    .assets
-                    .iter()
-                    .filter_map(|asset| python_version(&asset.name))
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
-        "docker" | "nvidia-cuda" => package_versions(addon, body)?,
+            }
+            Ok(())
+        })?,
+        "docker" | "nvidia-cuda" => package_versions(addon, body, &mut versions)?,
         _ => return Err(RefreshError::Unsupported),
     };
+    // Only an empty upstream index can clear a cache.
+    if empty {
+        return Ok(BTreeMap::new());
+    }
     let latest = versions
         .last()
         .ok_or(RefreshError::Empty("latest"))?
-        .to_string();
+        .clone();
     let mut rows: BTreeMap<_, _> = versions
         .into_iter()
-        .map(|version| {
-            let exact = version.to_string();
-            (exact.clone(), exact)
-        })
+        .map(|version| (version.to_string(), version))
         .collect();
     if default_tag == "stable" {
         rows.insert("stable".into(), latest.clone());
     }
     if let Some(lts) = lts {
-        rows.insert("LTS".into(), lts.to_string());
+        rows.insert("LTS".into(), lts);
     }
     rows.insert("latest".into(), latest);
     if !rows.contains_key(default_tag) {
@@ -265,22 +295,44 @@ fn parse(
     Ok(rows)
 }
 
-fn stable_version(value: &str) -> Option<Version> {
-    let version = Version::parse(value).ok()?;
-    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+fn strip_prefix<'a>(value: &'a str, prefix: &str) -> Result<&'a str, RefreshError> {
+    value
+        .strip_prefix(prefix)
+        .ok_or_else(|| RefreshError::Version(value.into()))
 }
 
-fn python_version(name: &str) -> Option<Version> {
-    let (version, asset) = name.strip_prefix("cpython-")?.split_once('+')?;
-    let (_, target) = asset.split_once('-')?;
-    match target {
-        "x86_64-unknown-linux-gnu-install_only.tar.gz"
-        | "x86_64-unknown-linux-gnu-install_only_stripped.tar.gz" => stable_version(version),
-        _ => None,
+fn stable_version(value: &str) -> Result<Option<Version>, RefreshError> {
+    let version = Version::parse(value).map_err(|_| RefreshError::Version(value.into()))?;
+    Ok((version.pre.is_empty() && version.build.is_empty()).then_some(version))
+}
+
+fn python_version(name: &str) -> Result<Option<Version>, RefreshError> {
+    let name = name.strip_prefix("cpython-").unwrap_or_default();
+    let Some((build, flavor)) = name.rsplit_once("-x86_64-unknown-linux-gnu-install_only") else {
+        return Ok(None);
+    };
+    if !matches!(flavor, ".tar.gz" | "_stripped.tar.gz") {
+        return Ok(None);
     }
+    let (version, _) = build
+        .split_once('+')
+        .ok_or_else(|| RefreshError::Version(build.into()))?;
+    // Python prereleases use suffixes such as 3.15.0a2 instead of SemVer.
+    let prefix = version.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = ["a", "b", "rc"]
+        .iter()
+        .find_map(|suffix| prefix.strip_suffix(suffix));
+    if prefix.len() < version.len() && base.is_some_and(|base| Version::parse(base).is_ok()) {
+        return Ok(None);
+    }
+    stable_version(version)
 }
 
-fn package_versions(addon: &str, body: &[u8]) -> Result<BTreeSet<Version>, RefreshError> {
+fn package_versions(
+    addon: &str,
+    body: &[u8],
+    versions: &mut BTreeSet<Version>,
+) -> Result<bool, RefreshError> {
     let mut decoded = Vec::new();
     MultiGzDecoder::new(body)
         .take(MAX_BODY as u64 + 1)
@@ -289,50 +341,57 @@ fn package_versions(addon: &str, body: &[u8]) -> Result<BTreeSet<Version>, Refre
         return Err(RefreshError::TooLarge);
     }
 
-    let mut engine = BTreeSet::new();
-    let mut cli = BTreeSet::new();
-    let mut toolkit = BTreeSet::new();
+    let (mut engine, mut cli) = (BTreeSet::new(), BTreeSet::new());
     let index = std::str::from_utf8(&decoded).map_err(|_| RefreshError::Encoding)?;
-    for stanza in index.split("\n\n") {
-        let Some(package) = stanza
-            .lines()
-            .find_map(|line| line.strip_prefix("Package: "))
-        else {
+    for (position, stanza) in index.split("\n\n").enumerate() {
+        if stanza.trim().is_empty() {
             continue;
+        }
+        let field = |name: &'static str| {
+            let mut values = stanza.lines().filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key == name).then_some(value.trim())
+            });
+            if let (Some(value), None) = (values.next(), values.next())
+                && !value.is_empty()
+                && !value.contains(char::is_whitespace)
+            {
+                return Ok(value);
+            }
+            Err(RefreshError::PackageField(position + 1, name))
         };
-        let Some(version) = stanza
-            .lines()
-            .find_map(|line| line.strip_prefix("Version: "))
-        else {
-            continue;
-        };
+        let package = field("Package")?;
+        let version = field("Version")?;
         match (addon, package) {
             ("docker", "docker-ce" | "docker-ce-cli") => {
-                let version = version
-                    .strip_prefix("5:")
-                    .and_then(|value| value.strip_suffix("-1~ubuntu.24.04~noble"))
-                    .and_then(stable_version);
-                if package == "docker-ce" {
-                    engine.extend(version);
-                } else {
-                    cli.extend(version);
+                let (release, revision) = strip_prefix(version, "5:")?
+                    .rsplit_once('-')
+                    .ok_or_else(|| RefreshError::Version(version.into()))?;
+                let candidate = stable_version(release)?;
+                if revision == "1~ubuntu.24.04~noble" {
+                    match package {
+                        "docker-ce" => engine.extend(candidate),
+                        _ => cli.extend(candidate),
+                    }
                 }
             }
             ("nvidia-cuda", name) if name.starts_with("cuda-toolkit-") => {
-                if let Some(version) = version.strip_suffix("-1").and_then(stable_version)
-                    && name == format!("cuda-toolkit-{}-{}", version.major, version.minor)
+                let series = name.trim_start_matches("cuda-toolkit-");
+                if let Some((major, minor)) = series.split_once('-')
+                    && let (Ok(major), Ok(minor)) = (major.parse::<u64>(), minor.parse::<u64>())
+                    && let Some((release, revision)) = version.rsplit_once('-')
+                    && let Some(candidate) = stable_version(release)?
+                    && revision == "1"
+                    && (major, minor) == (candidate.major, candidate.minor)
                 {
-                    toolkit.insert(version);
+                    versions.insert(candidate);
                 }
             }
             _ => {}
         }
     }
-    if addon == "docker" {
-        Ok(engine.intersection(&cli).cloned().collect())
-    } else {
-        Ok(toolkit)
-    }
+    versions.extend(engine.intersection(&cli).cloned());
+    Ok(index.trim().is_empty())
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ const NODE_UPDATED: &[u8] = br#"[
 const GO: &[u8] = br#"[
     {"version":"go1.25.10","stable":true,"files":[{"filename":"go1.25.10.linux-amd64.tar.gz"}]},
     {"version":"go1.25.9","stable":true,"files":[{"filename":"go1.25.9.linux-amd64.tar.gz"}]},
+    {"version":"go1.20","stable":true,"files":[{"filename":"go1.20.linux-amd64.tar.gz"}]},
     {"version":"go1.26rc1","stable":false,"files":[]}
 ]"#;
 const RUST: &[u8] = br#"[
@@ -41,6 +42,7 @@ Package: docker-ce-cli\nVersion: 5:29.1.3-1~ubuntu.24.04~noble\n\n\
 Package: docker-ce\nVersion: 5:29.2.0-1~ubuntu.24.04~noble\n\n\
 Package: cuda-toolkit-13-1\nVersion: 13.1.0-1\n\n\
 Package: cuda-toolkit-13-1-config-common\nVersion: 13.1.1-1\n";
+const DOCKER_NEWEST: &[u8] = b"Package: docker-ce-cli\nVersion: 5:29.2.0-1~ubuntu.24.04~noble\n";
 
 fn gzip(text: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -115,7 +117,7 @@ fn upstream_fixtures_resolve_exact_versions_and_aliases() {
     for (addon, default, body, expected) in fixtures {
         let expected = expected
             .iter()
-            .map(|&(tag, version)| (tag.into(), version.into()))
+            .map(|&(tag, version)| (tag.into(), Version::parse(version).unwrap()))
             .collect();
         assert_eq!(parse(addon, default, body).unwrap(), expected, "{addon}");
     }
@@ -132,14 +134,31 @@ async fn snapshot(pool: &PgPool) -> Vec<(String, String, String, OffsetDateTime)
     .unwrap()
 }
 
-async fn age_node_cache(pool: &PgPool) {
+async fn age_cache(pool: &PgPool, name: &str) {
     sqlx::query(
         "UPDATE addon_versions SET resolved_at = now() - interval '25 hours'
-         WHERE addon_id = (SELECT id FROM addons WHERE name = 'nodejs')",
+         WHERE addon_id = (SELECT id FROM addons WHERE name = $1)",
     )
+    .bind(name)
     .execute(pool)
     .await
     .unwrap();
+}
+
+fn docker() -> &'static Builtin {
+    BUILTINS
+        .iter()
+        .find(|entry| entry.display_name == "Docker")
+        .unwrap()
+}
+
+async fn populate_docker_cache(pool: &PgPool) -> Vec<u8> {
+    let complete = gzip(&[PACKAGES, b"\n", DOCKER_NEWEST].concat());
+    refresh(pool, docker(), async |_| Ok(complete.clone()))
+        .await
+        .unwrap();
+    age_cache(pool, "docker").await;
+    complete
 }
 
 fn node() -> &'static Builtin {
@@ -178,7 +197,7 @@ async fn due_refresh_replaces_only_the_target_and_skips_fresh_entries() {
     .unwrap();
     assert_eq!(snapshot(pool).await, initial);
 
-    age_node_cache(pool).await;
+    age_cache(pool, "nodejs").await;
     refresh(pool, node(), async |_| Ok(NODE_UPDATED.to_vec()))
         .await
         .unwrap();
@@ -206,7 +225,7 @@ async fn failed_fetch_or_invalid_feed_preserves_cache_and_timestamp() {
     let pool = db.pool();
     seed_builtins(pool).await.unwrap();
     refresh(pool, node(), node_fixture).await.unwrap();
-    age_node_cache(pool).await;
+    age_cache(pool, "nodejs").await;
     let initial = snapshot(pool).await;
 
     let result = refresh(pool, node(), async |_| {
@@ -219,8 +238,8 @@ async fn failed_fetch_or_invalid_feed_preserves_cache_and_timestamp() {
     assert_eq!(snapshot(pool).await, initial);
 
     for body in [
-        b"[]".as_slice(),
-        b"not JSON",
+        b"not JSON".as_slice(),
+        &NODE_UPDATED[..NODE_UPDATED.len() - 1],
         b"[{\"version\":\"v25.0.0\",\"lts\":false,\"files\":[\"linux-x64\"]}]",
     ] {
         assert!(
@@ -230,4 +249,82 @@ async fn failed_fetch_or_invalid_feed_preserves_cache_and_timestamp() {
         );
         assert_eq!(snapshot(pool).await, initial);
     }
+
+    let bad_version = std::str::from_utf8(NODE)
+        .unwrap()
+        .replace("v22.9.0", "v22.9.o");
+    let result = refresh(pool, node(), async |_| Ok(bad_version.into_bytes())).await;
+    assert!(matches!(result, Err(RefreshError::Version(version)) if version == "22.9.o"));
+    assert_eq!(snapshot(pool).await, initial);
+}
+
+#[tokio::test]
+async fn malformed_docker_cli_stanza_preserves_newest_release_and_aliases() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    populate_docker_cache(pool).await;
+    let initial = snapshot(pool).await;
+    for tag in ["29.2.0", "latest", "stable"] {
+        assert!(
+            initial
+                .iter()
+                .any(|(_, key, version, _)| key == tag && version == "29.2.0")
+        );
+    }
+
+    let malformed = gzip(&[PACKAGES, b"\nPackage: docker-ce-cli\n"].concat());
+    let result = refresh(pool, docker(), async |_| Ok(malformed)).await;
+    assert_eq!(snapshot(pool).await, initial);
+    assert!(matches!(
+        result,
+        Err(RefreshError::PackageField(_, "Version"))
+    ));
+}
+
+#[tokio::test]
+async fn partial_docker_indexes_preserve_the_cache() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    let complete = populate_docker_cache(pool).await;
+    let initial = snapshot(pool).await;
+
+    for partial in [complete[..complete.len() - 4].to_vec(), gzip(PACKAGES)] {
+        let result = refresh(pool, docker(), async |_| Ok(partial)).await;
+        assert_eq!(snapshot(pool).await, initial);
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn explicitly_empty_indexes_clear_only_the_target_cache() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    populate_docker_cache(pool).await;
+    refresh(pool, node(), node_fixture).await.unwrap();
+    age_cache(pool, "nodejs").await;
+    let initial = snapshot(pool).await;
+
+    refresh(pool, docker(), async |_| Ok(gzip(b"")))
+        .await
+        .unwrap();
+    let node_rows: Vec<_> = initial
+        .into_iter()
+        .filter(|row| row.0 == "nodejs")
+        .collect();
+    assert!(!node_rows.is_empty());
+    assert_eq!(snapshot(pool).await, node_rows);
+
+    refresh(pool, node(), async |_| Ok(b"[]".to_vec()))
+        .await
+        .unwrap();
+    assert!(snapshot(pool).await.is_empty());
 }
