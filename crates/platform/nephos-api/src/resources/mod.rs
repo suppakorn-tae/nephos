@@ -16,6 +16,7 @@ use axum::routing::get;
 
 use crate::AppState;
 
+pub(crate) mod backup;
 mod handlers;
 pub(crate) mod snapshot;
 mod spec;

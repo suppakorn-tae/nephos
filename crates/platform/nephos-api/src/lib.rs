@@ -100,6 +100,11 @@ pub struct AppState {
     /// one; the route then connects through the configured Proxmox
     /// connection, and answers `503` when there is none.
     backup_job: Option<Arc<dyn backup_job::BackupJobSource>>,
+    /// The backup operations source (STO-07, STO-08): the provider crate
+    /// runs the guarded pve-client calls. `None` until a test installs one;
+    /// the backup routes then connect through the configured Proxmox
+    /// connection, and answer `503` when there is none.
+    vm_backups: Option<Arc<dyn nephos_prov_vm::VmBackups>>,
 }
 
 impl AppState {
@@ -146,6 +151,7 @@ impl AppState {
             vm_guest: None,
             vm_snapshots: None,
             backup_job: None,
+            vm_backups: None,
         }
     }
 
@@ -370,6 +376,7 @@ pub fn router(state: AppState) -> Router {
         .merge(ip_pools::router(state.clone()))
         .merge(resources::router(state.clone()))
         .merge(resources::snapshot::router(state.clone()))
+        .merge(resources::backup::router(state.clone()))
         .merge(resources::vpc_firewall::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))

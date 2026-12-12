@@ -1376,6 +1376,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vm/{vm}/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/vm/{vm}/backups?storage=…` the backups of one
+         *     Virtual Machine: the stored rows plus the files Proxmox holds on the
+         *     storage, merged without duplicates, newest first.
+         */
+        get: operations["list_vm_backups"];
+        put?: never;
+        /**
+         * `POST /api/projects/{id}/vm/{vm}/backups` back one Virtual Machine up
+         *     now: exactly one Proxmox `vzdump` task, answered `201` once Proxmox
+         *     finished, with one `backups` row recorded for the file it created. A
+         *     failed action records nothing, so a retry is clean.
+         */
+        post: operations["back_up_vm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/vm/{vm}/backups/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/projects/{id}/vm/{vm}/backups/restore` restore one backup as
+         *     a **new** Virtual Machine: a fresh VMID from the Nephos range is
+         *     allocated and the restore runs once (pve-client refuses a VMID that is
+         *     already a Nephos Virtual Machine); the original is untouched.
+         */
+        post: operations["restore_vm_backup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vm/{vm}/guest": {
         parameters: {
             query?: never;
@@ -1787,6 +1836,19 @@ export interface components {
             /** Format: date-time */
             revoked_at: string | null;
         };
+        /**
+         * @description The body of the back up now route: the storage to write to and an
+         *     optional backup mode.
+         */
+        BackUpNowRequest: {
+            /**
+             * @description The backup mode: `snapshot`, `suspend` or `stop`; unset leaves the
+             *     Proxmox default.
+             */
+            mode?: string | null;
+            /** @description The backup storage to write to, e.g. `nas-backup`. */
+            storage: string;
+        };
         /** @description The replacement for the pool backup job. */
         BackupJobRequest: {
             /** @description Whether the job runs. */
@@ -1822,6 +1884,49 @@ export interface components {
             schedule: string;
             /** @description The backup storage, or null when unset. */
             storage?: string | null;
+        };
+        /**
+         * @description One backup of a Virtual Machine, as the API returns it: a stored `backups`
+         *     row, a file found in Proxmox, or both merged into this one record.
+         */
+        BackupView: {
+            /**
+             * Format: date-time
+             * @description When the backup finished (UTC), when known.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Nephos's row id; `null` for a backup found only in Proxmox.
+             */
+            id?: string | null;
+            /**
+             * Format: int64
+             * @description The size in bytes, when known.
+             */
+            size_bytes?: number | null;
+            /**
+             * Format: date-time
+             * @description When the backup started (UTC), for a stored backup.
+             */
+            started_at?: string | null;
+            /** @description True when Nephos stores this backup (a `backups` row). */
+            stored: boolean;
+            /**
+             * Format: uuid
+             * @description The Virtual Machine's id.
+             */
+            vm: string;
+            /**
+             * Format: int32
+             * @description The VMID at backup time.
+             */
+            vmid: number;
+            /**
+             * @description The backup's volume id (`storage:file`); the restore action's
+             *     identifier.
+             */
+            volid: string;
         };
         /** @description A tested image build as the API returns it. */
         BuildView: {
@@ -2975,6 +3080,31 @@ export interface components {
              * @description Last change, UTC.
              */
             updated_at: string;
+        };
+        /**
+         * @description The body of the restore route: the backup to restore as a new Virtual
+         *     Machine.
+         */
+        RestoreBackupRequest: {
+            /** @description The backup's volume id (`storage:file`), as the list returns it. */
+            volid: string;
+        };
+        /** @description What a restore did: one new Virtual Machine at a fresh VMID. */
+        RestoreView: {
+            /** @description What happened, in user words. */
+            message: string;
+            /**
+             * Format: int32
+             * @description The fresh VMID the new Virtual Machine was restored at.
+             */
+            new_vmid: number;
+            /**
+             * Format: uuid
+             * @description The source Virtual Machine's id.
+             */
+            vm: string;
+            /** @description The backup that was restored. */
+            volid: string;
         };
         /**
          * @description What a roll back did. `stopped_first` is `true` when the Virtual Machine
@@ -8394,6 +8524,281 @@ export interface operations {
             };
             /** @description Not a member of the project */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_vm_backups: {
+        parameters: {
+            query?: {
+                /** @description The backup storage to scan in Proxmox, e.g. `nas-backup`. */
+                storage?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The backups, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The storage query is missing or invalid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox refused or failed the list */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or backups are not set up */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    back_up_vm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackUpNowRequest"];
+            };
+        };
+        responses: {
+            /** @description The backup; Proxmox finished it and Nephos stored the row */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot back up */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The Virtual Machine is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The storage or the mode is invalid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox refused or failed the backup */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or backups are not set up */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The backup task is still running on Proxmox */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    restore_vm_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreBackupRequest"];
+            };
+        };
+        responses: {
+            /** @description Restored as a new Virtual Machine at `new_vmid` */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot restore */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The Virtual Machine is busy, or no VMID is free */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The backup volume id is invalid or belongs to another Virtual Machine */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox refused or failed the restore */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or backups are not set up */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The restore task is still running on Proxmox */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };
