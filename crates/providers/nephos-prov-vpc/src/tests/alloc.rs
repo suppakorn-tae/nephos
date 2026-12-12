@@ -14,6 +14,7 @@ async fn multiple_vpcs_per_project_get_unique_vrf_and_zone() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
 
     // Insert the resource rows the vpcs rows hang off.
@@ -67,6 +68,7 @@ async fn allocate_vrf_vni_is_unique_and_idempotent() {
     let ctx = VpcCtx {
         sdn: Box::new(FakeSdn::new()),
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let id1 = ResourceId::new();
     let id2 = ResourceId::new();
@@ -102,6 +104,7 @@ async fn reconcile_adopts_the_row_the_api_wrote() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     insert_resource_row(&pool, r.id, "adopted-vpc")

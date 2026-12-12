@@ -255,7 +255,6 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 /// Builds the provider registry and starts the cluster-gate poll task (NFR-06).
-///
 /// The guarded Proxmox client comes from the `proxmox_connections` row and
 /// the secrets store (DB-09); ARC-01 keeps Proxmox traffic inside
 /// `pve-client`.
@@ -272,6 +271,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
             VpcCtx {
                 sdn,
                 pool: Some(pool.clone()),
+                secrets: Some(secrets.clone()),
             },
         )));
         r.register(Box::new(TypedProvider::new(

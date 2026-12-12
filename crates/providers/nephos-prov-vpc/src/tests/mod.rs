@@ -82,7 +82,7 @@ impl Clone for FakeSdn {
 }
 
 impl FakeSdn {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             zones: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             created: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -140,7 +140,11 @@ impl SdnClient for FakeSdn {
 }
 
 pub(super) fn make_ctx(sdn: Box<dyn SdnClient>) -> VpcCtx {
-    VpcCtx { sdn, pool: None }
+    VpcCtx {
+        sdn,
+        pool: None,
+        secrets: None,
+    }
 }
 
 #[test]
