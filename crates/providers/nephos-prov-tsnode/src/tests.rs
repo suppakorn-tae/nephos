@@ -40,6 +40,7 @@ struct Mock {
     hostname: String,
     agent: bool,
     device: bool,
+    untagged: bool,
     mint: usize,
     installs: usize,
     joins: usize,
@@ -68,7 +69,7 @@ async fn upstream(
             assert_eq!(uri.query(), Some("fields=all"));
             let devices = if mock.device {
                 vec![json!({"nodeId":"n-123", "hostname":mock.hostname,
-                            "tags":[TAG], "addresses":["100.64.0.5"]})]
+                            "tags":if mock.untagged { vec![] } else { vec![TAG] }, "addresses":["100.64.0.5"]})]
             } else {
                 vec![]
             };
@@ -282,6 +283,7 @@ async fn fixture() -> Option<(TestDatabase, TsnodeCtx, Uuid, Arc<Mutex<Mock>>)> 
         hostname: hostname.clone(),
         agent: false,
         device: false,
+        untagged: false,
         mint: 0,
         installs: 0,
         joins: 0,
@@ -323,7 +325,9 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    // A thread-local dispatcher can miss events when parallel tests register
+    // the same callsites. Capture logs across the test binary instead.
+    tracing::subscriber::set_global_default(subscriber).unwrap();
 
     for _ in 0..3 {
         let result = reconcile(&ctx, id, &mut status).await;
@@ -378,7 +382,6 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
     .unwrap();
     assert!(!status_json.contains(KEY));
     assert!(!stored.contains(KEY));
-    drop(guard);
     let logs = logs.0.lock().unwrap();
     assert!(!logs.is_empty());
     assert!(!String::from_utf8_lossy(&logs).contains(KEY));
@@ -566,3 +569,6 @@ async fn removal_releases_an_expired_reservation_without_a_key() {
     assert_eq!(removal::delete(&ctx, id).await, Ok(None));
     assert_eq!(mock.lock().unwrap().key_deletes, 0);
 }
+
+#[path = "adopt_tests.rs"]
+mod adopt_tests;

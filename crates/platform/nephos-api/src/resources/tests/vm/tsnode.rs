@@ -36,26 +36,16 @@ async fn tsnode_targets_connections_and_duplicates() {
         .bind(vm).bind(world.subnet).bind(world.build).bind(world.class).execute(server.pool()).await.unwrap();
     let path = format!("/api/projects/{a}/tsnode");
     let specs = [
-        json!({"node_type":"machine", "vm_id":vm}),
+        json!({"node_type":"machine", "vm_id":vm, "device_id":"n-123"}),
         json!({"node_type":"network", "vpc_id":vpc}),
     ];
-    for spec in &specs {
-        let response = post_json(&server, &path, json!({"spec":spec}), Some(&token)).await;
-        assert_eq!(
-            response.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{}",
-            response.text
-        );
-    }
-    // Move the targets into the project to isolate the missing-connection check.
-    sqlx::query("update resources set project_id = $1 where id = any($2)")
-        .bind(a)
-        .bind(&[vm, vpc][..])
-        .execute(server.pool())
-        .await
-        .unwrap();
-    let missing = post_json(&server, &path, json!({"spec":specs[0]}), Some(&token)).await;
+    let missing = post_json(
+        &server,
+        &format!("/api/projects/{b}/tsnode"),
+        json!({"name":"missing-connection", "spec":specs[0]}),
+        Some(&token),
+    )
+    .await;
     assert_eq!(
         missing.status,
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -64,6 +54,47 @@ async fn tsnode_targets_connections_and_duplicates() {
     );
     assert!(missing.text.contains("no Tailscale connection"));
     sqlx::query("with secret as (insert into secrets (purpose, key_id, nonce, ciphertext) values ('test', 'test', decode(repeat('00',24), 'hex'), decode('00', 'hex')) returning id) insert into tailscale_connections (name, tailnet, oauth_client_id, oauth_secret_id) select 'test', 'example.com', 'client', id from secret").execute(server.pool()).await.unwrap();
+    for spec in &specs {
+        let response = post_json(
+            &server,
+            &path,
+            json!({"name":"foreign-target", "spec":spec}),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text
+        );
+        assert!(
+            response
+                .text
+                .contains("the target is not available in this project"),
+            "{}",
+            response.text
+        );
+    }
+    // Move the targets into the project to exercise successful creation.
+    sqlx::query("update resources set project_id = $1 where id = any($2)")
+        .bind(a)
+        .bind(&[vm, vpc][..])
+        .execute(server.pool())
+        .await
+        .unwrap();
+    for invalid in [
+        json!({"node_type":"machine", "vm_id":vm, "device_id":"", "hostname":"host"}),
+        json!({"node_type":"machine", "vm_id":vm, "hostname":" "}),
+    ] {
+        let response = post_json(&server, &path, json!({"spec":invalid}), Some(&token)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text
+        );
+    }
     for (index, spec) in specs.iter().enumerate() {
         let first = post_json(
             &server,
