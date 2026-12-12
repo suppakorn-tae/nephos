@@ -15,6 +15,7 @@ use crate::{BUILTINS, Builtin};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 const MAX_BODY: usize = 64 * 1024 * 1024;
+const DOCKER_SUFFIX: &str = "~ubuntu.24.04~noble";
 
 #[derive(Debug, thiserror::Error)]
 enum RefreshError {
@@ -328,6 +329,19 @@ fn python_version(name: &str) -> Result<Option<Version>, RefreshError> {
     stable_version(version)
 }
 
+fn apt_release(value: &str, epoch: &str, suffix: &str) -> Result<Option<Version>, RefreshError> {
+    let (release, build) = value
+        .strip_prefix(epoch)
+        .and_then(|value| value.strip_suffix(suffix))
+        .and_then(|value| value.rsplit_once('-'))
+        .filter(|(_, build)| !build.is_empty() && build.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| RefreshError::Version(value.into()))?;
+    // The bundled install scripts require build 1.
+    stable_version(release)
+        .map(|version| version.filter(|_| build == "1"))
+        .map_err(|_| RefreshError::Version(value.into()))
+}
+
 fn package_versions(
     addon: &str,
     body: &[u8],
@@ -360,28 +374,15 @@ fn package_versions(
             }
             Err(RefreshError::PackageField(position + 1, name))
         };
-        let package = field("Package")?;
-        let version = field("Version")?;
+        let (package, version) = (field("Package")?, field("Version")?);
         match (addon, package) {
-            ("docker", "docker-ce" | "docker-ce-cli") => {
-                let (release, revision) = strip_prefix(version, "5:")?
-                    .rsplit_once('-')
-                    .ok_or_else(|| RefreshError::Version(version.into()))?;
-                let candidate = stable_version(release)?;
-                if revision == "1~ubuntu.24.04~noble" {
-                    match package {
-                        "docker-ce" => engine.extend(candidate),
-                        _ => cli.extend(candidate),
-                    }
-                }
-            }
+            ("docker", "docker-ce") => engine.extend(apt_release(version, "5:", DOCKER_SUFFIX)?),
+            ("docker", "docker-ce-cli") => cli.extend(apt_release(version, "5:", DOCKER_SUFFIX)?),
             ("nvidia-cuda", name) if name.starts_with("cuda-toolkit-") => {
                 let series = name.trim_start_matches("cuda-toolkit-");
                 if let Some((major, minor)) = series.split_once('-')
                     && let (Ok(major), Ok(minor)) = (major.parse::<u64>(), minor.parse::<u64>())
-                    && let Some((release, revision)) = version.rsplit_once('-')
-                    && let Some(candidate) = stable_version(release)?
-                    && revision == "1"
+                    && let Some(candidate) = apt_release(version, "", "")?
                     && (major, minor) == (candidate.major, candidate.minor)
                 {
                     versions.insert(candidate);

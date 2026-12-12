@@ -124,6 +124,23 @@ fn upstream_fixtures_resolve_exact_versions_and_aliases() {
     assert!(parse("docker", "stable", &packages[..packages.len() - 4]).is_err());
 }
 
+#[test]
+fn package_revisions_distinguish_other_builds_from_malformed_entries() {
+    let other_docker_build = b"Package: docker-ce-cli\nVersion: 5:29.2.0-2~ubuntu.24.04~noble\n";
+    let packages = gzip(&[PACKAGES, b"\n", other_docker_build].concat());
+    let versions = parse("docker", "stable", &packages).unwrap();
+    assert_eq!(versions["latest"], Version::new(29, 1, 3));
+
+    for version in ["13.1.0-", "13.1.0", "x:13.1.0-1", "13.1.0-1junk"] {
+        let package = format!("Package: cuda-toolkit-13-1\nVersion: {version}\n");
+        let packages = gzip(&[PACKAGES, b"\n", package.as_bytes()].concat());
+        assert!(matches!(
+            parse("nvidia-cuda", "latest", &packages),
+            Err(RefreshError::Version(skipped)) if skipped == version
+        ));
+    }
+}
+
 async fn snapshot(pool: &PgPool) -> Vec<(String, String, String, OffsetDateTime)> {
     sqlx::query_as(
         "SELECT a.name, v.tag, v.version, v.resolved_at FROM addon_versions v
@@ -282,6 +299,54 @@ async fn malformed_docker_cli_stanza_preserves_newest_release_and_aliases() {
         result,
         Err(RefreshError::PackageField(_, "Version"))
     ));
+}
+
+#[tokio::test]
+async fn malformed_docker_versions_preserve_the_cache_and_timestamp() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    populate_docker_cache(pool).await;
+    let initial = snapshot(pool).await;
+    let tags: Vec<_> = initial
+        .iter()
+        .map(|(_, tag, version, _)| (tag.as_str(), version.as_str()))
+        .collect();
+    assert_eq!(
+        tags,
+        [
+            ("29.1.3", "29.1.3"),
+            ("29.2.0", "29.2.0"),
+            ("latest", "29.2.0"),
+            ("stable", "29.2.0"),
+        ],
+    );
+
+    let packages = std::str::from_utf8(PACKAGES).unwrap();
+    for version in [
+        "5:29.1.3-",
+        "",
+        "5:29.1.3",
+        "5:29.1.3--1~ubuntu.24.04~noble",
+        "x:29.1.3-1~ubuntu.24.04~noble",
+        "5:29.1.3junk-1~ubuntu.24.04~noble",
+        "5:29.1.3-1~ubuntu.24.04~noblejunk",
+        "5:29.1.3-1~ubuntu.24.04~noble!",
+    ] {
+        let packages = packages.replacen("5:29.1.3-1~ubuntu.24.04~noble", version, 1);
+        let malformed = gzip(&[packages.as_bytes(), b"\n", DOCKER_NEWEST].concat());
+        let result = refresh(pool, docker(), async |_| Ok(malformed)).await;
+        assert_eq!(snapshot(pool).await, initial, "{version:?}");
+        let error = result.unwrap_err();
+        if version.is_empty() {
+            assert!(matches!(error, RefreshError::PackageField(1, "Version")));
+        } else {
+            assert!(matches!(&error, RefreshError::Version(skipped) if skipped == version));
+        }
+        assert!(error.to_string().starts_with("skipped "));
+    }
 }
 
 #[tokio::test]
