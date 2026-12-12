@@ -40,6 +40,7 @@ mod guard;
 mod lxc;
 mod occupancy;
 mod sdn;
+mod snapshot;
 mod storage;
 mod task;
 mod types;
@@ -70,6 +71,7 @@ pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
     Vnet, VnetSpec, Zone, ZoneSpec,
 };
+pub use snapshot::{CreateSnapshotRequest, Snapshot};
 pub use storage::{Checksum, ChecksumAlgorithm, DownloadUrlRequest, StorageContent, StorageVolume};
 pub use task::Upid;
 pub use types::{
