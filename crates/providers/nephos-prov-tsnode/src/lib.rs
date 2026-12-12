@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod agent_join;
 mod key_attempt;
+mod removal;
 
 const POLL: Duration = Duration::from_secs(10);
 
@@ -84,19 +85,10 @@ impl Provider for TsnodeProvider {
         ctx: &TsnodeCtx,
         resource: &mut Resource<TsnodeSpec, TsnodeStatus>,
     ) -> Outcome {
-        // Once a dispatch has been reserved, deletion requires the TS-04 path.
-        let result = sqlx::query_scalar::<_, bool>(
-            "select ts_hostname is not null or ts_device_id is not null from tailscale_nodes where id = $1",
-        )
-        .bind(resource.id.as_uuid())
-        .fetch_optional(&ctx.pool)
-        .await;
-        match result {
-            Ok(None | Some(false)) => Outcome::Done,
-            _ => Outcome::Failed(UserError::new(
-                "Tailscale removal requires verifying the tailnet device",
-                None,
-            )),
+        match removal::delete(ctx, resource.id.as_uuid()).await {
+            Ok(Some(reason)) => Outcome::Wait(WaitReason::new(reason), POLL),
+            Ok(None) => Outcome::Done,
+            Err(reason) => Outcome::Failed(UserError::new(reason, None)),
         }
     }
 }
@@ -125,6 +117,7 @@ struct Machine {
     tailnet: String,
     oauth_client_id: String,
     device_tag: String,
+    node_scoped_key: bool,
 }
 
 const DB_ERROR: &str = "the Tailscale node could not be read or recorded";
@@ -137,7 +130,7 @@ async fn reconcile(
 ) -> Result<Option<&'static str>, &'static str> {
     let machine: Machine = sqlx::query_as(
         "select t.node_type::text, t.vm_id, v.vmid, (r.deleting_at is not null) as vm_deleting,
-                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag
+                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag, t.node_scoped_key
          from tailscale_nodes t join tailscale_connections c on c.id = t.connection_id
          left join virtual_machines v on v.id = t.vm_id
          left join resources r on r.id = v.id where t.id = $1",

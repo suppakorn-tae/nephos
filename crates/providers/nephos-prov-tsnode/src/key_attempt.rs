@@ -10,13 +10,16 @@ use crate::DB_ERROR;
 // A normal hostname in this checkpoint means guest exec may have run.
 // These prefixes distinguish the earlier key creation and revocation stages.
 const MINT: &str = "nephos-tsnode-";
+pub(crate) fn description(id: Uuid) -> String {
+    format!("{MINT}{}", id.simple())
+}
 const REVOKE: &str = "revoke-key:";
 pub(crate) const KEY_PENDING: &str = "waiting to resolve a Tailscale enrollment key attempt";
 
 pub(crate) async fn reserve(pool: &PgPool, id: Uuid) -> Result<Option<String>, &'static str> {
-    let attempt = format!("{MINT}{}", Uuid::now_v7().simple());
+    let attempt = description(id);
     let reserved = sqlx::query(
-        "update tailscale_nodes t set ts_hostname = $2 from resources own, resources vm
+        "update tailscale_nodes t set ts_hostname = $2, node_scoped_key = true from resources own, resources vm
          where t.id = $1 and own.id = t.id and vm.id = t.vm_id and t.ts_hostname is null
            and t.ts_device_id is null and own.deleting_at is null and vm.deleting_at is null",
     )

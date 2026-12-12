@@ -254,3 +254,7 @@ Startup fails if the state directory or private files cannot be secured, or if a
 ### Public Endpoints UI (#747)
 
 Leave the optional hostname blank to let the route API choose the default `<app>-<project>.<apps-domain>` hostname and zone. The API checks zone eligibility and hostname conflicts on create. The dialog displays any refusal inline and preserves the user's input. A project zone picker and preflight are deferred by the issue decision.
+
+### Tailscale node key tracking on removal (#741)
+
+New enrollment attempts use a node-scoped key description, recorded by `node_scoped_key`, so removal can revoke a dispatched but unused key. Legacy nodes with an enrollment checkpoint and no such marker fail closed: their random key descriptions cannot be associated with the node after dispatch. An operator must resolve those keys before removal; the provider does not infer ownership from a shared tag. Network enrollment must set the marker only when it uses the same key description.
