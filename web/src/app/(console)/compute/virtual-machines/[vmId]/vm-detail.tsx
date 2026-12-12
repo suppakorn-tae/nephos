@@ -33,6 +33,7 @@ import {
 import { LoadError, ReasonPanel, VmStatusBadge } from '../vm-status';
 import { useLiveRefresh } from '../use-live-refresh';
 import { Volumes } from '../../../storage/block-volumes/volumes';
+import { SnapshotsSection } from '../../../storage/snapshots/snapshots-section';
 import { MakePublic } from './make-public';
 import { TailscaleButton } from './tailscale';
 import { ResizePanel } from './resize-panel';
@@ -324,6 +325,15 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
           <Overview vm={vm} />
           <VmMetricsPanel projectId={projectId} vmId={vmId} />
           <Volumes machineId={vmId} />
+          {projectId && vm.project_id === projectId && vm.id === vmId ? (
+            <SnapshotsSection
+              key={`${projectId}:${vmId}`}
+              projectId={projectId}
+              vmId={vmId}
+              canEdit={actionable}
+              running={consoleReady}
+            />
+          ) : null}
         </>
       ) : null}
 
