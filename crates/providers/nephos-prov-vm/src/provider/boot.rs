@@ -15,7 +15,12 @@ impl VmProvider {
         now: OffsetDateTime,
     ) -> Result<Outcome> {
         let input = self.cloud_init_input(ctx, r, row).await?;
-        if cloud_init_applied(&input, vm) {
+        let update = if row.restore_snapshot_id.is_some() {
+            crate::cloudinit::restore_cloud_init_update(&input, vm)
+        } else {
+            (!cloud_init_applied(&input, vm)).then(|| cloud_init_update(&input))
+        };
+        let Some(update) = update else {
             ensure_true(
                 r,
                 ConditionType::Configured,
@@ -27,7 +32,7 @@ impl VmProvider {
                 name: "cloud-init",
                 outcome: StepOutcome::Skipped,
             }));
-        }
+        };
         if input.install_tailscale {
             let expected = format!("vendor={TAILSCALE_VOLUME}");
             if vm
@@ -56,7 +61,6 @@ impl VmProvider {
                 ));
             }
         }
-        let update = cloud_init_update(&input);
         ctx.pve.set_vm_config(row.status.vmid, &update).await?;
         ensure_true(
             r,
@@ -317,6 +321,14 @@ impl VmProvider {
         // task checkpoint so a dead task is not waited on forever.
         if condition_true(r, &ConditionType::Ready) {
             return row::set_task_upid(&ctx.pool, r.id.as_uuid(), None).await;
+        }
+        if row::load(&ctx.pool, r.id.as_uuid())
+            .await?
+            .is_some_and(|row| row.restore_snapshot_id.is_some())
+        {
+            self.delete_inner(ctx, r.id.as_uuid()).await?;
+            crate::gateway_bump::bump_gateway(&ctx.pool, r.spec.subnet_id).await;
+            return Ok(());
         }
         let vmid = r.status.vmid;
         let cloned = condition_true(r, &ConditionType::Cloned);

@@ -116,7 +116,10 @@ pub fn cloud_init(input: &CloudInitInput) -> (BTreeMap<String, String>, Vec<Stri
 
 /// The [`VmConfigUpdate`] a `set_vm_config` call carries.
 pub fn cloud_init_update(input: &CloudInitInput) -> VmConfigUpdate {
-    let (set, delete) = cloud_init(input);
+    config_update(cloud_init(input))
+}
+
+fn config_update((set, delete): (BTreeMap<String, String>, Vec<String>)) -> VmConfigUpdate {
     let mut update = VmConfigUpdate::new();
     for (key, value) in set {
         update = update.set(&key, value);
@@ -127,15 +130,30 @@ pub fn cloud_init_update(input: &CloudInitInput) -> VmConfigUpdate {
     update
 }
 
-/// Whether the (freshly read) VM config already carries the requested
-/// cloud-init: every key is set to the same text and every removal is done.
+/// Whether the update would be empty when applied to the observed config.
 pub fn cloud_init_applied(input: &CloudInitInput, vm: &Vm) -> bool {
-    let (set, delete) = cloud_init(input);
-    // Proxmox never echoes `cipassword`, so it cannot be compared.
+    matches_config(&cloud_init(input), vm)
+}
+
+fn matches_config((set, delete): &(BTreeMap<String, String>, Vec<String>), vm: &Vm) -> bool {
+    // Proxmox masks the configured password.
     set.iter()
         .filter(|(key, _)| key.as_str() != "cipassword")
-        .all(|(key, value)| vm.config_str(key).as_deref() == Some(value.as_str()))
+        .all(|(key, value)| vm.config_str(key).as_ref() == Some(value))
         && delete.iter().all(|key| !vm.config.contains_key(key))
+}
+
+/// The restore uses the new QEMU name as the cloud-init hostname.
+pub(crate) fn restore_cloud_init_update(input: &CloudInitInput, vm: &Vm) -> Option<VmConfigUpdate> {
+    let (mut set, mut delete) = cloud_init(input);
+    set.remove("hostname");
+    set.insert("ipconfig0".into(), "ip=dhcp".into());
+    if input.ssh_keys.is_empty() {
+        delete.push("sshkeys".into());
+    }
+    delete.retain(|key| vm.config.contains_key(key));
+    let config = (set, delete);
+    (!matches_config(&config, vm)).then(|| config_update(config))
 }
 
 #[cfg(test)]

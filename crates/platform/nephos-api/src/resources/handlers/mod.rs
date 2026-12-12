@@ -176,7 +176,7 @@ fn store_for<'a>(state: &'a AppState, kind: &str) -> ApiResult<&'a dyn KindSpecS
 }
 
 /// Maps the unique-name violation to `409` and a missing project to `404`.
-fn name_error(e: sqlx::Error) -> ApiError {
+pub(super) fn name_error(e: sqlx::Error) -> ApiError {
     let db = e.as_database_error();
     if db.is_some_and(|d| d.is_foreign_key_violation()) {
         return Error::NotFound.into();
@@ -219,7 +219,7 @@ async fn insert_operation(
 /// the operation. A job already queued for the resource keeps its place but
 /// takes the newest operation id and is due now; the engine owns the rules
 /// ([`nephos_engine::reconcile::request_reconcile`]) and is woken on commit.
-async fn enqueue_reconcile(
+pub(super) async fn enqueue_reconcile(
     conn: &mut sqlx::PgConnection,
     resource_id: Uuid,
     operation_id: Uuid,

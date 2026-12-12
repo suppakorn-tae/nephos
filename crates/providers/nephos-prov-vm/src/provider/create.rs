@@ -41,7 +41,10 @@ impl VmProvider {
         let mac = crate::mac::MacAddress::from_uuid(id);
         let mut can_retry = true;
         loop {
-            let request = row.spec.placement_request()?;
+            let mut request = row.spec.placement_request()?;
+            if let Some(snapshot) = row.restore_snapshot_id {
+                request.pinned_host = Some(restore::source_host(&ctx.pool, row, snapshot).await?);
+            }
             let candidates = nephos_store::hosts::candidates(&ctx.pool, overhead_mib).await?;
             let placement = nephos_sched::place(
                 &candidates,
@@ -56,8 +59,11 @@ impl VmProvider {
             }
         }
         r.spec = row.spec.clone();
-        let ip = crate::gateway_bump::allocate_and_bump(&ctx.pool, id, row.spec.subnet_id).await?;
-        row.status.private_ip = Some(ip.to_string());
+        if row.status.private_ip.is_none() {
+            let ip =
+                crate::gateway_bump::allocate_and_bump(&ctx.pool, id, row.spec.subnet_id).await?;
+            row.status.private_ip = Some(ip.to_string());
+        }
         r.status = row.status.clone();
         ensure_true(
             r,
@@ -68,7 +74,7 @@ impl VmProvider {
         debug!(
             host = ?row.status.host_id,
             storage = ?row.status.boot_storage_id,
-            %ip,
+            ip = ?row.status.private_ip,
             "placed the VM"
         );
         Ok(Outcome::Progress(Step {
@@ -156,7 +162,7 @@ impl VmProvider {
     }
 
     /// Records the clone as done (the VM must be visible by then).
-    async fn cloned(
+    pub(super) async fn cloned(
         &self,
         ctx: &VmCtx,
         r: &mut Resource<VmSpec, VmStatus>,
@@ -240,7 +246,12 @@ impl VmProvider {
             disk: disk.as_ref(),
             config: &vm.config,
         };
-        match configure_diff(&input) {
+        let diff = if row.restore_snapshot_id.is_some() {
+            crate::configure::restore_diff(&input)
+        } else {
+            configure_diff(&input)
+        };
+        match diff {
             Some(diff) => {
                 let mut update = VmConfigUpdate::new();
                 for (key, value) in diff {

@@ -106,7 +106,7 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
                     .to_owned(),
             ),
         ),
-        Error::Device(_) => (e.to_string(), None),
+        Error::SnapshotRestore(_) | Error::Device(_) => (e.to_string(), None),
         Error::BackupMissing { .. } => (
             "Proxmox finished the backup but lists no backup file for it".to_owned(),
             Some("check the backup storage and try again".to_owned()),

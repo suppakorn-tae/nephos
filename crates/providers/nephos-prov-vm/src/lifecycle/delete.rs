@@ -36,15 +36,15 @@ impl VmProvider {
             let mut tx = ctx.pool.begin().await?;
             // Serialize submissions and prevent new attachment references
             // while the volume provider verifies and detaches the current set.
-            let vm: Option<(i32, Option<String>, Option<String>)> = sqlx::query_as(
-                "select v.vmid, v.pve_task_upid, h.pve_node
+            let vm: Option<(i32, Option<String>, Option<String>, bool)> = sqlx::query_as(
+                "select v.vmid, v.pve_task_upid, h.pve_node, v.restore_snapshot_id is not null
                  from virtual_machines v left join hosts h on h.id = v.host_id
                  where v.id = $1 for update of v",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((vmid, checkpoint, placed_node)) = vm else {
+            let Some((vmid, checkpoint, placed_node, restored)) = vm else {
                 return Ok(());
             };
             let guest_vmid = u32::try_from(vmid).map_err(|_| Error::BadRowValue {
@@ -52,6 +52,15 @@ impl VmProvider {
                 value: vmid.to_string(),
             })?;
 
+            if let Some(upid) = checkpoint.as_deref()
+                && restored
+                && task_kind(upid) == Some("qmclone")
+            {
+                match ctx.pve.wait_task(&Upid::parse(upid)?, TASK_WAIT).await {
+                    Ok(()) | Err(pve_client::Error::TaskFailed { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let volumes = if let Some(checkpoint) =
                 checkpoint.filter(|upid| task_kind(upid) == Some("qmdestroy"))
             {
@@ -67,7 +76,31 @@ impl VmProvider {
                 }
                 nephos_prov_volume::VmDeleteVolumes::load(&mut tx, id, guest_vmid).await?
             } else {
-                let guest = ctx.pve.find_vm(guest_vmid).await?;
+                let guest = if restored {
+                    ctx.pve.find_snapshot_clone(guest_vmid, id).await?
+                } else {
+                    ctx.pve.find_vm(guest_vmid).await?
+                };
+                if restored && guest.is_none() {
+                    // PVE records a qmclone task under its source VMID,
+                    // before the destination is visible in the pool.
+                    let source: Option<(i32, String)> = sqlx::query_as(
+                        "select src.vmid, h.pve_node from virtual_machines dest
+                         join snapshots s on s.id = dest.restore_snapshot_id
+                         join virtual_machines src on src.id = s.vm_id
+                         join hosts h on h.id = src.host_id where dest.id = $1",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some((source, node)) = source {
+                        let source = u32::try_from(source)
+                            .map_err(|_| Error::SnapshotRestore("invalid source VMID"))?;
+                        if ctx.pve.node_has_active_tasks(&node, source).await? {
+                            return Err(Error::ActiveDeleteTask(source));
+                        }
+                    }
+                }
                 let node = guest
                     .as_ref()
                     .map(|vm| vm.node.as_str())
@@ -98,7 +131,7 @@ impl VmProvider {
                     tx.commit().await?;
                     continue;
                 }
-                if !volumes.is_empty()
+                if (restored || !volumes.is_empty())
                     && ctx.pve.vmid_occupancy(guest_vmid).await? != pve_client::VmidOccupancy::Free
                 {
                     return Err(Error::UnconfirmedDestroy(guest_vmid));

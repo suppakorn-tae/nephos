@@ -136,6 +136,7 @@ async fn device_pins_vm_to_its_host() {
     )
     .expect("valid resource");
     let row = VmRow {
+        restore_snapshot_id: None,
         id: vm_id,
         name: "vm-1".to_owned(),
         spec: r.spec.clone(),
@@ -210,6 +211,7 @@ async fn device_on_other_host_is_refused() {
     )
     .expect("valid resource");
     let row = VmRow {
+        restore_snapshot_id: None,
         id: vm_id,
         name: "vm-1".to_owned(),
         spec: r.spec.clone(),
@@ -321,6 +323,7 @@ async fn no_attached_device_is_skipped() {
     )
     .expect("valid resource");
     let row = VmRow {
+        restore_snapshot_id: None,
         id: vm_id,
         name: "vm-1".to_owned(),
         spec: r.spec.clone(),

@@ -201,12 +201,21 @@ impl VmProvider {
 
         // Step 2: clone the template.
         if !condition_true(r, &ConditionType::Cloned) {
+            if let Some(snapshot) = row.restore_snapshot_id {
+                return self
+                    .step_restore_clone(ctx, r, &mut row, snapshot, now)
+                    .await;
+            }
             return self.step_clone(ctx, r, &mut row, now).await;
         }
 
         // From here on the VM exists in Proxmox; a missing read is an error,
         // never a silent recreation (architecture, "known object, gone").
-        let Some(vm) = ctx.pve.find_vm(row.status.vmid).await? else {
+        let vm = match row.restore_snapshot_id {
+            Some(_) => ctx.pve.find_snapshot_clone(row.status.vmid, row.id).await?,
+            None => ctx.pve.find_vm(row.status.vmid).await?,
+        };
+        let Some(vm) = vm else {
             return Err(Error::VmGone {
                 vmid: row.status.vmid,
             });
@@ -235,6 +244,20 @@ impl VmProvider {
             return self.step_cloud_init(ctx, r, &mut row, &vm, now).await;
         }
 
+        if row.restore_snapshot_id.is_some() && !condition_true(r, &ConditionType::Ready) {
+            // The restore finishes stopped. Its new NIC and cloud-init config
+            // are in place before any subsequent start operation.
+            ensure_true(
+                r,
+                ConditionType::Ready,
+                Some("snapshot restored".into()),
+                now,
+            );
+            row::set_power(&ctx.pool, row.id, VmPowerState::Stopped).await?;
+            r.status.power_state = VmPowerState::Stopped;
+            r.phase = Phase::Ready;
+            return Ok(Outcome::Done);
+        }
         self.step_after_configured(ctx, r, &mut row, now, &status)
             .await
     }
@@ -312,6 +335,7 @@ impl VmProvider {
 mod boot;
 mod create;
 mod errors;
+mod restore;
 pub(crate) use errors::{transient, user_message};
 
 #[cfg(test)]

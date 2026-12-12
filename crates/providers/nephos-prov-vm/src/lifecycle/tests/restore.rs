@@ -1,0 +1,222 @@
+//! Reconcile a snapshot restore through the guarded client and test its rollback.
+
+use super::*;
+use nephos_core::condition::ConditionType;
+use nephos_core::provider::Provider as _;
+use sqlx::PgPool;
+
+const CLONE: &str = "/nodes/node-1/qemu/10002/clone";
+const CLONE_TASK: &str = "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:10002:nephos@pve!panel:";
+
+async fn seed_restore(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    let (dest, _) = seed_vm(pool).await;
+    let source = Uuid::now_v7();
+    sqlx::query(
+        "insert into resources (id, project_id, kind, name)
+                 select $1, project_id, kind, 'source' from resources where id = $2",
+    )
+    .bind(source)
+    .bind(dest)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("insert into vmids (vmid, purpose) values (10002, 'vm')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into virtual_machines (id, vmid, subnet_id, host_id, image_build_id,
+         boot_storage_class_id, boot_storage_id, vcpu, memory_mib, boot_disk_gib, mac_address,
+         login_user, private_ip)
+         select $1, 10002, subnet_id, host_id, image_build_id, boot_storage_class_id,
+         boot_storage_id, vcpu, memory_mib, boot_disk_gib, '02:00:00:00:00:02', login_user,
+         '172.16.5.3' from virtual_machines where id = $2",
+    )
+    .bind(source)
+    .bind(dest)
+    .execute(pool)
+    .await
+    .unwrap();
+    let snapshot: Uuid = sqlx::query_scalar(
+        "insert into snapshots (vm_id, pve_name) values ($1, 'recovery') returning id",
+    )
+    .bind(source)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("update virtual_machines set restore_snapshot_id = $2, desired_power = 'stopped' where id = $1")
+        .bind(dest).bind(snapshot).execute(pool).await.unwrap();
+    (dest, source, snapshot)
+}
+
+fn source_pve(f: &FakePve, source: Uuid) {
+    pool_member(f, 10002);
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type":"cluster","name":"example","quorate":1}]),
+    )
+    .on("GET", "/cluster/nextid", json!(10001))
+    .on(
+        "GET",
+        "/nodes/node-1/qemu/10002/config",
+        json!({"tags":TAG,"description":format!("nephos-uid-{source}")}),
+    )
+    .on(
+        "GET",
+        "/nodes/node-1/qemu/10002/snapshot/recovery/config",
+        json!({"tags":TAG,"description":format!("nephos-uid-{source}"),"cores":2,"memory":4096,
+                   "scsi0":"local-lvm:vm-10002-disk-0,size=20G",
+                   "ide2":"local-lvm:vm-10002-cloudinit,media=cdrom"}),
+    );
+}
+
+#[tokio::test]
+async fn restore_checks_reserved_vmid_after_a_lost_reply_and_configures_only_the_copy() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let (dest, source, snapshot) = seed_restore(db.pool()).await;
+    let (f, addr) = FakePve::start().await;
+    source_pve(&f, source);
+    // The clone succeeded, but the response body was lost.
+    f.on_status("POST", CLONE, 200, Value::Null);
+    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let mut r = stopped_resource(dest);
+
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Wait(..)
+    ));
+    assert_eq!(f.mutation_count(), 1);
+    let clone = &f.mutations()[0];
+    assert_eq!(clone.path, CLONE);
+    for field in [
+        "newid=10001",
+        "full=1",
+        "pool=nephos",
+        "snapname=recovery",
+        &format!("description=nephos-uid-{dest}"),
+    ] {
+        assert!(
+            clone.body.split('&').any(|value| value == field),
+            "{}",
+            clone.body
+        );
+    }
+
+    f.on(
+        "GET",
+        "/pools/nephos",
+        json!({"members":[
+            {"vmid":10001,"type":"qemu","node":NODE}, {"vmid":10002,"type":"qemu","node":NODE}
+        ]}),
+    );
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/config",
+        json!({"tags":TAG,"description":format!("nephos-uid-{dest}")}),
+    );
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Progress(_)
+    ));
+    assert!(r.condition(&ConditionType::Cloned).is_some());
+    assert_eq!(f.mutation_count(), 1);
+
+    vm_config(&f, 10001);
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/config",
+        json!({"tags":TAG,"description":format!("nephos-uid-{dest}")}),
+    )
+    .on("GET", "/nodes/node-1/storage/local-lvm/content", json!([]))
+    .on("PUT", "/nodes/node-1/qemu/10001/config", Value::Null);
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Progress(_)
+    ));
+    let configure = &f.mutations()[1];
+    assert_eq!(configure.path, "/nodes/node-1/qemu/10001/config");
+    assert!(configure.body.contains("net0="));
+    let mac = crate::MacAddress::from_uuid(dest)
+        .to_string()
+        .to_ascii_uppercase();
+    f.on("GET", "/nodes/node-1/qemu/10001/config", json!({
+        "name":"web-1", "cores":2, "memory":4096, "cpu":"x86-64-v3", "hotplug":"1",
+        "net0":format!("virtio={mac},bridge=nxsub1"), "description":format!("nephos-uid-{dest}"),
+        "tags":format!("{TAG};nephos-uid-{dest}"),
+    }));
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Progress(_)
+    ));
+    assert!(r.condition(&ConditionType::Configured).is_some());
+    assert!(f.mutations()[2].body.contains("ipconfig0=ip%3Ddhcp"));
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Done
+    ));
+    assert_eq!(r.phase, Phase::Ready);
+    assert_eq!(r.status.power_state, VmPowerState::Stopped);
+    assert!(
+        f.mutations()
+            .iter()
+            .all(|request| request.path == CLONE
+                || request.path == "/nodes/node-1/qemu/10001/config")
+    );
+    let untouched: bool = sqlx::query_scalar(
+        "select exists (select 1 from snapshots s join virtual_machines v on v.id = s.vm_id
+         where s.id = $1 and v.id = $2 and s.pve_name = 'recovery' and v.vmid = 10002
+         and host(v.private_ip) = '172.16.5.3')",
+    )
+    .bind(snapshot)
+    .bind(source)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(untouched);
+}
+
+#[tokio::test]
+async fn restore_failure_releases_the_vmid_address_and_quota_reservation() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let (dest, source, snapshot) = seed_restore(db.pool()).await;
+    let (f, addr) = FakePve::start().await;
+    source_pve(&f, source);
+    f.on("POST", CLONE, json!(CLONE_TASK)).on(
+        "GET",
+        &format!("/nodes/{NODE}/tasks/{CLONE_TASK}/status"),
+        json!({"status":"stopped","exitstatus":"clone failed"}),
+    );
+    active_tasks(&f, 10001, json!([]));
+    active_tasks(&f, 10002, json!([]));
+    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let mut r = stopped_resource(dest);
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Wait(..)
+    ));
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Failed(_)
+    ));
+
+    let (allocated, counts_quota, original_snapshot): (bool, bool, bool) = sqlx::query_as(
+        "select exists (select 1 from vmids where vmid = 10001),
+                exists (select 1 from virtual_machines where id = $1),
+                exists (select 1 from snapshots where id = $2 and vm_id = $3)",
+    )
+    .bind(dest)
+    .bind(snapshot)
+    .bind(source)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(!allocated && !counts_quota && original_snapshot);
+    assert_eq!(f.mutation_count(), 1);
+}

@@ -32,6 +32,8 @@ use crate::AppState;
 
 mod errors;
 mod handlers;
+mod restore;
+pub use restore::{__path_restore_vm_snapshot, RestoreSnapshotRequest, restore_vm_snapshot};
 
 pub use errors::SnapshotError;
 pub use handlers::{
@@ -109,6 +111,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(SNAPSHOT_PATH, delete(delete_vm_snapshot))
         .route(SNAPSHOT_ROLLBACK_PATH, post(rollback_vm_snapshot))
+        .route(
+            "/api/projects/{id}/vm/{vm}/snapshots/{snapshot}/restore",
+            post(restore_vm_snapshot),
+        )
         .layer(middleware::from_fn_with_state(
             state,
             crate::auth::resolve_caller,
