@@ -16,6 +16,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 mod agent_join;
+mod key_attempt;
 
 const POLL: Duration = Duration::from_secs(10);
 
@@ -163,12 +164,18 @@ async fn reconcile(
     }
     let hostname = format!("nephos-{}", id.simple());
     let client = ctx.client(&machine).await?;
+    let checkpoint = machine.ts_hostname.as_deref();
+    if let Some(wait) = key_attempt::recover(&ctx.pool, id, &client, checkpoint).await? {
+        return Ok(Some(wait));
+    }
     let devices = client
         .list_devices()
         .await
         .map_err(|_| "cannot list Tailscale devices")?;
     if let Some(device) = matching_device(&devices, &hostname, &machine.device_tag)? {
-        record_device(&ctx.pool, id, device).await?;
+        if !record_device(&ctx.pool, id, device, checkpoint).await? {
+            return Ok(Some(DEVICE_PENDING));
+        }
         status.install_pid = None;
         status.join_pid = None;
         return Ok(None);
@@ -192,38 +199,22 @@ async fn reconcile(
         return Ok(Some(reason));
     }
 
-    // Commit the chosen hostname before handing off a credential. Without a
-    // device ID this is a dispatch reservation, including after a lost reply.
-    let reserved = sqlx::query(
-        "update tailscale_nodes t set ts_hostname = $2 from resources own, resources vm
-         where t.id = $1 and own.id = t.id and vm.id = t.vm_id and t.ts_hostname is null
-           and t.ts_device_id is null and own.deleting_at is null and vm.deleting_at is null",
-    )
-    .bind(id)
-    .bind(&hostname)
-    .execute(&ctx.pool)
-    .await
-    .map_err(|_| DB_ERROR)?;
-    if reserved.rows_affected() == 0 {
+    let Some(attempt) = key_attempt::reserve(&ctx.pool, id).await? else {
         return Ok(Some(DEVICE_PENDING));
-    }
-    status.install_pid = None;
-    match agent_join::dispatch(&ctx.pve, vmid, &client, &hostname, &machine.device_tag).await {
-        Ok(pid) => status.join_pid = pid,
-        Err(reason) => {
-            // No guest exec was attempted, so a new reconcile can safely try again.
-            sqlx::query(
-                "update tailscale_nodes set ts_hostname = null
-                         where id = $1 and ts_hostname = $2 and ts_device_id is null",
-            )
-            .bind(id)
-            .bind(&hostname)
-            .execute(&ctx.pool)
-            .await
-            .map_err(|_| DB_ERROR)?;
-            return Err(reason);
-        }
-    }
+    };
+    let Some(key) = key_attempt::mint(
+        &ctx.pool,
+        id,
+        &client,
+        &machine.device_tag,
+        &attempt,
+        &hostname,
+    )
+    .await?
+    else {
+        return Ok(Some(key_attempt::KEY_PENDING));
+    };
+    status.join_pid = agent_join::dispatch(&ctx.pve, vmid, &hostname, key).await;
     Ok(Some(DEVICE_PENDING))
 }
 
@@ -258,7 +249,12 @@ fn matching_device<'a>(
     }
 }
 
-async fn record_device(pool: &PgPool, id: Uuid, device: &Device) -> Result<(), &'static str> {
+async fn record_device(
+    pool: &PgPool,
+    id: Uuid,
+    device: &Device,
+    checkpoint: Option<&str>,
+) -> Result<bool, &'static str> {
     let ip = device
         .addresses
         .iter()
@@ -267,22 +263,17 @@ async fn record_device(pool: &PgPool, id: Uuid, device: &Device) -> Result<(), &
         .ok_or("the Tailscale device has no valid tailnet address")?;
     sqlx::query(
         "update tailscale_nodes set ts_device_id = $2, ts_hostname = $3, tailnet_ip = $4::inet
-         where id = $1 and (ts_device_id is null or ts_device_id = $2)",
+         where id = $1 and ts_device_id is null and ts_hostname is not distinct from $5",
     )
     .bind(id)
     .bind(&device.id)
     .bind(&device.hostname)
     .bind(ip.to_string())
+    .bind(checkpoint)
     .execute(pool)
     .await
     .map_err(|_| DB_ERROR)
-    .and_then(|result| {
-        if result.rows_affected() == 1 {
-            Ok(())
-        } else {
-            Err(DB_ERROR)
-        }
-    })
+    .map(|result| result.rows_affected() == 1)
 }
 
 #[cfg(test)]

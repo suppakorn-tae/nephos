@@ -1,8 +1,7 @@
 //! Prepares the guest and hands a one-time key to Tailscale on stdin.
 
 use pve_client::{AgentExec, PveClient};
-use time::{Duration, OffsetDateTime};
-use ts_client::TsClient;
+use ts_client::AuthKey;
 
 use crate::{DEVICE_PENDING, TsnodeStatus};
 
@@ -69,25 +68,16 @@ pub(crate) async fn prepare(
 pub(crate) async fn dispatch(
     pve: &PveClient,
     vmid: u32,
-    client: &TsClient,
     hostname: &str,
-    tag: &str,
-) -> Result<Option<u64>, &'static str> {
-    let key = client
-        .create_auth_key(tag)
-        .await
-        .map_err(|_| "cannot mint a Tailscale enrollment key")?;
-    let now = OffsetDateTime::now_utc();
-    if key.expires <= now || key.expires > now + Duration::hours(1) || key.key.is_empty() {
-        return Err("Tailscale returned an unusable enrollment key");
-    }
+    key: AuthKey,
+) -> Option<u64> {
     let script = format!(
         "{PROBE}\nexec tailscale up --auth-key=file:/dev/stdin --hostname=\"$1\" --ssh=false --accept-dns=false --timeout=60s >/dev/null 2>&1"
     );
     let exec = AgentExec::new(["sh", "-c", &script, "nephos-tailscale", hostname]).input(key.key);
     // A lost exec response may mean the key is already in use. Discovery
     // remains authoritative and the reservation prevents another dispatch.
-    Ok(pve.agent_exec(vmid, &exec).await.ok())
+    pve.agent_exec(vmid, &exec).await.ok()
 }
 
 pub(crate) async fn observe_join(

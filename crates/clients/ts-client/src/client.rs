@@ -139,19 +139,8 @@ impl TsClient {
         url: Url,
         body: Option<&Value>,
     ) -> Result<Response> {
-        let request = |token: &str| {
-            let builder = self
-                .http
-                .request(method.clone(), url.clone())
-                .bearer_auth(token);
-            match body {
-                Some(body) => builder.json(body),
-                None => builder,
-            }
-        };
-
         let token = self.access_token().await?;
-        let response = send(request(&token)).await?;
+        let response = self.send_authenticated(&method, &url, body, &token).await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
@@ -159,11 +148,40 @@ impl TsClient {
 
         self.invalidate(&token).await;
         let token = self.access_token().await?;
-        let response = send(request(&token)).await?;
+        let response = self.send_authenticated(&method, &url, body, &token).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             self.invalidate(&token).await;
         }
         Ok(response)
+    }
+
+    /// Submit a non-idempotent request without replaying it on auth failure.
+    pub(crate) async fn authenticated_request_once(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+    ) -> Result<Response> {
+        let token = self.access_token().await?;
+        self.send_authenticated(&method, &url, body, &token).await
+    }
+
+    async fn send_authenticated(
+        &self,
+        method: &Method,
+        url: &Url,
+        body: Option<&Value>,
+        token: &str,
+    ) -> Result<Response> {
+        let builder = self
+            .http
+            .request(method.clone(), url.clone())
+            .bearer_auth(token);
+        let builder = match body {
+            Some(body) => builder.json(body),
+            None => builder,
+        };
+        send(builder).await
     }
 
     async fn invalidate(&self, rejected: &str) {

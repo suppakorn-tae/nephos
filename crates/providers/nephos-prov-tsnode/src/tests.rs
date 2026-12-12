@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{StatusCode, Uri},
+    http::{Method, StatusCode, Uri},
 };
 use nephos_store::{Database, TestDatabase};
 use serde_json::{Value, json};
@@ -43,10 +43,16 @@ struct Mock {
     mint: usize,
     installs: usize,
     joins: usize,
+    live_key: Option<String>,
+    descriptions: Vec<String>,
+    hide_key: bool,
+    lose_create_response: bool,
+    lose_revoke_response: bool,
 }
 
 async fn upstream(
     State(mock): State<Arc<Mutex<Mock>>>,
+    method: Method,
     uri: Uri,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
@@ -64,16 +70,46 @@ async fn upstream(
             };
             json!({"devices":devices})
         }
-        "/api/v2/tailnet/example.com/keys" => {
+        "/api/v2/tailnet/example.com/keys" if method == Method::GET => {
+            if mock.live_key.is_some() && !mock.hide_key {
+                json!({"keys":[{"id":"key-id"}]})
+            } else {
+                json!({"keys":[]})
+            }
+        }
+        "/api/v2/tailnet/example.com/keys/key-id" if method == Method::GET => {
+            json!({"id":"key-id","description":mock.live_key.as_ref().unwrap()})
+        }
+        "/api/v2/tailnet/example.com/keys/key-id" if method == Method::DELETE => {
+            let existed = mock.live_key.take().is_some();
+            let status = if std::mem::take(&mut mock.lose_revoke_response) {
+                StatusCode::BAD_GATEWAY
+            } else if existed {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            return (status, Json(Value::Null));
+        }
+        "/api/v2/tailnet/example.com/keys" if method == Method::POST => {
             assert!(mock.agent);
-            assert_eq!(mock.installs, 1);
+            assert!(mock.installs > mock.mint);
+            assert!(mock.live_key.is_none(), "two keys would be live");
             let key: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(key["expirySeconds"], 3600);
             assert_eq!(
                 key["capabilities"]["devices"]["create"],
                 json!({"reusable":false,"ephemeral":false,"preauthorized":true,"tags":[TAG]})
             );
+            let description = key["description"].as_str().unwrap().to_owned();
+            assert!(description.starts_with("nephos-tsnode-"));
+            assert!(!mock.descriptions.contains(&description));
+            mock.descriptions.push(description.clone());
+            mock.live_key = Some(description);
             mock.mint += 1;
+            if std::mem::take(&mut mock.lose_create_response) {
+                return (StatusCode::BAD_GATEWAY, Json(Value::Null));
+            }
             let expiry = OffsetDateTime::now_utc() + time::Duration::minutes(55);
             json!({"id":"key-id","key":KEY,"expires":expiry.format(&Rfc3339).unwrap()})
         }
@@ -101,7 +137,7 @@ async fn upstream(
             assert!(mock.agent);
             assert!(!commands.iter().any(|value| value.contains(KEY)));
             assert!(!uri.to_string().contains(KEY));
-            if mock.mint == 0 {
+            if fields.iter().all(|(name, _)| name == "command") {
                 assert!(commands[2].contains("https://tailscale.com/install.sh"));
                 assert!(fields.iter().all(|(name, _)| name == "command"));
                 mock.installs += 1;
@@ -118,6 +154,7 @@ async fn upstream(
                 assert_eq!(inputs[0].0, "input-data");
                 assert_eq!(inputs[0].1, KEY);
                 mock.joins += 1;
+                assert!(mock.live_key.take().is_some());
                 return (StatusCode::BAD_GATEWAY, Json(json!({"message":KEY})));
             }
         }
@@ -203,13 +240,12 @@ async fn seed(pool: &PgPool, secrets: &SecretStore) -> (Uuid, Uuid) {
     (node, vm)
 }
 
-#[tokio::test]
-async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_key() {
+async fn fixture() -> Option<(TestDatabase, TsnodeCtx, Uuid, Arc<Mutex<Mock>>)> {
     let test = match TestDatabase::new().await {
         Ok(test) => test,
         Err(error) if std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none() => {
             eprintln!("test Postgres unavailable: {error}");
-            return;
+            return None;
         }
         Err(error) => panic!("test Postgres unavailable: {error}"),
     };
@@ -225,6 +261,11 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
         mint: 0,
         installs: 0,
         joins: 0,
+        live_key: None,
+        descriptions: vec![],
+        hide_key: false,
+        lose_create_response: false,
+        lose_revoke_response: false,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -238,6 +279,15 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
         pve,
         api_base: Some(format!("{url}/api/v2/")),
     };
+    Some((test, ctx, id, mock))
+}
+
+#[tokio::test]
+async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_key() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    let hostname = format!("nephos-{}", id.simple());
     let mut status = TsnodeStatus::default();
     let logs = LogWriter::default();
     let writer = logs.clone();
@@ -284,7 +334,7 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
         "select ts_device_id, ts_hostname, host(tailnet_ip) from tailscale_nodes where id = $1",
     )
     .bind(id)
-    .fetch_one(db.pool())
+    .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert_eq!(recorded, ("n-123".into(), hostname, "100.64.0.5".into()));
@@ -295,7 +345,7 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
          join secrets s on s.id = c.oauth_secret_id where t.id = $1",
     )
     .bind(id)
-    .fetch_one(db.pool())
+    .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert!(!status_json.contains(KEY));
@@ -304,6 +354,61 @@ async fn joins_after_ping_and_recovers_lost_exec_response_without_resending_the_
     let logs = logs.0.lock().unwrap();
     assert!(!logs.is_empty());
     assert!(!String::from_utf8_lossy(&logs).contains(KEY));
+}
+
+#[tokio::test]
+async fn lost_key_creation_response_revokes_before_another_key_can_be_minted() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    {
+        let mut mock = mock.lock().unwrap();
+        mock.agent = true;
+        mock.lose_create_response = true;
+        mock.hide_key = true;
+        mock.lose_revoke_response = true;
+    }
+    let mut status = TsnodeStatus::default();
+    assert!(matches!(
+        reconcile(&ctx, id, &mut status).await,
+        Ok(Some(_))
+    ));
+    assert_eq!(
+        reconcile(&ctx, id, &mut status).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+
+    // Recover from the database alone. An empty list cannot release the attempt.
+    let mut status = TsnodeStatus::default();
+    assert_eq!(
+        reconcile(&ctx, id, &mut status).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+    assert_eq!(mock.lock().unwrap().mint, 1);
+    mock.lock().unwrap().hide_key = false;
+    for _ in 0..3 {
+        // Match the description, attempt DELETE, then confirm its 404 after
+        // the lost DELETE response. No create is allowed in these steps.
+        assert_eq!(
+            reconcile(&ctx, id, &mut status).await,
+            Ok(Some(key_attempt::KEY_PENDING))
+        );
+        let mock = mock.lock().unwrap();
+        assert_eq!((mock.mint, mock.joins), (1, 0));
+    }
+    assert!(mock.lock().unwrap().live_key.is_none());
+
+    assert!(matches!(
+        reconcile(&ctx, id, &mut status).await,
+        Ok(Some(_))
+    ));
+    assert_eq!(
+        reconcile(&ctx, id, &mut status).await,
+        Ok(Some(DEVICE_PENDING))
+    );
+    let mock = mock.lock().unwrap();
+    assert_eq!((mock.mint, mock.joins), (2, 1));
+    assert_ne!(mock.descriptions[0], mock.descriptions[1]);
 }
 
 #[test]
