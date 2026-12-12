@@ -87,7 +87,7 @@ impl Fixture {
 
     fn disks(vmid: u32) -> Result<Vec<String>, String> {
         let result = Self::ssh(&format!(
-            "pvesh get /nodes/{NODE}/storage/{STORAGE}/content --vmid {vmid} --output-format json"
+            "timeout -k 5s 10s pvesh get /nodes/{NODE}/storage/{STORAGE}/content --vmid {vmid} --output-format json"
         ))?;
         let disks: Vec<Value> = serde_json::from_str(&result).map_err(|error| error.to_string())?;
         disks
@@ -204,17 +204,21 @@ impl Fixture {
     }
 
     async fn cleanup(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
         if let Some(task) = &self.task {
-            self.settle_task(task).await?;
+            record(
+                &mut errors,
+                "settle recorded task",
+                self.settle_task(task).await,
+            );
         }
         // Also check workers whose submission response was lost. An imgdel
         // worker identifies a volume by `owner@storage`, not a bare VMID.
-        let output = Self::ssh(&format!(
-            "pvesh get /nodes/{NODE}/tasks --source active --output-format json"
-        ))?;
-        let active: Vec<Value> =
-            serde_json::from_str(&output).map_err(|error| error.to_string())?;
-        for entry in active {
+        let active = Self::ssh(&format!(
+            "timeout -k 5s 10s pvesh get /nodes/{NODE}/tasks --source active --output-format json"
+        ))
+        .and_then(|output| serde_json::from_str::<Vec<Value>>(&output).map_err(|e| e.to_string()));
+        for entry in record(&mut errors, "list active tasks", active).unwrap_or_default() {
             let id = entry["id"].as_str().unwrap_or_default();
             if [
                 GUEST.to_string(),
@@ -223,31 +227,86 @@ impl Fixture {
             ]
             .iter()
             .any(|candidate| candidate == id)
+                && let Some(upid) = record(
+                    &mut errors,
+                    "parse active task",
+                    Upid::parse(entry["upid"].as_str().unwrap_or_default())
+                        .map_err(|e| e.to_string()),
+                )
+                && self.task.as_ref() != Some(&upid)
             {
-                let upid = Upid::parse(entry["upid"].as_str().unwrap_or_default())
-                    .map_err(|error| error.to_string())?;
-                self.settle_task(&upid).await?;
+                record(
+                    &mut errors,
+                    "settle active task",
+                    self.settle_task(&upid).await,
+                );
             }
         }
-        // A failed import can leave an orphan disk even without a guest config.
-        // Destroy the guest first so there cannot be any remaining attachment.
-        Self::ssh(&format!(
-            "if qm status {GUEST} >/dev/null 2>&1; then
-                 if qm status {GUEST} | grep -qx 'status: running'; then qm stop {GUEST}; fi
-                 qm destroy {GUEST} --purge 1 --destroy-unreferenced-disks 1
-             fi
-             seed=$(pvesm path {SEED}); rm -f \"$seed\""
-        ))?;
+
+        // Continue after worker or guest cleanup failures. Both IDs and the
+        // seed were checked vacant before setup on this disposable node.
+        let guest_vacant =
+            format!("timeout -k 5s 10s pvesh get /cluster/nextid --vmid {GUEST} >/dev/null 2>&1");
+        let steps = [
+            (
+                "stop guest",
+                format!(
+                    "if ! {guest_vacant} &&
+                    ! timeout -k 5s 10s qm status {GUEST} | grep -qx 'status: stopped'; then
+                     timeout -k 5s 25s qm stop {GUEST}
+                 fi"
+                ),
+            ),
+            (
+                "destroy guest",
+                format!(
+                    "if ! {guest_vacant}; then
+                     timeout -k 5s 25s qm destroy {GUEST} --purge 1 --destroy-unreferenced-disks 1
+                 fi"
+                ),
+            ),
+            (
+                "remove seed",
+                format!(r#"seed=$(timeout -k 5s 10s pvesm path {SEED}); rm -f "$seed""#),
+            ),
+        ];
+        for (step, command) in steps {
+            retry_cleanup(&mut errors, step, &command).await;
+        }
+
         for vmid in [GUEST, OWNER] {
-            Self::ssh(&format!("pvesh get /cluster/nextid --vmid {vmid}"))?;
-            for disk in Self::disks(vmid)? {
-                Self::ssh(&format!("pvesm free {disk}"))?;
-            }
-            if !Self::disks(vmid)?.is_empty() {
-                return Err(format!("VMID {vmid} still has disks"));
+            let step = format!("list disks for VMID {vmid}");
+            for disk in record(&mut errors, &step, Self::disks(vmid)).unwrap_or_default() {
+                retry_cleanup(
+                    &mut errors,
+                    &format!("free {disk}"),
+                    &format!("timeout -k 5s 25s pvesm free {disk}"),
+                )
+                .await;
             }
         }
-        Ok(())
+        for vmid in [GUEST, OWNER] {
+            record(
+                &mut errors,
+                &format!("verify VMID {vmid} is vacant"),
+                Self::ssh(&format!(
+                    "timeout -k 5s 10s pvesh get /cluster/nextid --vmid {vmid}"
+                )),
+            );
+            if let Some(disks) = record(
+                &mut errors,
+                &format!("verify disks for VMID {vmid}"),
+                Self::disks(vmid),
+            ) && !disks.is_empty()
+            {
+                errors.push(format!("VMID {vmid} still has disks: {disks:?}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 
     async fn exercise(&mut self) {
@@ -370,6 +429,33 @@ impl Fixture {
         let free = self.client.free_volume_disk(&self.owner).await.unwrap();
         self.wait(free, "free independent volume").await;
         assert!(!self.client.volume_disk_exists(&self.owner).await.unwrap());
+    }
+}
+
+fn record<T>(errors: &mut Vec<String>, step: &str, result: Result<T, String>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            errors.push(format!("{step}: {error}"));
+            None
+        }
+    }
+}
+
+async fn retry_cleanup(errors: &mut Vec<String>, step: &str, command: &str) {
+    for attempt in 1..=3 {
+        if record(
+            errors,
+            &format!("{step} (attempt {attempt})"),
+            Fixture::ssh(command),
+        )
+        .is_some()
+        {
+            break;
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
