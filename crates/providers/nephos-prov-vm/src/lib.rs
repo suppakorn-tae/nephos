@@ -41,6 +41,7 @@ pub mod lifecycle;
 pub mod mac;
 mod provider;
 pub mod row;
+pub mod snapshots;
 pub mod spec;
 
 pub use cloudinit::{
@@ -53,6 +54,7 @@ pub use gateway_bump::VmAddressReservation;
 pub(crate) use lifecycle::sync_power_state;
 pub use mac::MacAddress;
 pub use row::VmRow;
+pub use snapshots::{PveSnapshots, RollbackOutcome, SnapshotSpec, VmSnapshots};
 pub use spec::{CpuType, DesiredPower, VmPowerState, VmSpec, VmStatus};
 
 use std::time::Duration;

@@ -1389,6 +1389,73 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vm/{vm}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/vm/{vm}/snapshots` the snapshots Nephos took of
+         *     one Virtual Machine (each covers its attached volumes), oldest first.
+         */
+        get: operations["list_vm_snapshots"];
+        put?: never;
+        /**
+         * `POST /api/projects/{id}/vm/{vm}/snapshots` take a snapshot of one
+         *     Virtual Machine, with or without its memory state (RAM). Answers `201`
+         *     once Proxmox finished; the name must be free on this Virtual Machine.
+         */
+        post: operations["create_vm_snapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/vm/{vm}/snapshots/{snapshot}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/projects/{id}/vm/{vm}/snapshots/{snapshot}` remove one
+         *     snapshot; a snapshot already gone in Proxmox is a clean success, so the
+         *     route is safe to run twice.
+         */
+        delete: operations["delete_vm_snapshot"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/vm/{vm}/snapshots/{snapshot}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/projects/{id}/vm/{vm}/snapshots/{snapshot}/rollback` roll one
+         *     Virtual Machine back to a snapshot. A running Virtual Machine is stopped
+         *     first and the answer says so (`stopped_first`, `message`).
+         */
+        post: operations["rollback_vm_snapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vpcs": {
         parameters: {
             query?: never;
@@ -1895,6 +1962,24 @@ export interface components {
              * @description vCPUs; omit or `null` for `flex` (custom sizes).
              */
             vcpu?: number | null;
+        };
+        /**
+         * @description The body of the take route: the snapshot name, whether to include the
+         *     Virtual Machine's memory state (RAM) and an optional description.
+         */
+        CreateSnapshotRequest: {
+            /** @description A human-readable description. */
+            description?: string | null;
+            /**
+             * @description The snapshot name: 2-40 characters, a letter first, then letters,
+             *     digits, `-` or `_`.
+             */
+            name: string;
+            /**
+             * @description Include the memory state (RAM); `false` or unset takes a disk-only
+             *     snapshot. Only meaningful while the Virtual Machine runs.
+             */
+            vmstate?: boolean | null;
         };
         /** @description Body of `POST /api/images/sources`. */
         CreateSourceRequest: {
@@ -2828,6 +2913,26 @@ export interface components {
             updated_at: string;
         };
         /**
+         * @description What a roll back did. `stopped_first` is `true` when the Virtual Machine
+         *     was running and had to be stopped before the roll back; `message` says so.
+         */
+        RollbackView: {
+            /** @description What happened, in user words; it says so when the VM was stopped. */
+            message: string;
+            /**
+             * Format: uuid
+             * @description The snapshot's id.
+             */
+            snapshot: string;
+            /** @description Whether the Virtual Machine was running and had to be stopped first. */
+            stopped_first: boolean;
+            /**
+             * Format: uuid
+             * @description The Virtual Machine's id.
+             */
+            vm: string;
+        };
+        /**
          * @description One firewall rule as the API reads and writes it. `peer` is an IPv4 CIDR
          *     and `ports` a single port (`"22"`) or an inclusive range (`"8000-8100"`).
          */
@@ -2929,6 +3034,33 @@ export interface components {
              * @description vCPUs; `null` for `flex`.
              */
             vcpu?: number | null;
+        };
+        /** @description One snapshot of a Virtual Machine, as the API returns it. */
+        SnapshotView: {
+            /**
+             * Format: date-time
+             * @description When the snapshot was taken (UTC).
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Who took the snapshot, if still known.
+             */
+            created_by?: string | null;
+            /** @description The description, if any. */
+            description?: string | null;
+            /**
+             * Format: uuid
+             * @description The snapshot's id.
+             */
+            id: string;
+            /** @description The snapshot name in Proxmox. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description The Virtual Machine's id.
+             */
+            vm: string;
         };
         /** @description An image source as the API returns it. */
         SourceView: {
@@ -8218,6 +8350,321 @@ export interface operations {
             };
             /** @description The metrics are not set up */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_vm_snapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The snapshots, oldest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_vm_snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSnapshotRequest"];
+            };
+        };
+        responses: {
+            /** @description The snapshot; Proxmox finished taking it */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot take snapshots */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The Virtual Machine already has a snapshot with this name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The name breaks the Proxmox rule */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox refused or failed the snapshot */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or snapshots are not set up */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The snapshot task is still running on Proxmox */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    delete_vm_snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+                /** @description The snapshot's id */
+                snapshot: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted; Proxmox no longer holds it */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot delete snapshots */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, no such Virtual Machine or snapshot */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox refused or failed the delete */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or snapshots are not set up */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The delete task is still running on Proxmox */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    rollback_vm_snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+                /** @description The snapshot's id */
+                snapshot: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rolled back; `stopped_first` says whether the VM was stopped first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RollbackView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Viewers cannot roll back */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, no such Virtual Machine or snapshot */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The Virtual Machine is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox refused or failed the roll back */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or snapshots are not set up */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The roll back task is still running on Proxmox */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

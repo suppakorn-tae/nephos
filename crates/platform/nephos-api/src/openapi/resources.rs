@@ -18,6 +18,10 @@ use utoipa::OpenApi;
         crate::resources::vpc_firewall::put_firewall,
         crate::vm_metrics::get_vm_metrics,
         crate::vm_guest::get_vm_guest,
+        crate::resources::snapshot::list_vm_snapshots,
+        crate::resources::snapshot::create_vm_snapshot,
+        crate::resources::snapshot::delete_vm_snapshot,
+        crate::resources::snapshot::rollback_vm_snapshot,
         crate::console::open_console,
     ),
     components(schemas(
@@ -45,6 +49,9 @@ use utoipa::OpenApi;
         crate::vm_guest::GuestInterfaceView,
         crate::vm_guest::GuestIpAddressView,
         crate::vm_guest::GuestOsView,
+        crate::resources::snapshot::SnapshotView,
+        crate::resources::snapshot::CreateSnapshotRequest,
+        crate::resources::snapshot::RollbackView,
         crate::console::ConsoleKind,
     ))
 )]

@@ -90,6 +90,11 @@ pub struct AppState {
     /// test installs one; the guest route then connects through the
     /// configured Proxmox connection, and answers `503` when there is none.
     vm_guest: Option<Arc<dyn vm_guest::VmGuestSource>>,
+    /// The snapshot operations source (STO-05): the provider crate runs the
+    /// guarded pve-client calls. `None` until a test installs one; the
+    /// snapshot routes then connect through the configured Proxmox
+    /// connection, and answer `503` when there is none.
+    vm_snapshots: Option<Arc<dyn nephos_prov_vm::VmSnapshots>>,
 }
 
 impl AppState {
@@ -134,6 +139,7 @@ impl AppState {
             tailscale_api_base,
             vm_metrics: None,
             vm_guest: None,
+            vm_snapshots: None,
         }
     }
 
@@ -242,6 +248,31 @@ impl AppState {
         Ok(Arc::new(client))
     }
 
+    /// Overrides the snapshot operations source (tests install a fake).
+    #[must_use]
+    pub fn with_vm_snapshots(mut self, source: Arc<dyn nephos_prov_vm::VmSnapshots>) -> Self {
+        self.vm_snapshots = Some(source);
+        self
+    }
+
+    /// The snapshot source: the installed one, or the provider the configured
+    /// connection builds (the guest route's pattern).
+    /// `SnapshotError::Unavailable` when neither exists.
+    pub(crate) async fn vm_snapshots_source(
+        &self,
+    ) -> Result<Arc<dyn nephos_prov_vm::VmSnapshots>, resources::snapshot::SnapshotError> {
+        if let Some(source) = &self.vm_snapshots {
+            return Ok(source.clone());
+        }
+        let secrets = self
+            .secrets()
+            .ok_or(resources::snapshot::SnapshotError::Unavailable)?;
+        let service = nephos_prov_vm::PveSnapshots::connect(self.db().pool(), secrets)
+            .await
+            .map_err(|_| resources::snapshot::SnapshotError::Unavailable)?;
+        Ok(Arc::new(service))
+    }
+
     async fn adoption_reader(
         &self,
     ) -> Result<Arc<dyn nephos_prov_vm::AdoptionReader>, adoptions::AdoptionError> {
@@ -331,6 +362,7 @@ pub fn router(state: AppState) -> Router {
         .merge(images::router(state.clone()))
         .merge(ip_pools::router(state.clone()))
         .merge(resources::router(state.clone()))
+        .merge(resources::snapshot::router(state.clone()))
         .merge(resources::vpc_firewall::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))

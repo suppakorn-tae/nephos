@@ -5793,6 +5793,439 @@
         }
       }
     },
+    "/api/projects/{id}/vm/{vm}/snapshots": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/vm/{vm}/snapshots` the snapshots Nephos took of\none Virtual Machine (each covers its attached volumes), oldest first.",
+        "operationId": "list_vm_snapshots",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The snapshots, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SnapshotView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`POST /api/projects/{id}/vm/{vm}/snapshots` take a snapshot of one\nVirtual Machine, with or without its memory state (RAM). Answers `201`\nonce Proxmox finished; the name must be free on this Virtual Machine.",
+        "operationId": "create_vm_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSnapshotRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The snapshot; Proxmox finished taking it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot take snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Virtual Machine already has a snapshot with this name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The name breaks the Proxmox rule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox refused or failed the snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or snapshots are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The snapshot task is still running on Proxmox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{id}/vm/{vm}/snapshots/{snapshot}": {
+      "delete": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`DELETE /api/projects/{id}/vm/{vm}/snapshots/{snapshot}` remove one\nsnapshot; a snapshot already gone in Proxmox is a clean success, so the\nroute is safe to run twice.",
+        "operationId": "delete_vm_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "snapshot",
+            "in": "path",
+            "description": "The snapshot's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted; Proxmox no longer holds it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot delete snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, no such Virtual Machine or snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox refused or failed the delete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or snapshots are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The delete task is still running on Proxmox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{id}/vm/{vm}/snapshots/{snapshot}/rollback": {
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`POST /api/projects/{id}/vm/{vm}/snapshots/{snapshot}/rollback` roll one\nVirtual Machine back to a snapshot. A running Virtual Machine is stopped\nfirst and the answer says so (`stopped_first`, `message`).",
+        "operationId": "rollback_vm_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "snapshot",
+            "in": "path",
+            "description": "The snapshot's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rolled back; `stopped_first` says whether the VM was stopped first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollbackView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot roll back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, no such Virtual Machine or snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Virtual Machine is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox refused or failed the roll back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or snapshots are not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The roll back task is still running on Proxmox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vpcs": {
       "get": {
         "tags": [
@@ -7427,6 +7860,33 @@
             ],
             "format": "int32",
             "description": "vCPUs; omit or `null` for `flex` (custom sizes)."
+          }
+        }
+      },
+      "CreateSnapshotRequest": {
+        "type": "object",
+        "description": "The body of the take route: the snapshot name, whether to include the\nVirtual Machine's memory state (RAM) and an optional description.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A human-readable description."
+          },
+          "name": {
+            "type": "string",
+            "description": "The snapshot name: 2-40 characters, a letter first, then letters,\ndigits, `-` or `_`."
+          },
+          "vmstate": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include the memory state (RAM); `false` or unset takes a disk-only\nsnapshot. Only meaningful while the Virtual Machine runs."
           }
         }
       },
@@ -9272,6 +9732,36 @@
           }
         }
       },
+      "RollbackView": {
+        "type": "object",
+        "description": "What a roll back did. `stopped_first` is `true` when the Virtual Machine\nwas running and had to be stopped before the roll back; `message` says so.",
+        "required": [
+          "vm",
+          "snapshot",
+          "stopped_first",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What happened, in user words; it says so when the VM was stopped."
+          },
+          "snapshot": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The snapshot's id."
+          },
+          "stopped_first": {
+            "type": "boolean",
+            "description": "Whether the Virtual Machine was running and had to be stopped first."
+          },
+          "vm": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Virtual Machine's id."
+          }
+        }
+      },
       "RuleView": {
         "type": "object",
         "description": "One firewall rule as the API reads and writes it. `peer` is an IPv4 CIDR\nand `ports` a single port (`\"22\"`) or an inclusive range (`\"8000-8100\"`).",
@@ -9509,6 +9999,52 @@
             ],
             "format": "int32",
             "description": "vCPUs; `null` for `flex`."
+          }
+        }
+      },
+      "SnapshotView": {
+        "type": "object",
+        "description": "One snapshot of a Virtual Machine, as the API returns it.",
+        "required": [
+          "id",
+          "vm",
+          "name",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the snapshot was taken (UTC)."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who took the snapshot, if still known."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The description, if any."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The snapshot's id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The snapshot name in Proxmox."
+          },
+          "vm": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Virtual Machine's id."
           }
         }
       },
