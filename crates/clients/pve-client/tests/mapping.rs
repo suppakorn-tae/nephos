@@ -6,19 +6,29 @@ use common::Fake;
 use pve_client::{ResourceKind, ResourceMapping};
 use serde_json::json;
 
-fn pci(devid: &str, host: &str) -> ResourceMapping {
+fn mapping(kind: ResourceKind, id: &str, node: &str) -> ResourceMapping {
     ResourceMapping {
-        kind: ResourceKind::Pci,
-        devid: devid.to_owned(),
-        host: host.to_owned(),
+        kind,
+        id: id.to_owned(),
+        node: node.to_owned(),
+        description: None,
+        digest: None,
     }
 }
 
-fn usb(devid: &str, host: &str) -> ResourceMapping {
+fn mapping_full(
+    kind: ResourceKind,
+    id: &str,
+    node: &str,
+    description: &str,
+    digest: &str,
+) -> ResourceMapping {
     ResourceMapping {
-        kind: ResourceKind::Usb,
-        devid: devid.to_owned(),
-        host: host.to_owned(),
+        kind,
+        id: id.to_owned(),
+        node: node.to_owned(),
+        description: Some(description.to_owned()),
+        digest: Some(digest.to_owned()),
     }
 }
 
@@ -27,20 +37,31 @@ async fn pci_mappings_are_parsed_per_node() {
     let f = Fake::start().await;
     f.on(
         "GET",
-        "/cluster/pci",
+        "/cluster/mapping/pci",
         json!([
-            {"devid": "pci_0000:06:00.0", "host": "node-1"},
-            {"devid": "pci_0000:02:00.0", "host": "node-2"},
-            {"devid": "pci_0000:03:00.0", "host": "node-1"},
+            {"id": "pci_0000:06:00.0", "map": ["node-1", "node-2"], "description": "GPU", "digest": "abc"},
+            {"id": "pci_0000:02:00.0", "map": ["node-1"]},
         ]),
     );
     let mappings = f.client().pci_mappings().await.unwrap();
     assert_eq!(
         mappings,
         vec![
-            pci("pci_0000:06:00.0", "node-1"),
-            pci("pci_0000:02:00.0", "node-2"),
-            pci("pci_0000:03:00.0", "node-1"),
+            mapping_full(
+                ResourceKind::Pci,
+                "pci_0000:06:00.0",
+                "node-1",
+                "GPU",
+                "abc"
+            ),
+            mapping_full(
+                ResourceKind::Pci,
+                "pci_0000:06:00.0",
+                "node-2",
+                "GPU",
+                "abc"
+            ),
+            mapping(ResourceKind::Pci, "pci_0000:02:00.0", "node-1"),
         ]
     );
     assert!(f.mutations().is_empty());
@@ -51,22 +72,30 @@ async fn usb_mappings_are_parsed_per_node() {
     let f = Fake::start().await;
     f.on(
         "GET",
-        "/cluster/usb",
+        "/cluster/mapping/usb",
         json!([
-            {"devid": "usb0", "host": "node-1"},
-            {"devid": "usb1", "host": "node-2"},
+            {"id": "usb0", "map": ["node-1", "node-1", "node-2"]},
+            {"id": "usb1", "map": ["node-2"]},
         ]),
     );
     let mappings = f.client().usb_mappings().await.unwrap();
-    assert_eq!(mappings, vec![usb("usb0", "node-1"), usb("usb1", "node-2")]);
+    assert_eq!(
+        mappings,
+        vec![
+            mapping(ResourceKind::Usb, "usb0", "node-1"),
+            mapping(ResourceKind::Usb, "usb0", "node-1"),
+            mapping(ResourceKind::Usb, "usb0", "node-2"),
+            mapping(ResourceKind::Usb, "usb1", "node-2"),
+        ]
+    );
     assert!(f.mutations().is_empty());
 }
 
 #[tokio::test]
 async fn empty_mappings_are_returned_empty() {
     let f = Fake::start().await;
-    f.on("GET", "/cluster/pci", json!([]));
-    f.on("GET", "/cluster/usb", json!([]));
+    f.on("GET", "/cluster/mapping/pci", json!([]));
+    f.on("GET", "/cluster/mapping/usb", json!([]));
     assert!(f.client().pci_mappings().await.unwrap().is_empty());
     assert!(f.client().usb_mappings().await.unwrap().is_empty());
     assert!(f.mutations().is_empty());
@@ -77,22 +106,23 @@ async fn malformed_entries_are_skipped() {
     let f = Fake::start().await;
     f.on(
         "GET",
-        "/cluster/pci",
+        "/cluster/mapping/pci",
         json!([
-            {"devid": "pci_0000:06:00.0", "host": "node-1"},
-            {"host": "node-2"},
-            {"devid": "pci_0000:02:00.0"},
+            {"id": "pci_0000:06:00.0", "map": ["node-1"]},
+            {"map": ["node-2"]},
+            {"id": "pci_0000:02:00.0"},
             "not an object",
-            {"devid": "", "host": "node-1"},
-            {"devid": "pci_0000:03:00.0", "host": "node-1"},
+            {"id": "", "map": ["node-1"]},
+            {"id": "pci_0000:03:00.0", "map": []},
+            {"id": "pci_0000:04:00.0", "map": [123, "node-1"]},
         ]),
     );
     let mappings = f.client().pci_mappings().await.unwrap();
     assert_eq!(
         mappings,
         vec![
-            pci("pci_0000:06:00.0", "node-1"),
-            pci("pci_0000:03:00.0", "node-1"),
+            mapping(ResourceKind::Pci, "pci_0000:06:00.0", "node-1"),
+            mapping(ResourceKind::Pci, "pci_0000:04:00.0", "node-1"),
         ]
     );
     assert!(f.mutations().is_empty());
@@ -103,8 +133,8 @@ async fn listings_are_read_only_and_idempotent() {
     let f = Fake::start().await;
     f.on(
         "GET",
-        "/cluster/pci",
-        json!([{"devid": "pci_0000:06:00.0", "host": "node-1"}]),
+        "/cluster/mapping/pci",
+        json!([{"id": "pci_0000:06:00.0", "map": ["node-1"]}]),
     );
     let first = f.client().pci_mappings().await.unwrap();
     let second = f.client().pci_mappings().await.unwrap();
