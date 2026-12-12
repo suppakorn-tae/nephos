@@ -8,6 +8,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nephos-core = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+nephos-store = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

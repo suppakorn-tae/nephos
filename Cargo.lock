@@ -2037,6 +2037,7 @@ dependencies = [
  "ipnet",
  "nephos-api",
  "nephos-engine",
+ "nephos-prov-addon",
  "nephos-prov-gateway",
  "nephos-prov-image",
  "nephos-prov-route",
@@ -2188,6 +2189,13 @@ dependencies = [
 [[package]]
 name = "nephos-prov-addon"
 version = "0.0.0"
+dependencies = [
+ "nephos-core",
+ "nephos-store",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+]
 
 [[package]]
 name = "nephos-prov-gateway"

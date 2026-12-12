@@ -91,6 +91,7 @@ async fn serve() -> anyhow::Result<()> {
     let db = Database::connect(&config.database_url)
         .await
         .context("connect to PostgreSQL; check NEPHOS_DATABASE_URL")?;
+    nephos_prov_addon::seed_builtins(db.pool()).await?;
     if matches!(config.role, Role::All | Role::Worker) {
         tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
     }

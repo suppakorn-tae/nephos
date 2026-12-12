@@ -1,0 +1,16 @@
+{
+  "name": "docker",
+  "icon": "docker",
+  "category": "tool",
+  "version": {
+    "upstream": {
+      "url": "https://download.docker.com/linux/ubuntu/dists/noble/stable/binary-amd64/Packages.gz"
+    }
+  },
+  "scripts": {
+    "ubuntu": {
+      "install": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\ntmp=$(mktemp -d)\ntrap 'rm -rf \"$tmp\"' EXIT\ninstall -d -m 0755 /etc/apt/keyrings\ncurl -fsSL https://download.docker.com/linux/ubuntu/gpg -o \"$tmp/docker.asc\"\ninstall -m 0644 \"$tmp/docker.asc\" /etc/apt/keyrings/docker.asc\nprintf '%s\\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' > /etc/apt/sources.list.d/docker.list\napt-get update\npackage_version=\"5:${version}-1~ubuntu.24.04~noble\"\nDEBIAN_FRONTEND=noninteractive apt-get install -y \"docker-ce=$package_version\" \"docker-ce-cli=$package_version\" containerd.io\n",
+      "verify": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(docker version --format '{{.Server.Version}}') == \"$version\" ]]\n"
+    }
+  }
+}

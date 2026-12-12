@@ -1,0 +1,16 @@
+{
+  "name": "rust",
+  "icon": "rust",
+  "category": "language",
+  "version": {
+    "upstream": {
+      "url": "https://api.github.com/repos/rust-lang/rust/releases"
+    }
+  },
+  "scripts": {
+    "ubuntu": {
+      "install": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(id -u) != 0 ]]\ntmp=$(mktemp -d)\ntrap 'rm -rf \"$tmp\"' EXIT\nexport CARGO_HOME=\"$HOME/.cargo\" RUSTUP_HOME=\"$HOME/.rustup\"\nif [[ ! -x $CARGO_HOME/bin/rustup ]]; then\n    curl -fsSL https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init -o \"$tmp/rustup-init\"\n    chmod +x \"$tmp/rustup-init\"\n    \"$tmp/rustup-init\" -y --profile minimal --default-toolchain none\nfi\n\"$CARGO_HOME/bin/rustup\" toolchain install \"$version\" --profile minimal\n\"$CARGO_HOME/bin/rustup\" default \"$version\"\n",
+      "verify": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ $(id -u) != 0 ]]\nexport CARGO_HOME=\"$HOME/.cargo\" RUSTUP_HOME=\"$HOME/.rustup\"\n[[ $(\"$CARGO_HOME/bin/rustc\" \"+$version\" --version) == \"rustc $version \"* ]]\n"
+    }
+  }
+}

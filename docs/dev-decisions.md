@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-13 — Built-in add-on catalog (#774)
+
+- The server seeds the catalog after database migrations. It uses the JSON manifest format from #773 in the existing `addons.manifest` column. The existing `default_tag` column holds preferred tags for upstream sources.
+- Seeds preserve custom rows with the same name. New built-ins start disabled. A changed built-in manifest clears its test status and disables the entry until it is verified again. An unchanged manifest keeps its test and enablement state.
+- Guest scripts require an exact `NEPHOS_ADDON_VERSION` and currently target Ubuntu 24.04 on x86-64. Node, Python and Rust require a non-root guest user. The NVIDIA entry pins the selected CUDA toolkit and installs the repository's open GPU driver, which must be loaded before verification succeeds.
+
 ## 2026-12-12 — Block volume growth (#665)
 
 - A size PATCH can only maintain or increase the locked desired size. The provider uses the exact backing disk size for the increment and checks that storage's CAP-07 threshold and CAP-09 limit. Pending growth counts against room until Proxmox confirms the size. The realized increment remains reserved until a newer inventory sample.

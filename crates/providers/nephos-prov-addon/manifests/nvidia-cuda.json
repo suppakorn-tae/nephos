@@ -1,0 +1,19 @@
+{
+  "name": "nvidia-cuda",
+  "icon": "nvidia-cuda",
+  "category": "driver",
+  "version": {
+    "upstream": {
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/Packages.gz"
+    }
+  },
+  "scripts": {
+    "ubuntu": {
+      "install": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\n[[ -n $(grep -lx 0x10de /sys/bus/pci/devices/*/vendor) ]]\ntmp=$(mktemp -d)\ntrap 'rm -rf \"$tmp\"' EXIT\nrepo=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64\ncurl -fsSL \"$repo/cuda-keyring_1.1-1_all.deb\" -o \"$tmp/cuda-keyring.deb\"\ndpkg -i \"$tmp/cuda-keyring.deb\"\napt-get update\nseries=${version%.*}\nDEBIAN_FRONTEND=noninteractive apt-get install -y \"linux-headers-$(uname -r)\" nvidia-open \"cuda-toolkit-${series/./-}=$version-1\"\n",
+      "verify": "#!/bin/bash\nset -euo pipefail\nversion=${NEPHOS_ADDON_VERSION:?exact add-on version required}\n[[ $version =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]\n. /etc/os-release\n[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]\nseries=${version%.*}\n[[ $(dpkg-query -W -f='${Version}' \"cuda-toolkit-${series/./-}\") == \"$version-1\" ]]\n\"/usr/local/cuda-$series/bin/nvcc\" --version\nnvidia-smi -L | grep -q '^GPU '\n"
+    }
+  },
+  "devices": [
+    "gpu"
+  ]
+}
