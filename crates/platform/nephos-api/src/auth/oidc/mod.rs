@@ -23,6 +23,7 @@ use crate::AppState;
 
 mod authorize;
 mod callback;
+pub mod group_claims;
 mod providers;
 
 pub const PROVIDERS_PATH: &str = "/api/auth/providers";

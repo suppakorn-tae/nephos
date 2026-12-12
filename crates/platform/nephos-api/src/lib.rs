@@ -124,6 +124,18 @@ impl AppState {
         }
     }
 
+    /// Configures the public URL for testing (overrides `NEPHOS_PUBLIC_URL`).
+    pub fn with_public_url_for_test(mut self, url: String) -> Self {
+        self.public_url = Some(url);
+        self
+    }
+
+    /// Configures the secrets store for testing (overrides `NEPHOS_MASTER_KEY_FILE`).
+    pub fn with_secrets_for_test(mut self, secrets: Option<SecretStore>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
     /// Registers the spec writers of the resource kinds this server serves.
     #[must_use]
     pub fn with_kind_specs(mut self, kind_specs: resources::KindSpecs) -> Self {

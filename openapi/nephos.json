@@ -2864,7 +2864,7 @@
           "auth"
         ],
         "summary": "`GET /api/auth/oidc/callback`.",
-        "description": "Validates the state and the ID token (issuer, audience, subject), then\neither resumes a linked account, creates one when the provider allows it,\nor refuses. The account is linked by `(issuer, sub)` only — e-mail is\nnever used to link accounts (AUTH-07).",
+        "description": "Validates the state and the ID token (issuer, audience, subject), then\neither resumes a linked account, creates one when the provider allows it,\nor refuses. The account is linked by `(issuer, sub)` only — e-mail is\nnever used to link accounts (AUTH-07). Group claims are read from the\nverified ID token only after signature/issuer/audience/expiry/nonce\nverification, and the identity's project grants are reconciled and audited\nin the same transaction that provisions the user. The transaction commits\nbefore the browser session is issued, so grant updates stand even if\nsession issuance fails.",
         "operationId": "callback",
         "parameters": [
           {
@@ -2929,7 +2929,7 @@
             }
           },
           "403": {
-            "description": "The provider is disabled or just-in-time creation is not allowed",
+            "description": "The provider is disabled or JIT creation is not allowed",
             "content": {
               "application/json": {
                 "schema": {

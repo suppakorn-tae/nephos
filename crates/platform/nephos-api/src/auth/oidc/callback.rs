@@ -1,21 +1,28 @@
 //! `GET /api/auth/oidc/callback` — finish an authorization-code flow, validate
-//! the ID token, link or just-in-time create a user, and start a session.
+//! the ID token, link or just-in-time create a user, reconcile group grants,
+//! and start a session.
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Redirect;
 use axum_extra::extract::CookieJar;
 use nephos_store::identity_providers;
+use nephos_store::oidc_project_grants;
 use nephos_store::secrets::SecretId;
 use nephos_store::users;
-use openidconnect::core::{CoreIdTokenClaims, CoreProviderMetadata};
+use openidconnect::core::{
+    CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata,
+};
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, IssuerUrl, RedirectUrl, TokenResponse,
+    AuthorizationCode, ClientId, ClientSecret, IdToken, IssuerUrl, RedirectUrl, TokenResponse,
 };
 use serde::Deserialize;
+use std::borrow::Cow;
 use uuid::Uuid;
 
 use super::authorize::OidcClient;
+use super::group_claims::{GroupClaims, create_user_on_first_login, extract_groups, localized};
 use crate::AppState;
 use crate::auth::Error;
 use crate::auth::error::ErrorView;
@@ -24,14 +31,10 @@ use crate::auth::session;
 /// Query string of `GET /api/auth/oidc/callback`.
 #[derive(Debug, Deserialize)]
 pub struct CallbackQuery {
-    /// The authorization code from the provider.
     pub code: Option<String>,
-    /// The CSRF state returned to us.
     pub state: Option<String>,
-    /// An error returned by the provider, if any.
     #[serde(default)]
     pub error: Option<String>,
-    /// Human-readable description of `error`, if any.
     #[serde(default)]
     pub error_description: Option<String>,
 }
@@ -41,7 +44,12 @@ pub struct CallbackQuery {
 /// Validates the state and the ID token (issuer, audience, subject), then
 /// either resumes a linked account, creates one when the provider allows it,
 /// or refuses. The account is linked by `(issuer, sub)` only — e-mail is
-/// never used to link accounts (AUTH-07).
+/// never used to link accounts (AUTH-07). Group claims are read from the
+/// verified ID token only after signature/issuer/audience/expiry/nonce
+/// verification, and the identity's project grants are reconciled and audited
+/// in the same transaction that provisions the user. The transaction commits
+/// before the browser session is issued, so grant updates stand even if
+/// session issuance fails.
 #[utoipa::path(
     get,
     path = "/api/auth/oidc/callback",
@@ -56,7 +64,7 @@ pub struct CallbackQuery {
         (status = 302, description = "Signed in; redirects to the dashboard"),
         (status = 400, description = "The request cannot be used", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
-        (status = 403, description = "The provider is disabled or just-in-time creation is not allowed", body = ErrorView)
+        (status = 403, description = "The provider is disabled or JIT creation is not allowed", body = ErrorView)
     )
 )]
 pub async fn callback(
@@ -66,12 +74,10 @@ pub async fn callback(
     Query(query): Query<CallbackQuery>,
 ) -> Result<(CookieJar, Redirect), Error> {
     if query.error.is_some() {
-        // The provider refused the sign-in; do not echo its detail.
         return Err(Error::BadRequest(
             "the identity provider refused the sign-in",
         ));
     }
-
     let code = query.code.ok_or(Error::BadRequest(
         "the provider did not return an authorization code",
     ))?;
@@ -89,29 +95,41 @@ pub async fn callback(
     if !provider.enabled {
         return Err(Error::Forbidden);
     }
-
+    // Capture the config as of token verification, so provision_user can
+    // recheck it under the provider lock against any in-flight change.
+    let verified_issuer_url = provider.issuer_url.clone();
+    let verified_client_id = provider.client_id.clone();
+    let verified_groups_claim = provider.groups_claim.clone();
     let client = oidc_client(&state, pool, &provider).await?;
     let redirect_url = redirect_url(&state)?;
 
     // Exchange the authorization code for tokens, proving the PKCE challenge.
-    // The token endpoint is guaranteed by the provider's discovery document.
-    let token_request = client.exchange_code(AuthorizationCode::new(code));
-    let token_response = token_request
+    let token_response = client
+        .exchange_code(AuthorizationCode::new(code))
         .set_pkce_verifier(pending.code_verifier)
-        .set_redirect_uri(std::borrow::Cow::Owned(redirect_url))
+        .set_redirect_uri(Cow::Owned(redirect_url))
         .request_async(&reqwest::Client::new())
         .await
         .map_err(|error| Error::Internal(error.to_string()))?;
-
     let id_token = token_response
         .id_token()
         .ok_or(Error::BadRequest("the provider did not return an ID token"))?;
 
     // Verify the ID token: signature, issuer, audience and the nonce we sent.
+    // Custom claims are used only after this verification passes.
     let verifier = client
         .id_token_verifier()
         .require_issuer_match(true)
         .require_audience_match(true);
+    let id_token: IdToken<
+        GroupClaims,
+        CoreGenderClaim,
+        CoreJweContentEncryptionAlgorithm,
+        CoreJwsSigningAlgorithm,
+    > = id_token
+        .to_string()
+        .parse()
+        .map_err(|error: serde_json::Error| Error::Internal(error.to_string()))?;
     let claims = id_token
         .claims(&verifier, &pending.nonce)
         .map_err(|error| Error::Internal(error.to_string()))?;
@@ -124,30 +142,42 @@ pub async fn callback(
         ));
     }
 
-    // Link by (provider, subject) only — never by e-mail (AUTH-07).
-    let identity =
-        identity_providers::find_identity_by_provider_subject(pool, provider.id, subject).await?;
+    // Group claims are trusted only now, after verification.
+    let groups = extract_groups(claims.additional_claims(), &provider.groups_claim);
 
-    let (user_id, identity_id) = match identity {
-        Some(identity) => {
-            identity_providers::touch_identity(pool, identity.id).await?;
-            (identity.user_id, Some(identity.id))
-        }
-        None => {
-            if !provider.auto_create_users {
-                return Err(Error::Forbidden);
-            }
-            let user_id = create_user_on_first_login(pool, &provider, claims).await?;
-            let identity =
-                identity_providers::create_identity(pool, user_id, provider.id, subject).await?;
-            identity_providers::touch_identity(pool, identity.id).await?;
-            (user_id, Some(identity.id))
-        }
+    let (user_id, identity_id) = match provision_user(
+        pool,
+        provider.id,
+        &verified_issuer_url,
+        &verified_client_id,
+        &verified_groups_claim,
+        provider.auto_create_users,
+        subject,
+        localized(claims.given_name()),
+        localized(claims.family_name()),
+        claims.email().map(|e| e.as_str()),
+        groups,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return Err(error),
     };
 
     let replace = session::cookie_hash(&jar);
-    let cookie =
-        session::start_oidc(&state, user_id, &headers, replace.as_deref(), identity_id).await?;
+    let cookie = match session::start_oidc(
+        &state,
+        user_id,
+        &headers,
+        replace.as_deref(),
+        Some(identity_id),
+    )
+    .await
+    {
+        Ok(cookie) => cookie,
+        Err(Error::NotFound) => return Err(Error::AccountDisabled),
+        Err(error) => return Err(error),
+    };
     users::record_login(pool, user_id).await?;
 
     let target = state
@@ -157,108 +187,95 @@ pub async fn callback(
     Ok((jar.add(cookie), Redirect::to(&target)))
 }
 
-/// Creates a just-in-time user for a first OIDC login (AUTH-03). The user is
-/// named from the ID token's `given_name`/`family_name`, falling back to the
-/// subject, and gets a unique username derived from the subject.
-async fn create_user_on_first_login(
+/// Provisions the user and identity and reconciles the identity's group grants
+/// in one transaction, committing before the caller starts a session.
+///
+/// Locks the provider `FOR NO KEY UPDATE`, rechecks `enabled` and the
+/// issuer/client/claim config used to verify the token, then resolves or
+/// just-in-time creates the linked identity. Locks the user `FOR NO KEY UPDATE`
+/// and rejects a disabled account with 403. Applies the verified groups through
+/// the reconciliation store and audits the diff, then commits.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::explicit_auto_deref)]
+async fn provision_user(
     pool: &sqlx::PgPool,
-    _provider: &identity_providers::Provider,
-    claims: &CoreIdTokenClaims,
-) -> Result<Uuid, Error> {
-    use nephos_store::users::NewUser;
+    provider_id: Uuid,
+    issuer_url: &str,
+    client_id: &str,
+    groups_claim: &Option<String>,
+    auto_create_users: bool,
+    subject: &str,
+    given_name: &str,
+    family_name: &str,
+    email: Option<&str>,
+    groups: Vec<String>,
+) -> Result<(Uuid, Uuid), Error> {
+    let mut tx = pool.begin().await?;
 
-    let given_name = claims
-        .given_name()
-        .and_then(|lc| lc.get(None))
-        .map(|s| s.as_str())
-        .unwrap_or("")
-        .trim();
-    let family_name = claims
-        .family_name()
-        .and_then(|lc| lc.get(None))
-        .map(|s| s.as_str())
-        .unwrap_or("")
-        .trim();
-    let subject = claims.subject().as_str();
-
-    let first_name = if !given_name.is_empty() {
-        given_name.to_owned()
-    } else {
-        "OIDC User".to_owned()
-    };
-    let last_name = if !family_name.is_empty() {
-        family_name.to_owned()
-    } else {
-        subject.to_owned()
-    };
-
-    // A username derived from the subject, lower-cased and sanitized, made
-    // unique.
-    let base: String = subject
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let base = base.trim_matches('-');
-    let base = if base.is_empty()
-        || !base
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_lowercase())
-    {
-        format!("u{base}")
-    } else {
-        base.to_owned()
-    };
-    let username = unique_username(pool, &base).await?;
-
-    // The e-mail is stored as a contact address only; it is never used to
-    // link accounts (AUTH-07).
-    let email = claims.email().map(|e| e.as_str()).map(str::to_owned);
-
-    let user = users::create(
-        pool,
-        None,
-        &NewUser {
-            username,
-            first_name,
-            last_name,
-            email,
-            is_admin: false,
-            password_hash: None, // OIDC-only account: no local password
-            must_change: false,
-        },
-    )
-    .await?;
-    Ok(user.id)
-}
-
-/// A username derived from `base` that does not already exist, appending
-/// `-1`, `-2`, … as needed.
-async fn unique_username(pool: &sqlx::PgPool, base: &str) -> Result<String, Error> {
-    use nephos_store::users::{self, valid_username};
-
-    let mut attempt = 0usize;
-    loop {
-        let candidate = if attempt == 0 {
-            base.to_owned()
-        } else {
-            format!("{base}-{attempt}")
-        };
-        if valid_username(&candidate) && users::find_by_username(pool, &candidate).await?.is_none()
-        {
-            return Ok(candidate);
-        }
-        attempt += 1;
-        if attempt > 1000 {
-            return Err(Error::Internal("could not allocate a username".to_string()));
-        }
+    let provider = oidc_project_grants::lock_provider(&mut *tx, provider_id)
+        .await
+        .map_err(|error| Error::Internal(error.to_string()))?
+        .ok_or(Error::NotFound)?;
+    if !provider.enabled {
+        return Err(Error::Forbidden);
     }
+    if provider.issuer_url != issuer_url
+        || provider.client_id != client_id
+        || provider.groups_claim != *groups_claim
+    {
+        return Err(Error::BadRequest(
+            "the provider configuration changed during sign-in",
+        ));
+    }
+
+    let (user_id, identity_id) = match oidc_project_grants::find_identity_by_provider_subject_in_tx(
+        &mut *tx,
+        provider_id,
+        subject,
+    )
+    .await
+    .map_err(|error| Error::Internal(error.to_string()))?
+    {
+        Some(identity) => {
+            sqlx::query("update user_identities set last_login_at = now() where id = $1")
+                .bind(identity.id)
+                .execute(&mut *tx)
+                .await?;
+            (identity.user_id, identity.id)
+        }
+        None => {
+            if !auto_create_users {
+                return Err(Error::Forbidden);
+            }
+            let user_id =
+                create_user_on_first_login(&mut tx, given_name, family_name, subject, email)
+                    .await?;
+            let identity =
+                oidc_project_grants::insert_identity(&mut *tx, user_id, provider_id, subject)
+                    .await
+                    .map_err(|error| Error::Internal(error.to_string()))?;
+            sqlx::query("update user_identities set last_login_at = now() where id = $1")
+                .bind(identity.id)
+                .execute(&mut *tx)
+                .await?;
+            (user_id, identity.id)
+        }
+    };
+
+    let active: Option<Uuid> = sqlx::query_scalar(
+        "select id from users where id = $1 and disabled_at is null for no key update",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let _ = active.ok_or(Error::AccountDisabled)?;
+
+    oidc_project_grants::reconcile(&mut *tx, identity_id, &groups)
+        .await
+        .map_err(|error| Error::Internal(error.to_string()))?;
+
+    tx.commit().await?;
+    Ok((user_id, identity_id))
 }
 
 /// Builds an OpenID Connect client for `provider`, fetching its discovery
@@ -272,7 +289,6 @@ async fn oidc_client(
         .map_err(|_| Error::BadRequest("invalid issuer URL"))?;
     let client_id = ClientId::new(provider.client_id.clone());
     let client_secret = client_secret_plaintext(state, pool, provider.client_secret_id).await?;
-
     let metadata: CoreProviderMetadata = openidconnect::ProviderMetadata::discover_async(
         issuer_url.clone(),
         &reqwest::Client::new(),
@@ -282,7 +298,6 @@ async fn oidc_client(
     let token_url = metadata.token_endpoint().cloned().ok_or_else(|| {
         Error::Internal("the provider's discovery document has no token endpoint".to_string())
     })?;
-
     let client =
         openidconnect::Client::from_provider_metadata(metadata, client_id, Some(client_secret))
             .set_token_uri(token_url);

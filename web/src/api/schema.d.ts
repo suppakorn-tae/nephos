@@ -735,7 +735,12 @@ export interface paths {
          * @description Validates the state and the ID token (issuer, audience, subject), then
          *     either resumes a linked account, creates one when the provider allows it,
          *     or refuses. The account is linked by `(issuer, sub)` only — e-mail is
-         *     never used to link accounts (AUTH-07).
+         *     never used to link accounts (AUTH-07). Group claims are read from the
+         *     verified ID token only after signature/issuer/audience/expiry/nonce
+         *     verification, and the identity's project grants are reconciled and audited
+         *     in the same transaction that provisions the user. The transaction commits
+         *     before the browser session is issued, so grant updates stand even if
+         *     session issuance fails.
          */
         get: operations["callback"];
         put?: never;
@@ -5572,7 +5577,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The provider is disabled or just-in-time creation is not allowed */
+            /** @description The provider is disabled or JIT creation is not allowed */
             403: {
                 headers: {
                     [name: string]: unknown;
