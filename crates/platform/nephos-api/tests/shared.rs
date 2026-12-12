@@ -123,7 +123,11 @@ impl Api {
         std::fs::write("/tmp/nephos-580-master.key", MASTER_KEY_JSON).ok()?;
         let test = TestDatabase::new().await.ok()?;
         let db = Database::connect(test.url()).await.ok()?;
-        let state = AppState::new(db);
+        let store = nephos_store::secrets::SecretStore::from_json(MASTER_KEY_JSON.as_bytes())
+            .expect("test key file");
+        let state = AppState::new(db)
+            .with_public_url_for_test("http://localhost:9999".to_owned())
+            .with_secrets_for_test(Some(store));
         let pool = state.db().pool().clone();
         Some(Self {
             state,
