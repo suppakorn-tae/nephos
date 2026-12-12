@@ -28,6 +28,7 @@ pub mod resources;
 pub mod sse;
 pub mod ssh_keys;
 mod stats;
+pub mod vm_metrics;
 
 #[cfg(test)]
 mod effective_members_tests;
@@ -80,6 +81,10 @@ pub struct AppState {
     /// The Tailscale API base URL override (`NEPHOS_TAILSCALE_API_BASE`).
     /// `None` uses Tailscale's real API; tests point it at a fake server.
     tailscale_api_base: Option<String>,
+    /// The read-through VM metrics source (MON-01). `None` until a test
+    /// installs one; the metrics route then connects through the configured
+    /// Proxmox connection, and answers `503` when there is none.
+    vm_metrics: Option<Arc<dyn vm_metrics::VmMetricsSource>>,
 }
 
 impl AppState {
@@ -122,6 +127,7 @@ impl AppState {
             cluster_gate: None,
             cloudflare_api_base,
             tailscale_api_base,
+            vm_metrics: None,
         }
     }
 
@@ -180,6 +186,31 @@ impl AppState {
     pub fn with_adoption_reader(mut self, reader: Arc<dyn nephos_prov_vm::AdoptionReader>) -> Self {
         self.adoption_reader = Some(reader);
         self
+    }
+
+    /// Overrides the read-through VM metrics source (tests install a fake).
+    #[must_use]
+    pub fn with_vm_metrics(mut self, source: Arc<dyn vm_metrics::VmMetricsSource>) -> Self {
+        self.vm_metrics = Some(source);
+        self
+    }
+
+    /// The VM metrics source: the installed one, or the Proxmox client the
+    /// configured connection builds (the adoption route's pattern).
+    /// `MetricsError::Unavailable` when neither exists.
+    pub(crate) async fn vm_metrics_source(
+        &self,
+    ) -> Result<Arc<dyn vm_metrics::VmMetricsSource>, vm_metrics::MetricsError> {
+        if let Some(source) = &self.vm_metrics {
+            return Ok(source.clone());
+        }
+        let secrets = self
+            .secrets()
+            .ok_or(vm_metrics::MetricsError::Unavailable)?;
+        let client = nephos_prov_vm::connect_pve(self.db().pool(), secrets)
+            .await
+            .map_err(|_| vm_metrics::MetricsError::Unavailable)?;
+        Ok(Arc::new(client))
     }
 
     async fn adoption_reader(
@@ -263,6 +294,7 @@ pub fn router(state: AppState) -> Router {
         .merge(drift::router(state.clone()))
         .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))
+        .merge(vm_metrics::router(state.clone()))
         .merge(agents::router(state.clone()))
         .merge(connections::router(state.clone()))
         .merge(console::router(state.clone()))
