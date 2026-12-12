@@ -96,14 +96,14 @@ async fn delete_with_client(
         .execute(&mut *lock)
         .await
         .map_err(|_| ())?;
-    let state: (Option<Uuid>, Option<String>, Option<Uuid>) = sqlx::query_as(
+    let state: Option<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as(
         "select cf_connection_id, cf_tunnel_id, cf_tunnel_token_id from vpcs where id = $1",
     )
     .bind(vpc)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|_| ())?;
-    if state == (None, None, None) {
+    if matches!(state, None | Some((None, None, None))) {
         return Ok(());
     }
     let secrets = ctx.secrets.as_ref().ok_or(())?;

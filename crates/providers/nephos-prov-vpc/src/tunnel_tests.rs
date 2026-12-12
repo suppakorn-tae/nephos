@@ -159,6 +159,19 @@ async fn assert_tunnel_stored(already_exists: bool) {
 }
 
 #[tokio::test]
+async fn delete_succeeds_when_vpc_row_was_never_created() {
+    use crate::tests::{FakeSdn, make_ctx, resource, setup_db};
+
+    let Some((_db, pool)) = setup_db().await else {
+        return;
+    };
+    let mut ctx = make_ctx(Box::new(FakeSdn::new()));
+    ctx.pool = Some(pool);
+
+    delete(&ctx, &resource()).await.unwrap();
+}
+
+#[tokio::test]
 async fn delete_retries_after_partial_progress_and_preserves_foreign_records() {
     use crate::tests::{FakeSdn, insert_vpc_rows, make_ctx, resource, setup_db};
     use axum::{
