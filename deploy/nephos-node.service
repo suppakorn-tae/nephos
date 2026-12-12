@@ -1,5 +1,5 @@
 # nephos-node: the Nephos host agent (AD-03). Install as /etc/systemd/system/nephos-node.service.
-# Install the host ARP probe tool first: apt-get install iputils-arping
+# Install the host ARP probe tools first: apt-get install iputils-arping strace
 # Enrol once before starting:  nephos-node enrol --panel-url https://cloud.example.com \
 #   --hostname node-1 --pve-node node-1   (token via --token-file, '-' for stdin)
 [Unit]

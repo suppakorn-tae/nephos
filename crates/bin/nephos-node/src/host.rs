@@ -72,11 +72,8 @@ impl Host for RealHost {
                 "arping requires the fixed DAD probe arguments and no stdin",
             )));
         }
-        let mut command = Command::new(program);
+        let mut command = host_command(program);
         command.args(args);
-        if program == "arping" {
-            command.env("LC_ALL", "C");
-        }
         let (output, input_result) = run_command(command, stdin, COMMAND_TIMEOUT).map_err(spawn)?;
 
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -99,6 +96,29 @@ impl Host for RealHost {
             stderr,
         })
     }
+}
+
+fn host_command(program: &str) -> Command {
+    if program != "arping" {
+        return Command::new(program);
+    }
+
+    // iputils consumes SIGINT, SIGQUIT and SIGTERM through signalfd and can
+    // then emit a normal DAD status and summary. Trace reads of that descriptor
+    // to stderr, which the probe classifier requires to be empty.
+    let mut command = Command::new("/usr/bin/strace");
+    command
+        .args([
+            "--kill-on-exit",
+            "-qq",
+            "--signal=none",
+            "--trace=read",
+            "--trace-path=anon_inode:[signalfd]",
+            "--",
+            "/usr/bin/arping",
+        ])
+        .env("LC_ALL", "C");
+    command
 }
 
 fn run_command(
@@ -328,9 +348,13 @@ mod tests {
 
     #[test]
     fn refuses_a_program_not_on_the_list() {
-        let error = RealHost.run("sh", &["-V"], None).unwrap_err();
-        assert!(matches!(error, HostError::Spawn { program, source }
-            if program == "sh" && source.kind() == io::ErrorKind::InvalidInput));
+        for program in ["sh", "strace"] {
+            let error = RealHost.run(program, &["-V"], None).unwrap_err();
+            assert!(
+                matches!(error, HostError::Spawn { program: rejected, source }
+                if rejected == program && source.kind() == io::ErrorKind::InvalidInput)
+            );
+        }
     }
 
     #[test]

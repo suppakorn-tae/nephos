@@ -75,8 +75,8 @@ pub(crate) fn probe_address(host: &dyn Host, interface: &str, address: Ipv4Addr)
         }
     };
 
-    // iputils DAD can return 0 even when no packet was sent, and 1 for
-    // runtime errors as well as replies. Require evidence of a completed probe.
+    // Require a normal DAD summary and empty stderr. RealHost also reports
+    // signals handled by arping on stderr, even when the status appears clean.
     if output.stderr.is_empty() {
         let responses = summary_count(&output.stdout, "Received ", "response(s)");
         match (output.success, responses) {

@@ -56,3 +56,18 @@ impl Host for FakeHost {
         script.responses.pop_front().expect("unexpected host call")
     }
 }
+
+#[test]
+fn arping_is_traced_for_signals_consumed_before_exit() {
+    let command = host_command("arping");
+    assert_eq!(command.get_program(), "/usr/bin/strace");
+    assert!(command.get_args().eq([
+        "--kill-on-exit",
+        "-qq",
+        "--signal=none",
+        "--trace=read",
+        "--trace-path=anon_inode:[signalfd]",
+        "--",
+        "/usr/bin/arping",
+    ]));
+}
