@@ -1,0 +1,362 @@
+//! Exercises the provider with migrated Postgres and a stateful Proxmox mock.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Form, FromRequest, Request, State};
+use axum::response::Json;
+use nephos_store::{Database, TestDatabase};
+use pve_client::Config;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::*;
+
+type FormFields = BTreeMap<String, String>;
+
+#[derive(Default)]
+struct Firewall {
+    groups: BTreeMap<String, Vec<FormFields>>,
+    sets: BTreeMap<String, BTreeMap<String, FormFields>>,
+    writes: Vec<(String, String)>,
+}
+
+async fn mock_pve(State(state): State<Arc<Mutex<Firewall>>>, request: Request) -> Json<Value> {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let form = if matches!(method.as_str(), "POST" | "PUT") {
+        Form::<FormFields>::from_request(request, &())
+            .await
+            .unwrap()
+            .0
+    } else {
+        FormFields::new()
+    };
+    let mut state = state.lock().unwrap();
+    let suffix = path.strip_prefix("/api2/json/cluster/firewall/").unwrap();
+    let parts: Vec<_> = suffix.split('/').collect();
+    if method != "GET" {
+        state.writes.push((method.to_string(), suffix.to_owned()));
+    }
+    let data = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["groups"]) => json!(
+            state
+                .groups
+                .keys()
+                .map(|name| json!({"group": name}))
+                .collect::<Vec<_>>()
+        ),
+        ("POST", ["groups"]) => {
+            assert!(
+                state
+                    .groups
+                    .insert(form["group"].clone(), Vec::new())
+                    .is_none()
+            );
+            Value::Null
+        }
+        ("DELETE", ["groups", group]) => {
+            assert!(state.groups.remove(*group).unwrap().is_empty());
+            Value::Null
+        }
+        ("GET", ["groups", group]) => json!(
+            state.groups[*group]
+                .iter()
+                .enumerate()
+                .map(|(pos, rule)| {
+                    let mut rule = json!(rule);
+                    rule["pos"] = json!(pos);
+                    rule
+                })
+                .collect::<Vec<_>>()
+        ),
+        ("POST", ["groups", group]) => {
+            assert!(!form.contains_key("pos"));
+            state.groups.get_mut(*group).unwrap().insert(0, form);
+            Value::Null
+        }
+        ("PUT", ["groups", group, pos]) => {
+            let rule = &mut state.groups.get_mut(*group).unwrap()[pos.parse::<usize>().unwrap()];
+            for (field, value) in form {
+                if field == "delete" {
+                    for removed in value.split(',') {
+                        rule.remove(removed);
+                    }
+                } else {
+                    rule.insert(field, value);
+                }
+            }
+            Value::Null
+        }
+        ("DELETE", ["groups", group, pos]) => {
+            state
+                .groups
+                .get_mut(*group)
+                .unwrap()
+                .remove(pos.parse::<usize>().unwrap());
+            Value::Null
+        }
+        ("GET", ["ipset"]) => json!(
+            state
+                .sets
+                .keys()
+                .map(|name| json!({"name": name}))
+                .collect::<Vec<_>>()
+        ),
+        ("POST", ["ipset"]) => {
+            assert!(
+                state
+                    .sets
+                    .insert(form["name"].clone(), BTreeMap::new())
+                    .is_none()
+            );
+            Value::Null
+        }
+        ("GET", ["ipset", name]) => json!(state.sets[*name].values().collect::<Vec<_>>()),
+        ("POST", ["ipset", name]) => {
+            assert!(
+                state
+                    .sets
+                    .get_mut(*name)
+                    .unwrap()
+                    .insert(form["cidr"].clone(), form)
+                    .is_none()
+            );
+            Value::Null
+        }
+        ("DELETE", ["ipset", name, addr]) => {
+            assert!(state.sets.get_mut(*name).unwrap().remove(*addr).is_some());
+            Value::Null
+        }
+        ("DELETE", ["ipset", name]) => {
+            let peer = format!("+dc/{name}");
+            assert!(!state.groups.values().flatten().any(|rule| {
+                ["source", "dest"]
+                    .iter()
+                    .any(|field| rule.get(*field) == Some(&peer))
+            }));
+            assert!(state.sets.remove(*name).unwrap().is_empty());
+            Value::Null
+        }
+        _ => panic!("unexpected request {method} {path}"),
+    };
+    Json(json!({"data": data}))
+}
+
+async fn fixture(db: &TestDatabase) -> (SecgroupCtx, Arc<Mutex<Firewall>>, Uuid) {
+    let pool = Database::connect(db.url()).await.unwrap().pool().clone();
+    let project = sqlx::query_scalar("insert into projects (name) values ('test') returning id")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let state = Arc::new(Mutex::new(Firewall::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new()
+        .fallback(mock_pve)
+        .with_state(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = Config::new(&format!("http://{addr}"), "test@pve!test", "fixture").unwrap();
+    let pve = PveClient::new(config).unwrap();
+    (SecgroupCtx { pool, pve }, state, project)
+}
+
+async fn group(ctx: &SecgroupCtx, project: Uuid, name: &str) -> (Uuid, String) {
+    let id = Uuid::now_v7();
+    let pve = format!("ng{:016x}", id.as_u128() as u64);
+    sqlx::query("insert into resources (id, project_id, kind, name) values ($1,$2,'secgroup',$3)")
+        .bind(id)
+        .bind(project)
+        .bind(name)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into security_groups (id,pve_group) values ($1,$2)")
+        .bind(id)
+        .bind(&pve)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    (id, pve)
+}
+
+#[tokio::test]
+async fn creates_once_then_converges_on_rule_edits_and_delete() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    sqlx::query(
+        "insert into security_group_rules
+           (security_group_id, position, direction, action, protocol, peer_cidr, port_range)
+         values ($1, 0, 'in', 'accept', 'tcp', '10.10.40.0/24', '[22,24)'),
+                ($1, 1, 'in', 'drop', 'any', null, null)",
+    )
+    .bind(id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    ctx.apply(id).await.unwrap();
+    ctx.apply(id).await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        assert_eq!(state.writes.len(), 3);
+        let rules = &state.groups[&name];
+        assert_eq!(rules[0]["source"], "10.10.40.0/24");
+        assert_eq!(rules[0]["dport"], "22:23");
+        assert_eq!(rules[1]["action"], "DROP");
+    }
+    sqlx::query(
+        "update security_group_rules set protocol = 'icmp', peer_cidr = null, port_range = null
+         where security_group_id = $1 and position = 0",
+    )
+    .bind(id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update security_group_rules set direction = 'out', action = 'reject'
+         where security_group_id = $1 and position = 1",
+    )
+    .bind(id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    ctx.apply(id).await.unwrap();
+    let writes = pve.lock().unwrap().writes.len();
+    ctx.apply(id).await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        assert_eq!(state.writes.len(), writes);
+        let rules = &state.groups[&name];
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["proto"], "icmp");
+        assert!(!rules[0].contains_key("source"));
+        assert!(!rules[0].contains_key("dport"));
+        assert_eq!(rules[1]["type"], "out");
+        assert_eq!(rules[1]["action"], "REJECT");
+    }
+    ctx.remove(id).await.unwrap();
+    ctx.remove(id).await.unwrap();
+    assert!(pve.lock().unwrap().groups.is_empty());
+}
+
+async fn member(pool: &PgPool, project: Uuid, peer: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "with vpc as (
+           insert into resources (project_id, kind, name) values ($1, 'vpc', 'test-vpc') returning id
+         ), vpc_spec as (
+           insert into vpcs (id, vrf_vni, sdn_zone) select id, 101, 'nxtest' from vpc returning id
+         ), subnet as (
+           insert into resources (project_id, kind, name, parent_id)
+           select $1, 'subnet', 'test-subnet', id from vpc_spec returning id, parent_id
+         ), subnet_spec as (
+           insert into subnets (id, vpc_id, cidr, vni, vnet_id)
+           select id, parent_id, '10.10.40.0/24', 102, 'nxsub' from subnet returning id
+         ), release as (
+           insert into image_releases (distro, release, display_name)
+           values ('ubuntu', 'test', 'test') returning id
+         ), build as (
+           insert into image_builds (release_id, serial, reason)
+           select id, '1', 'manual' from release returning id
+         ), storage as (
+           insert into storage_classes (name) values ('test') returning id
+         ), vmid as (
+           insert into vmids (vmid, purpose) values (10001, 'vm') returning vmid
+         ), vm as (
+           insert into resources (project_id, kind, name)
+           values ($1, 'vm', 'test-vm') returning id
+         ), vm_spec as (
+           insert into virtual_machines (id, vmid, subnet_id, image_build_id, boot_storage_class_id,
+                                         vcpu, memory_mib, boot_disk_gib, mac_address, private_ip, login_user)
+           select vm.id, vmid.vmid, subnet_spec.id, build.id, storage.id, 1, 512, 10,
+                  '02:00:00:00:00:01', '10.10.40.10', 'ubuntu'
+           from vm, vmid, subnet_spec, build, storage returning id
+         )
+         insert into vm_security_groups (vm_id, security_group_id)
+         select id, $2 from vm_spec returning vm_id",
+    ).bind(project).bind(peer).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, owner) = group(&ctx, project, "owner").await;
+    let (peer, peer_name) = group(&ctx, project, "peer").await;
+    sqlx::query(
+        "insert into security_group_rules (security_group_id, position, direction, protocol, peer_group_id)
+         values ($1, 0, 'in', 'tcp', $2), ($1, 1, 'out', 'udp', $2),
+                ($1, 2, 'in', 'icmp', null)",
+    ).bind(id).bind(peer).execute(&ctx.pool).await.unwrap();
+    ctx.apply(peer).await.unwrap();
+    ctx.apply(id).await.unwrap();
+    let set = {
+        let state = pve.lock().unwrap();
+        let (set, entries) = state.sets.iter().next().unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(state.groups[&owner][0]["source"], format!("+dc/{set}"));
+        assert_eq!(state.groups[&owner][1]["dest"], format!("+dc/{set}"));
+        set.clone()
+    };
+    let member = member(&ctx.pool, project, peer).await;
+    ctx.refresh_membership().await.unwrap();
+    assert!(pve.lock().unwrap().sets[&set].contains_key("10.10.40.10"));
+    sqlx::query("update virtual_machines set private_ip = '10.10.40.11' where id = $1")
+        .bind(member)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    ctx.refresh_membership().await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        assert_eq!(
+            state.sets[&set]
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["10.10.40.11"]
+        );
+    }
+    sqlx::query("delete from vm_security_groups where vm_id = $1")
+        .bind(member)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    ctx.refresh_membership().await.unwrap();
+    assert!(pve.lock().unwrap().sets[&set].is_empty());
+
+    sqlx::query("alter table vm_security_groups rename to unavailable_memberships")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(outcome(ctx.apply(id).await), Outcome::Wait(_, _)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    sqlx::query("alter table unavailable_memberships rename to vm_security_groups")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    sqlx::query("update resources set deleting_at = now(), phase = 'deleting' where id = $1")
+        .bind(peer)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    ctx.remove(peer).await.unwrap();
+    sqlx::query("delete from resources where id = $1")
+        .bind(peer)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let writes = pve.lock().unwrap().writes.len();
+    ctx.apply(id).await.unwrap();
+    ctx.refresh_membership().await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        assert_eq!(state.writes.len(), writes);
+        assert!(!state.groups.contains_key(&peer_name));
+        assert!(state.sets.is_empty());
+        assert_eq!(state.groups[&owner].len(), 1);
+        assert!(!state.groups[&owner][0].contains_key("source"));
+    }
+}

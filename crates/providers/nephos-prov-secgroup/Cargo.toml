@@ -11,8 +11,17 @@ publish = false
 async-trait = { workspace = true }
 ipnet = { workspace = true }
 nephos-core = { workspace = true }
+nephos-store.workspace = true
+pve-client.workspace = true
 serde_json = { workspace = true }
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 uuid = { workspace = true }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

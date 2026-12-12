@@ -338,8 +338,8 @@ that a change was requested. The resource phase shows reconciliation progress.
 
 ### Security group peer reconciliation (#877)
 
-The worker registers `secgroup` with a no-op provider. API intake stays disabled
-until #724 implements firewall reconciliation.
+The prerequisite registered a no-op `secgroup` provider. It deferred API
+intake to #724, which implements firewall reconciliation.
 
 For #724, resolve group peers from a complete snapshot of live groups in the
 rule owner's project and the current IPv4 addresses of their attached member
@@ -355,3 +355,23 @@ referencing firewall rules before its IP set is removed. This matches the
 becoming unrestricted. Reconcile affected rule owners before finalizing deletion
 while reverse references are still available. Retry a failed snapshot read and
 reserve removal for absence confirmed by a successful read.
+
+### Security group firewall implementation (#724)
+
+The provider uses the stored `ng` identity and reads the subtype rule rows
+directly so a peer deletion's foreign-key cascade is authoritative. Rule
+markers use direction and position because the spec store replaces rule row
+IDs on edit. New Proxmox rules go at the front, so the provider keeps an
+ordered suffix and prepends any missing prefix in reverse order.
+
+A peer set uses `nxsg` and the same 16 hex digits as the peer's group name.
+It contains only IPv4 private addresses of live member VMs in the same
+project. The worker refreshes referenced sets every five seconds, subject
+to cluster quorum, so membership changes can take effect independently of
+rule edits. Firewall writes for security groups share a PostgreSQL advisory
+lock. Group deletion checks the current firewall rules of other groups in
+the project before removing the peer set. This also covers a reverse
+reference already removed from the desired rules by a concurrent edit.
+An unreadable snapshot defers firewall writes. A rule without a Nephos
+marker blocks rule reconciliation or peer cleanup that would require
+modifying it.
