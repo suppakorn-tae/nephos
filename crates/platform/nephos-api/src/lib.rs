@@ -28,6 +28,7 @@ pub mod resources;
 pub mod sse;
 pub mod ssh_keys;
 mod stats;
+pub mod vm_guest;
 pub mod vm_metrics;
 
 #[cfg(test)]
@@ -85,6 +86,10 @@ pub struct AppState {
     /// installs one; the metrics route then connects through the configured
     /// Proxmox connection, and answers `503` when there is none.
     vm_metrics: Option<Arc<dyn vm_metrics::VmMetricsSource>>,
+    /// The read-through guest agent info source (MON-03). `None` until a
+    /// test installs one; the guest route then connects through the
+    /// configured Proxmox connection, and answers `503` when there is none.
+    vm_guest: Option<Arc<dyn vm_guest::VmGuestSource>>,
 }
 
 impl AppState {
@@ -128,6 +133,7 @@ impl AppState {
             cloudflare_api_base,
             tailscale_api_base,
             vm_metrics: None,
+            vm_guest: None,
         }
     }
 
@@ -213,6 +219,29 @@ impl AppState {
         Ok(Arc::new(client))
     }
 
+    /// Overrides the read-through guest agent source (tests install a fake).
+    #[must_use]
+    pub fn with_vm_guest(mut self, source: Arc<dyn vm_guest::VmGuestSource>) -> Self {
+        self.vm_guest = Some(source);
+        self
+    }
+
+    /// The guest agent source: the installed one, or the Proxmox client the
+    /// configured connection builds (the metrics route's pattern).
+    /// `GuestError::Unavailable` when neither exists.
+    pub(crate) async fn vm_guest_source(
+        &self,
+    ) -> Result<Arc<dyn vm_guest::VmGuestSource>, vm_guest::GuestError> {
+        if let Some(source) = &self.vm_guest {
+            return Ok(source.clone());
+        }
+        let secrets = self.secrets().ok_or(vm_guest::GuestError::Unavailable)?;
+        let client = nephos_prov_vm::connect_pve(self.db().pool(), secrets)
+            .await
+            .map_err(|_| vm_guest::GuestError::Unavailable)?;
+        Ok(Arc::new(client))
+    }
+
     async fn adoption_reader(
         &self,
     ) -> Result<Arc<dyn nephos_prov_vm::AdoptionReader>, adoptions::AdoptionError> {
@@ -295,6 +324,7 @@ pub fn router(state: AppState) -> Router {
         .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))
         .merge(vm_metrics::router(state.clone()))
+        .merge(vm_guest::router(state.clone()))
         .merge(agents::router(state.clone()))
         .merge(connections::router(state.clone()))
         .merge(console::router(state.clone()))

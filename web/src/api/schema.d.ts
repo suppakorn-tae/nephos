@@ -1348,6 +1348,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vm/{vm}/guest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/vm/{vm}/guest` the guest agent info of one
+         *     Virtual Machine. A guest agent that is not running answers
+         *     `agent: "not-running"` with empty data — a clear state, not an error.
+         */
+        get: operations["get_vm_guest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vm/{vm}/metrics": {
         parameters: {
             query?: never;
@@ -2149,6 +2170,67 @@ export interface components {
              *     project UUID.
              */
             mappings: components["schemas"]["GroupMapping"][];
+        };
+        /**
+         * @description Whether the guest agent answers. `not-running` is a clear state, not an
+         *     error: the Virtual Machine itself is fine, the guest has no agent running.
+         * @enum {string}
+         */
+        GuestAgentState: "running" | "not-running";
+        /** @description One mounted filesystem in the guest, with its usage. */
+        GuestFilesystemView: {
+            /** @description Filesystem type, e.g. `ext4`. */
+            fs_type: string;
+            /** @description Where it is mounted, e.g. `/`. */
+            mountpoint: string;
+            /** @description Device name, e.g. `/dev/sda1`. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Total size, bytes.
+             */
+            total_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Used size, bytes.
+             */
+            used_bytes?: number | null;
+        };
+        /** @description One network interface of the guest, with its addresses. */
+        GuestInterfaceView: {
+            /** @description MAC address. */
+            hardware_address?: string | null;
+            /** @description Addresses on the interface. */
+            ip_addresses: components["schemas"]["GuestIpAddressView"][];
+            /** @description Interface name, e.g. `eth0`. */
+            name: string;
+        };
+        /** @description One address on a guest interface. */
+        GuestIpAddressView: {
+            /** @description The address. */
+            address: string;
+            /** @description `ipv4` or `ipv6`. */
+            kind: string;
+            /**
+             * Format: int32
+             * @description Prefix length.
+             */
+            prefix?: number | null;
+        };
+        /** @description The guest's operating system, as the agent reports it. */
+        GuestOsView: {
+            /** @description Machine-readable ID, e.g. `ubuntu`. */
+            id?: string | null;
+            /** @description Kernel release, e.g. `6.8.0-45-generic`. */
+            kernel_release?: string | null;
+            /** @description Architecture, e.g. `x86_64`. */
+            machine?: string | null;
+            /** @description Name, e.g. `Ubuntu`. */
+            name?: string | null;
+            /** @description Full name, e.g. `Ubuntu 24.04.1 LTS`. */
+            pretty_name?: string | null;
+            /** @description Version, e.g. `24.04.1 LTS (Noble Numbat)`. */
+            version?: string | null;
         };
         /**
          * @description A host with its agent status, as the admin API returns it.
@@ -3243,6 +3325,29 @@ export interface components {
              * @description All live Virtual Machines.
              */
             total: number;
+        };
+        /**
+         * @description The guest agent info of one Virtual Machine; `agent` tells whether the
+         *     data below is live (`running`) or empty (`not-running`).
+         */
+        VmGuestView: {
+            /** @description Whether the guest agent answered. */
+            agent: components["schemas"]["GuestAgentState"];
+            /** @description Mounted filesystems with usage; empty when the agent is not running. */
+            filesystems: components["schemas"]["GuestFilesystemView"][];
+            /** @description Network interfaces with addresses; empty when the agent is not running. */
+            interfaces: components["schemas"]["GuestInterfaceView"][];
+            os?: components["schemas"]["GuestOsView"] | null;
+            /**
+             * Format: uuid
+             * @description The Virtual Machine's id.
+             */
+            vm: string;
+            /**
+             * Format: int32
+             * @description The Proxmox VMID the info belongs to.
+             */
+            vmid: number;
         };
         /** @description The series of one Virtual Machine over one timeframe. */
         VmMetricsView: {
@@ -7973,6 +8078,67 @@ export interface operations {
             };
             /** @description Not a member of the project */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_vm_guest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The guest agent info; `agent` is `not-running` when the agent did not answer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmGuestView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox answered unexpectedly */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Proxmox could not be reached, or the info is not set up */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

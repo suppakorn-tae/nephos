@@ -5599,6 +5599,89 @@
         }
       }
     },
+    "/api/projects/{id}/vm/{vm}/guest": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`GET /api/projects/{id}/vm/{vm}/guest` the guest agent info of one\nVirtual Machine. A guest agent that is not running answers\n`agent: \"not-running\"` with empty data — a clear state, not an error.",
+        "operationId": "get_vm_guest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The guest agent info; `agent` is `not-running` when the agent did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmGuestView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Proxmox answered unexpectedly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proxmox could not be reached, or the info is not set up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vm/{vm}/metrics": {
       "get": {
         "tags": [
@@ -7914,6 +7997,158 @@
         },
         "additionalProperties": false
       },
+      "GuestAgentState": {
+        "type": "string",
+        "description": "Whether the guest agent answers. `not-running` is a clear state, not an\nerror: the Virtual Machine itself is fine, the guest has no agent running.",
+        "enum": [
+          "running",
+          "not-running"
+        ]
+      },
+      "GuestFilesystemView": {
+        "type": "object",
+        "description": "One mounted filesystem in the guest, with its usage.",
+        "required": [
+          "name",
+          "mountpoint",
+          "fs_type"
+        ],
+        "properties": {
+          "fs_type": {
+            "type": "string",
+            "description": "Filesystem type, e.g. `ext4`."
+          },
+          "mountpoint": {
+            "type": "string",
+            "description": "Where it is mounted, e.g. `/`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Device name, e.g. `/dev/sda1`."
+          },
+          "total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Total size, bytes.",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Used size, bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "GuestInterfaceView": {
+        "type": "object",
+        "description": "One network interface of the guest, with its addresses.",
+        "required": [
+          "name",
+          "ip_addresses"
+        ],
+        "properties": {
+          "hardware_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "MAC address."
+          },
+          "ip_addresses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuestIpAddressView"
+            },
+            "description": "Addresses on the interface."
+          },
+          "name": {
+            "type": "string",
+            "description": "Interface name, e.g. `eth0`."
+          }
+        }
+      },
+      "GuestIpAddressView": {
+        "type": "object",
+        "description": "One address on a guest interface.",
+        "required": [
+          "address",
+          "kind"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "The address."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`ipv4` or `ipv6`."
+          },
+          "prefix": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Prefix length.",
+            "minimum": 0
+          }
+        }
+      },
+      "GuestOsView": {
+        "type": "object",
+        "description": "The guest's operating system, as the agent reports it.",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Machine-readable ID, e.g. `ubuntu`."
+          },
+          "kernel_release": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kernel release, e.g. `6.8.0-45-generic`."
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Architecture, e.g. `x86_64`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name, e.g. `Ubuntu`."
+          },
+          "pretty_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Full name, e.g. `Ubuntu 24.04.1 LTS`."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version, e.g. `24.04.1 LTS (Noble Numbat)`."
+          }
+        }
+      },
       "HostAgentView": {
         "type": "object",
         "description": "A host with its agent status, as the admin API returns it.\n\nThe certificate fingerprint itself is never returned: only whether the\nhost has enrolled.",
@@ -10133,6 +10368,59 @@
             "type": "integer",
             "format": "int64",
             "description": "All live Virtual Machines."
+          }
+        }
+      },
+      "VmGuestView": {
+        "type": "object",
+        "description": "The guest agent info of one Virtual Machine; `agent` tells whether the\ndata below is live (`running`) or empty (`not-running`).",
+        "required": [
+          "vm",
+          "vmid",
+          "agent",
+          "filesystems",
+          "interfaces"
+        ],
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/GuestAgentState",
+            "description": "Whether the guest agent answered."
+          },
+          "filesystems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuestFilesystemView"
+            },
+            "description": "Mounted filesystems with usage; empty when the agent is not running."
+          },
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuestInterfaceView"
+            },
+            "description": "Network interfaces with addresses; empty when the agent is not running."
+          },
+          "os": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GuestOsView",
+                "description": "The guest's operating system; null when the agent is not running."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vm": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Virtual Machine's id."
+          },
+          "vmid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The Proxmox VMID the info belongs to.",
+            "minimum": 0
           }
         }
       },
