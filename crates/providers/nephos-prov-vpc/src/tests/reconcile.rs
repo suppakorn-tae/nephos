@@ -293,6 +293,7 @@ async fn delete_waits_for_the_removal_apply() {
         secrets: None,
     };
     let mut r = resource();
+    insert_vpc_rows(&pool, &r, "nxabcdef", 1000).await.unwrap();
     r.status.sdn_zone = Some("nxabcdef".to_owned());
     r.status.vrf_vni = Some(1000);
     r.status.ready = true;
@@ -503,6 +504,7 @@ async fn delete_waits_for_the_removal_apply_twice_is_idempotent() {
         secrets: None,
     };
     let mut r = resource();
+    insert_vpc_rows(&pool, &r, "nxabcdef", 1000).await.unwrap();
     r.status.sdn_zone = Some("nxabcdef".to_owned());
     r.status.vrf_vni = Some(1000);
     r.status.ready = true;

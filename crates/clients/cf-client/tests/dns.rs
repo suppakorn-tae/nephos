@@ -60,6 +60,7 @@ fn expected_record() -> DnsRecord {
         name: HOSTNAME.into(),
         content: TARGET.into(),
         proxied: true,
+        comment: None,
     }
 }
 
@@ -136,4 +137,18 @@ async fn delete_is_ok_when_gone() {
         .await
         .unwrap();
     assert_eq!(requests.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn list_cnames_visits_all_pages_and_requires_pagination() {
+    let fixture = Fixture::start(Router::new().route(RECORDS_PATH, get(|Query(query): Query<HashMap<String, String>>| async move {
+        assert_eq!(query.get("type").map(String::as_str), Some("CNAME"));
+        let page = query.get("page").unwrap();
+        Json(json!({"success": true, "result": [record_json()], "result_info": {"total_pages": 2, "page": page}}))
+    }))).await;
+    assert_eq!(fixture.client.list_cnames(ZONE_ID).await.unwrap().len(), 2);
+    let fixture =
+        Fixture::start(Router::new().route(RECORDS_PATH, get(|| async { success(json!([])) })))
+            .await;
+    assert!(fixture.client.list_cnames(ZONE_ID).await.is_err());
 }
