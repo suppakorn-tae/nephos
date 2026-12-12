@@ -14,6 +14,7 @@ nephos-core = { workspace = true }
 nephos-store = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 sqlx = { workspace = true, features = ["postgres"] }
+thiserror = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }
 

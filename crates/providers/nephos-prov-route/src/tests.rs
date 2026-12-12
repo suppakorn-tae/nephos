@@ -7,14 +7,20 @@ struct State {
     rules: Vec<Ingress>,
     records: Vec<DnsRecord>,
     creates: usize,
+    writes: usize,
     fail_create: bool,
 }
 #[derive(Default)]
 struct Mock(Mutex<State>);
 #[async_trait]
 impl Cloudflare for Mock {
+    async fn ingress_matches(&self, _: &str, _: &str, rules: &[Ingress]) -> Result<bool, ()> {
+        Ok(self.0.lock().unwrap().rules == rules)
+    }
     async fn ingress(&self, _: &str, _: &str, rules: &[Ingress]) -> Result<(), ()> {
-        self.0.lock().unwrap().rules = rules.to_vec();
+        let mut state = self.0.lock().unwrap();
+        state.rules = rules.to_vec();
+        state.writes += 1;
         Ok(())
     }
     async fn find(&self, _: &str, hostname: &str) -> Result<Option<DnsRecord>, ()> {
@@ -205,4 +211,31 @@ async fn foreign_cname_to_same_tunnel_blocks_publish_and_survives_unpublish() {
 fn missing_tunnel_waits_and_incomplete_state_fails_closed() {
     assert_eq!(tunnel_identity((None, None, None)), Ok(None));
     assert!(tunnel_identity((Some(Uuid::now_v7()), None, None)).is_err());
+}
+
+#[tokio::test]
+async fn rebuild_repairs_drift_once_and_then_skips_equal_ingress() {
+    let mock = Mock::default();
+    let expected = vec![rule("a.example.com"), rule("b.example.com")];
+    mock.0.lock().unwrap().rules = vec![rule("foreign.example.com")];
+    for _ in 0..2 {
+        rebuild::sync_ingress(&mock, "account", "tunnel", &expected)
+            .await
+            .unwrap();
+    }
+    let state = mock.0.lock().unwrap();
+    assert_eq!(state.rules, expected);
+    assert_eq!(state.writes, 1);
+}
+
+#[test]
+fn tunnel_must_match_both_stored_id_and_vpc_ownership_name() {
+    let tunnel = cf_client::Tunnel {
+        id: "owned".into(),
+        name: "nephos-vpc".into(),
+    };
+    assert!(owns_tunnel(Some(&tunnel), "owned", "nephos-vpc"));
+    assert!(!owns_tunnel(Some(&tunnel), "foreign", "nephos-vpc"));
+    assert!(!owns_tunnel(Some(&tunnel), "owned", "nephos-other"));
+    assert!(!owns_tunnel(None, "owned", "nephos-vpc"));
 }

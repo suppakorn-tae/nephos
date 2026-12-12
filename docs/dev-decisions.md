@@ -235,3 +235,7 @@ The gateway stops cloudflared before replacing its token, then starts it after t
 0600 file and unit are installed. A failed update leaves the service stopped and
 is retried on the next config cycle. Service command failures are reported without
 container stderr so credentials cannot enter agent logs.
+
+### Route ingress repair safety (#745)
+
+Rebuild replaces the complete ingress of the VPC's Cloudflare tunnel, including foreign rules, only after the stored tunnel ID matches its VPC ownership name. Missing or inconsistent identity, unreadable configuration, or an unavailable route address prevents a write. A per-VPC advisory lock serializes Nephos route snapshots and writes; external Cloudflare edits do not take this lock.
