@@ -16,6 +16,7 @@ async fn ready_vpc(pool: &PgPool) -> (VpcCtx, Resource<VpcSpec, VpcStatus>) {
     let ctx = VpcCtx {
         sdn: Box::new(FakeSdn::new().with_zone("nxabc123", Some(1000))),
         pool: Some(pool.clone()),
+        secrets: None,
     };
     (ctx, r)
 }
@@ -65,6 +66,10 @@ async fn ready_vpc_gets_one_gateway_child() {
     // The next reconcile settles the VPC.
     let outcome = provider.reconcile(&ctx, &mut r).await;
     assert_eq!(outcome, Outcome::Done);
+    assert_eq!(
+        r.status.tunnel_status.as_deref(),
+        Some("skipped: no Cloudflare connection available")
+    );
 }
 
 #[tokio::test]

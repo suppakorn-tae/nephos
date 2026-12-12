@@ -16,7 +16,7 @@ use crate::{VpcCtx, VpcSpec, VpcStatus};
 /// gateway id skips the step (ARC-03).
 pub(crate) async fn finish_ready(ctx: &VpcCtx, r: &mut Resource<VpcSpec, VpcStatus>) -> Outcome {
     if r.status.gateway_id.is_some() {
-        return Outcome::Done;
+        return crate::tunnel::reconcile(ctx, r).await;
     }
     match ensure_gateway(ctx, r).await {
         Ok(_) => Outcome::Progress(Step {

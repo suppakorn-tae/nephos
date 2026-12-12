@@ -112,6 +112,7 @@ async fn reconcile_creates_zone_and_waits_for_ticket() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -186,10 +187,15 @@ async fn reconcile_step4_ready_resume_reaches_done() {
     // A VPC whose SDN apply was already applied (ready persisted) and whose
     // gateway child is already ensured must finish immediately on resume
     // instead of taking a new ticket.
+    let Some((_test, pool)) = setup_db().await else {
+        return;
+    };
     let provider = VpcProvider;
     let sdn = Box::new(FakeSdn::new().with_zone("nxabc", Some(1000)));
-    let ctx = make_ctx(sdn);
+    let mut ctx = make_ctx(sdn);
+    ctx.pool = Some(pool.clone());
     let mut r = resource();
+    insert_vpc_rows(&pool, &r, "nxabc", 1000).await.unwrap();
     r.status.vrf_vni = Some(1000);
     r.status.sdn_zone = Some("nxabc".to_owned());
     r.status.ready = true;
@@ -218,6 +224,7 @@ async fn reconcile_is_idempotent() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -283,6 +290,7 @@ async fn delete_waits_for_the_removal_apply() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.sdn_zone = Some("nxabcdef".to_owned());
@@ -332,6 +340,7 @@ async fn existing_zone_is_adopted_with_matching_vrf() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -378,6 +387,7 @@ async fn ready_only_after_the_ticket_is_applied() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -428,6 +438,7 @@ async fn resume_after_lost_status_takes_a_new_ticket_and_still_finishes() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -489,6 +500,7 @@ async fn delete_waits_for_the_removal_apply_twice_is_idempotent() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.sdn_zone = Some("nxabcdef".to_owned());
@@ -522,6 +534,7 @@ async fn a_failed_apply_shows_in_the_wait_reason() {
     let ctx = VpcCtx {
         sdn,
         pool: Some(pool.clone()),
+        secrets: None,
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 # workspace crates
+cf-client = { workspace = true }
 nephos-core = { workspace = true }
 nephos-engine = { workspace = true }
 nephos-ipam = { workspace = true }
@@ -32,6 +33,10 @@ utoipa = { workspace = true }
 # SDN apply ticket store (AD-05): the provider takes a ticket and waits for
 # the batched applier instead of calling PUT /cluster/sdn itself.
 nephos-store = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

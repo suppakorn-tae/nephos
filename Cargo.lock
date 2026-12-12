@@ -2312,6 +2312,8 @@ name = "nephos-prov-vpc"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "cf-client",
  "ipnet",
  "nephos-core",
  "nephos-engine",
@@ -2319,6 +2321,7 @@ dependencies = [
  "nephos-store",
  "pve-client",
  "serde",
+ "serde_json",
  "sqlx",
  "time",
  "tokio",

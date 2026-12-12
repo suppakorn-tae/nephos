@@ -23,6 +23,7 @@ use std::time::Duration;
 mod alloc;
 mod gateway_child;
 mod sdn;
+mod tunnel;
 
 use gateway_child::finish_ready;
 pub use sdn::SdnClient;
@@ -56,6 +57,8 @@ pub struct VpcCtx {
     /// Database pool (VRF VNI uniqueness, IPAM integration). `None` in tests
     /// that do not allocate a VRF VNI.
     pub pool: Option<PgPool>,
+    /// Secret store for Cloudflare credentials and tunnel tokens.
+    pub secrets: Option<nephos_store::secrets::SecretStore>,
 }
 
 /// What the user asks for when creating a VPC.
@@ -94,6 +97,9 @@ pub struct VpcStatus {
     /// ensured it (NET-11): a resume skips the step with this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_id: Option<Uuid>,
+    /// Cloudflare tunnel provisioning status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_status: Option<String>,
 }
 
 /// The VPC provider: moves a `vpc` resource toward its spec one step at a
