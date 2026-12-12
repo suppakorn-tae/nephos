@@ -86,9 +86,23 @@ pub enum Error {
     /// The guest is absent from the pool but its VMID is still occupied.
     #[error("VM {0} is outside the Nephos pool; cannot confirm destruction")]
     UnconfirmedDestroy(u32),
+    /// A device lookup or registration failed.
+    #[error("device: {0}")]
+    Device(#[from] nephos_store::devices::DeviceError),
     /// The guest agent is not answering yet; retry after a pause.
     #[error("guest agent not answering: {0}")]
     AgentNotReady(String),
+    /// A device pins its VM to the device's host: the VM is not on that host,
+    /// so it cannot run until it is moved (or the device is detached).
+    #[error(
+        "VM {vmid} is pinned to host {host} by an attached device; move the VM to that host or detach the device first"
+    )]
+    DevicePinsHost {
+        /// The VM.
+        vmid: u32,
+        /// The host the attached device lives on.
+        host: uuid::Uuid,
+    },
     /// The Virtual Machine is still running and could not be stopped for a
     /// roll back (STO-05): a running VM is never rolled back.
     #[error("VM {vmid} is still running; it could not be stopped for the roll back")]
