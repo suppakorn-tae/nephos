@@ -317,3 +317,67 @@ fn every_invalid_field_errors_distinctly() {
         messages.push(message);
     }
 }
+
+/// Boundary-uppercase labels must be rejected with the field-specific
+/// variant: the documented contract is lowercase-only labels
+/// (`^[a-z0-9][a-z0-9-]*[a-z0-9]$`). The interior check already catches
+/// "NodeJS"-style names; this guards the boundary bytes (`Go`, "Node", "GO",
+/// "PythonX", "GITHUB" for `name`; "Icon" for `icon`; "Py" for
+/// `requires[].addon`).
+#[test]
+fn boundary_uppercase_labels_are_rejected() {
+    let base = serde_json::json!({
+        "name": "nodejs",
+        "category": "runtime",
+        "version": { "static": { "versions": [ { "version": "1.0.0", "tag": "stable", "preferred": true } ] } },
+        "scripts": { "debian": { "install": "echo go" } },
+    });
+
+    // name: boundary uppercase rejected with InvalidName
+    for value in ["Go", "Node", "GO", "PythonX", "GITHUB"] {
+        let mut m = base.clone();
+        m.as_object_mut()
+            .unwrap()
+            .insert("name".to_owned(), serde_json::json!(value));
+        let text = serde_json::to_string(&m).expect("serialize");
+        let err = match Manifest::from_json(&text) {
+            Err(err) => err,
+            Ok(m) => panic!("name {value:?}: expected failure, got {m:?}"),
+        };
+        assert!(
+            matches!(err, ManifestError::InvalidName(_)),
+            "name {value:?}: expected InvalidName, got {err:?}"
+        );
+    }
+
+    // icon: boundary uppercase rejected with InvalidIcon
+    let mut m = base.clone();
+    m.as_object_mut()
+        .unwrap()
+        .insert("icon".to_owned(), serde_json::json!("Icon"));
+    let text = serde_json::to_string(&m).expect("serialize");
+    let err = match Manifest::from_json(&text) {
+        Err(err) => err,
+        Ok(m) => panic!("icon Icon: expected failure, got {m:?}"),
+    };
+    assert!(
+        matches!(err, ManifestError::InvalidIcon(_)),
+        "icon Icon: expected InvalidIcon, got {err:?}"
+    );
+
+    // requires[].addon: boundary uppercase rejected with InvalidRequire
+    let mut m = base.clone();
+    m.as_object_mut().unwrap().insert(
+        "requires".to_owned(),
+        serde_json::json!([{ "addon": "Py" }]),
+    );
+    let text = serde_json::to_string(&m).expect("serialize");
+    let err = match Manifest::from_json(&text) {
+        Err(err) => err,
+        Ok(m) => panic!("requires.addon Py: expected failure, got {m:?}"),
+    };
+    assert!(
+        matches!(err, ManifestError::InvalidRequire { .. }),
+        "requires.addon Py: expected InvalidRequire, got {err:?}"
+    );
+}

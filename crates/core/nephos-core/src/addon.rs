@@ -320,15 +320,16 @@ pub enum ManifestError {
 /// A device the host must provide, e.g. `gpu` or `kvm`.
 pub type Device = String;
 
-/// `^[a-z0-9][a-z0-9-]*[a-z0-9]$` (a single alphanumeric character is also
-/// fine): used for `name` and required add-ons.
+/// `^[a-z0-9][a-z0-9-]*[a-z0-9]$` (a single lowercase letter or digit is
+/// also fine): used for `name` and required add-ons. Boundaries are
+/// lowercase-or-digit only — uppercase slips in nowhere.
 fn is_label(b: &[u8]) -> bool {
     match b.len() {
         0 => false,
-        1 => b[0].is_ascii_alphanumeric(),
+        1 => b[0].is_ascii_lowercase() || b[0].is_ascii_digit(),
         _ => {
-            b[0].is_ascii_alphanumeric()
-                && b[b.len() - 1].is_ascii_alphanumeric()
+            (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+                && (b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit())
                 && b[1..b.len() - 1]
                     .iter()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
