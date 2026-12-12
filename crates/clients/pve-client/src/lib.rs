@@ -21,8 +21,9 @@
 //!
 //! Besides VMs the client covers storage content and image import (IMG-06,
 //! [`PveClient::download_url`]), LXC containers for the VPC gateway (NET-11),
-//! the QEMU guest agent (MON-03), console tickets (VM-07/09) and RRD statistics
-//! (MON-01).
+//! the QEMU guest agent (MON-03), console tickets (VM-07/09), RRD statistics
+//! (MON-01) and PCI/USB host resource mappings (DEV-01,
+//! [`PveClient::pci_mappings`] / [`PveClient::usb_mappings`]).
 //!
 //! A new VM is created untagged and then tagged ([`PveClient::create_vm`],
 //! [`PveClient::finish_untagged_create`]): a pool-scoped token cannot set tags at create.
@@ -37,6 +38,7 @@ mod error;
 mod firewall;
 mod guard;
 mod lxc;
+mod mapping;
 mod occupancy;
 mod sdn;
 mod storage;
@@ -63,6 +65,7 @@ pub use firewall::{
 };
 pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
 pub use lxc::{Lxc, LxcCreate, LxcNet, PreparedLxcCreate, PreparedLxcNets, PreparedLxcTask};
+pub use mapping::{ResourceKind, ResourceMapping};
 pub use occupancy::VmidOccupancy;
 pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
