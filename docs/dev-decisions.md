@@ -243,3 +243,7 @@ Rebuild replaces the complete ingress of the VPC's Cloudflare tunnel, including 
 ### Node state permissions (#854)
 
 Startup fails if the state directory or private files cannot be secured, or if a private file is not a regular file. Private files include the saved desired config, client identity, and rendered gateway snapshot, which serializes the tunnel token. Startup restricts their existing temporary copies, and writes replace those copies before storing secret bytes. The remaining rendered sections and keepalived configuration carry no credentials and keep their existing modes.
+
+### Public Endpoints UI (#747)
+
+Leave the optional hostname blank to let the route API choose the default `<app>-<project>.<apps-domain>` hostname and zone. The API checks zone eligibility and hostname conflicts on create. The dialog displays any refusal inline and preserves the user's input. A project zone picker and preflight are deferred by the issue decision.

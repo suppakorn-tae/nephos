@@ -33,6 +33,7 @@ import {
 import { LoadError, ReasonPanel, VmStatusBadge } from '../vm-status';
 import { useLiveRefresh } from '../use-live-refresh';
 import { Volumes } from '../../../storage/block-volumes/volumes';
+import { MakePublic } from './make-public';
 import { ResizePanel } from './resize-panel';
 
 const defaultApi = createVmApi();
@@ -229,6 +230,16 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
               >
                 Resize
               </Button>
+              {project && vm.project_id === project.id ? (
+                <MakePublic
+                  key={vm.id}
+                  projectId={project.id}
+                  projectName={project.name}
+                  machineId={vm.id}
+                  machineName={vm.name}
+                  disabled={!actionable || vm.id !== vmId}
+                />
+              ) : null}
               <Button
                 variant="danger"
                 size="sm"
