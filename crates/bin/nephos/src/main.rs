@@ -121,7 +121,6 @@ async fn serve() -> anyhow::Result<()> {
                 role = config.role.as_str(),
                 "HTTP API listening"
             );
-            // Generic create and PATCH need one spec store per kind (#21).
             let kind_specs = worker::route_specs(
                 KindSpecs::new()
                     .with(Arc::new(IpSpecStore))
