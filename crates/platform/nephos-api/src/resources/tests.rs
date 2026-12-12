@@ -20,6 +20,7 @@ use sqlx::{PgConnection, PgPool};
 use super::{KindSpecStore, KindSpecs, SpecError, VmSpecStore, VolumeSpecStore};
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
+mod secgroup;
 mod subnet;
 mod vm;
 mod vpc;
