@@ -17,6 +17,7 @@ import { parseCidr, subnetAddressing } from '@/lib/net/cidr';
 import { AddressMap } from './address-map';
 import { AddSubnetDialog } from './add-subnet-dialog';
 import { FirewallEditor } from './firewall-editor';
+import { TailscaleButton } from '../../../compute/virtual-machines/[vmId]/tailscale';
 
 interface DetailState {
   readonly loading: boolean;
@@ -85,6 +86,8 @@ export function VpcDetail() {
             </p>
           </div>
           {vpc ? (
+            <div className="flex flex-wrap gap-2">
+            <TailscaleButton key={`${projectId}:${vpcId}`} projectId={projectId} targetId={vpcId} target="network" />
             <AddSubnetDialog
               projectId={projectId}
               vpcId={vpcId}
@@ -92,6 +95,7 @@ export function VpcDetail() {
               subnets={vpc.subnets}
               onCreated={() => setVersion((v) => v + 1)}
             />
+            </div>
           ) : null}
         </div>
       </div>
