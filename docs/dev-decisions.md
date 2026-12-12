@@ -300,3 +300,7 @@ Clearing the schedule or deleting the VM removes the marked job and preserves
 its existing archives. VM deletion omits Proxmox's broad purge option because
 that option also edits hand-made backup jobs. Proxmox requires manually configured
 HA or replication references to be removed before the VM can be deleted.
+
+## Snapshot section (#761)
+
+The snapshot list exposes recorded snapshots without a task status. The section polls it while a write is pending and follows the returned operation ID for restore. A timeout, a lost write response, or a restore without an operation ID keeps the list polling and leaves snapshot actions disabled for that visit because the list cannot establish the write's outcome.
