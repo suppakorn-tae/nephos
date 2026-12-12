@@ -4,6 +4,7 @@ mod cloudflared;
 mod install;
 mod pct;
 mod render;
+mod tunnel;
 
 use std::path::{Path, PathBuf};
 
@@ -169,7 +170,8 @@ pub fn in_place(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayE
     let wanted = render_dnsmasq(gateway)?;
     Ok(file_matches(pct, vmid, &wanted)?
         && dnsmasq_active(pct, vmid)?
-        && cloudflared::installed(pct, vmid)?)
+        && cloudflared::installed(pct, vmid)?
+        && tunnel::in_place(pct, vmid, gateway.tunnel.as_ref())?)
 }
 
 /// Brings the container to the config, only as far as it differs: installs dnsmasq
@@ -190,9 +192,10 @@ pub fn apply_gateway(
     let wanted = render_dnsmasq(gateway)?;
     install::ensure_dnsmasq(pct, host, vmid, state_root)?;
     let cloudflared_changed = cloudflared::ensure(pct, host, vmid, state_root)?;
+    let tunnel_changed = tunnel::apply(pct, vmid, gateway.tunnel.as_ref())?;
     let matches = file_matches(pct, vmid, &wanted)?;
     if matches && dnsmasq_active(pct, vmid)? {
-        return Ok(cloudflared_changed);
+        return Ok(cloudflared_changed || tunnel_changed);
     }
     if !matches {
         exec_ok(

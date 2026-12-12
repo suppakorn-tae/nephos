@@ -43,6 +43,7 @@ impl FakePct {
             || call.contains(" -- cat /etc/")
             || call.contains(" -- dpkg-query")
             || call.contains("systemctl is-active")
+            || call.contains("nephos-cloudflared.service")
     }
     fn mutating(&self) -> Vec<(String, Option<String>)> {
         let calls = self.calls.lock().unwrap();
@@ -99,6 +100,7 @@ impl Pct for FakePct {
                     Some(text) => ok(text),
                     None => fail("no such file"),
                 },
+                "sh" if args[5].contains("nephos-cloudflared.service") => ok(""),
                 "sh" => {
                     self.files.lock().unwrap().insert(
                         vmid,
@@ -309,7 +311,10 @@ fn the_write_argv_is_fixed_and_the_config_text_only_travels_on_stdin() {
     let state = tempfile::tempdir().unwrap();
     apply_gateway(&pct, &host, &gateway(), state.path()).unwrap();
     let calls = pct.calls.lock().unwrap();
-    let writes: Vec<_> = calls.iter().filter(|(c, _)| c.contains(" sh ")).collect();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|(c, _)| c.contains(WRITE_SCRIPT))
+        .collect();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].0, format!("exec 10500 -- sh -c {WRITE_SCRIPT}"));
     let text = writes[0].1.as_deref().unwrap();

@@ -218,3 +218,10 @@ Gateway reconciliation installs Cloudflare's pinned 2025.11.1 amd64 Debian packa
 ### VPC tunnel deletion: DNS ownership and incomplete information
 
 Delete only CNAMEs marked `nephos` whose target matches the stored tunnel, in the project’s currently allowed zones on its stored connection. Missing pagination, credentials, or incomplete tunnel state fails closed and leaves the stored tunnel intact for retry. Zone permissions must retain access to previously created records until cleanup.
+
+### Gateway tunnel service (#715)
+
+The gateway stops cloudflared before replacing its token, then starts it after the
+0600 file and unit are installed. A failed update leaves the service stopped and
+is retried on the next config cycle. Service command failures are reported without
+container stderr so credentials cannot enter agent logs.
