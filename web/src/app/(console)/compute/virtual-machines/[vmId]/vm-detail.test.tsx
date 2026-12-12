@@ -14,6 +14,17 @@ vi.mock('next/navigation', () => ({
   useParams: () => ({ vmId: 'vm-1' }),
 }));
 
+// The metrics panel is tested in vm-metrics-panel.test.tsx; here it just needs
+// to stay quiet so these tests keep focusing on the detail page itself.
+vi.mock('./vm-metrics-api', () => ({
+  createVmMetricsApi: () => ({
+    metrics: vi.fn(async () => ({
+      data: { vm: 'vm-1', vmid: 101, timeframe: 'hour', cf: null, points: [] },
+      error: null,
+    })),
+  }),
+}));
+
 const operation = (over: Partial<OperationView> = {}): OperationView => ({
   id: 'op-1',
   resource_kind: 'vm',
