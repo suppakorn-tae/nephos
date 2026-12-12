@@ -28,6 +28,7 @@ use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
 use nephos_prov_image::security::{SECURITY_PULL_INTERVAL, run_security_pull};
+use nephos_prov_secgroup::SecgroupProvider;
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::VmCtx;
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
@@ -51,12 +52,8 @@ struct Cli {
 /// The commands `nephos` understands.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the server (the default command).
-    ///
-    /// `NEPHOS_ROLE` selects what runs: `all` (API and worker), `api`, or
-    /// `worker`. #176 wired the typed providers (VPC, subnet, VM) into the
-    /// engine, so the worker role reconciles jobs now too. Every role needs
-    /// `NEPHOS_DATABASE_URL`.
+    /// Start the server (default), using `NEPHOS_ROLE=all|api|worker`.
+    /// Every role needs `NEPHOS_DATABASE_URL`.
     Serve,
     /// Print the OpenAPI 3.1 document as JSON and exit.
     ///
@@ -291,6 +288,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         )));
         worker::register_route(&mut r, &pool, secrets);
         worker::register_compute(&mut r, vm_ctx.clone(), secrets);
+        r.register(Box::new(TypedProvider::new(SecgroupProvider, ())));
         r
     };
     let gate = ClusterGate::new();

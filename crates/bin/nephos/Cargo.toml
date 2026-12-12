@@ -17,6 +17,7 @@ nephos-engine = { workspace = true }
 nephos-prov-addon = { path = "../../providers/nephos-prov-addon" }
 nephos-prov-gateway = { workspace = true }
 nephos-prov-image = { workspace = true }
+nephos-prov-secgroup = { workspace = true }
 nephos-prov-subnet = { workspace = true }
 nephos-prov-vm = { workspace = true }
 nephos-prov-volume = { path = "../../providers/nephos-prov-volume" }
