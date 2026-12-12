@@ -26,10 +26,14 @@ struct Replay {
 
 impl Replay {
     async fn start(checksum: String, signature: String) -> Self {
+        Self::start_with_feed(FEED.to_owned(), checksum, signature).await
+    }
+
+    async fn start_with_feed(feed: String, checksum: String, signature: String) -> Self {
         let asset_requests = Arc::new(AtomicUsize::new(0));
         let requests = asset_requests.clone();
         let app = Router::new()
-            .route("/latest", get(|| async { FEED }))
+            .route("/latest", get(move || async move { feed }))
             .route(
                 "/download/v1.2.3/{asset}",
                 get(move |RoutePath(asset): RoutePath<String>| {
@@ -201,4 +205,119 @@ async fn bad_signature_leaves_no_artifact_or_release() {
         matches!(e, Error::Signature)
     })
     .await;
+}
+
+#[tokio::test]
+async fn failed_release_insert_discards_published_files() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    sqlx::query("ALTER TABLE releases ADD CONSTRAINT reject_fixture CHECK (version <> '1.2.3')")
+        .execute(db.pool())
+        .await
+        .expect("reject the test version on insert");
+    let dir = tempfile::tempdir().expect("data dir");
+    let replay = Replay::start(SIGNED_CHECKSUM.to_owned(), VALID_SIGNATURE.to_owned()).await;
+
+    let error = replay
+        .check(&db, dir.path())
+        .await
+        .expect_err("insert failed");
+    assert!(matches!(error, Error::Store(_)), "{error}");
+    assert_eq!(replay.downloads(), 3);
+    assert_discarded(&db, dir.path()).await;
+}
+
+#[tokio::test]
+async fn recovery_discards_corrupt_files_and_missing_sidecars() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let replay = Replay::start(SIGNED_CHECKSUM.to_owned(), VALID_SIGNATURE.to_owned()).await;
+
+    for (asset, replacement) in [
+        (CHECKSUM, Some("bad checksum")),
+        (SIGNATURE, Some("bad signature")),
+        (CHECKSUM, None),
+        (SIGNATURE, None),
+    ] {
+        let dir = tempfile::tempdir().expect("data dir");
+        let cache = seed_cache(dir.path());
+        if let Some(contents) = replacement {
+            fs::write(cache.join(asset), contents).expect("corrupt cached sidecar");
+        } else {
+            fs::remove_file(cache.join(asset)).expect("remove cached sidecar");
+        }
+
+        let error = replay
+            .check(&db, dir.path())
+            .await
+            .expect_err("invalid cache");
+        match (asset, replacement) {
+            (_, None) => {
+                assert!(matches!(error, Error::Cache(ref e) if e.kind() == io::ErrorKind::NotFound))
+            }
+            (CHECKSUM, _) => assert!(matches!(error, Error::Checksum), "{error}"),
+            _ => assert!(matches!(error, Error::Signature), "{error}"),
+        }
+        assert_discarded(&db, dir.path()).await;
+    }
+    assert_eq!(replay.downloads(), 0);
+}
+
+#[tokio::test]
+async fn recovery_refuses_incomplete_feed_even_with_valid_cache() {
+    let Some((_test, db)) = test_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("data dir");
+    seed_cache(dir.path());
+    let mut feed: serde_json::Value = serde_json::from_str(FEED).expect("recorded feed");
+    feed["assets"]
+        .as_array_mut()
+        .expect("recorded assets")
+        .retain(|asset| asset["name"] != SIGNATURE);
+    let replay = Replay::start_with_feed(
+        feed.to_string(),
+        SIGNED_CHECKSUM.to_owned(),
+        VALID_SIGNATURE.to_owned(),
+    )
+    .await;
+
+    let error = replay
+        .check(&db, dir.path())
+        .await
+        .expect_err("incomplete feed");
+    assert!(
+        matches!(
+            error,
+            Error::InvalidRelease("missing a required uploaded agent asset")
+        ),
+        "{error}"
+    );
+    assert_eq!(replay.downloads(), 0);
+    assert_discarded(&db, dir.path()).await;
+}
+
+fn seed_cache(dir: &Path) -> PathBuf {
+    let cache = dir.join("releases/v1.2.3");
+    fs::create_dir_all(&cache).expect("seed cache directory");
+    for (name, contents) in [
+        (AGENT, SIGNED_AGENT),
+        (CHECKSUM, SIGNED_CHECKSUM),
+        (SIGNATURE, VALID_SIGNATURE),
+    ] {
+        fs::write(cache.join(name), contents).expect("seed cache file");
+    }
+    cache
+}
+
+async fn assert_discarded(db: &Database, dir: &Path) {
+    assert!(!dir.join("releases/v1.2.3").exists());
+    assert!(
+        get_release(db.pool(), "1.2.3")
+            .await
+            .expect("query")
+            .is_none()
+    );
 }

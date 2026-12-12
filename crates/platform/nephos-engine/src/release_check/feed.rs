@@ -25,7 +25,25 @@ pub(super) struct Entry {
     pub published_at: OffsetDateTime,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
     assets: Vec<Asset>,
+}
+
+impl Entry {
+    pub fn require_agent_assets(&self) -> Result<(), Error> {
+        for name in [AGENT, CHECKSUM, SIGNATURE] {
+            if !self
+                .assets
+                .iter()
+                .any(|a| a.name == name && a.state == "uploaded")
+            {
+                return Err(Error::InvalidRelease(
+                    "missing a required uploaded agent asset",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -54,17 +72,6 @@ impl Feed<'_> {
     }
 
     pub async fn download(&self, entry: &Entry) -> Result<Files, Error> {
-        for name in [AGENT, CHECKSUM, SIGNATURE] {
-            if !entry
-                .assets
-                .iter()
-                .any(|a| a.name == name && a.state == "uploaded")
-            {
-                return Err(Error::InvalidRelease(
-                    "missing a required uploaded agent asset",
-                ));
-            }
-        }
         Ok(Files {
             checksum: self.asset(&entry.tag_name, CHECKSUM, MAX_SIDECAR).await?,
             signature: self.asset(&entry.tag_name, SIGNATURE, MAX_SIDECAR).await?,

@@ -11,7 +11,7 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 ## 2026-12-13 — Signed agent release cache (#693)
 
 - Check GitHub's latest stable Nephos release and treat an empty feed as a no-op. Store its version without the workflow's `v` prefix so it matches versions reported by agents. Verify the SHA-256 and built-in minisign key, including the signed release tag in the workflow's trusted comment. Log failed checks and return the error to the on-demand caller. Only verified releases enter the store.
-- Cache the binary, checksum and signature under `NEPHOS_DATA_DIR/releases/<tag>` using an absolute data directory (`/var/lib/nephos` by default). Compose mounts a persistent volume there. Split API and worker deployments must share the data directory at the same path. A Postgres lock serializes checks, and a verified directory left before a database commit is reverified and adopted on retry. A stored release with an unavailable agent file returns an error.
+- Cache the binary, checksum and signature under `NEPHOS_DATA_DIR/releases/<tag>` using an absolute data directory (`/var/lib/nephos` by default). Compose mounts a persistent volume there. Split API and worker deployments must share the data directory at the same path. A Postgres session lock serializes checks through cleanup. Failed recording and invalid recovery discard the cache. After a process crash, recovery requires all three assets in the feed and verifies the cached files again before recording the release. A stored release with an unavailable agent file returns an error.
 
 ## 2026-12-12 — Block volume growth (#665)
 

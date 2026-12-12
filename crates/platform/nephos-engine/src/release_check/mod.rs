@@ -14,7 +14,7 @@ use std::{
 use minisign_verify::{PublicKey, Signature};
 use nephos_store::updates::{Release, get_release, insert_release};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, postgres::PgAdvisoryLock};
 use time::OffsetDateTime;
 
 use self::feed::{AGENT, CHECKSUM, Entry, Feed, Files, SIGNATURE};
@@ -39,6 +39,11 @@ pub enum Error {
     Signature,
     #[error("release cache: {0}")]
     Cache(#[from] io::Error),
+    #[error("could not discard the release cache after {check}: {source}")]
+    Cleanup {
+        check: Box<Error>,
+        source: io::Error,
+    },
     #[error("release database: {0}")]
     Database(#[from] sqlx::Error),
     #[error("release store: {0}")]
@@ -97,42 +102,61 @@ async fn check(
     data_dir: &Path,
     public_key: &'static str,
 ) -> Result<Option<Release>, Error> {
-    let mut tx = pool.begin().await?;
-    // Serialize daily and manual checks, including across worker processes.
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('nephos:agent-release', 0))")
-        .execute(&mut *tx)
-        .await?;
+    // Hold the session lock through cleanup even when PostgreSQL rejects the insert.
+    let lock = PgAdvisoryLock::new("nephos:agent-release");
+    let mut conn = lock.acquire(pool.acquire().await?).await?;
     let Some(entry) = feed.latest().await? else {
         return Ok(None);
     };
     let version = version(&entry.tag_name)?;
     let cache = data_dir.join("releases").join(&entry.tag_name);
     let agent_path = cache.join(AGENT);
-    if let Some(release) = get_release(&mut *tx, &version).await? {
+    if let Some(release) = get_release(&mut *conn, &version).await? {
         if release.verified_at.is_some()
             && Path::new(&release.agent_path) == agent_path
             && tokio::fs::metadata(&agent_path).await?.is_file()
         {
-            tx.commit().await?;
             return Ok(Some(release));
         }
         return Err(Error::InvalidRelease("stored agent cache is unavailable"));
     }
 
-    // Recover a verified directory published just before a process or database failure.
-    let downloaded = if tokio::fs::try_exists(&cache).await? {
+    match cache_release(&mut conn, feed, entry, version, &cache, public_key).await {
+        Ok(release) => Ok(Some(release)),
+        Err(check) => match tokio::fs::remove_dir_all(&cache).await {
+            Ok(()) => Err(check),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Err(check),
+            Err(source) => Err(Error::Cleanup {
+                check: Box::new(check),
+                source,
+            }),
+        },
+    }
+}
+
+async fn cache_release(
+    conn: &mut PgConnection,
+    feed: &Feed<'_>,
+    entry: Entry,
+    version: String,
+    cache: &Path,
+    public_key: &'static str,
+) -> Result<Release, Error> {
+    entry.require_agent_assets()?;
+    // Recover a directory published before the process could record the release.
+    let downloaded = if tokio::fs::try_exists(cache).await? {
         None
     } else {
         Some(feed.download(&entry).await?)
     };
+    let cache = cache.to_owned();
     let release = tokio::task::spawn_blocking(move || {
         verify_and_cache(entry, version, &cache, downloaded, public_key)
     })
     .await??;
-    insert_release(&mut *tx, &release).await?;
-    tx.commit().await?;
+    insert_release(conn, &release).await?;
     tracing::info!(version = %release.version, "verified agent release cached");
-    Ok(Some(release))
+    Ok(release)
 }
 
 fn version(tag: &str) -> Result<String, Error> {
