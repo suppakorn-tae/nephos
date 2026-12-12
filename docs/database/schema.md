@@ -810,6 +810,8 @@ Subtype tsnode: a VM (add this machine) or a VPC's gateway (add this network) on
 | `key_reserved_at` | `timestamptz` | yes |  |  | Start of an outstanding key creation attempt. |
 | `tailnet_ip` | `inet` | yes |  |  |  |
 | `adopted` | `boolean` |  |  | `false` | kept identity (ADP-05) |
+| `adopt_device_id` | `text` | yes | | | Existing device ID supplied for linking. |
+| `adopt_hostname` | `text` | yes | | | Existing device hostname supplied for linking. |
 
 - **PK** `(id)`
 - **Unique** `(vm_id)`

@@ -40,6 +40,7 @@ struct Mock {
     hostname: String,
     agent: bool,
     device: bool,
+    untagged: bool,
     mint: usize,
     installs: usize,
     joins: usize,
@@ -68,7 +69,7 @@ async fn upstream(
             assert_eq!(uri.query(), Some("fields=all"));
             let devices = if mock.device {
                 vec![json!({"nodeId":"n-123", "hostname":mock.hostname,
-                            "tags":[TAG], "addresses":["100.64.0.5"]})]
+                            "tags":if mock.untagged { vec![] } else { vec![TAG] }, "addresses":["100.64.0.5"]})]
             } else {
                 vec![]
             };
@@ -282,6 +283,7 @@ async fn fixture() -> Option<(TestDatabase, TsnodeCtx, Uuid, Arc<Mutex<Mock>>)> 
         hostname: hostname.clone(),
         agent: false,
         device: false,
+        untagged: false,
         mint: 0,
         installs: 0,
         joins: 0,
@@ -566,3 +568,6 @@ async fn removal_releases_an_expired_reservation_without_a_key() {
     assert_eq!(removal::delete(&ctx, id).await, Ok(None));
     assert_eq!(mock.lock().unwrap().key_deletes, 0);
 }
+
+#[path = "adopt_tests.rs"]
+mod adopt_tests;

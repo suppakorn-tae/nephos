@@ -258,3 +258,7 @@ Leave the optional hostname blank to let the route API choose the default `<app>
 ### Tailscale node key tracking on removal (#741)
 
 New enrollment attempts use a node-scoped key description, recorded by `node_scoped_key`, so removal can revoke a dispatched but unused key. Legacy nodes with an enrollment checkpoint and no such marker fail closed: their random key descriptions cannot be associated with the node after dispatch. An operator must resolve those keys before removal; the provider does not infer ownership from a shared tag. Network enrollment must set the marker only when it uses the same key description.
+
+### Existing Tailscale identities (#742)
+
+- A machine spec may supply exactly one existing device ID or hostname. Exact, unambiguous tailnet discovery, the connection tag, and an address are required; the existing unique device constraint prevents concurrent links. Missing or ambiguous evidence fails closed. Linked devices are never deleted or re-enrolled by Nephos, and their selector remains in the immutable spec.

@@ -10,7 +10,7 @@ pub(crate) async fn delete(
 ) -> Result<Option<&'static str>, &'static str> {
     let node: Option<Machine> = sqlx::query_as(
         "select t.node_type::text, t.vm_id, v.vmid, (r.deleting_at is not null) as vm_deleting,
-                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag, t.node_scoped_key
+                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag, t.node_scoped_key, t.adopted, t.adopt_device_id, t.adopt_hostname
          from tailscale_nodes t join tailscale_connections c on c.id = t.connection_id
          left join virtual_machines v on v.id = t.vm_id
          left join resources r on r.id = v.id where t.id = $1",
@@ -22,6 +22,9 @@ pub(crate) async fn delete(
     let Some(node) = node else { return Ok(None) };
     if node.ts_hostname.is_none() && node.ts_device_id.is_none() {
         return Ok(None);
+    }
+    if node.adopted {
+        return unlink(ctx, id, &node).await;
     }
     if !node.node_scoped_key {
         return Err(
@@ -70,6 +73,19 @@ pub(crate) async fn delete(
             .await
             .map_err(|_| "cannot remove the Tailscale device")?;
     }
+    let result = sqlx::query("update tailscale_nodes set ts_device_id = null, ts_hostname = null, tailnet_ip = null where id = $1 and ts_device_id is not distinct from $2 and ts_hostname is not distinct from $3")
+        .bind(id).bind(&node.ts_device_id).bind(&node.ts_hostname).execute(&ctx.pool).await.map_err(|_| DB_ERROR)?;
+    if result.rows_affected() == 0 {
+        return Ok(Some("waiting for the Tailscale node checkpoint"));
+    }
+    Ok(None)
+}
+
+async fn unlink(
+    ctx: &TsnodeCtx,
+    id: Uuid,
+    node: &Machine,
+) -> Result<Option<&'static str>, &'static str> {
     let result = sqlx::query("update tailscale_nodes set ts_device_id = null, ts_hostname = null, tailnet_ip = null where id = $1 and ts_device_id is not distinct from $2 and ts_hostname is not distinct from $3")
         .bind(id).bind(&node.ts_device_id).bind(&node.ts_hostname).execute(&ctx.pool).await.map_err(|_| DB_ERROR)?;
     if result.rows_affected() == 0 {

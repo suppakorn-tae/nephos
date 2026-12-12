@@ -14,8 +14,14 @@ pub struct TsnodeSpecStore;
 #[derive(Deserialize)]
 #[serde(tag = "node_type", rename_all = "snake_case", deny_unknown_fields)]
 enum Input {
-    Machine { vm_id: Uuid },
-    Network { vpc_id: Uuid },
+    Machine {
+        vm_id: Uuid,
+        device_id: Option<String>,
+        hostname: Option<String>,
+    },
+    Network {
+        vpc_id: Uuid,
+    },
 }
 
 impl Input {
@@ -47,7 +53,20 @@ impl KindSpecStore for TsnodeSpecStore {
                 "Tailscale node specs cannot be changed",
             ));
         }
-        Input::parse(new)?;
+        if let Input::Machine {
+            device_id,
+            hostname,
+            ..
+        } = Input::parse(new)?
+            && (device_id.is_some() && hostname.is_some()
+                || device_id.as_deref().is_some_and(|s| s.trim().is_empty())
+                || hostname.as_deref().is_some_and(|s| s.trim().is_empty()))
+        {
+            return Err(invalid(
+                "invalid Tailscale device selector",
+                "provide one non-empty device_id or hostname",
+            ));
+        }
         Ok(())
     }
 
@@ -58,16 +77,24 @@ impl KindSpecStore for TsnodeSpecStore {
         spec: &Value,
     ) -> Result<(), SpecError> {
         let input = Input::parse(spec)?;
-        let (node_type, target, query) = match input {
-            Input::Machine { vm_id } => (
+        let (node_type, target, query, device_id, hostname) = match input {
+            Input::Machine {
+                vm_id,
+                device_id,
+                hostname,
+            } => (
                 "machine",
                 vm_id,
                 "select target.id from resources own join resources target on target.project_id = own.project_id join virtual_machines subtype on subtype.id = target.id where own.id = $1 and target.id = $2 and target.deleting_at is null for share of target, subtype",
+                device_id,
+                hostname,
             ),
             Input::Network { vpc_id } => (
                 "network",
                 vpc_id,
                 "select target.id from resources own join resources target on target.project_id = own.project_id join vpcs subtype on subtype.id = target.id where own.id = $1 and target.id = $2 and target.deleting_at is null for share of target, subtype",
+                None,
+                None,
             ),
         };
         // Lock references until insertion so deletion cannot invalidate the checks.
@@ -90,10 +117,11 @@ impl KindSpecStore for TsnodeSpecStore {
                 "configure a Tailscale connection first",
             )
         })?;
-        sqlx::query("insert into tailscale_nodes (id, connection_id, node_type, vm_id, vpc_id) values ($1, $2, $3::ts_node_type, $4, $5)")
+        sqlx::query("insert into tailscale_nodes (id, connection_id, node_type, vm_id, vpc_id, adopted, adopt_device_id, adopt_hostname) values ($1, $2, $3::ts_node_type, $4, $5, $6, $7, $8)")
             .bind(id).bind(connection).bind(node_type)
             .bind((node_type == "machine").then_some(target))
             .bind((node_type == "network").then_some(target))
+            .bind(device_id.is_some() || hostname.is_some()).bind(device_id).bind(hostname)
             .execute(conn).await.map_err(|error| {
                 if matches!(error.as_database_error().and_then(|e| e.constraint()), Some("tailscale_nodes_vm_id_key" | "tailscale_nodes_vpc_id_key")) {
                     SpecError::Conflict("a Tailscale node already exists for this target")
@@ -114,15 +142,24 @@ impl KindSpecStore for TsnodeSpecStore {
     }
 
     async fn read(&self, pool: &PgPool, id: Uuid) -> Result<Option<Value>, SpecError> {
-        let row: Option<(String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-            "select node_type::text, vm_id, vpc_id from tailscale_nodes where id = $1",
+        let row: Option<(String, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>)> = sqlx::query_as(
+            "select node_type::text, vm_id, vpc_id, adopt_device_id, adopt_hostname from tailscale_nodes where id = $1",
         )
         .bind(id)
         .fetch_optional(pool)
         .await?;
-        Ok(row.map(|(kind, vm, vpc)| {
+        Ok(row.map(|(kind, vm, vpc, device_id, hostname)| {
             if kind == "machine" {
-                json!({"node_type": kind, "vm_id": vm})
+                {
+                    let mut spec = json!({"node_type": kind, "vm_id": vm});
+                    if let Some(value) = device_id {
+                        spec["device_id"] = json!(value);
+                    }
+                    if let Some(value) = hostname {
+                        spec["hostname"] = json!(value);
+                    }
+                    spec
+                }
             } else {
                 json!({"node_type": kind, "vpc_id": vpc})
             }
