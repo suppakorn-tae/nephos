@@ -239,6 +239,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/drift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/drift` — the findings and repairs from the audit log. */
+        get: operations["list_drift_report"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/hosts": {
         parameters: {
             query?: never;
@@ -1945,6 +1962,92 @@ export interface components {
             code: string;
             /** @description The password in use now. */
             password: string;
+        };
+        /**
+         * @description One drift finding, as the audit log recorded it (`drift.detected`).
+         *
+         *     Only the fields the detector writes are exposed; anything else in the
+         *     detail JSON (and the audit row's actor, source IP and operation id)
+         *     never leaves the API.
+         */
+        DriftFindingView: {
+            /**
+             * Format: date-time
+             * @description When the detector recorded the finding (UTC, AD-11).
+             */
+            at: string;
+            /**
+             * Format: int64
+             * @description The audit row's id (grows with insertion order; the sort key).
+             */
+            id: number;
+            /** @description What drifted: `missing`, `extra` or `changed`. */
+            kind: string;
+            /** @description The name Nephos knows the Virtual Machine by. */
+            name?: string | null;
+            /** @description The Proxmox node, for `extra` findings. */
+            node?: string | null;
+            /**
+             * Format: uuid
+             * @description The project the finding belongs to, when known.
+             */
+            project_id?: string | null;
+            /** @description The name Proxmox reports, for `changed` findings. */
+            proxmox_name?: string | null;
+            /**
+             * Format: int64
+             * @description The Virtual Machine's Proxmox id, when known.
+             */
+            vmid?: number | null;
+        };
+        /**
+         * @description One drift repair, as the audit log recorded it (`drift.repaired`).
+         *
+         *     Sanitized like [`DriftFindingView`]: only the fields the repair rules
+         *     write are exposed.
+         */
+        DriftRepairView: {
+            /**
+             * Format: date-time
+             * @description When the engine recorded the repair (UTC, AD-11).
+             */
+            at: string;
+            /**
+             * Format: int64
+             * @description The audit row's id (grows with insertion order; the sort key).
+             */
+            id: number;
+            /** @description What drifted: `missing`, `extra` or `changed`. */
+            kind: string;
+            /** @description The name Nephos knows the Virtual Machine by. */
+            name?: string | null;
+            /**
+             * Format: uuid
+             * @description The project the repair belongs to, when known.
+             */
+            project_id?: string | null;
+            /** @description The name Proxmox reported at repair time. */
+            proxmox_name?: string | null;
+            /**
+             * @description The repair rule the engine applied: `recreate`, `re-apply` or
+             *     `report-only`.
+             */
+            repair: string;
+            /**
+             * Format: int64
+             * @description The Virtual Machine's Proxmox id, when known.
+             */
+            vmid?: number | null;
+        };
+        /**
+         * @description The admin drift report: findings and repairs, each newest first and
+         *     bounded by the request's limit.
+         */
+        DriftReport: {
+            /** @description The drift findings, newest first. */
+            findings: components["schemas"]["DriftFindingView"][];
+            /** @description The repairs applied to findings, newest first. */
+            repairs: components["schemas"]["DriftRepairView"][];
         };
         EnrolTotpRequest: {
             /** @description The password in use now. */
@@ -3950,6 +4053,56 @@ export interface operations {
             };
             /** @description The secrets store is not configured */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_drift_report: {
+        parameters: {
+            query?: {
+                /** @description How many findings and how many repairs to return, newest first. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The drift findings and repairs, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriftReport"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A database failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -970,6 +970,72 @@
         }
       }
     },
+    "/api/admin/drift": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/drift` — the findings and repairs from the audit log.",
+        "operationId": "list_drift_report",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many findings and how many repairs to return, newest first.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The drift findings and repairs, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriftReport"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/hosts": {
       "get": {
         "tags": [
@@ -7408,6 +7474,152 @@
           }
         },
         "additionalProperties": false
+      },
+      "DriftFindingView": {
+        "type": "object",
+        "description": "One drift finding, as the audit log recorded it (`drift.detected`).\n\nOnly the fields the detector writes are exposed; anything else in the\ndetail JSON (and the audit row's actor, source IP and operation id)\nnever leaves the API.",
+        "required": [
+          "id",
+          "at",
+          "kind"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the detector recorded the finding (UTC, AD-11)."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The audit row's id (grows with insertion order; the sort key)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What drifted: `missing`, `extra` or `changed`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name Nephos knows the Virtual Machine by."
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Proxmox node, for `extra` findings."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project the finding belongs to, when known."
+          },
+          "proxmox_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name Proxmox reports, for `changed` findings."
+          },
+          "vmid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The Virtual Machine's Proxmox id, when known."
+          }
+        }
+      },
+      "DriftRepairView": {
+        "type": "object",
+        "description": "One drift repair, as the audit log recorded it (`drift.repaired`).\n\nSanitized like [`DriftFindingView`]: only the fields the repair rules\nwrite are exposed.",
+        "required": [
+          "id",
+          "at",
+          "kind",
+          "repair"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the engine recorded the repair (UTC, AD-11)."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The audit row's id (grows with insertion order; the sort key)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What drifted: `missing`, `extra` or `changed`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name Nephos knows the Virtual Machine by."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project the repair belongs to, when known."
+          },
+          "proxmox_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name Proxmox reported at repair time."
+          },
+          "repair": {
+            "type": "string",
+            "description": "The repair rule the engine applied: `recreate`, `re-apply` or\n`report-only`."
+          },
+          "vmid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The Virtual Machine's Proxmox id, when known."
+          }
+        }
+      },
+      "DriftReport": {
+        "type": "object",
+        "description": "The admin drift report: findings and repairs, each newest first and\nbounded by the request's limit.",
+        "required": [
+          "findings",
+          "repairs"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DriftFindingView"
+            },
+            "description": "The drift findings, newest first."
+          },
+          "repairs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DriftRepairView"
+            },
+            "description": "The repairs applied to findings, newest first."
+          }
+        }
       },
       "EnrolTotpRequest": {
         "type": "object",
