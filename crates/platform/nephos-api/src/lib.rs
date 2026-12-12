@@ -22,6 +22,7 @@ pub mod drift;
 pub mod health;
 pub mod images;
 mod ip_pools;
+pub mod notifications;
 pub mod oidc_group_mappings;
 pub mod openapi;
 pub mod profile;
@@ -384,5 +385,6 @@ pub fn router(state: AppState) -> Router {
         .merge(resources::vpc_firewall::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))
         .merge(profile::router(state.clone()))
+        .merge(notifications::router(state.clone()))
         .with_state(state)
 }

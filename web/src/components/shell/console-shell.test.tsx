@@ -240,6 +240,16 @@ describe('top bar menus', () => {
   });
 
   it('notifications bell opens an empty state and Escape closes it', async () => {
+    // The bell loads its feed from the API on mount; an empty feed shows the
+    // empty state this test is about.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        String(input).includes('/api/notifications')
+          ? new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+          : new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
+      ),
+    );
     const user = userEvent.setup();
     renderShell();
     const bell = screen.getByRole('button', { name: 'Notifications' });

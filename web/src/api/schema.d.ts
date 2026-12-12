@@ -1129,6 +1129,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/notifications` — the open alerts of the caller's projects. */
+        get: operations["list_notifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/unread-count": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/notifications/unread-count` — how many open alerts the caller
+         *     has not read.
+         */
+        get: operations["get_unread_count"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/{alert_id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/notifications/{alert_id}/read` — mark one alert read for the
+         *     caller. Idempotent: marking an already-read alert changes nothing.
+         */
+        post: operations["mark_read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/operations/{id}": {
         parameters: {
             query?: never;
@@ -2930,6 +2987,44 @@ export interface components {
             /** @description The Proxmox resource mapping id, e.g. `pci_0000:06:00.0` or `usb0`. */
             pve_mapping: string;
         };
+        /**
+         * @description One notification: an open alert of one of the caller's projects, with the
+         *     caller's read state.
+         */
+        NotificationView: {
+            /**
+             * @description What happened: `vm_stopped`, `fs_full`, `cpu_high`, `cluster_readonly`
+             *     or `storage_full`.
+             */
+            alert_type: string;
+            /**
+             * Format: uuid
+             * @description The alert's permanent UUIDv7 id (AD-09).
+             */
+            id: string;
+            /** @description The human-readable message the engine recorded. */
+            message: string;
+            /**
+             * Format: uuid
+             * @description The project the alert belongs to.
+             */
+            project_id: string;
+            /**
+             * Format: date-time
+             * @description When the alert was raised (UTC, AD-11).
+             */
+            raised_at: string;
+            /**
+             * Format: date-time
+             * @description When the caller read the alert; `null` while unread.
+             */
+            read_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The resource that raised the alert, when it has one.
+             */
+            resource_id?: string | null;
+        };
         /** @description An operation with its steps. */
         OperationView: {
             /** @description `create`, `update`, `delete`, ... */
@@ -3692,6 +3787,14 @@ export interface components {
              * @description The volume's size in GiB.
              */
             size_gib: number;
+        };
+        /** @description The unread count of the caller's notification feed. */
+        UnreadCountView: {
+            /**
+             * Format: int64
+             * @description Open alerts the caller has not read yet.
+             */
+            unread: number;
         };
         /** @description Host settings to change. Omitted or null fields keep their current value. */
         UpdateHostRequest: {
@@ -7788,6 +7891,127 @@ export interface operations {
             };
             /** @description Not signed in */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_notifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The open alerts of the caller's projects, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A database failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_unread_count: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The number of open, unread alerts of the caller's projects */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnreadCountView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A database failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    mark_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The alert is marked read for the caller */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No such alert, or it is not in one of the caller's projects */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A database failure */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

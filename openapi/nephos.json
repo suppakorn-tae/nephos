@@ -4555,6 +4555,135 @@
         }
       }
     },
+    "/api/notifications": {
+      "get": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "`GET /api/notifications` — the open alerts of the caller's projects.",
+        "operationId": "list_notifications",
+        "responses": {
+          "200": {
+            "description": "The open alerts of the caller's projects, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/NotificationView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/notifications/unread-count": {
+      "get": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "`GET /api/notifications/unread-count` — how many open alerts the caller\nhas not read.",
+        "operationId": "get_unread_count",
+        "responses": {
+          "200": {
+            "description": "The number of open, unread alerts of the caller's projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnreadCountView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/notifications/{alert_id}/read": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "`POST /api/notifications/{alert_id}/read` — mark one alert read for the\ncaller. Idempotent: marking an already-read alert changes nothing.",
+        "operationId": "mark_read",
+        "responses": {
+          "204": {
+            "description": "The alert is marked read for the caller"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such alert, or it is not in one of the caller's projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/operations/{id}": {
       "get": {
         "tags": [
@@ -10297,6 +10426,58 @@
           }
         }
       },
+      "NotificationView": {
+        "type": "object",
+        "description": "One notification: an open alert of one of the caller's projects, with the\ncaller's read state.",
+        "required": [
+          "id",
+          "project_id",
+          "alert_type",
+          "message",
+          "raised_at"
+        ],
+        "properties": {
+          "alert_type": {
+            "type": "string",
+            "description": "What happened: `vm_stopped`, `fs_full`, `cpu_high`, `cluster_readonly`\nor `storage_full`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The alert's permanent UUIDv7 id (AD-09)."
+          },
+          "message": {
+            "type": "string",
+            "description": "The human-readable message the engine recorded."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project the alert belongs to."
+          },
+          "raised_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the alert was raised (UTC, AD-11)."
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the caller read the alert; `null` while unread."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The resource that raised the alert, when it has one."
+          }
+        }
+      },
       "OperationView": {
         "type": "object",
         "description": "An operation with its steps.",
@@ -11808,6 +11989,20 @@
             "type": "integer",
             "format": "int32",
             "description": "The volume's size in GiB."
+          }
+        }
+      },
+      "UnreadCountView": {
+        "type": "object",
+        "description": "The unread count of the caller's notification feed.",
+        "required": [
+          "unread"
+        ],
+        "properties": {
+          "unread": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Open alerts the caller has not read yet."
           }
         }
       },
