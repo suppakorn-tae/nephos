@@ -1,6 +1,7 @@
 //! `nephos-node`: the host agent. Enrols with the panel, pulls desired config and applies it.
 
 mod apply_file;
+mod arp_probe;
 mod cycle;
 mod dataplane;
 mod egress;

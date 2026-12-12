@@ -12,6 +12,16 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 - `GET /api/agent/v1/releases/{version}` uses the same enrolled-client certificate check as `/config`. The agent listener requires a client certificate during the TLS handshake. A request that reaches the router without a verified enrolled identity gets 401. Malformed, unknown or unverified versions get 404. Successful downloads return the binary and the stored hex digest in `X-Agent-SHA256` after recomputing SHA-256 over the exact response bytes. The router holds one binary buffer of at most 128 MiB until its last response bytes are released. Additional downloads receive 503 while that buffer is in use. A missing or altered cache file returns an error.
 - The rolling agents step (#697) sets `update_runs.state` to `agents` and writes the current host UUID as a string in `update_runs.steps.agent_host_id` while the run is unfinished. `/config` advertises that run's verified release to the named host when it is the only unfinished run and its target has higher SemVer precedence than the reported agent version. Missing targets and unknown agent versions also leave `agent_release` absent.
 
+## 2026-12-13 — Node ARP probe outcomes (#875, #731)
+
+Tae chose a standalone probe runner before wiring it into the node cycle.
+The runner uses Debian's `iputils-arping` in duplicate address detection mode.
+It requires a completed send and a zero-response summary before reporting no
+conflict, since the tool can exit successfully when it sends no packets.
+Execution errors and inconclusive output stay typed as errors. The existing
+wire result represents completed probes and carries the optional MAC as
+`answered_by`.
+
 ## 2026-12-13 — Built-in add-on catalog (#774)
 
 - The server seeds the catalog after database migrations. It uses the JSON manifest format from #773 in the existing `addons.manifest` column. The existing `default_tag` column holds preferred tags for upstream sources.

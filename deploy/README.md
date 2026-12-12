@@ -75,6 +75,19 @@ These numbers are a starting point; they will be replaced by measured figures.
 
 5. Open `https://<NEPHOS_DOMAIN>` and sign in with the bootstrap admin.
 
+### Proxmox host agent
+
+On each Proxmox host that runs `nephos-node`, install the Debian
+`iputils-arping` package for IPv4 duplicate address probes before starting the
+agent. Install it on existing hosts when updating the agent as well.
+
+```sh
+apt-get install iputils-arping
+```
+
+Follow the enrolment instructions in [`nephos-node.service`](nephos-node.service).
+The agent runs as root and the unit permits the packet sockets used by `arping`.
+
 ## Update
 
 ```sh

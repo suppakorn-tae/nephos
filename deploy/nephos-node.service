@@ -1,4 +1,5 @@
 # nephos-node: the Nephos host agent (AD-03). Install as /etc/systemd/system/nephos-node.service.
+# Install the host ARP probe tool first: apt-get install iputils-arping
 # Enrol once before starting:  nephos-node enrol --panel-url https://cloud.example.com \
 #   --hostname node-1 --pve-node node-1   (token via --token-file, '-' for stdin)
 [Unit]
@@ -23,7 +24,8 @@ NoNewPrivileges=true
 ProtectHome=true
 PrivateTmp=true
 UMask=0077
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+# iputils arping opens an AF_PACKET socket to send and receive ARP.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX AF_PACKET
 LockPersonality=true
 ProtectKernelModules=true
 ProtectControlGroups=true
