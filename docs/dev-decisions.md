@@ -339,7 +339,7 @@ highest installable release, Node's `LTS` selects the highest release marked
 LTS upstream, and the Rust and Docker `stable` defaults resolve to their latest
 stable releases. GitHub-backed lists use the upstream first release page.
 
-The server checks on startup and hourly, refreshing caches at least 24 hours
+The worker checks on startup and hourly, refreshing caches at least 24 hours
 old. Only bundled upstream manifests with a known parser are fetched.
 User-configured upstream URLs need a defined feed format and trust policy.
 Transport errors, invalid feeds, and feeds missing the default tag leave all
