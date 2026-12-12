@@ -4,6 +4,7 @@ mod cloudflared;
 mod install;
 mod pct;
 mod render;
+mod tailscale;
 mod tunnel;
 
 use std::path::{Path, PathBuf};
@@ -118,7 +119,8 @@ fn exec_ok(
 
 /// The isolation guard: the VMID is above the floor and the container carries the
 /// exact `nephos-managed` tag. Runs before anything is executed in the container.
-fn guard(pct: &dyn Pct, vmid: u32) -> Result<(), GatewayError> {
+fn guard(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<(), GatewayError> {
+    let vmid = gateway.ct_vmid;
     if vmid < MIN_VMID_FLOOR {
         return Err(GatewayError::Refused {
             vmid,
@@ -132,20 +134,24 @@ fn guard(pct: &dyn Pct, vmid: u32) -> Result<(), GatewayError> {
             reason: "container not found",
         });
     }
-    let tagged = out
+    let mut tags = out
         .stdout
         .lines()
         .filter_map(|line| line.strip_prefix("tags:"))
-        .flat_map(|tags| tags.split([';', ',', ' ']))
-        .any(|tag| tag == MANAGED_TAG);
-    if tagged {
-        Ok(())
-    } else {
-        Err(GatewayError::Refused {
+        .flat_map(|tags| tags.split([';', ',', ' ']));
+    if !tags.clone().any(|tag| tag == MANAGED_TAG) {
+        return Err(GatewayError::Refused {
             vmid,
             reason: "not tagged nephos-managed",
-        })
+        });
     }
+    if gateway.tailscale.is_some() && !tags.any(|tag| tag == "gateway") {
+        return Err(GatewayError::Refused {
+            vmid,
+            reason: "missing the gateway tag required for Tailscale",
+        });
+    }
+    Ok(())
 }
 
 fn dnsmasq_active(pct: &dyn Pct, vmid: u32) -> Result<bool, GatewayError> {
@@ -166,12 +172,13 @@ fn file_matches(pct: &dyn Pct, vmid: u32, wanted: &str) -> Result<bool, GatewayE
 /// Whether the container has exactly the config `gateway` asks for and dnsmasq runs.
 pub fn in_place(pct: &dyn Pct, gateway: &GatewayConfig) -> Result<bool, GatewayError> {
     let vmid = gateway.ct_vmid;
-    guard(pct, vmid)?;
+    guard(pct, gateway)?;
     let wanted = render_dnsmasq(gateway)?;
     Ok(file_matches(pct, vmid, &wanted)?
         && dnsmasq_active(pct, vmid)?
         && cloudflared::installed(pct, vmid)?
-        && tunnel::in_place(pct, vmid, gateway.tunnel.as_ref())?)
+        && tunnel::in_place(pct, vmid, gateway.tunnel.as_ref())?
+        && tailscale::in_place(pct, vmid, gateway.tailscale.as_ref())?)
 }
 
 /// Brings the container to the config, only as far as it differs: installs dnsmasq
@@ -188,14 +195,20 @@ pub fn apply_gateway(
     state_root: &Path,
 ) -> Result<bool, GatewayError> {
     let vmid = gateway.ct_vmid;
-    guard(pct, vmid)?;
+    guard(pct, gateway)?;
     let wanted = render_dnsmasq(gateway)?;
     install::ensure_dnsmasq(pct, host, vmid, state_root)?;
     let cloudflared_changed = cloudflared::ensure(pct, host, vmid, state_root)?;
     let tunnel_changed = tunnel::apply(pct, vmid, gateway.tunnel.as_ref())?;
-    let matches = file_matches(pct, vmid, &wanted)?;
+    let dnsmasq_changed = apply_dnsmasq(pct, vmid, &wanted)?;
+    let tailscale_changed = tailscale::apply(pct, vmid, gateway.tailscale.as_ref())?;
+    Ok(cloudflared_changed || tunnel_changed || dnsmasq_changed || tailscale_changed)
+}
+
+fn apply_dnsmasq(pct: &dyn Pct, vmid: u32, wanted: &str) -> Result<bool, GatewayError> {
+    let matches = file_matches(pct, vmid, wanted)?;
     if matches && dnsmasq_active(pct, vmid)? {
-        return Ok(cloudflared_changed || tunnel_changed);
+        return Ok(false);
     }
     if !matches {
         exec_ok(

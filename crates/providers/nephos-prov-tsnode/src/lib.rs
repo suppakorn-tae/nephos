@@ -1,4 +1,4 @@
-//! Reconciles a Tailscale machine node through its managed Virtual Machine.
+//! Reconciles Tailscale machine and VPC network nodes.
 
 use std::{net::IpAddr, time::Duration};
 
@@ -10,7 +10,7 @@ use nephos_core::{
 use nephos_store::{secrets::SecretStore, tailscale};
 use pve_client::PveClient;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use ts_client::{Device, TsClient};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -18,7 +18,10 @@ use uuid::Uuid;
 mod adopt;
 mod agent_join;
 mod key_attempt;
+mod network;
 mod removal;
+
+pub use network::{GatewayPlacement, gateway_auth_key};
 
 const POLL: Duration = Duration::from_secs(10);
 
@@ -119,6 +122,7 @@ struct Machine {
     oauth_client_id: String,
     device_tag: String,
     node_scoped_key: bool,
+    key_attempt_marker: Option<String>,
     adopted: bool,
     adopt_device_id: Option<String>,
     adopt_hostname: Option<String>,
@@ -134,7 +138,8 @@ async fn reconcile(
 ) -> Result<Option<&'static str>, &'static str> {
     let machine: Machine = sqlx::query_as(
         "select t.node_type::text, t.vm_id, v.vmid, (r.deleting_at is not null) as vm_deleting,
-                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag, t.node_scoped_key, t.adopted, t.adopt_device_id, t.adopt_hostname
+                t.ts_hostname, t.ts_device_id, t.connection_id, c.tailnet, c.oauth_client_id, c.device_tag,
+                t.node_scoped_key, t.key_attempt_marker, t.adopted, t.adopt_device_id, t.adopt_hostname
          from tailscale_nodes t join tailscale_connections c on c.id = t.connection_id
          left join virtual_machines v on v.id = t.vm_id
          left join resources r on r.id = v.id where t.id = $1",
@@ -144,7 +149,7 @@ async fn reconcile(
     .await
     .map_err(|_| DB_ERROR)?;
     if machine.node_type != "machine" {
-        return Err("only Tailscale machine enrollment is available");
+        return network::reconcile(ctx, id, &machine).await;
     }
     if machine.ts_device_id.is_some() {
         return Ok(None);
@@ -165,7 +170,15 @@ async fn reconcile(
     let hostname = format!("nephos-{}", id.simple());
     let client = ctx.client(&machine).await?;
     let checkpoint = machine.ts_hostname.as_deref();
-    if let Some(wait) = key_attempt::recover(&ctx.pool, id, &client, checkpoint).await? {
+    if let Some(wait) = key_attempt::recover(
+        &ctx.pool,
+        id,
+        &client,
+        checkpoint,
+        machine.key_attempt_marker.as_deref(),
+    )
+    .await?
+    {
         return Ok(Some(wait));
     }
     let devices = client
@@ -199,7 +212,7 @@ async fn reconcile(
         return Ok(Some(reason));
     }
 
-    let Some(attempt) = key_attempt::reserve(&ctx.pool, id).await? else {
+    let Some(attempt) = key_attempt::reserve(&ctx.pool, id, None).await? else {
         return Ok(Some(DEVICE_PENDING));
     };
     let Some(key) = key_attempt::mint(
@@ -249,8 +262,8 @@ fn matching_device<'a>(
     }
 }
 
-async fn record_device(
-    pool: &PgPool,
+async fn record_device<'a>(
+    executor: impl PgExecutor<'a>,
     id: Uuid,
     device: &Device,
     checkpoint: Option<&str>,
@@ -262,15 +275,19 @@ async fn record_device(
         .min()
         .ok_or("the Tailscale device has no valid tailnet address")?;
     sqlx::query(
-        "update tailscale_nodes set ts_device_id = $2, ts_hostname = $3, tailnet_ip = $4::inet
-         where id = $1 and ts_device_id is null and ts_hostname is not distinct from $5",
+        "update tailscale_nodes set ts_device_id = $2, ts_hostname = $3, tailnet_ip = $4::inet,
+             node_scoped_key = node_scoped_key or (node_type = 'network' and ts_hostname is null)
+         where id = $1 and ts_device_id is null and ts_hostname is not distinct from $5
+           and (node_type = 'machine' or exists (
+             select 1 from resources r where r.id = $1 and r.deleting_at is null for share
+           ))",
     )
     .bind(id)
     .bind(&device.id)
     .bind(&device.hostname)
     .bind(ip.to_string())
     .bind(checkpoint)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(|_| DB_ERROR)
     .map(|result| result.rows_affected() == 1)

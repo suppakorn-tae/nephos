@@ -50,3 +50,39 @@ fn optional_tunnel_round_trips_and_old_agents_ignore_it() {
     assert_eq!(format!("{token}"), "[redacted]");
     assert!(!format!("{gateway:?}").contains("example-secret"));
 }
+
+#[test]
+fn optional_tailscale_round_trips_and_redacts_the_key() {
+    use nephos_proto::{TailscaleAuthKey, TailscaleConfig};
+
+    let original = serde_json::json!({
+        "gateway_id": "01936f8a-0000-7000-8000-000000000005",
+        "vpc_id": "01936f8a-0000-7000-8000-000000000003",
+        "ct_vmid": 10500, "dns_domain": "app.internal", "dhcp_mtu": 1450,
+        "reservations": []
+    });
+    let mut gateway: GatewayConfig = serde_json::from_value(original.clone()).unwrap();
+    assert!(gateway.tailscale.is_none());
+    assert_eq!(serde_json::to_value(&gateway).unwrap(), original);
+
+    let key = TailscaleAuthKey::new("fixture-gateway-key".into());
+    assert_eq!(format!("{key}"), "[redacted]");
+    gateway.tailscale = Some(TailscaleConfig {
+        hostname: "nephos-example".into(),
+        tag: "tag:nephos".into(),
+        routes: vec!["10.10.40.0/24".into()],
+        device_id: None,
+        auth_key: Some(key),
+    });
+    let value = serde_json::to_value(&gateway).unwrap();
+    assert_eq!(value["tailscale"]["auth_key"], "fixture-gateway-key");
+    assert_eq!(
+        serde_json::from_value::<GatewayConfig>(value.clone()).unwrap(),
+        gateway
+    );
+    assert_eq!(
+        serde_json::from_value::<OldGateway>(value).unwrap().ct_vmid,
+        10500
+    );
+    assert!(!format!("{gateway:?}").contains("fixture-gateway-key"));
+}

@@ -84,6 +84,7 @@ pub struct AppState {
     /// The Tailscale API base URL override (`NEPHOS_TAILSCALE_API_BASE`).
     /// `None` uses Tailscale's real API; tests point it at a fake server.
     tailscale_api_base: Option<String>,
+    gateway_keys: agents::gateways::GatewayKeys,
     /// The read-through VM metrics source (MON-01). `None` until a test
     /// installs one; the metrics route then connects through the configured
     /// Proxmox connection, and answers `503` when there is none.
@@ -148,6 +149,7 @@ impl AppState {
             cluster_gate: None,
             cloudflare_api_base,
             tailscale_api_base,
+            gateway_keys: agents::gateways::GatewayKeys::default(),
             vm_metrics: None,
             vm_guest: None,
             vm_snapshots: None,

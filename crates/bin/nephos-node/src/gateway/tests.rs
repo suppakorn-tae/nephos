@@ -642,3 +642,25 @@ fn the_guard_runs_before_any_install() {
             .is_err()
     );
 }
+
+#[test]
+fn tailscale_key_requires_the_gateway_tag_before_any_exec() {
+    let pct = FakePct::with_managed(&[10_500]);
+    let host = FakeHost::new([]);
+    let state = tempfile::tempdir().unwrap();
+    let mut gateway = gateway();
+    gateway.tailscale = Some(nephos_proto::TailscaleConfig {
+        hostname: "nephos-example".into(),
+        tag: "tag:nephos".into(),
+        routes: vec![],
+        device_id: None,
+        auth_key: Some(nephos_proto::TailscaleAuthKey::new("fixture-key".into())),
+    });
+    assert!(matches!(
+        apply_gateway(&pct, &host, &gateway, state.path()),
+        Err(GatewayError::Refused { .. })
+    ));
+    let calls = pct.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0], ("config 10500".into(), None));
+}

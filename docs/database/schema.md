@@ -808,6 +808,7 @@ Subtype tsnode: a VM (add this machine) or a VPC's gateway (add this network) on
 | `ts_hostname` | `text` | yes |  |  |  |
 | `node_scoped_key` | `boolean` | no | `false` |  | Whether enrollment keys use the node-scoped description. |
 | `key_reserved_at` | `timestamptz` | yes |  |  | Start of an outstanding key creation attempt. |
+| `key_attempt_marker` | `text` | yes |  |  | Unique enrollment key description, retained through handoff for removal. |
 | `tailnet_ip` | `inet` | yes |  |  |  |
 | `adopted` | `boolean` |  |  | `false` | kept identity (ADP-05) |
 | `adopt_device_id` | `text` | yes | | | Existing device ID supplied for linking. |

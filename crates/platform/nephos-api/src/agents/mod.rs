@@ -147,7 +147,7 @@ impl FromRequestParts<AppState> for AgentHost {
 mod admin;
 mod ca;
 mod ca_store;
-mod gateways;
+pub(crate) mod gateways;
 pub mod mtls;
 
 pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
@@ -275,7 +275,7 @@ async fn config(
         nat_rules: Vec::new(),
         vrf_routes: Vec::new(),
         keepalived_instances: Vec::new(),
-        gateways: gateways::gateways_for_host(state.db().pool(), host_id, state.secrets()).await?,
+        gateways: gateways::gateways_for_host(&state, host_id).await?,
         arp_probes: Vec::new(),
         agent_release: None,
     };

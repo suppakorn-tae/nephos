@@ -439,7 +439,7 @@ async fn lost_key_creation_response_revokes_before_another_key_can_be_minted() {
     );
     let mock = mock.lock().unwrap();
     assert_eq!((mock.mint, mock.joins), (2, 1));
-    assert_eq!(mock.descriptions[0], mock.descriptions[1]);
+    assert_ne!(mock.descriptions[0], mock.descriptions[1]);
 }
 
 #[test]
@@ -460,13 +460,17 @@ async fn removal_retries_after_partial_failure_and_revokes_key() {
     let Some((_test, ctx, id, mock)) = fixture().await else {
         return;
     };
-    // A network record uses the same device and key checkpoints.
+    let attempt = key_attempt::reserve(&ctx.pool, id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    // A network record uses the same device and key checkpoints after handoff.
     sqlx::query("update tailscale_nodes set node_type = 'network', vpc_id = (select vpc_id from subnets limit 1), vm_id = null, ts_hostname = $2, ts_device_id = 'n-123', node_scoped_key = true where id = $1")
         .bind(id).bind(format!("nephos-{}", id.simple())).execute(&ctx.pool).await.unwrap();
     {
         let mut state = mock.lock().unwrap();
         state.device = true;
-        state.live_key = Some(key_attempt::description(id));
+        state.live_key = Some(attempt);
         state.fail_device_delete = true;
     }
     assert!(removal::delete(&ctx, id).await.is_err());
@@ -512,7 +516,7 @@ async fn removal_never_revokes_an_unmarked_legacy_key() {
     };
     // A legacy checkpoint can contain either its random description or the
     // key ID queued for revocation. Neither establishes node-scoped ownership.
-    let description = key_attempt::description(Uuid::now_v7());
+    let description = key_attempt::legacy_description(Uuid::now_v7());
     mock.lock().unwrap().live_key = Some(description.clone());
     for checkpoint in [&description, "revoke-key:key-id"] {
         sqlx::query("update tailscale_nodes set ts_hostname = $2 where id = $1")
@@ -540,7 +544,10 @@ async fn removal_releases_an_expired_reservation_without_a_key() {
     let Some((_test, ctx, id, mock)) = fixture().await else {
         return;
     };
-    let attempt = key_attempt::reserve(&ctx.pool, id).await.unwrap().unwrap();
+    let attempt = key_attempt::reserve(&ctx.pool, id, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         removal::delete(&ctx, id).await,
         Ok(Some(key_attempt::KEY_PENDING))

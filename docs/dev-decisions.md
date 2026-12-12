@@ -255,9 +255,15 @@ Startup fails if the state directory or private files cannot be secured, or if a
 
 Leave the optional hostname blank to let the route API choose the default `<app>-<project>.<apps-domain>` hostname and zone. The API checks zone eligibility and hostname conflicts on create. The dialog displays any refusal inline and preserves the user's input. A project zone picker and preflight are deferred by the issue decision.
 
+## 2026-12-12 — Tailscale subnet router enrollment (#740)
+
+The assigned gateway’s mTLS config pull checks the tailnet for the resource-derived hostname and configured tag before creating a one-time, pre-authorized key with a one-hour maximum lifetime. PostgreSQL stores the node-scoped attempt marker. The worker confirms revocation before allowing a retry after an ambiguous create. The API holds the credential in memory for repeat pulls on the same process and placement until the device is recorded or the key expires. The agent passes it to Tailscale in a 0600 file and removes the file after joining. If an API restart loses a dispatched key before the gateway receives it, or if the handoff expires, operator recovery is required before issuing a replacement. The agent updates the verified device's advertised routes from the current VPC subnet list. Route approval follows the tailnet policy.
+
+The stock Debian gateway currently provisions dnsmasq and cloudflared. Enable Tailscale for gateways with a running `tailscaled` and access to `/dev/net/tun` in the container. Gateway reconciliation fails with a prerequisite error when either is absent. The agent enables IPv4 forwarding in that container. Device and route teardown is tracked by #741.
+
 ### Tailscale node key tracking on removal (#741)
 
-New enrollment attempts use a node-scoped key description, recorded by `node_scoped_key`, so removal can revoke a dispatched but unused key. Legacy nodes with an enrollment checkpoint and no such marker fail closed: their random key descriptions cannot be associated with the node after dispatch. An operator must resolve those keys before removal; the provider does not infer ownership from a shared tag. Network enrollment must set the marker only when it uses the same key description.
+Machine and network enrollment use the same per-attempt key marker. Recovery compares the checkpoint and marker before updating a reservation. The marker survives handoff so removal can find and revoke a dispatched but unused key. Removal also recognizes the earlier node-scoped description when `node_scoped_key` is set. For older checkpoints with neither form of ownership evidence, an operator must resolve the key before removal.
 
 ### Existing Tailscale identities (#742)
 

@@ -20,6 +20,7 @@ nephos-core = { workspace = true }
 nephos-engine = { workspace = true }
 ipnet = { workspace = true }
 nephos-prov-image = { workspace = true }
+nephos-prov-tsnode = { path = "../../providers/nephos-prov-tsnode" }
 nephos-prov-vm = { workspace = true }
 nephos-ipam = { workspace = true }
 nephos-proto = { workspace = true }

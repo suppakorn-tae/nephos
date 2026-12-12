@@ -115,6 +115,7 @@ fn dhcp_reservations_must_not_repeat() {
         dns_domain: "example.internal".to_owned(),
         dhcp_mtu: VPC_MTU,
         tunnel: None,
+        tailscale: None,
         reservations: vec![reservation(
             "aa:bb:cc:dd:ee:ff",
             Ipv4Addr::new(172, 16, 7, 10),
@@ -158,6 +159,7 @@ fn mac_and_mtu_and_interval_are_checked() {
         dns_domain: "example.internal".to_owned(),
         dhcp_mtu: 0,
         tunnel: None,
+        tailscale: None,
         reservations: Vec::new(),
     };
     assert!(matches!(

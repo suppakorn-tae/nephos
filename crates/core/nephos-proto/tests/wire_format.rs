@@ -80,6 +80,7 @@ fn config() -> DesiredHostConfig {
             dns_domain: "vpc-7.internal".to_owned(),
             dhcp_mtu: VPC_MTU,
             tunnel: None,
+            tailscale: None,
             reservations: vec![DhcpReservation {
                 vm_id: id(3),
                 mac_address: "aa:bb:cc:dd:ee:ff".to_owned(),
