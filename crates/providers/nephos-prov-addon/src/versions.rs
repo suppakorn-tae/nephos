@@ -61,15 +61,14 @@ pub async fn run(pool: PgPool) {
     loop {
         ticker.tick().await;
         for builtin in BUILTINS {
-            if let Err(error) = refresh(&pool, builtin, async |url| fetch(&client, url).await).await
-            {
+            if let Err(error) = refresh(&pool, builtin, |url| fetch(&client, url)).await {
                 tracing::warn!(addon = builtin.display_name, %error, "add-on version refresh failed");
             }
         }
     }
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, RefreshError> {
+async fn fetch(client: &reqwest::Client, url: String) -> Result<Vec<u8>, RefreshError> {
     let mut response = client.get(url).send().await?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(RefreshError::Status(response.status()));
@@ -84,11 +83,14 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, RefreshEr
     Ok(body)
 }
 
-async fn refresh(
+async fn refresh<F>(
     pool: &PgPool,
     builtin: &Builtin,
-    fetch: impl AsyncFn(&str) -> Result<Vec<u8>, RefreshError>,
-) -> Result<(), RefreshError> {
+    fetch: impl FnOnce(String) -> F,
+) -> Result<(), RefreshError>
+where
+    F: Future<Output = Result<Vec<u8>, RefreshError>>,
+{
     let manifest = Manifest::from_json(builtin.json)?;
     let VersionSource::Upstream { url } = manifest.version else {
         return Err(RefreshError::Unsupported);
@@ -108,7 +110,7 @@ async fn refresh(
     .await?;
     let Some(id) = candidate else { return Ok(()) };
 
-    let body = fetch(&url).await?;
+    let body = fetch(url).await?;
     let versions = parse(&manifest.name, builtin.default_tag, &body)?;
 
     let mut tx = pool.begin().await?;
