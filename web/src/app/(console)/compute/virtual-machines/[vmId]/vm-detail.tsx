@@ -33,6 +33,7 @@ import {
 import { LoadError, ReasonPanel, VmStatusBadge } from '../vm-status';
 import { useLiveRefresh } from '../use-live-refresh';
 import { Volumes } from '../../../storage/block-volumes/volumes';
+import { ResizePanel } from './resize-panel';
 
 const defaultApi = createVmApi();
 
@@ -61,6 +62,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
   const [power, setPower] = useState<DesiredPower | null>(null);
   const [powerNote, setPowerNote] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [resizeOpen, setResizeOpen] = useState(false);
   const operationId = useRef<string | null>(null);
   const vmDeleted = useRef(false);
   /** Ordering guard: only the newest `load` may write state. */
@@ -142,6 +144,12 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
     await load();
   }
 
+  /** After a 202 the resize runs as an operation; show its steps. */
+  function resized(newOperationId: string | null) {
+    if (newOperationId) operationId.current = newOperationId;
+    void load();
+  }
+
   const phase = vm?.phase ?? '';
   const desired = desiredPowerOf(vm?.spec);
   const actionable = vm !== null && phase === 'ready' && !gone;
@@ -212,6 +220,14 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
                 onPress={() => void applyPower('restarting')}
               >
                 Restart
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                isDisabled={!actionable}
+                onPress={() => setResizeOpen(true)}
+              >
+                Resize
               </Button>
               <Button
                 variant="danger"
@@ -290,6 +306,10 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
       ) : null}
 
       {vm && !gone ? <><Overview vm={vm} /><Volumes machineId={vmId} /></> : null}
+
+      {vm ? (
+        <ResizePanel vm={vm} open={resizeOpen} onOpenChange={setResizeOpen} onApplied={resized} />
+      ) : null}
 
       {vm ? (
         <ConfirmDialog
