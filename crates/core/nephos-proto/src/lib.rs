@@ -103,7 +103,7 @@
 //! use nephos_proto::{DesiredHostConfig, PROTOCOL_VERSION};
 //!
 //! let config: DesiredHostConfig = serde_json::from_str(r#"{
-//!   "protocol_version": { "major": 1, "minor": 0 },
+//!   "protocol_version": { "major": 1, "minor": 1 },
 //!   "host_id": "01936f8a-0000-7000-8000-000000000007",
 //!   "version": 3,
 //!   "nat_rules": [],
@@ -133,8 +133,9 @@ pub mod version;
 pub mod wire;
 
 pub use config::{
-    AgentRelease, ArpProbeTarget, DesiredHostConfig, DhcpReservation, EgressSnat, GatewayConfig,
-    KeepalivedInstance, MTU_MAX, MTU_MIN, NatRule, OneToOneNat, VPC_MTU, VrfEgressRoute,
+    AgentRelease, ArpProbeTarget, DesiredHostConfig, DhcpReservation, EgressSnat, FirewallAction,
+    FirewallProtocol, GatewayConfig, KeepalivedInstance, MTU_MAX, MTU_MIN, NatRule, OneToOneNat,
+    VPC_MTU, VpcFirewall, VpcFirewallRule, VrfEgressRoute,
 };
 pub use enrolment::{EnrolmentRequest, EnrolmentResponse};
 pub use error::{ProtocolError, Result};
@@ -145,5 +146,5 @@ pub use report::{
 };
 pub use tailscale::{TailscaleAuthKey, TailscaleConfig};
 pub use tunnel::{TunnelConfig, TunnelToken};
-pub use version::{Compatibility, PROTOCOL_VERSION, ProtocolVersion};
+pub use version::{Compatibility, PROTOCOL_VERSION, ProtocolVersion, VPC_FIREWALL_VERSION};
 pub use wire::{decode, peek_protocol_version};

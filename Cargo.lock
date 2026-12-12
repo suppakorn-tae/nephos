@@ -2194,6 +2194,7 @@ dependencies = [
 name = "nephos-proto"
 version = "0.0.0"
 dependencies = [
+ "ipnet",
  "nephos-core",
  "serde",
  "serde_json",

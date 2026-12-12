@@ -134,6 +134,69 @@ equivalents in parentheses.
    land is read from `iptables-save` on both nodes — not `nft list ruleset` (blind
    to iptables-legacy) and never `PVE-FORWARD` (a chain pve-firewall never created).
 
+## Agent-managed VPC enforcement (#876)
+
+The stock-backend delivery path uses an agent-owned IPv4 table,
+`table ip nephos_vpc`. The lab's `table inet nephos` guard and SNAT are
+installed by `ci/lab/egress.sh`. Those controls and the guest firewall run
+independently of the VPC table and can still drop a packet it accepts.
+
+| Chain | Traffic and verdicts |
+| --- | --- |
+| `forward_out` | Forward hook at priority -10. Dispatches by source /24 to the source VPC. Other traffic passes this hook. |
+| `forward_in` | Forward hook at priority -9. Dispatches by destination /24 to the destination VPC, including after destination NAT. Other traffic passes this hook. |
+| `vpc_<uuid without hyphens>_out` | Allows established and related flows, then evaluates outbound rules in storage order. The peer is the destination. Default is accept. |
+| `vpc_<uuid without hyphens>_in` | Allows established and related flows, then evaluates inbound rules in storage order. The peer is the source. The default is drop except for traffic from the VPC's own SDN interfaces and source subnets. |
+| `vpc_<uuid without hyphens>_inside` | Checks the source /24 for the inbound same-VPC default. Drops traffic with a source outside this VPC. |
+
+NET-02 guarantees disjoint /24s, so subnet dispatch works when a routed
+packet shows an interface other than the VRF at the forward hook. The
+same-VPC default also checks ingress interface ownership so an outside source
+address alone cannot claim that default. These chains cover routed IPv4 at the
+host forward hook. SDN isolation and guest policy remain responsible for
+traffic switched inside a VNet and traffic terminated on the host or gateway.
+
+1. Validate the entire snapshot before invoking nft. Reject invalid ports,
+   unsafe interface names, duplicate VPCs or assignments, invalid /24
+   addresses, and VPC entries lacking subnet or interface scope. A refusal
+   preserves the previously installed table.
+2. Sort VPCs by ID, subnets by address, and interfaces by name. Keep each
+   direction's rules in storage order with the first match taking effect.
+   Port ranges match the destination port in both directions. Rule comments
+   remain panel metadata.
+3. Replace the table with one `nft -f -` transaction that destroys the old
+   table if present and declares the complete new table. Compare the full
+   `nft -y -p list table ip nephos_vpc` output against the rendered table,
+   ignoring whitespace. An unchanged live table needs no write. Drift or a
+   missing table is reconciled on the next cycle. The agent reports a
+   read-back mismatch as an apply failure.
+
+### Desired-config delivery for #722
+
+Send `DesiredHostConfig.vpc_firewalls` at protocol **1.1** to each enrolled
+host that can forward the VPC's routed traffic, including both exit nodes
+and any node hosting its VNets that routes between subnets. Resolve the
+assignments from the VPC's SDN placement when building each host's config.
+Include one entry per local VPC with a subnet, even when its stored lists are
+empty, so it still gets the defaults. Each entry carries:
+
+- `vpc_id` from `vpcs.id`;
+- `subnets`, the network addresses of all the VPC's allocated /24 CIDRs;
+- `interfaces`, the VPC's SDN VRF device (`vrf_<sdn_zone>`) and VNet names on
+  the target host that can appear as ingress;
+- `inbound` and `outbound` from `vpc_firewall_rules`, ordered by ascending
+  `position` within each direction. Map `action` (`accept`, `drop`, `reject`),
+  `protocol` (`any`, `tcp`, `udp`, `icmp`), optional IPv4 `peer_cidr` and
+  optional inclusive `port_range` (`[first, last]`).
+
+Send a complete snapshot and bump `hosts.config_version` on every policy or
+placement change for all affected hosts, including hosts losing assignments.
+An explicit `[]` clears the table. Omission leaves the live table in place
+for compatibility with older panels. Dispatch firewall revisions only to
+agents that support 1.1 and use their applied revisions to confirm
+convergence. The panel continues serving its existing 1.0 config until
+the #722 producer supplies these snapshots.
+
 ## The calls, in order — per guest (the VM-level layer)
 
 Run once per VM/container. pve-client's `set_vm_firewall_options` is the same call on

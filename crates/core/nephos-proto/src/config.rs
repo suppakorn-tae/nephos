@@ -1,14 +1,6 @@
 //! The desired host config: what the panel tells one exit node to apply (AD-03).
-//!
-//! The agent owns the translation into commands; this crate only says what the
-//! desired state is. The config is **complete for the host**: a section that is
-//! absent or empty is meant to be gone, so applying the same config twice gives
-//! the same result (ARC-03) and removing a rule is just the next version of the
-//! config. Both exit nodes get the same NAT and keepalived rules; only the VRRP
-//! master holds the addresses, so a takeover is keepalived moving them (AD-03).
-//!
-//! Units: addresses are `std::net` values (no strings to re-parse), VRF ids are
-//! the VPC's `vpcs.vrf_vni`, MTUs are bytes, intervals are seconds.
+//! Each section is a complete snapshot for the host. An optional section may
+//! specify separate behavior for an older panel that omits it.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -17,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
 use crate::version::{Compatibility, ProtocolVersion};
+
+mod firewall;
+pub use firewall::{FirewallAction, FirewallProtocol, VpcFirewall, VpcFirewallRule};
 
 /// The MTU every VPC VM gets from its gateway's DHCP option 26 (AD-12), and
 /// the MTU the VRF egress routes carry: VXLAN costs 50 bytes and the switch and
@@ -53,6 +48,9 @@ pub struct DesiredHostConfig {
     pub gateways: Vec<GatewayConfig>,
     /// Pseudo-public addresses to probe for conflicts before use (IP-06).
     pub arp_probes: Vec<ArpProbeTarget>,
+    /// Complete VPC firewall snapshot. Omission leaves the table untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpc_firewalls: Option<Vec<VpcFirewall>>,
     /// Agent release to install when an update is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_release: Option<AgentRelease>,
@@ -76,6 +74,7 @@ impl DesiredHostConfig {
     /// half of it with nftables. It is not a policy engine: it never decides
     /// what *should* be in the config.
     pub fn validate(&self) -> Result<()> {
+        self.validate_vpc_firewalls()?;
         for rule in &self.nat_rules {
             rule.validate()?;
         }
@@ -299,30 +298,7 @@ impl KeepalivedInstance {
 }
 
 mod gateway;
-pub use gateway::GatewayConfig;
-
-/// One DHCP reservation: a MAC address and the address it always gets (AD-06).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DhcpReservation {
-    /// The VM the reservation is for (`virtual_machines.id`), for error reporting.
-    pub vm_id: ResourceId,
-    /// The NIC's MAC address, six hex groups `aa:bb:cc:dd:ee:ff`. A string
-    /// because `std` has no MAC type and the docs only need dnsmasq's textual
-    /// form; it is compared case-insensitively and written lower-case.
-    pub mac_address: String,
-    /// The address the VM gets (NET-03); inside the VPC's subnet.
-    pub address: Ipv4Addr,
-    /// The name in `<hostname>.<vpc>.internal` (ARC-09).
-    pub hostname: String,
-}
-
-impl DhcpReservation {
-    fn validate(&self) -> Result<()> {
-        require_non_empty("hostname", &self.hostname)?;
-        require_mac(&self.mac_address)?;
-        Ok(())
-    }
-}
+pub use gateway::{DhcpReservation, GatewayConfig};
 
 /// One address to probe with ARP before handing it out (IP-06): if anything
 /// answers, the address is a conflict and must not be used.
@@ -394,23 +370,6 @@ fn require_range(field: &'static str, value: i64, min: i64, max: i64) -> Result<
             value,
             min,
             max,
-        });
-    }
-    Ok(())
-}
-
-/// A MAC address as dnsmasq takes it: six two-digit hex groups, `:` separated,
-/// case-insensitive (it is written lower-case).
-fn require_mac(value: &str) -> Result<()> {
-    let groups: Vec<&str> = value.split(':').collect();
-    let shaped = groups.len() == 6
-        && groups
-            .iter()
-            .all(|group| group.len() == 2 && group.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    if !shaped {
-        return Err(ProtocolError::Invalid {
-            field: "mac_address",
-            value: value.to_owned(),
         });
     }
     Ok(())

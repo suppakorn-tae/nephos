@@ -58,6 +58,8 @@ pub enum ConfigSection {
     Gateways,
     /// [`arp_probes`](crate::DesiredHostConfig::arp_probes).
     ArpProbes,
+    /// [`vpc_firewalls`](crate::DesiredHostConfig::vpc_firewalls).
+    VpcFirewalls,
     /// A section a newer agent added in a minor bump (rule 2). Receive-only;
     /// the message text is kept.
     #[serde(other)]

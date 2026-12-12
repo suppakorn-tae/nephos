@@ -1,0 +1,180 @@
+//! FakeHost coverage of the desired-config path and nft reconciliation.
+
+use super::*;
+use crate::dataplane::{FileDataPlane, testutil::empty_config};
+use crate::host::{FakeHost, HostError, Output};
+
+const RULESET: &str = r#"table ip nephos_vpc {
+    chain forward_out {
+        type filter hook forward priority -10; policy accept;
+        ip saddr 172.16.4.0/24 jump vpc_01936f8a000070008000000000000003_out
+    }
+    chain forward_in {
+        type filter hook forward priority -9; policy accept;
+        ip daddr 172.16.4.0/24 jump vpc_01936f8a000070008000000000000003_in
+    }
+    chain vpc_01936f8a000070008000000000000003_out {
+        ct state established accept
+        ct state related accept
+        ip daddr 192.0.2.0/24 udp dport 53-54 reject
+        accept
+    }
+    chain vpc_01936f8a000070008000000000000003_in {
+        ct state established accept
+        ct state related accept
+        ip saddr 198.51.100.1 tcp dport 22 accept
+        ip protocol 1 drop
+        iifname "nx000004" goto vpc_01936f8a000070008000000000000003_inside
+        iifname "vrf_nx000003" goto vpc_01936f8a000070008000000000000003_inside
+        drop
+    }
+    chain vpc_01936f8a000070008000000000000003_inside {
+        ip saddr 172.16.4.0/24 accept
+        drop
+    }
+}
+"#;
+
+const EMPTY: &str = "table ip nephos_vpc {\n}\n";
+
+fn config() -> DesiredHostConfig {
+    let mut config = empty_config();
+    config.protocol_version = nephos_proto::VPC_FIREWALL_VERSION;
+    config.vpc_firewalls = Some(serde_json::from_value(serde_json::json!([{
+        "vpc_id": "01936f8a-0000-7000-8000-000000000003",
+        "subnets": ["172.16.4.0"],
+        "interfaces": ["vrf_nx000003", "nx000004"],
+        "inbound": [
+            {"action": "accept", "protocol": "tcp", "peer_cidr": "198.51.100.1/32", "port_range": [22, 22]},
+            {"action": "drop", "protocol": "icmp"}
+        ],
+        "outbound": [
+            {"action": "reject", "protocol": "udp", "peer_cidr": "192.0.2.0/24", "port_range": [53, 54]}
+        ]
+    }])).unwrap());
+    config
+}
+
+fn ok(stdout: &str) -> Result<Output, HostError> {
+    Ok(Output {
+        success: true,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+    })
+}
+
+fn absent_table() -> Result<Output, HostError> {
+    Err(HostError::Failed {
+        program: "nft".into(),
+        code: 1,
+        stderr: "Error: No such file or directory".into(),
+    })
+}
+
+#[test]
+fn desired_config_installs_then_verifies_and_skips_identical_live_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("desired.json");
+    std::fs::write(&path, serde_json::to_vec(&config()).unwrap()).unwrap();
+    let plane = VpcFirewallPlane {
+        inner: FileDataPlane::new(directory.path().to_owned()),
+        host: FakeHost::new([absent_table(), ok(""), ok(RULESET), ok(RULESET)]),
+    };
+    let result = crate::apply_file::run(&path, &plane).unwrap();
+    assert!(result.errors.is_empty());
+    assert!(result.changed.contains(&SECTION));
+    let again = crate::apply_file::run(&path, &plane).unwrap();
+    assert!(again.errors.is_empty());
+    assert!(again.changed.is_empty());
+    let calls = plane.host.calls();
+    assert!(calls.iter().all(|call| call.program == "nft"));
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.args.as_slice())
+            .collect::<Vec<_>>(),
+        [LIST, &["-f", "-"], LIST, LIST]
+    );
+    assert_eq!(
+        calls[1].stdin.as_deref(),
+        Some(format!("destroy table ip nephos_vpc\n{RULESET}").as_bytes())
+    );
+}
+
+#[test]
+fn explicit_empty_replaces_previous_table_with_empty_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.vpc_firewalls = Some(vec![]);
+    let plane = VpcFirewallPlane {
+        inner: FileDataPlane::new(directory.path().to_owned()),
+        host: FakeHost::new([ok(RULESET), ok(""), ok(EMPTY)]),
+    };
+    assert_eq!(plane.current(SECTION, &config).unwrap(), None);
+    plane.apply(SECTION, EMPTY, &config).unwrap();
+    assert_eq!(
+        plane.host.calls()[1].stdin.as_deref(),
+        Some(b"destroy table ip nephos_vpc\ntable ip nephos_vpc {\n}\n".as_slice())
+    );
+}
+
+#[test]
+fn forced_reapply_sends_identical_batch_and_detects_a_missing_rule() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config();
+    let drifted = RULESET.replace("ip protocol 1 drop", "");
+    let plane = VpcFirewallPlane {
+        inner: FileDataPlane::new(directory.path().to_owned()),
+        host: FakeHost::new([ok(""), ok(RULESET), ok(""), ok(&drifted)]),
+    };
+    plane.apply(SECTION, RULESET, &config).unwrap();
+    assert!(matches!(
+        plane.apply(SECTION, RULESET, &config),
+        Err(DataPlaneError::FirewallReadBack)
+    ));
+    let calls = plane.host.calls();
+    assert_eq!(calls[0], calls[2]);
+    assert_eq!(calls[1], calls[3]);
+}
+
+#[test]
+fn malformed_config_is_refused_before_nft_and_legacy_omission_is_inert() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("desired.json");
+    let plane = VpcFirewallPlane {
+        inner: FileDataPlane::new(directory.path().to_owned()),
+        host: FakeHost::new([]),
+    };
+    let mut config = config();
+    config.vpc_firewalls.as_mut().unwrap()[0].inbound[0].port_range = Some((0, 22));
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(crate::apply_file::run(&path, &plane).is_err());
+    assert!(plane.current(SECTION, &config).is_err());
+    assert!(plane.apply(SECTION, RULESET, &config).is_err());
+
+    let legacy = empty_config();
+    assert_eq!(
+        plane.current(SECTION, &legacy).unwrap().as_deref(),
+        Some("")
+    );
+    assert!(plane.host.calls().is_empty());
+}
+
+#[test]
+fn sorting_topology_keeps_each_direction_in_storage_order() {
+    let mut config = config();
+    let vpcs = config.vpc_firewalls.as_mut().unwrap();
+    let mut second = vpcs[0].clone();
+    second.vpc_id = "01936f8a-0000-7000-8000-000000000004".parse().unwrap();
+    second.subnets = vec!["172.16.6.0".parse().unwrap(), "172.16.5.0".parse().unwrap()];
+    second.interfaces = vec!["vrf_nx000004".into(), "nx000005".into()];
+    vpcs.push(second);
+    let wanted = render(&config).unwrap();
+    let vpcs = config.vpc_firewalls.as_mut().unwrap();
+    vpcs.reverse();
+    vpcs[0].subnets.reverse();
+    vpcs[0].interfaces.reverse();
+    assert_eq!(render(&config).unwrap(), wanted);
+    config.vpc_firewalls.as_mut().unwrap()[1].inbound.reverse();
+    assert_ne!(render(&config).unwrap(), wanted);
+}

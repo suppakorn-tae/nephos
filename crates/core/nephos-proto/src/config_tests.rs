@@ -237,6 +237,7 @@ fn config_with_keepalived(instances: Vec<KeepalivedInstance>) -> DesiredHostConf
         keepalived_instances: instances,
         gateways: Vec::new(),
         arp_probes: Vec::new(),
+        vpc_firewalls: None,
         agent_release: None,
     }
 }

@@ -74,13 +74,13 @@
 //! ```rust
 //! use nephos_proto::{Compatibility, ProtocolVersion, PROTOCOL_VERSION};
 //!
-//! // The panel writes config in the version it implements.
-//! assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 0));
+//! // The latest supported version.
+//! assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 1));
 //!
 //! // The same major, an older minor: fully understood.
 //! assert_eq!(
 //!     PROTOCOL_VERSION.accepts(ProtocolVersion::new(1, 0))?,
-//!     Compatibility::Exact
+//!     Compatibility::PeerOlder
 //! );
 //! // The same major, a newer minor: decodes only where rule 2 allows it, and
 //! // must not be acted on until this build implements it.
@@ -97,11 +97,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
 
+/// First protocol version that enforces the VPC firewall snapshot.
+pub const VPC_FIREWALL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 1);
+
 /// The protocol version this build implements. Bump [`ProtocolVersion::minor`]
 /// only for changes rule 2 allows (optional fields, report-side enum values);
 /// bump [`ProtocolVersion::major`] for anything a receiver cannot ignore. See
 /// the module docs and `README.md`.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
+pub const PROTOCOL_VERSION: ProtocolVersion = VPC_FIREWALL_VERSION;
 
 /// A wire-format version, `major.minor`.
 ///
@@ -241,7 +244,7 @@ mod tests {
     fn unknown_is_not_a_real_version() {
         assert_eq!(ProtocolVersion::UNKNOWN, ProtocolVersion::new(0, 0));
         assert!(ProtocolVersion::UNKNOWN.accepts(PROTOCOL_VERSION).is_err());
-        assert_eq!(PROTOCOL_VERSION.to_string(), "1.0");
+        assert_eq!(PROTOCOL_VERSION.to_string(), "1.1");
         assert_eq!(ProtocolVersion::default(), PROTOCOL_VERSION);
     }
 }
