@@ -2039,6 +2039,7 @@ dependencies = [
  "nephos-engine",
  "nephos-prov-gateway",
  "nephos-prov-image",
+ "nephos-prov-route",
  "nephos-prov-subnet",
  "nephos-prov-vm",
  "nephos-prov-volume",
@@ -2231,6 +2232,17 @@ version = "0.0.0"
 [[package]]
 name = "nephos-prov-route"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "cf-client",
+ "nephos-core",
+ "nephos-store",
+ "serde",
+ "sqlx",
+ "tokio",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-secgroup"

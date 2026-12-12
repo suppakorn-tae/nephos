@@ -121,12 +121,15 @@ async fn serve() -> anyhow::Result<()> {
                 role = config.role.as_str(),
                 "HTTP API listening"
             );
-            let kind_specs = KindSpecs::new()
-                .with(Arc::new(IpSpecStore))
-                .with(Arc::new(VmSpecStore::new(db.pool().clone())))
-                .with(Arc::new(VpcSpecStore::new(db.pool().clone())))
-                .with(Arc::new(SubnetSpecStore::new(db.pool().clone())))
-                .with(Arc::new(nephos_api::resources::TsnodeSpecStore));
+            // Generic create and PATCH need one spec store per kind (#21).
+            let kind_specs = worker::route_specs(
+                KindSpecs::new()
+                    .with(Arc::new(IpSpecStore))
+                    .with(Arc::new(VmSpecStore::new(db.pool().clone())))
+                    .with(Arc::new(VpcSpecStore::new(db.pool().clone())))
+                    .with(Arc::new(SubnetSpecStore::new(db.pool().clone())))
+                    .with(Arc::new(nephos_api::resources::TsnodeSpecStore)),
+            );
             let state = AppState::new(db).with_kind_specs(kind_specs);
             let mut agent_ca: Option<Arc<RcgenCa>> = None;
             // Console (VM-07, VM-09) uses the guarded stored Proxmox connection (ARC-01).
@@ -285,6 +288,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
                 pve: Arc::new(pve.clone()),
             },
         )));
+        worker::register_route(&mut r, &pool, secrets);
         worker::register_volume(&mut r, &vm_ctx);
         worker::register_vm(&mut r, vm_ctx);
         r
@@ -295,15 +299,12 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     tokio::spawn(async move {
         gate_poller.run(quorum_source, POLL_INTERVAL).await;
     });
-    // Periodic drift detection: read-only compare of Nephos-managed Proxmox
-    // VMs with the database; records findings in the audit log (ISO-01).
     let drift_source = Arc::new(pve.clone()) as Arc<dyn ProxmoxSource>;
     // Periodic alert checks: raises and resolves alerts from read-only
     // monitoring data (ISO-01); safe to run twice.
     let alert_source = Arc::new(pve.clone()) as Arc<dyn MetricsSource>;
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
-    // Periodic security build pull (IMG-04, AD-10): pulls a newer build of
-    // an offered release only when its manifest fixes an open major issue.
+    // Pull newer security builds when their manifest fixes an open major issue.
     tokio::spawn(run_security_pull(pool.clone(), SECURITY_PULL_INTERVAL));
     // The one batched SDN applier (AD-05): applies staged SDN edits once for
     // everything requested and records how far it got.
