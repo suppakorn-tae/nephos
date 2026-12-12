@@ -61,6 +61,7 @@ nav:
       - Runbook: operations/runbook.md
       - Backup and restore: operations/backup-restore.md
       - Upgrade: operations/upgrade.md
+      - Chaos checklist: operations/chaos-checklist.md
   - Compare:
       - Platform comparison: user/comparison.md
   - Development:
