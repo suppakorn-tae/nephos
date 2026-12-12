@@ -95,6 +95,14 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
             "the virtual machine is still running and could not be stopped".to_owned(),
             Some("stop the virtual machine, then roll back again".to_owned()),
         ),
+        Error::DevicePinsHost { .. } => (
+            e.to_string(),
+            Some(
+                "move the virtual machine to the device's host, or detach the device first"
+                    .to_owned(),
+            ),
+        ),
+        Error::Device(_) => (e.to_string(), None),
         Error::BackupMissing { .. } => (
             "Proxmox finished the backup but lists no backup file for it".to_owned(),
             Some("check the backup storage and try again".to_owned()),

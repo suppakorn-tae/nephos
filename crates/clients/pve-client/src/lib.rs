@@ -35,6 +35,7 @@ mod client;
 mod config;
 mod console;
 mod create;
+mod device;
 mod error;
 mod firewall;
 mod guard;

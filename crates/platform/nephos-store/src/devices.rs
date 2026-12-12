@@ -199,6 +199,19 @@ pub async fn get(db: &PgPool, id: Uuid) -> Result<Option<Device>> {
     .map_err(DeviceError::Sql)
 }
 
+/// The device attached to a Virtual Machine, if any (DEV-01/02: a device has
+/// at most one holder and a VM holds at most one device). `None` when no
+/// device is attached to `vm_id`.
+pub async fn device_attached_to_vm(db: &PgPool, vm_id: Uuid) -> Result<Option<Device>> {
+    sqlx::query_as::<_, Device>(
+        "select id, host_id, pve_mapping, kind, name, vm_id from devices where vm_id = $1",
+    )
+    .bind(vm_id)
+    .fetch_optional(db)
+    .await
+    .map_err(DeviceError::Sql)
+}
+
 /// One device with its holder project and attached VM, for the route
 /// answers; `None` when no device has this id.
 pub async fn view(db: &PgPool, id: Uuid) -> Result<Option<DeviceWithAccess>> {

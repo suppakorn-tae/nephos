@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::row::{self, VmRow};
 use crate::spec::{VmPowerState, VmSpec, VmStatus};
 use crate::{VmCtx, VmProvider};
+use nephos_store::devices;
 
 mod adoption_finish;
 #[cfg(test)]
@@ -193,6 +194,10 @@ impl VmProvider {
             row.status.host_id.map(|h| format!("host={h}")),
             now,
         );
+        // Device pinning: an attached device pins the VM to its host (DEV-01/02).
+        // A VM may only run on the host its attached device lives on; detach
+        // releases the pin.
+        self.step_device(ctx, r, &row).await?;
 
         // Step 2: clone the template.
         if !condition_true(r, &ConditionType::Cloned) {
@@ -271,12 +276,46 @@ impl VmProvider {
         // Step 6: ready (guest agent reports the reserved address).
         self.step_ready(ctx, r, row, now).await
     }
+
+    /// Device pinning: an attached device pins the VM to the host it lives on
+    /// (DEV-01/02). The VM may only run on that host while the device is
+    /// attached; detach releases the pin. Returns an error when the VM is
+    /// placed on a different host than its attached device.
+    async fn step_device(
+        &self,
+        ctx: &VmCtx,
+        r: &Resource<VmSpec, VmStatus>,
+        row: &VmRow,
+    ) -> Result<Outcome> {
+        let Some(device) = devices::device_attached_to_vm(&ctx.pool, r.id.as_uuid()).await? else {
+            return Ok(Outcome::Progress(Step {
+                seq: 0,
+                name: "device",
+                outcome: StepOutcome::Skipped,
+            }));
+        };
+        let pinned = device.host_id;
+        if row.status.host_id == Some(pinned) {
+            return Ok(Outcome::Progress(Step {
+                seq: 0,
+                name: "device",
+                outcome: StepOutcome::Ok,
+            }));
+        }
+        Err(Error::DevicePinsHost {
+            vmid: row.status.vmid,
+            host: pinned,
+        })
+    }
 }
 
 mod boot;
 mod create;
 mod errors;
 pub(crate) use errors::{transient, user_message};
+
+#[cfg(test)]
+mod device_tests;
 
 #[cfg(test)]
 mod tests;
