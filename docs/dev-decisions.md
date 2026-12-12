@@ -278,3 +278,25 @@ Restore requires an image-backed source with a managed boot disk and standard cl
 A snapshot queued for restore cannot be deleted through Nephos until the clone finishes. The worker looks up the destination by VMID before sending a clone and accepts an existing VM only with its own resource marker, Nephos pool, and tag. Proxmox adds the clone to the pool after copying the disks, so the worker checks cluster-wide occupancy while the clone is outside the pool. [Proxmox QEMU clone implementation](https://git.proxmox.com/?p=qemu-server.git;a=blob;f=src/PVE/API2/Qemu.pm)
 
 The worker records submission before calling Proxmox and never submits that restore again. It searches two minutes of tasks from its token and matches the destination in the clone log because Proxmox indexes clone tasks by source VMID. If no task appears in that window and no source task is active, it fails the restore. The worker releases the reservation only after checking VMID vacancy and finishing guarded cleanup of stray clone disks on the reserved storage. Cleanup uses the existing disk reference checks across all nodes because the restore storage can be shared. [Proxmox node task API](https://git.proxmox.com/?p=pve-manager.git;a=blob;f=PVE/API2/Tasks.pm)
+
+### Per-Virtual Machine backup schedules (#758)
+
+The VM spec accepts `backup_schedule` as `null` (off, the default) or an object
+with `time` (HH:MM in the Proxmox nodes' time zone), optional `weekday`
+(`mon` through `sun`, otherwise daily), and a positive `keep` count. The worker
+checks schedules each minute. Adopted VMs remain subject to the existing VM spec
+edit restriction. The Nephos pool job must name a backup storage.
+The per-VM job inherits that destination. If it changes, archives left on the
+previous storage are retained for the operator.
+
+The per-VM job uses `keep-all=1` to preserve manual backups. Nephos counts only
+archives for that VMID whose complete notes are exactly `nephos-vm-<resource UUID>`
+when deleting, and preserves protected archives. The pool job applies its own
+retention independently. The Proxmox token needs cluster `Sys.Audit` and
+`Sys.Modify`, `Datastore.Allocate` on the backup storage for job writes, and
+`VM.Backup` and `Datastore.AllocateSpace` for archive deletion.
+
+Clearing the schedule or deleting the VM removes the marked job and preserves
+its existing archives. VM deletion omits Proxmox's broad purge option because
+that option also edits hand-made backup jobs. Proxmox requires manually configured
+HA or replication references to be removed before the VM can be deleted.

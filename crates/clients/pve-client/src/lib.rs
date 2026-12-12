@@ -47,6 +47,7 @@ mod snapshot;
 mod storage;
 mod task;
 mod types;
+mod vm_backup_schedule;
 mod volume_disk;
 mod volume_storage;
 

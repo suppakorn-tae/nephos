@@ -3,6 +3,15 @@
 use super::*;
 use crate::provider::restore::RestoreAttempt;
 
+#[derive(sqlx::FromRow)]
+struct DeleteVm {
+    vmid: i32,
+    checkpoint: Option<String>,
+    placed_node: Option<String>,
+    restored: bool,
+    manages_backup: bool,
+}
+
 impl VmProvider {
     pub(crate) async fn delete_outcome(&self, ctx: &VmCtx, id: uuid::Uuid) -> Outcome {
         match self.delete_inner(ctx, id).await {
@@ -37,15 +46,24 @@ impl VmProvider {
             let mut tx = ctx.pool.begin().await?;
             // Serialize submissions and prevent new attachment references
             // while the volume provider verifies and detaches the current set.
-            let vm: Option<(i32, Option<String>, Option<String>, bool)> = sqlx::query_as(
-                "select v.vmid, v.pve_task_upid, h.pve_node, v.restore_snapshot_id is not null
+            let vm = sqlx::query_as::<_, DeleteVm>(
+                "select v.vmid, v.pve_task_upid as checkpoint, h.pve_node as placed_node,
+                        v.restore_snapshot_id is not null as restored,
+                        v.backup_schedule_managed as manages_backup
                  from virtual_machines v left join hosts h on h.id = v.host_id
                  where v.id = $1 for update of v",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((vmid, checkpoint, placed_node, restored)) = vm else {
+            let Some(DeleteVm {
+                vmid,
+                checkpoint,
+                placed_node,
+                restored,
+                manages_backup,
+            }) = vm
+            else {
                 return Ok(());
             };
             let guest_vmid = u32::try_from(vmid).map_err(|_| Error::BadRowValue {
@@ -75,6 +93,9 @@ impl VmProvider {
                 }
             }
             let has_checkpoint = checkpoint.is_some();
+            if manages_backup {
+                ctx.pve.remove_vm_backup_schedule(id, guest_vmid).await?;
+            }
             let volumes = if let Some(checkpoint) =
                 checkpoint.filter(|upid| task_kind(upid) == Some("qmdestroy"))
             {

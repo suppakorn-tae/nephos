@@ -32,6 +32,7 @@
 //! Only `pve-client` talks to Proxmox (ARC-01); the guard (ISO-01/02) runs
 //! inside every call.
 
+mod backup_schedule;
 pub mod backups;
 pub mod cloudinit;
 pub mod configure;
@@ -45,6 +46,7 @@ pub mod row;
 pub mod snapshots;
 pub mod spec;
 
+pub use backup_schedule::{VmBackupSchedule, sync_vm_backup_schedule};
 pub use backups::{BackupNowSpec, PveBackups, RestoreBackupSpec, VmBackups};
 pub use cloudinit::{
     CloudInitInput, PasswordHash, cloud_init, cloud_init_applied, cloud_init_update,

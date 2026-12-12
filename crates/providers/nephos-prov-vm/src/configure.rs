@@ -171,6 +171,7 @@ mod tests {
             serial_console: true,
             pinned_host_id: None,
             desired_power: DesiredPower::Running,
+            backup_schedule: None,
         }
     }
 

@@ -528,3 +528,56 @@ async fn delete_waits_for_independently_deleted_volume_row() {
     VmProvider.delete_inner(&ctx, id).await.unwrap();
     assert!(f.mutations().is_empty());
 }
+
+#[tokio::test]
+async fn clearing_or_deleting_a_vm_removes_its_job() {
+    let (_test, db) = test_db()
+        .await
+        .expect("backup schedule lifecycle needs Postgres");
+    let pool = db.pool();
+    let (id, vmid) = seed_vm(pool).await;
+    let (fake, addr) = FakePve::start().await;
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let marker = format!("nephos-vm-{id}");
+    let path = format!("/cluster/backup/{marker}");
+    let jobs = json!([
+        {"id": marker, "comment": marker, "vmid": vmid.to_string()},
+        {"id": "hand-made", "vmid": vmid.to_string()}
+    ]);
+
+    // A just-cleared setting still needs its job removed, even after a restart.
+    fake.on("GET", "/cluster/backup", jobs.clone())
+        .on("DELETE", &path, Value::Null);
+    sqlx::query("update virtual_machines set backup_schedule_managed = true where id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    crate::sync_vm_backup_schedule(pool, &ctx.pve, id)
+        .await
+        .unwrap();
+    crate::sync_vm_backup_schedule(pool, &ctx.pve, id)
+        .await
+        .unwrap();
+    assert_eq!(fake.mutation_count(), 1);
+
+    // Now delete a VM that has a schedule and a job but whose guest is gone.
+    sqlx::query(
+        "update virtual_machines set backup_schedule_managed = true,
+         backup_schedule = '{\"time\":\"01:00\",\"keep\":2}' where id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    fake.on("GET", "/pools/nephos", json!({"members": []}));
+    active_tasks(&fake, vmid, json!([]));
+    VmProvider.delete_inner(&ctx, id).await.unwrap();
+    VmProvider.delete_inner(&ctx, id).await.unwrap();
+    assert_eq!(fake.mutation_count(), 2);
+    assert!(
+        fake.mutations()
+            .iter()
+            .all(|r| r.method == Method::DELETE && r.path == path)
+    );
+}

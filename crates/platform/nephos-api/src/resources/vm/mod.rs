@@ -55,6 +55,7 @@ const FIELDS: &[&str] = &[
     "serial_console",
     "pinned_host_id",
     "desired_power",
+    "backup_schedule",
     "ssh_key_ids",
     "ssh_public_keys",
     "member_key_user_ids",
@@ -140,13 +141,13 @@ impl KindSpecStore for VmSpecStore {
             ));
         }
         let new_spec = parse(merged(&old_map, patch), project_id)?;
-        // A power action must not be blocked by a later change of the world
-        // (a removed image, a full quota); only a real edit is re-checked.
-        let only_power = VmSpec {
+        // Power and schedule changes do not depend on the image or quota.
+        let only_power_or_schedule = VmSpec {
             desired_power: old_spec.desired_power,
+            backup_schedule: old_spec.backup_schedule.clone(),
             ..new_spec.clone()
         } == old_spec;
-        if only_power {
+        if only_power_or_schedule {
             return Ok(());
         }
         if new_spec.boot_disk_gib < old_spec.boot_disk_gib {
@@ -251,9 +252,9 @@ impl KindSpecStore for VmSpecStore {
             "insert into virtual_machines (id, vmid, subnet_id, pinned_host_id, image_build_id, \
              shape_id, vcpu, memory_mib, boot_disk_gib, boot_storage_class_id, cpu_type, \
              cpu_limit, cpu_units, mac_address, login_user, password_login, package_upgrade, \
-             serial_console, desired_power, password_hash) \
+             serial_console, desired_power, password_hash, backup_schedule, backup_schedule_managed) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::cpu_type, $12::float8::numeric, \
-             $13, $14::macaddr, $15, $16, $17, $18, $19, $20)",
+             $13, $14::macaddr, $15, $16, $17, $18, $19, $20, $21, $21 is not null)",
         )
         .bind(resource_id)
         .bind(vmid)
@@ -275,6 +276,7 @@ impl KindSpecStore for VmSpecStore {
         .bind(spec.serial_console)
         .bind(spec.desired_power.as_str())
         .bind(password_hash)
+        .bind(spec.backup_schedule.as_ref().map(sqlx::types::Json))
         .execute(&mut *conn)
         .await?;
         for key in keys
@@ -316,8 +318,7 @@ impl KindSpecStore for VmSpecStore {
         spec: &Value,
     ) -> Result<(), SpecError> {
         let patch = object(spec)?;
-        // Loaded on the transaction's connection: the write must not hold a
-        // second pool connection while the transaction is open (issue #202).
+        // Stay on the caller's transaction connection while its locks are held.
         let Some(current) = row::load(&mut *conn, resource_id)
             .await
             .map_err(to_spec_error)?
@@ -357,10 +358,7 @@ impl KindSpecStore for VmSpecStore {
         {
             room::check_growth(conn, host_id, &current.spec, &new).await?;
         }
-        // VM-05: hotplug grows, but a CPU or memory shrink only takes
-        // effect after a restart. The flag is set with the spec — before
-        // the provider applies the change — and stays set (a later edit
-        // does not clear a restart the shrink still needs).
+        // Hotplug can grow a running VM. A shrink needs a restart (VM-05).
         let shrunk = new.vcpu < current.spec.vcpu || new.memory_mib < current.spec.memory_mib;
         // Only the columns a user may edit; identity columns never change here.
         sqlx::query(
@@ -368,7 +366,8 @@ impl KindSpecStore for VmSpecStore {
              boot_disk_gib = $5, cpu_type = $6::cpu_type, cpu_limit = $7::float8::numeric, \
              cpu_units = $8, login_user = $9, password_login = $10, package_upgrade = $11, \
              serial_console = $12, desired_power = $13, needs_restart = needs_restart OR $14, \
-             password_hash = case when $10 then password_hash end \
+             password_hash = case when $10 then password_hash end, backup_schedule = $15, \
+             backup_schedule_managed = backup_schedule_managed or $15 is not null \
              where id = $1",
         )
         .bind(resource_id)
@@ -385,6 +384,7 @@ impl KindSpecStore for VmSpecStore {
         .bind(new.serial_console)
         .bind(new.desired_power.as_str())
         .bind(shrunk)
+        .bind(new.backup_schedule.as_ref().map(sqlx::types::Json))
         .execute(&mut *conn)
         .await?;
         Ok(())

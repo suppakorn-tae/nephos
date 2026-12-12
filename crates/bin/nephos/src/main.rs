@@ -288,7 +288,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
             },
         )));
         worker::register_route(&mut r, &pool, secrets);
-        worker::register_compute(&mut r, vm_ctx, secrets);
+        worker::register_compute(&mut r, vm_ctx.clone(), secrets);
         r
     };
     let gate = ClusterGate::new();
@@ -298,8 +298,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         gate_poller.run(quorum_source, POLL_INTERVAL).await;
     });
     let drift_source = Arc::new(pve.clone()) as Arc<dyn ProxmoxSource>;
-    // Periodic alert checks: raises and resolves alerts from read-only
-    // monitoring data (ISO-01); safe to run twice.
+    worker::start_backup_schedules(vm_ctx, gate.clone());
     let alert_source = Arc::new(pve.clone()) as Arc<dyn MetricsSource>;
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
     // Pull newer security builds when their manifest fixes an open major issue.

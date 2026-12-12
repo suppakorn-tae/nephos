@@ -149,7 +149,7 @@ async fn delete_twice_gives_the_same_result() {
 
     assert!(c.delete_vm(10001).await.unwrap().is_some());
     let del = &f.mutations()[0];
-    assert!(del.query.contains("purge=1"), "{}", del.query);
+    assert!(!del.query.contains("purge"), "{}", del.query);
 
     // now it is gone from the pool: the retry does nothing
     f.pool(&[]);
