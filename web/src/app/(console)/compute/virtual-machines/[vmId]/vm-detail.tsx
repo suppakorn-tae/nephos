@@ -32,6 +32,7 @@ import {
 } from '../vm-model';
 import { LoadError, ReasonPanel, VmStatusBadge } from '../vm-status';
 import { useLiveRefresh } from '../use-live-refresh';
+import { PublicIps } from '../../../networking/pseudo-public-ips/public-ips';
 import { Volumes } from '../../../storage/block-volumes/volumes';
 import { SnapshotsSection } from '../../../storage/snapshots/snapshots-section';
 import { MakePublic } from './make-public';
@@ -324,6 +325,10 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
         <>
           <Overview vm={vm} />
           <VmMetricsPanel projectId={projectId} vmId={vmId} />
+          {projectId && vm.project_id === projectId && vm.id === vmId && !error ? (
+            <PublicIps key={`${projectId}:${vmId}`} projectId={projectId} machineId={vmId}
+              canEdit={!deleting && !vm.deleting_at} />
+          ) : null}
           <Volumes machineId={vmId} />
           {projectId && vm.project_id === projectId && vm.id === vmId ? (
             <SnapshotsSection
