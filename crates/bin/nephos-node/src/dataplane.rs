@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use nephos_proto::{ConfigSection, DesiredHostConfig};
 use thiserror::Error;
 
-use crate::state::{StateError, write_atomic};
+use crate::state::{StateError, io, restrict_private_file, write_atomic};
 
 /// Every section the agent owns, in the order they are applied.
 pub const SECTIONS: [ConfigSection; 5] = [
@@ -48,6 +48,17 @@ pub fn section_name(section: ConfigSection) -> &'static str {
         ConfigSection::Gateways => "gateways",
         ConfigSection::ArpProbes => "arp_probes",
         _ => "other",
+    }
+}
+
+fn file_mode(section: ConfigSection) -> u32 {
+    match section {
+        ConfigSection::NatRules
+        | ConfigSection::VrfRoutes
+        | ConfigSection::Keepalived
+        | ConfigSection::ArpProbes => 0o644,
+        // Gateway snapshots include tunnel credentials. New sections default to private.
+        _ => 0o600,
     }
 }
 
@@ -110,6 +121,27 @@ impl FileDataPlane {
     fn file(&self, section: ConfigSection) -> PathBuf {
         self.dir.join(format!("{}.json", section_name(section)))
     }
+
+    /// Secure existing snapshots before a cycle can skip rewriting them.
+    pub(crate) fn secure_existing(&self) -> Result<(), StateError> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(io(&self.dir)(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "rendered state is not a directory",
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io(&self.dir)(error)),
+        }
+        for section in SECTIONS {
+            if file_mode(section) == 0o600 {
+                restrict_private_file(&self.file(section))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DataPlane for FileDataPlane {
@@ -132,7 +164,8 @@ impl DataPlane for FileDataPlane {
         rendered: &str,
         _config: &DesiredHostConfig,
     ) -> Result<(), DataPlaneError> {
-        write_atomic(&self.file(section), rendered.as_bytes(), 0o644).map_err(Into::into)
+        write_atomic(&self.file(section), rendered.as_bytes(), file_mode(section))?;
+        Ok(())
     }
 }
 
@@ -157,5 +190,86 @@ pub(crate) mod testutil {
             arp_probes: Vec::new(),
             agent_release: None,
         }
+    }
+
+    /// A config with a tunnel credential in the gateway section.
+    pub fn config_with_tunnel() -> DesiredHostConfig {
+        let mut config = empty_config();
+        config.gateways.push(
+            serde_json::from_value(serde_json::json!({
+                "gateway_id": "01936f8a-0000-7000-8000-000000000005",
+                "vpc_id": "01936f8a-0000-7000-8000-000000000003",
+                "ct_vmid": 10500,
+                "dns_domain": "example.internal",
+                "dhcp_mtu": 1450,
+                "reservations": [],
+                "tunnel": {"token": "fixture-secret"}
+            }))
+            .unwrap(),
+        );
+        config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::StateDir;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn gateway_snapshot_is_private_before_and_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let plane = FileDataPlane::new(dir.path().to_owned());
+        let section = ConfigSection::Gateways;
+        let config = testutil::config_with_tunnel();
+        let rendered = render(&config, section).unwrap();
+        let path = dir.path().join("gateways.json");
+        let tmp = dir.path().join("gateways.tmp");
+        fs::write(&tmp, &rendered).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Block the final rename so the temporary file can be inspected.
+        fs::create_dir(&path).unwrap();
+        assert!(plane.apply(section, &rendered, &config).is_err());
+        assert_eq!(mode(&tmp), 0o600);
+        assert!(fs::read_to_string(&tmp).unwrap().contains("fixture-secret"));
+
+        fs::remove_dir(&path).unwrap();
+        plane.apply(section, &rendered, &config).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn startup_tightens_existing_gateway_copies_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let rendered_dir = state.rendered_dir();
+        fs::create_dir(&rendered_dir).unwrap();
+        let config = testutil::config_with_tunnel();
+        let gateway = render(&config, ConfigSection::Gateways).unwrap();
+        for (name, contents) in [
+            ("gateways.json", gateway.as_str()),
+            ("gateways.tmp", gateway.as_str()),
+            ("keepalived.json", "[]"),
+        ] {
+            let path = rendered_dir.join(name);
+            fs::write(&path, contents).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        state.initialize().unwrap();
+        for name in ["gateways.json", "gateways.tmp"] {
+            let path = rendered_dir.join(name);
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(fs::read_to_string(&path).unwrap(), gateway);
+        }
+        assert_eq!(mode(&rendered_dir.join("keepalived.json")), 0o644);
     }
 }

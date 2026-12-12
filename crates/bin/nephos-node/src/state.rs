@@ -2,13 +2,15 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use nephos_core::ResourceId;
 use nephos_proto::{DesiredHostConfig, EnrolmentResponse};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::dataplane::FileDataPlane;
 
 /// Where the agent keeps its identity and the last config (default `/var/lib/nephos-node`).
 #[derive(Clone, Debug)]
@@ -53,6 +55,31 @@ impl StateDir {
         Self { root: root.into() }
     }
 
+    /// Restrict the state directory and private files before using them.
+    pub fn initialize(&self) -> Result<(), StateError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)
+            .map_err(io(&self.root))?;
+        if !fs::symlink_metadata(&self.root)
+            .map_err(io(&self.root))?
+            .file_type()
+            .is_dir()
+        {
+            return Err(io(&self.root)(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state root is not a directory",
+            )));
+        }
+        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
+            .map_err(io(&self.root))?;
+        for path in [self.path("last-config.json"), self.identity_pem_path()] {
+            restrict_private_file(&path)?;
+        }
+        FileDataPlane::new(self.rendered_dir()).secure_existing()
+    }
+
     /// The directory the data plane renders its section files into.
     pub fn rendered_dir(&self) -> PathBuf {
         self.root.join("rendered")
@@ -83,6 +110,7 @@ impl StateDir {
         response: &EnrolmentResponse,
         private_key_pem: &str,
     ) -> Result<(), StateError> {
+        self.initialize()?;
         let identity = format!("{private_key_pem}\n{}", response.client_certificate_pem);
         write_atomic(&self.identity_pem_path(), identity.as_bytes(), 0o600)?;
         write_atomic(
@@ -109,6 +137,7 @@ impl StateDir {
 
     /// Remembers `config` as the last fully applied config.
     pub fn save_last_config(&self, config: &DesiredHostConfig) -> Result<(), StateError> {
+        self.initialize()?;
         let path = self.path("last-config.json");
         let bytes = serde_json::to_vec_pretty(config).map_err(|source| StateError::Corrupt {
             path: path.clone(),
@@ -117,15 +146,35 @@ impl StateDir {
         if fs::read(&path).is_ok_and(|existing| existing == bytes) {
             return Ok(());
         }
-        write_atomic(&path, &bytes, 0o644)
+        write_atomic(&path, &bytes, 0o600)
     }
 }
 
-fn io(path: &Path) -> impl Fn(std::io::Error) -> StateError + '_ {
+pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> StateError + '_ {
     move |source| StateError::Io {
         path: path.to_owned(),
         source,
     }
+}
+
+/// Restrict any existing private file and the temporary file used to replace it.
+pub(crate) fn restrict_private_file(path: &Path) -> Result<(), StateError> {
+    for path in [path, &path.with_extension("tmp")] {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io(path))?;
+            }
+            Ok(_) => {
+                return Err(io(path)(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "private state is not a regular file",
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(path)(error)),
+        }
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file and renames it over `path`, so a crash
@@ -135,9 +184,17 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         fs::create_dir_all(parent).map_err(io(parent))?;
     }
     let tmp = path.with_extension("tmp");
+    if mode == 0o600 {
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(&tmp)(error)),
+        }
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .create_new(mode == 0o600)
         .truncate(true)
         .mode(mode)
         .open(&tmp)
@@ -209,6 +266,56 @@ mod tests {
                 .load_last_config()
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn private_config_and_directory_are_secured_on_start_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = root.join("last-config.json");
+        fs::write(&path, "old secret").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let ca = root.join("ca.pem");
+        fs::write(&ca, "public CA").unwrap();
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o644)).unwrap();
+        let state = StateDir::new(&root);
+        state.initialize().unwrap();
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&ca).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let config = crate::dataplane::testutil::config_with_tunnel();
+        let tmp = root.join("last-config.tmp");
+        fs::write(&tmp, "stale").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        state.save_last_config(&config).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("fixture-secret")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!tmp.exists());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        state.save_last_config(&config).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }
