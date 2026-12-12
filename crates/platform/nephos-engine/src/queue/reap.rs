@@ -33,8 +33,14 @@ impl Queue {
         }
         let mut ids = Vec::with_capacity(expired.len());
         let mut finalizers = Vec::new();
+        let mut image_builds = std::collections::HashMap::new();
         for (id, job_type, dedupe_key) in expired {
             ids.push(id);
+            if job_type == nephos_prov_image::import::JOB_TYPE
+                && let Some(build) = nephos_prov_image::import::build_id(&dedupe_key)
+            {
+                image_builds.insert(id, build);
+            }
             if job_type == FINALIZE_JOB && finalize_project_id(&dedupe_key).is_some() {
                 finalizers.push(id);
             }
@@ -59,6 +65,9 @@ impl Queue {
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
+                if let Some(build) = image_builds.get(id) {
+                    nephos_prov_image::import::mark_failed(&mut tx, *build).await?;
+                }
                 Self::fail_dead_work(
                     &mut tx,
                     job_type,

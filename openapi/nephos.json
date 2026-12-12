@@ -8157,6 +8157,216 @@
         }
       }
     },
+    "/api/projects/{project_id}/images": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "Lists a project's URL images, including pending and failed imports.",
+        "operationId": "list_project_images",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project images",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectImage"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "images"
+        ],
+        "summary": "Queues an import. The same project, name, URL and checksum return the existing build.",
+        "operationId": "import_project_image",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportProjectImage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Import accepted or already submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid image input or URL imports disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project write access required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name already in use or project is deleting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/images/{image_id}": {
+      "get": {
+        "tags": [
+          "images"
+        ],
+        "summary": "Gets a single project's image and its current test-boot result.",
+        "operationId": "get_project_image",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "image_id",
+            "in": "path",
+            "description": "Image ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project image",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or image not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/shapes": {
       "get": {
         "tags": [
@@ -10235,6 +10445,29 @@
           }
         }
       },
+      "ImportProjectImage": {
+        "type": "object",
+        "description": "Import a new project image from a direct link on the configured HTTPS origin.",
+        "required": [
+          "name",
+          "url",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Project-unique name (lower-case letters, digits and dashes)."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "The expected SHA-256 digest as 64 hex digits."
+          },
+          "url": {
+            "type": "string",
+            "description": "Direct HTTPS URL with a qcow2, raw, img or OVA extension, free of credentials, query and fragment."
+          }
+        }
+      },
       "IpPoolView": {
         "type": "object",
         "description": "A pseudo-public IP pool with its current usage and allocatable capacity.",
@@ -10779,6 +11012,36 @@
           "username": {
             "type": "string",
             "description": "Unique, lower-case username."
+          }
+        }
+      },
+      "ProjectImage": {
+        "type": "object",
+        "description": "A named image owned by a project, with the status of its imported build.",
+        "required": [
+          "id",
+          "name",
+          "build_id",
+          "test_result"
+        ],
+        "properties": {
+          "build_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Supply this ID when creating a Virtual Machine from a tested build."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Image family ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Project-unique name."
+          },
+          "test_result": {
+            "type": "string",
+            "description": "The test-boot result: pending, full, basic or failed."
           }
         }
       },

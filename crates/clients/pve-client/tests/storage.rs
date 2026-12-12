@@ -88,6 +88,72 @@ async fn download_url_sends_the_checksum_and_is_retry_safe() {
 }
 
 #[tokio::test]
+async fn project_download_reattaches_after_a_lease_replay() {
+    let f = Fake::start().await;
+    let filename = "nephos-019399d4-311c-743e-88ef-e2b18a14be9f.qcow2";
+    let task = format!("UPID:node-1:1:2:3:download:{filename}:nephos@pve!panel:");
+    let unrelated = task.replace(filename, "unrelated.qcow2");
+    let task_list = "/nodes/node-1/tasks";
+    let status = format!("{task_list}/{task}/status");
+    f.on("GET", task_list, json!([{"upid": unrelated}]));
+    f.on("GET", "/nodes/node-1/storage/backup-nfs/content", json!([]));
+    f.on(
+        "POST",
+        "/nodes/node-1/storage/backup-nfs/download-url",
+        json!(task),
+    );
+    let req = DownloadUrlRequest::new(
+        "node-1",
+        "backup-nfs",
+        "https://203.0.113.10/image.qcow2",
+        StorageContent::Import,
+        filename,
+        sha256(),
+    );
+
+    // The worker dies after Proxmox accepts the POST. The transfer is still
+    // active and the final volume is still absent when the lease is replayed.
+    f.client().download_project_image(&req).await.unwrap();
+    f.on(
+        "GET",
+        task_list,
+        json!([{"upid": unrelated}, {"upid": task}]),
+    );
+    f.on_seq(
+        "GET",
+        &status,
+        vec![
+            json!({"status": "running"}),
+            json!({"status": "stopped", "exitstatus": "OK"}),
+        ],
+    );
+    let replacement = f.client();
+    let recovered = replacement
+        .download_project_image(&req)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.mutations().len(),
+        1,
+        "lease replay must not POST a second download"
+    );
+    assert_eq!(recovered.as_str(), task);
+    let queries = f.requests();
+    let listing = queries
+        .iter()
+        .rev()
+        .find(|req| req.path == task_list)
+        .unwrap();
+    assert!(listing.query.contains("source=active"));
+    assert!(listing.query.contains("typefilter=download"));
+    replacement
+        .wait_task(&recovered, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn download_url_refuses_before_any_request() {
     let f = Fake::start().await;
     let bad = DownloadUrlRequest::new(

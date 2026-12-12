@@ -448,6 +448,31 @@ agent-owned return table as explicit inputs from the policy owner (#894).
 The nft rules require local VIP ownership and the managed route realm at
 packet time. The pair policy's installation and lifecycle belong to #894.
 
+## Project image URLs (#783)
+
+Set `NEPHOS_IMAGE_IMPORT_ORIGIN` to a trusted HTTPS image origin on the API and
+worker. Leave it unset to disable URL imports. The origin must serve static
+image files directly and must never redirect to user-chosen destinations.
+Proxmox performs its own download, so enforce the allowed source at Proxmox
+outbound egress as well. Use `NEPHOS_IMAGE_IMPORT_STORAGE` to select shared
+file storage with `import` and `images` content, defaulting to `backup-nfs`.
+When enabled in `NEPHOS_ROLE=all`, the process starts the worker alongside the
+API. A split deployment runs the API and worker roles separately.
+
+Imports require the published SHA-256 checksum. The worker probes the file
+prefix before submitting the verified Proxmox download. OVA archives must
+start with the OVF descriptor. Raw and img both land as raw disks, and the
+probe rejects recognizable archive and HTML signatures. OVA imports support a
+single disk in a BIOS appliance. UEFI appliances are unsupported.
+The worker pins the download node and storage after probing and reattaches to
+an active Proxmox task for the same build filename after a lease expires.
+The test boot requires a guest agent response as evidence of boot. A booting
+guest with a working console can earn Basic if cloud-init fails to complete.
+The project image name identifies a submission.
+An identical retry returns the existing build, and a different source or
+checksum for that name conflicts. A test boot interrupted after its durable
+start marker fails the build on retry, preserving one test boot per build.
+
 ## SDN zone drift (#880)
 
 Compare the ownership-filtered running Proxmox zone configuration against the VPC allocation and the provider's zone specification. Compare node membership as sets and check optional EVPN settings against the provider's defaults. Proxmox generates the anycast MAC and Nephos has no stored baseline for it. Compare VPC state before and after the Proxmox reads to suppress findings during lifecycle transitions. A ready zone becomes eligible again when a delete operation fails. Missing findings require visibility at the exact zone ACL path, and partial rows establish presence only. A failed listing yields no zone findings, and zone findings never enter repair. #811 already checks Virtual Machine membership in the Nephos pool through its ownership filter.

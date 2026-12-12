@@ -336,7 +336,7 @@ impl VmOps for Fake {
     }
 }
 
-fn fast_config() -> TestBootConfig {
+pub(crate) fn fast_config() -> TestBootConfig {
     TestBootConfig {
         vmid_min: i32::try_from(VMID_FLOOR).expect("the floor fits the allocation range"),
         task_timeout: Duration::from_millis(20),
@@ -453,14 +453,14 @@ async fn full_label_when_cloud_init_and_the_agent_answer() {
 }
 
 #[tokio::test]
-async fn basic_label_when_the_agent_never_answers() {
+async fn unbootable_guest_with_a_console_ticket_fails() {
     let plan = Plan {
         agent_up: false,
         ..Default::default()
     };
     let (outcome, fake) = run_scripted(plan).await;
-    assert_eq!(outcome.label, TestResult::Basic);
-    assert!(outcome.signals.booted && outcome.signals.console);
+    assert_eq!(outcome.label, TestResult::Failed);
+    assert!(!outcome.signals.booted && outcome.signals.console);
     assert!(!outcome.signals.agent && !outcome.signals.cloud_init);
     assert!(
         outcome.packages.is_none(),
@@ -527,7 +527,7 @@ async fn the_boot_deadline_decides_and_a_dead_console_fails_the_build() {
     };
     let (outcome, fake) = run_scripted(plan).await;
     assert_eq!(outcome.label, TestResult::Failed);
-    assert!(outcome.signals.booted);
+    assert!(!outcome.signals.booted);
     assert!(!outcome.signals.console);
     assert!(
         !outcome.signals.agent,
@@ -761,4 +761,12 @@ async fn run_keeps_the_build_pending_when_the_cleanup_fails() {
         .await
         .expect("the build is readable");
     assert_eq!(build.test_result, TestResult::Pending);
+}
+
+/// A real test boot over a scripted Proxmox cleanup failure.
+pub(crate) fn failing_test_boot() -> impl VmOps {
+    Fake::scripted(Plan {
+        delete_fails: true,
+        ..Plan::default()
+    })
 }

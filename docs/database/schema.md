@@ -1294,6 +1294,10 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 | `packages` | `jsonb` | yes |  |  | package list from test boot |
 | `security_pull_plan` | `jsonb` | yes |  |  | image filename and proven fixes until the fix rows commit |
 | `checksum` | `text` | yes |  |  |  |
+| `import_url` | `text` | yes |  |  | trusted HTTPS URL for a project import |
+| `import_download_node` | `text` | yes |  |  | Proxmox download node pinned after the format probe |
+| `import_download_storage` | `text` | yes |  |  | shared storage pinned with the download node |
+| `import_test_started_at` | `timestamptz` | yes |  |  | durable checkpoint before a project image test boot |
 | `size_bytes` | `bigint` | yes |  |  |  |
 | `nas_volid` | `text` | yes | U |  | template on backup-nfs |
 | `template_vmid` | `integer` | yes | FK U |  |  |
@@ -1312,6 +1316,7 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 - **FK** `(template_vmid) -> vmids(vmid)` — on delete restrict
 - **FK** `(from_vm_id) -> virtual_machines(id)` — on delete set null
 - **Check** `size_bytes >= 0`
+- **Check** `import_download_node` and `import_download_storage` are either both set or both null.
 - **Index** `(release_id, pulled_at desc) where removed_at is null and test_result in ('full', 'basic')` — — ``latest'' build of a release at create time (IMG-01, IMG-17)
 - **Index** `(from_vm_id)` — — FK: joins, and delete checks on virtual_machines
 

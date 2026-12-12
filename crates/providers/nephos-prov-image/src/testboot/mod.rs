@@ -10,9 +10,8 @@
 //! cleanup runs whether or not the guest answered.
 //!
 //! The labels follow IMG-09: **Full** when cloud-init completes *and* the
-//! guest agent answers, **Basic** when the image boots and the console works
-//! but one of them did not, **Failed** when it did not even boot. Only a
-//! *Full* build is selectable for VM create (`builds::store`, issue #40).
+//! guest agent answers, **Basic** when the agent and console answer but
+//! cloud-init did not complete, and **Failed** without evidence of guest boot.
 //!
 //! Every Proxmox call goes through the guarded `pve-client` (ARC-01); the
 //! [`VmOps`] trait is what [`PveOps`] wraps, so the flow can be tested
@@ -20,7 +19,7 @@
 //! the real thing against a nested Proxmox VE 9.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::time::{Duration, Instant};
 
@@ -418,19 +417,14 @@ impl<'a> TestBoot<'a> {
         let boot_by = Instant::now() + config.boot_deadline;
         loop {
             if ops.is_running(req.vmid).await.unwrap_or(false) {
-                signals.booted = true;
                 break;
             }
             if Instant::now() >= boot_by {
-                break;
+                tracing::warn!(vmid = req.vmid, "test VM did not reach running");
+                return Ok((signals, None));
             }
             tokio::time::sleep(config.status_poll).await;
         }
-        if !signals.booted {
-            tracing::warn!(vmid = req.vmid, "test VM did not reach running");
-            return Ok((signals, None));
-        }
-
         // Console: does the console path answer at all (VM-09). A refused
         // read (guard) surfaces as an error, not as a missing console.
         signals.console = ops.console_ok(req.vmid).await?;
@@ -438,10 +432,11 @@ impl<'a> TestBoot<'a> {
             return Ok((signals, None));
         }
 
-        // Guest agent: ping until the guest answers or the deadline passes.
+        // A guest agent reply establishes that the OS reached userspace.
         let agent_by = Instant::now() + config.agent_deadline;
         loop {
             if ops.agent_ping(req.vmid).await.is_ok() {
+                signals.booted = true;
                 signals.agent = true;
                 break;
             }

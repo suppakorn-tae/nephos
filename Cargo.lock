@@ -2145,6 +2145,7 @@ dependencies = [
  "minisign-verify",
  "nephos-core",
  "nephos-ipam",
+ "nephos-prov-image",
  "nephos-store",
  "pve-client",
  "reqwest 0.13.5",

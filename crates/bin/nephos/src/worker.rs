@@ -18,7 +18,10 @@ use tokio::sync::broadcast;
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
-use crate::{Engine, shutdown_signal};
+use crate::{build_engine, shutdown_signal};
+
+mod engine;
+pub(crate) use engine::Engine;
 
 /// Starts security pulls when the worker has an explicit shared image destination.
 pub(crate) fn start_security_pull(vm: &VmCtx, gate: nephos_engine::gate::ClusterGate) {
@@ -179,6 +182,41 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// SIGINT/SIGTERM, and returns `Ok(())` once every loop has finished its
 /// current job.
 pub async fn run_worker(engine: Engine, workers: usize) -> anyhow::Result<()> {
+    run_with_shutdown(engine, workers, async {
+        shutdown_signal().await;
+    })
+    .await
+}
+
+/// Starts the worker alongside the API when URL imports are enabled in `all` mode.
+pub(crate) async fn start_embedded(
+    config: &nephos_api::Config,
+    pool: &PgPool,
+    shutdown: &broadcast::Sender<()>,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<anyhow::Result<()>>>> {
+    if config.role != nephos_api::Role::All
+        || nephos_prov_image::import::configured_origin().is_none()
+    {
+        return Ok(None);
+    }
+    let mut receiver = shutdown.subscribe();
+    let secrets = nephos_store::secrets::SecretStore::from_file(&config.master_key_file)
+        .context("load master keys for the embedded worker")?;
+    let engine = build_engine(pool.clone(), &secrets).await?;
+    Ok(Some(tokio::spawn(run_with_shutdown(
+        engine,
+        config.workers,
+        async move {
+            let _ = receiver.recv().await;
+        },
+    ))))
+}
+
+async fn run_with_shutdown(
+    engine: Engine,
+    workers: usize,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     let engine = Arc::new(engine);
     let pool = engine.queue().pool().clone();
     let channel = engine.queue().channel().to_owned();
@@ -186,9 +224,8 @@ pub async fn run_worker(engine: Engine, workers: usize) -> anyhow::Result<()> {
     run_worker_tasks(
         workers,
         |signal_tx| {
-            // Only one task awaits the OS signal; the channel fans it out.
             tokio::spawn(async move {
-                shutdown_signal().await;
+                shutdown.await;
                 info!("shutdown signalled; joining workers");
                 let _ = signal_tx.send(());
             });

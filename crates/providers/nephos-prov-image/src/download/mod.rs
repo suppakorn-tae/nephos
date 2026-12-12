@@ -119,19 +119,34 @@ pub struct ImportVm {
 #[derive(Debug, Clone)]
 pub struct PveImageOps {
     client: PveClient,
+    recover_project_download: bool,
 }
 
 impl PveImageOps {
     /// Wrap a client. Nothing is sent yet.
     pub fn new(client: PveClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            recover_project_download: false,
+        }
+    }
+
+    pub(crate) fn for_project_import(client: PveClient) -> Self {
+        Self {
+            client,
+            recover_project_download: true,
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl ImageOps for PveImageOps {
     async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>> {
-        self.client.download_url(req).await
+        if self.recover_project_download {
+            self.client.download_project_image(req).await
+        } else {
+            self.client.download_url(req).await
+        }
     }
 
     async fn delete_volume(
@@ -144,12 +159,17 @@ impl ImageOps for PveImageOps {
     }
 
     async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>> {
+        let import_volid = if spec.import_volid.ends_with(".ova") {
+            self.client.ova_disk(&spec.node, &spec.import_volid).await?
+        } else {
+            spec.import_volid.clone()
+        };
         let req = VmCreate::new(
             &spec.node,
             spec.vmid,
             &spec.name,
             &spec.storage,
-            &spec.import_volid,
+            import_volid,
             spec.create_token.to_string(),
         );
         self.client.create_vm(&req).await
