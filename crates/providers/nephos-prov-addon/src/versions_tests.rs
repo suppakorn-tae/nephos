@@ -149,7 +149,7 @@ fn node() -> &'static Builtin {
         .unwrap()
 }
 
-async fn node_fixture(url: &str) -> Result<Vec<u8>, RefreshError> {
+async fn node_fixture(url: String) -> Result<Vec<u8>, RefreshError> {
     assert_eq!(url, "https://nodejs.org/dist/index.json");
     Ok(NODE.to_vec())
 }

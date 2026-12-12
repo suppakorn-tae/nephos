@@ -53,6 +53,7 @@ jobs:
       - name: Start the API and wait for it to be ready
         run: |
           NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
+          NEPHOS_ROLE=api \
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
           NEPHOS_PUBLIC_URL=http://localhost:3000 \
           NEPHOS_BOOTSTRAP_ADMIN=admin \

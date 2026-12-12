@@ -94,6 +94,7 @@ async fn serve() -> anyhow::Result<()> {
     nephos_prov_addon::seed_builtins(db.pool()).await?;
     if matches!(config.role, Role::All | Role::Worker) {
         tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
+        tokio::spawn(nephos_prov_addon::versions::run(db.pool().clone()));
     }
     match config.role {
         Role::All | Role::Api => {
@@ -304,7 +305,6 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
     // Pull newer security builds when their manifest fixes an open major issue.
     tokio::spawn(run_security_pull(pool.clone(), SECURITY_PULL_INTERVAL));
-    tokio::spawn(nephos_prov_addon::versions::run(pool.clone()));
     // The one batched SDN applier (AD-05): applies staged SDN edits once for
     // everything requested and records how far it got.
     tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
