@@ -52,6 +52,19 @@ impl Pct for Fixture {
             self.dir.path().display(),
             std::env::var("PATH").unwrap()
         );
+        // The fixture runs unprivileged. Map its own UID to container root while
+        // retaining the real stat call and mode check.
+        let script = format!(
+            r#"stat() {{
+    result=$(command stat "$@") || return
+    uid=$(id -u)
+    case "$result" in
+        "$uid":*) printf '0:%s\n' "${{result#*:}}" ;;
+        *) printf '%s\n' "$result" ;;
+    esac
+}}
+{script}"#
+        );
         let mut child = Command::new("sh")
             .args(["-c", &script])
             .env("PATH", path)
@@ -83,7 +96,12 @@ fn service_tracks_token_and_removal() {
     let f = Fixture::new();
     let first = token("fixture-secret-one");
     let second = token("fixture-secret-two");
+    let stale = f.path("stale-token");
+    std::fs::write(&stale, "old contents").unwrap();
+    std::fs::create_dir(f.path("etc/nephos")).unwrap();
+    std::fs::hard_link(&stale, f.path("etc/nephos/.cloudflared-token.tmp")).unwrap();
     assert!(apply(&f, 10500, Some(&first)).unwrap());
+    assert_eq!(std::fs::read_to_string(&stale).unwrap(), "old contents");
     let path = f.path("etc/nephos/cloudflared-token");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),

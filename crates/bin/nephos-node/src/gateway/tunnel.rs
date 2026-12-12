@@ -4,15 +4,22 @@ use nephos_proto::TunnelConfig;
 
 use super::{GatewayError, Pct, exec};
 
-const CHECK_PRESENT: &str = r#"test -f /etc/nephos/cloudflared-token && test "$(stat -c %a /etc/nephos/cloudflared-token)" = 600 && cmp -s /etc/nephos/cloudflared-token - && systemctl is-enabled --quiet nephos-cloudflared.service && systemctl is-active --quiet nephos-cloudflared.service && test -f /etc/systemd/system/nephos-cloudflared.service"#;
+const CHECK_PRESENT: &str = r#"test "$(stat -c %u:%a /etc/nephos)" = 0:700 && test -f /etc/nephos/cloudflared-token && test "$(stat -c %u:%a /etc/nephos/cloudflared-token)" = 0:600 && cmp -s /etc/nephos/cloudflared-token - && systemctl is-enabled --quiet nephos-cloudflared.service && systemctl is-active --quiet nephos-cloudflared.service && test -f /etc/systemd/system/nephos-cloudflared.service"#;
 const CHECK_ABSENT: &str = r#"test ! -e /etc/nephos/cloudflared-token && test ! -e /etc/nephos/.cloudflared-token.tmp && ! systemctl is-active --quiet nephos-cloudflared.service && ! systemctl is-enabled --quiet nephos-cloudflared.service"#;
 const START: &str = r#"set -eu
 if systemctl is-active --quiet nephos-cloudflared.service; then systemctl stop nephos-cloudflared.service; fi
 install -d -m 700 /etc/nephos
+test "$(stat -c %u:%a /etc/nephos)" = 0:700
 umask 077
-cat > /etc/nephos/.cloudflared-token.tmp
-chmod 600 /etc/nephos/.cloudflared-token.tmp
-mv -f /etc/nephos/.cloudflared-token.tmp /etc/nephos/cloudflared-token
+rm -f /etc/nephos/.cloudflared-token.tmp
+# Exclusive creation rejects symlinks, and fsync completes before the rename.
+trap 'rm -f /etc/nephos/.cloudflared-token.tmp' EXIT
+dd of=/etc/nephos/.cloudflared-token.tmp conv=excl,fsync status=none
+mv -fT /etc/nephos/.cloudflared-token.tmp /etc/nephos/cloudflared-token
+if ! test "$(stat -c %u:%a /etc/nephos/cloudflared-token)" = 0:600; then
+    rm -f /etc/nephos/cloudflared-token
+    exit 1
+fi
 cat > /etc/systemd/system/nephos-cloudflared.service <<'UNIT'
 [Unit]
 Description=Nephos Cloudflare tunnel
