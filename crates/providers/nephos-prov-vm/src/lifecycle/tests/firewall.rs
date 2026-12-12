@@ -37,6 +37,10 @@ impl MockFirewall {
         }
     }
 
+    pub(super) fn commit_delayed_rule(&mut self) {
+        self.rules.insert(0, self.delayed_rule.take().unwrap());
+    }
+
     pub(super) fn request(
         &mut self,
         method: &Method,
@@ -87,12 +91,8 @@ impl MockFirewall {
                     "comment": form["comment"], "enable": 1,
                 });
                 if std::mem::take(&mut self.interrupt_create) {
-                    // The first request is still in flight when the client retries.
                     self.delayed_rule = Some(rule);
                     return Some(StatusCode::GATEWAY_TIMEOUT.into_response());
-                }
-                if let Some(delayed) = self.delayed_rule.take() {
-                    self.rules.insert(0, delayed);
                 }
                 self.rules.insert(0, rule);
                 Value::Null
@@ -149,6 +149,11 @@ async fn ready_vm(pool: &sqlx::PgPool) -> (VmRow, Resource<VmSpec, VmStatus>) {
         .await
         .unwrap();
     let row = crate::row::load(pool, id).await.unwrap().unwrap();
+    let resource = ready_resource(row.id);
+    (row, resource)
+}
+
+fn ready_resource(id: Uuid) -> Resource<VmSpec, VmStatus> {
     let mut resource = stopped_resource(id);
     for ty in [
         ConditionType::Cloned,
@@ -162,7 +167,7 @@ async fn ready_vm(pool: &sqlx::PgPool) -> (VmRow, Resource<VmSpec, VmStatus>) {
             now(),
         ));
     }
-    (row, resource)
+    resource
 }
 
 fn serve_ready_vm(f: &FakePve, row: &VmRow, firewall: MockFirewall) {
@@ -218,7 +223,11 @@ async fn reconcile_attaches_retries_reorders_and_detaches_without_touching_forei
             {"group": "ngsecond", "comment": format!("nephos-uid-{b}")}
         ]),
     );
-    firewall.interrupt_create = true;
+    // Two stale references left by an earlier attempt must collapse to one.
+    let duplicate = json!({
+        "type": "group", "action": "ngfirst", "comment": format!("nephos:vm-sg-{a}"), "enable": 1,
+    });
+    firewall.rules.splice(..0, [duplicate.clone(), duplicate]);
     serve_ready_vm(&f, &row, firewall);
     let ctx = VmCtx::new(pool.clone(), client_for(addr));
     let vmid = row.status.vmid;
@@ -226,11 +235,6 @@ async fn reconcile_attaches_retries_reorders_and_detaches_without_touching_forei
     attach_ids(pool, row.id, &[a, b]).await;
     let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
     assert!(matches!(outcome, Outcome::Progress(step) if step.name == "configure"));
-    assert!(matches!(
-        VmProvider.reconcile(&ctx, &mut resource).await,
-        Outcome::Wait(reason, _) if reason.as_str().contains("504")
-    ));
-
     for (ids, expected) in [
         (vec![a, b], vec!["ngfirst", "ngsecond", "ACCEPT"]),
         (vec![b, a], vec!["ngsecond", "ngfirst", "ACCEPT"]),
@@ -251,6 +255,63 @@ async fn reconcile_attaches_retries_reorders_and_detaches_without_touching_forei
         assert_eq!(actions(&ctx, vmid).await, expected);
         assert_eq!(f.mutation_count(), mutations);
     }
+}
+
+#[tokio::test]
+async fn reconcile_waits_for_a_create_that_commits_after_the_retry_snapshot() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let group = seed_group(pool, row.spec.project_id.as_uuid(), "nglate").await;
+    attach_ids(pool, row.id, &[group]).await;
+    let (f, addr) = FakePve::start().await;
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([{"group": "nglate", "comment": format!("nephos-uid-{group}")}]),
+    );
+    firewall.interrupt_create = true;
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut resource).await,
+        Outcome::Progress(step) if step.name == "configure"
+    ));
+
+    let count_requests = |method: Method| {
+        f.inner
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|req| req.method == method && req.path == RULES)
+            .count()
+    };
+    let reads_before = count_requests(Method::GET);
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut resource).await,
+        Outcome::Wait(..)
+    ));
+    let reads_after_timeout = count_requests(Method::GET);
+
+    // Resume with a fresh provider context and resource envelope.
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let mut resource = ready_resource(row.id);
+    let retry = VmProvider.reconcile(&ctx, &mut resource).await;
+    // Keep the first POST uncommitted until the retry has sent all its reads.
+    // A retry that submitted another POST would now leave two references.
+    f.commit_delayed_firewall_rule();
+    assert_eq!(actions(&ctx, row.status.vmid).await, ["nglate", "ACCEPT"]);
+    assert!(matches!(retry, Outcome::Wait(..)), "{retry:?}");
+    // The failed POST is followed by a read in the same reconcile call.
+    assert_eq!(reads_after_timeout - reads_before, 2);
+
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    assert_eq!(actions(&ctx, row.status.vmid).await, ["nglate", "ACCEPT"]);
+    assert_eq!(count_requests(Method::POST), 1);
 }
 
 #[tokio::test]

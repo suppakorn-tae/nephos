@@ -2,17 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pve_client::{
-    GuardViolation, PveClient, Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions,
-};
+use nephos_core::resource::Resource;
+use pve_client::{GuardViolation, Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions};
 use uuid::Uuid;
 
 use crate::VmCtx;
 use crate::configure::ConfigureInput;
 use crate::error::{Error, Result};
 use crate::row::VmRow;
+use crate::spec::{VmSpec, VmStatus};
 
 const ATTACHMENT_PREFIX: &str = "vm-sg-";
+const PENDING_CREATE: &str = "FirewallRuleCreatePending";
 
 pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
     // Keep the guest's firewall enforced after detaching the last group.
@@ -36,7 +37,27 @@ pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
     )
 }
 
-pub(super) async fn reconcile(ctx: &VmCtx, row: &VmRow) -> Result<()> {
+pub(super) async fn reconcile(
+    ctx: &VmCtx,
+    row: &VmRow,
+    resource: &mut Resource<VmSpec, VmStatus>,
+) -> Result<()> {
+    // The checkpoint is written directly before submitting a POST. Do not let
+    // the engine upsert a stale copy from the resource envelope after we clear it.
+    resource
+        .conditions
+        .retain(|c| c.kind.as_str() != PENDING_CREATE);
+    let pending: Option<String> = sqlx::query_scalar(
+        "select reason from resource_conditions where resource_id = $1 and type = $2",
+    )
+    .bind(row.id)
+    .bind(PENDING_CREATE)
+    .fetch_optional(&ctx.pool)
+    .await?;
+    if let Some(id) = pending {
+        confirm_create(ctx, row, &id).await?;
+    }
+
     let ids = &row.spec.security_group_ids;
     let groups = if ids.is_empty() {
         Vec::new()
@@ -57,10 +78,12 @@ pub(super) async fn reconcile(ctx: &VmCtx, row: &VmRow) -> Result<()> {
     if ids.len() != groups.len() {
         return Err(Error::SecurityGroupUnavailable);
     }
-    apply(&ctx.pve, row.status.vmid, groups).await
+    apply(ctx, row, groups).await
 }
 
-async fn apply(pve: &PveClient, vmid: u32, groups: Vec<(Uuid, String)>) -> Result<()> {
+async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<()> {
+    let pve = &ctx.pve;
+    let vmid = row.status.vmid;
     if !groups.is_empty() {
         let available: HashMap<_, _> = pve
             .list_security_groups()
@@ -103,10 +126,9 @@ async fn apply(pve: &PveClient, vmid: u32, groups: Vec<(Uuid, String)>) -> Resul
             )
         })
         .collect();
-    // Proxmox prepends each create. Ensure first so a late POST from a
-    // previous attempt can be detected alongside this attempt's reference.
+    // Proxmox prepends each create.
     for rule in desired.iter().rev() {
-        pve.ensure_vm_firewall_rule(vmid, rule).await?;
+        ensure_attachment(ctx, row, rule).await?;
     }
 
     let wanted: HashMap<_, _> = desired
@@ -127,7 +149,7 @@ async fn apply(pve: &PveClient, vmid: u32, groups: Vec<(Uuid, String)>) -> Resul
     for id in remove {
         pve.delete_vm_firewall_rule(vmid, id).await?;
         if let Some(rule) = wanted.get(id) {
-            pve.ensure_vm_firewall_rule(vmid, rule).await?;
+            ensure_attachment(ctx, row, rule).await?;
         }
     }
 
@@ -143,6 +165,79 @@ async fn apply(pve: &PveClient, vmid: u32, groups: Vec<(Uuid, String)>) -> Resul
     {
         return Err(Error::SecurityGroupRulesChanged);
     }
+    Ok(())
+}
+
+async fn ensure_attachment(ctx: &VmCtx, row: &VmRow, rule: &RuleSpec) -> Result<()> {
+    let Some(create) = ctx
+        .pve
+        .prepare_vm_firewall_rule(row.status.vmid, rule)
+        .await?
+    else {
+        return Ok(());
+    };
+    // Persist before sending so a different worker can recover after a crash
+    // or lost response. Only one create may be outstanding for this VM.
+    let inserted = sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         select id, $2, 'unknown', $3, generation from resources where id = $1 and deleting_at is null
+         on conflict (resource_id, type) do nothing",
+    )
+    .bind(row.id)
+    .bind(PENDING_CREATE)
+    .bind(&rule.id)
+    .execute(&ctx.pool)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(Error::SecurityGroupCreatePending);
+    }
+
+    let result = create.await;
+    if let Err(error) = &result
+        && create_may_have_committed(error)
+    {
+        tracing::debug!(%error, rule = %rule.id, "checking ambiguous firewall rule create");
+        return confirm_create(ctx, row, &rule.id).await;
+    }
+    clear_create(ctx, row, &rule.id).await?;
+    result.map_err(Error::from)
+}
+
+fn create_may_have_committed(error: &pve_client::Error) -> bool {
+    match error {
+        pve_client::Error::Transport(error) => !error.is_connect() && !error.is_builder(),
+        pve_client::Error::Api { status, .. } => *status == 408 || *status >= 500,
+        pve_client::Error::Decode(_) => true,
+        _ => false,
+    }
+}
+
+async fn confirm_create(ctx: &VmCtx, row: &VmRow, id: &str) -> Result<()> {
+    let rules = ctx
+        .pve
+        .vm_firewall_rules(row.status.vmid)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, rule = id, "could not verify pending firewall rule create");
+            Error::SecurityGroupCreatePending
+        })?;
+    // An absent rule proves only that the create has not been observed yet.
+    // Proxmox has no task ID or idempotency key for this synchronous POST.
+    if !rules.iter().any(|rule| attachment_id(rule) == Some(id)) {
+        return Err(Error::SecurityGroupCreatePending);
+    }
+    clear_create(ctx, row, id).await
+}
+
+async fn clear_create(ctx: &VmCtx, row: &VmRow, id: &str) -> Result<()> {
+    sqlx::query(
+        "delete from resource_conditions where resource_id = $1 and type = $2 and reason = $3",
+    )
+    .bind(row.id)
+    .bind(PENDING_CREATE)
+    .bind(id)
+    .execute(&ctx.pool)
+    .await?;
     Ok(())
 }
 

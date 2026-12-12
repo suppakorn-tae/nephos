@@ -89,7 +89,8 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
         ),
         Error::ActiveDeleteTask(_)
         | Error::SecurityGroupNotProvisioned
-        | Error::SecurityGroupRulesChanged => (e.to_string(), None),
+        | Error::SecurityGroupRulesChanged
+        | Error::SecurityGroupCreatePending => (e.to_string(), None),
         Error::SecurityGroupUnavailable => (
             e.to_string(),
             Some("choose existing security groups in this project".to_owned()),

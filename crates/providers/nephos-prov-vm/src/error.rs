@@ -17,6 +17,9 @@ pub enum Error {
     /// The managed VM references changed while the firewall was being applied.
     #[error("the VM security group references changed during reconciliation")]
     SecurityGroupRulesChanged,
+    /// A create is awaiting confirmation from the VM's firewall rule list.
+    #[error("waiting for Proxmox to confirm a VM security group reference")]
+    SecurityGroupCreatePending,
     /// Install-only vendor data could not be attached safely.
     #[error("cannot configure Tailscale cloud-init: {0}")]
     TailscaleCloudInit(&'static str),

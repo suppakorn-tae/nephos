@@ -35,6 +35,16 @@ pub(crate) struct Req {
 }
 
 impl FakePve {
+    pub(super) fn commit_delayed_firewall_rule(&self) {
+        self.inner
+            .lock()
+            .unwrap()
+            .firewall
+            .as_mut()
+            .unwrap()
+            .commit_delayed_rule();
+    }
+
     pub(super) async fn start() -> (Self, SocketAddr) {
         let inner = Arc::new(Mutex::new(FakePveInner::default()));
         let app = Router::new()

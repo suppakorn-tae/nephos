@@ -198,7 +198,7 @@ impl RuleSpec {
     }
 
     /// The request fields, fixed keys only. `pos` is added by the caller.
-    fn render(&self) -> Vec<(&'static str, String)> {
+    pub(super) fn render(&self) -> Vec<(&'static str, String)> {
         let mut f = Form::new();
         f.put("type", self.kind.as_str());
         f.put(
@@ -289,7 +289,7 @@ pub struct Rule {
     pub id: Option<String>,
     /// The listed fields as strings (`type`, `action`, `dport`, ...).
     pub fields: BTreeMap<String, String>,
-    pub(crate) digest: Option<String>,
+    pub(super) digest: Option<String>,
 }
 
 fn parse_rules(raw: Vec<BTreeMap<String, Value>>) -> Result<Vec<Rule>> {
@@ -331,7 +331,7 @@ type Change = (Vec<(&'static str, String)>, Vec<&'static str>);
 
 /// What to send to bring `existing` to `desired`: fields to set, fields to
 /// delete. `None` when they already agree.
-fn diff(
+pub(super) fn diff(
     existing: &BTreeMap<String, String>,
     desired: &[(&'static str, String)],
 ) -> Result<Option<Change>> {
@@ -371,35 +371,6 @@ impl PveClient {
     /// The rules in the collection at `base` (already validated by the caller).
     pub(crate) async fn rules_at(&self, base: &[&str]) -> Result<Vec<Rule>> {
         parse_rules(self.get(base, &[]).await?)
-    }
-
-    /// Create the rule if absent, update it in place if it differs. `true` when
-    /// something was sent.
-    pub(crate) async fn ensure_rule_at(&self, base: &[&str], spec: &RuleSpec) -> Result<bool> {
-        let desired = spec.render();
-        let rules = self.rules_at(base).await?;
-        let Some(found) = rules.iter().find(|r| r.id.as_deref() == Some(&spec.id)) else {
-            let mut form: Vec<(&str, String)> = desired;
-            if let Some(p) = spec.pos {
-                form.push(("pos", p.to_string()));
-            }
-            self.send(Method::POST, base, &[], &form).await?;
-            return Ok(true);
-        };
-        let Some((mut set, delete)) = diff(&found.fields, &desired)? else {
-            return Ok(false);
-        };
-        if !delete.is_empty() {
-            set.push(("delete", delete.join(",")));
-        }
-        if let Some(d) = &found.digest {
-            set.push(("digest", d.clone()));
-        }
-        let pos = found.pos.to_string();
-        let mut path = base.to_vec();
-        path.push(&pos);
-        self.send(Method::PUT, &path, &[], &set).await?;
-        Ok(true)
     }
 
     /// Delete every rule with this Nephos ID, one at a time, re-reading between

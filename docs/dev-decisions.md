@@ -584,8 +584,14 @@ requires both the same-project database row and an exact
 group provider (#724) must write this comment at creation. A same-name group
 with a different comment fails reconciliation. An absent group is retried.
 
-The VM step checks the rules again after creating references. A delayed create
-can duplicate a desired marker, so the step replaces that marker with a single
-reference and checks the final order and count before finishing. Lifecycle
-tests exercise attach, reorder and detach through the worker's reconcile entry
-point, including an interrupted POST that commits during the retry.
+The `pve-client` extension outside #725's Touches provides two guarded calls
+for the attachment step. One prepares a rule POST so the provider can record
+the pending create in `resource_conditions` before sending it. The other
+moves retained rules using the ruleset digest.
+
+After an ambiguous POST, the VM step re-reads the rules and waits for the
+submitted marker to appear. Proxmox provides no task ID or idempotency key for
+this POST, so an absent marker leaves the operation waiting for confirmation.
+The step removes stale duplicates and verifies order and count before
+finishing. The lifecycle test delays the first POST's commit until after the
+read that previously let the retry report success.

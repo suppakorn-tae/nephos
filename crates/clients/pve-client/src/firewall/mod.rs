@@ -7,7 +7,8 @@
 //! and never reads or changes foreign rules. VM-level calls go through the VM
 //! guard: VMID range, pool and tag, checked against a fresh read, before any
 //! request. Values are validated and keys are fixed, so a caller cannot slip
-//! in a control parameter. Every call is safe to repeat.
+//! in a control parameter. Rule creation prepends an entry, so callers
+//! recovering an ambiguous POST must confirm its outcome before retrying.
 //!
 //! Rule changes are applied by Proxmox's firewall daemon, which reloads within
 //! seconds (FW-03); there is nothing to apply from here.
@@ -21,9 +22,16 @@ pub use options::{FirewallOptions, LogLevel, Policy, VmFirewallOptions, VnetFire
 pub use rule::{Rule, RuleAction, RuleKind, RuleSpec};
 
 use self::groups::check_rule_id;
-use self::rule::RuleScope;
+use reqwest::Method;
+
+use self::rule::{RuleScope, diff};
 use crate::client::PveClient;
 use crate::error::{Error, Result};
+
+enum RuleChange {
+    Existing(bool),
+    Create(Vec<(&'static str, String)>),
+}
 
 impl PveClient {
     // ---- VM firewall rules (through the guard) -------------------------------
@@ -42,6 +50,26 @@ impl PveClient {
         let vm = self.require_vm(vmid).await?;
         let vmid = vmid.to_string();
         self.ensure_rule_at(&base(&vm.node, &vmid), rule).await
+    }
+
+    /// Ensure an existing marked rule, or return its unsent POST if absent.
+    /// Poll the returned future once the caller has checkpointed the create.
+    pub async fn prepare_vm_firewall_rule<'a>(
+        &'a self,
+        vmid: u32,
+        rule: &RuleSpec,
+    ) -> Result<Option<impl Future<Output = Result<()>> + use<'a>>> {
+        rule.validate(RuleScope::Vm)?;
+        let vm = self.require_vm(vmid).await?;
+        let vmid = vmid.to_string();
+        match self.prepare_rule_at(&base(&vm.node, &vmid), rule).await? {
+            RuleChange::Existing(_) => Ok(None),
+            RuleChange::Create(form) => Ok(Some(async move {
+                self.send(Method::POST, &base(&vm.node, &vmid), &[], &form)
+                    .await?;
+                Ok(())
+            })),
+        }
     }
 
     /// Place a marked VM rule at an earlier position, retaining its contents.
@@ -69,7 +97,7 @@ impl PveClient {
         let mut path = path.to_vec();
         path.push(&current);
         self.send(
-            reqwest::Method::PUT,
+            Method::PUT,
             &path,
             &[],
             &[("moveto", pos.to_string()), ("digest", digest.clone())],
@@ -120,6 +148,44 @@ impl PveClient {
         self.require_vnet(vnet).await?;
         self.delete_rule_at(&["cluster", "sdn", "vnets", vnet, "firewall", "rules"], id)
             .await
+    }
+
+    /// Create the rule if absent, update it in place if it differs. `true` when
+    /// something was sent.
+    pub(crate) async fn ensure_rule_at(&self, base: &[&str], spec: &RuleSpec) -> Result<bool> {
+        match self.prepare_rule_at(base, spec).await? {
+            RuleChange::Existing(changed) => Ok(changed),
+            RuleChange::Create(form) => {
+                self.send(Method::POST, base, &[], &form).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn prepare_rule_at(&self, base: &[&str], spec: &RuleSpec) -> Result<RuleChange> {
+        let desired = spec.render();
+        let rules = self.rules_at(base).await?;
+        let Some(found) = rules.iter().find(|r| r.id.as_deref() == Some(&spec.id)) else {
+            let mut form = desired;
+            if let Some(p) = spec.pos {
+                form.push(("pos", p.to_string()));
+            }
+            return Ok(RuleChange::Create(form));
+        };
+        let Some((mut set, delete)) = diff(&found.fields, &desired)? else {
+            return Ok(RuleChange::Existing(false));
+        };
+        if !delete.is_empty() {
+            set.push(("delete", delete.join(",")));
+        }
+        if let Some(d) = &found.digest {
+            set.push(("digest", d.clone()));
+        }
+        let pos = found.pos.to_string();
+        let mut path = base.to_vec();
+        path.push(&pos);
+        self.send(Method::PUT, &path, &[], &set).await?;
+        Ok(RuleChange::Existing(true))
     }
 }
 
