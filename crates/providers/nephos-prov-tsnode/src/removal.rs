@@ -23,16 +23,16 @@ pub(crate) async fn delete(
     if node.ts_hostname.is_none() && node.ts_device_id.is_none() {
         return Ok(None);
     }
+    if !node.node_scoped_key {
+        return Err(
+            "the legacy Tailscale enrollment key cannot be verified; revoke it before removal",
+        );
+    }
     let client = ctx.client(&node).await?;
     if let Some(wait) =
         key_attempt::recover(&ctx.pool, id, &client, node.ts_hostname.as_deref()).await?
     {
         return Ok(Some(wait));
-    }
-    if !node.node_scoped_key {
-        return Err(
-            "the legacy Tailscale enrollment key cannot be verified; revoke it before removal",
-        );
     }
     let description = key_attempt::description(id);
     if let Some(key) = client

@@ -501,3 +501,68 @@ async fn removal_missing_device_and_foreign_hostname() {
     assert!(state.device);
     assert_eq!(state.device_deletes, 0);
 }
+
+#[tokio::test]
+async fn removal_never_revokes_an_unmarked_legacy_key() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    // A legacy checkpoint can contain either its random description or the
+    // key ID queued for revocation. Neither establishes node-scoped ownership.
+    let description = key_attempt::description(Uuid::now_v7());
+    mock.lock().unwrap().live_key = Some(description.clone());
+    for checkpoint in [&description, "revoke-key:key-id"] {
+        sqlx::query("update tailscale_nodes set ts_hostname = $2 where id = $1")
+            .bind(id)
+            .bind(checkpoint)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        assert!(removal::delete(&ctx, id).await.is_err());
+        let stored: String =
+            sqlx::query_scalar("select ts_hostname from tailscale_nodes where id = $1")
+                .bind(id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, checkpoint);
+    }
+    let state = mock.lock().unwrap();
+    assert_eq!(state.key_deletes, 0);
+    assert_eq!(state.live_key.as_deref(), Some(description.as_str()));
+}
+
+#[tokio::test]
+async fn removal_releases_an_expired_reservation_without_a_key() {
+    let Some((_test, ctx, id, mock)) = fixture().await else {
+        return;
+    };
+    let attempt = key_attempt::reserve(&ctx.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        removal::delete(&ctx, id).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+    let checkpoint = || {
+        sqlx::query_scalar::<_, Option<String>>(
+            "select ts_hostname from tailscale_nodes where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&ctx.pool)
+    };
+    assert_eq!(checkpoint().await.unwrap(), Some(attempt));
+
+    sqlx::query(
+        "update tailscale_nodes set key_reserved_at = now() - interval '61 minutes' where id = $1",
+    )
+    .bind(id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        removal::delete(&ctx, id).await,
+        Ok(Some(key_attempt::KEY_PENDING))
+    );
+    assert_eq!(checkpoint().await.unwrap(), None);
+    assert_eq!(removal::delete(&ctx, id).await, Ok(None));
+    assert_eq!(mock.lock().unwrap().key_deletes, 0);
+}
