@@ -127,6 +127,7 @@ pub mod enrolment;
 pub mod error;
 pub mod reject;
 pub mod report;
+pub mod tunnel;
 pub mod version;
 pub mod wire;
 
@@ -141,5 +142,6 @@ pub use report::{
     AgentReport, ApplyMessage, ApplyOutcome, ArpProbeResult, ConfigSection, GatewayHealth,
     KeepalivedState, Severity, VrrpState,
 };
+pub use tunnel::{TunnelConfig, TunnelToken};
 pub use version::{Compatibility, PROTOCOL_VERSION, ProtocolVersion};
 pub use wire::{decode, peek_protocol_version};
