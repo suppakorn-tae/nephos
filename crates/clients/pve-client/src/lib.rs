@@ -29,6 +29,7 @@
 
 mod adoption;
 mod agent;
+mod backup;
 mod client;
 mod config;
 mod console;
@@ -52,6 +53,7 @@ pub use adoption::{
 pub use agent::{
     AgentExec, AgentExecStatus, AgentFilesystem, AgentInterface, AgentIpAddress, AgentOsInfo,
 };
+pub use backup::{BackupEntry, BackupJob, RestoreRequest, VzdumpNowRequest};
 pub use client::{CloneRequest, PveClient, VmConfigUpdate};
 pub use config::{Config, Secret, TlsTrust};
 pub use console::{ConsoleSocket, ConsoleTicket};
