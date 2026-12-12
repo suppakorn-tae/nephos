@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use pve_client::{StorageVolume, VmConfigUpdate};
 
 use crate::VmStatus;
+use crate::provider::firewall::nic_config;
 use crate::spec::VmSpec;
 
 /// What the step needs to compute the diff.
@@ -56,13 +57,7 @@ pub fn requested(input: &ConfigureInput) -> BTreeMap<String, String> {
         "tags".into(),
         format!("{};nephos-uid-{}", input.tag, input.uid),
     );
-    set.insert(
-        "net0".into(),
-        format!(
-            "vnet={},macaddr={}",
-            input.vnet_id, input.status.mac_address
-        ),
-    );
+    set.insert("net0".into(), nic_config(input, false));
     set
 }
 
@@ -80,14 +75,7 @@ pub fn configure_diff(input: &ConfigureInput) -> Option<BTreeMap<String, String>
 
 pub(crate) fn restore_diff(input: &ConfigureInput) -> Option<BTreeMap<String, String>> {
     let mut wanted = requested(input);
-    wanted.insert(
-        "net0".into(),
-        format!(
-            "virtio={},bridge={}",
-            input.status.mac_address.to_ascii_uppercase(),
-            input.vnet_id
-        ),
-    );
+    wanted.insert("net0".into(), nic_config(input, true));
     diff_for(input, wanted)
 }
 
@@ -172,6 +160,7 @@ mod tests {
             pinned_host_id: None,
             desired_power: DesiredPower::Running,
             backup_schedule: None,
+            security_group_ids: Vec::new(),
         }
     }
 

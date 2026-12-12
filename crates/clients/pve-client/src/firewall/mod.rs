@@ -23,7 +23,7 @@ pub use rule::{Rule, RuleAction, RuleKind, RuleSpec};
 use self::groups::check_rule_id;
 use self::rule::RuleScope;
 use crate::client::PveClient;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 impl PveClient {
     // ---- VM firewall rules (through the guard) -------------------------------
@@ -42,6 +42,40 @@ impl PveClient {
         let vm = self.require_vm(vmid).await?;
         let vmid = vmid.to_string();
         self.ensure_rule_at(&base(&vm.node, &vmid), rule).await
+    }
+
+    /// Place a marked VM rule at an earlier position, retaining its contents.
+    pub async fn move_vm_firewall_rule_up(&self, vmid: u32, id: &str, pos: u32) -> Result<()> {
+        check_rule_id(id)?;
+        let vm = self.require_vm(vmid).await?;
+        let vmid = vmid.to_string();
+        let path = base(&vm.node, &vmid);
+        let rules = self.rules_at(&path).await?;
+        let rule = rules
+            .iter()
+            .find(|r| r.id.as_deref() == Some(id))
+            .ok_or_else(|| Error::Decode("the VM firewall rule disappeared".into()))?;
+        if rule.pos == pos {
+            return Ok(());
+        }
+        if rule.pos < pos {
+            return Err(Error::Decode("cannot move the VM firewall rule up".into()));
+        }
+        let digest = rule
+            .digest
+            .as_ref()
+            .ok_or_else(|| Error::Decode("the VM firewall rule has no digest".into()))?;
+        let current = rule.pos.to_string();
+        let mut path = path.to_vec();
+        path.push(&current);
+        self.send(
+            reqwest::Method::PUT,
+            &path,
+            &[],
+            &[("moveto", pos.to_string()), ("digest", digest.clone())],
+        )
+        .await?;
+        Ok(())
     }
 
     /// Delete a rule of a Nephos VM's firewall by its Nephos ID. `false` when it

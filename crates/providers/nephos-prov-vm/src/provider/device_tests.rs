@@ -120,6 +120,7 @@ async fn device_pins_vm_to_its_host() {
             pinned_host_id: None,
             desired_power: crate::spec::DesiredPower::Stopped,
             backup_schedule: None,
+            security_group_ids: Vec::new(),
         },
         VmStatus {
             vmid: 10_001,
@@ -196,6 +197,7 @@ async fn device_on_other_host_is_refused() {
             pinned_host_id: None,
             desired_power: crate::spec::DesiredPower::Stopped,
             backup_schedule: None,
+            security_group_ids: Vec::new(),
         },
         VmStatus {
             vmid: 10_001,
@@ -309,6 +311,7 @@ async fn no_attached_device_is_skipped() {
             pinned_host_id: None,
             desired_power: crate::spec::DesiredPower::Stopped,
             backup_schedule: None,
+            security_group_ids: Vec::new(),
         },
         VmStatus {
             vmid: 10_001,

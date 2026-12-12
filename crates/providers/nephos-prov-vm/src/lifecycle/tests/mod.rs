@@ -284,6 +284,7 @@ pub(super) fn stopped_resource(id: Uuid) -> Resource<VmSpec, VmStatus> {
             pinned_host_id: None,
             desired_power: DesiredPower::Running,
             backup_schedule: None,
+            security_group_ids: Vec::new(),
         },
         VmStatus {
             vmid: 10001,
@@ -304,6 +305,7 @@ pub(super) fn stopped_resource(id: Uuid) -> Resource<VmSpec, VmStatus> {
 
 mod delete;
 mod fake_pve;
+mod firewall;
 mod restart_sync;
 mod restore;
 mod start;

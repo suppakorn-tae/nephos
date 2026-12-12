@@ -559,3 +559,20 @@ When a route dump fails, the rule and address inventories still allow lookup
 withdrawal. NAT replacement holds the hook lock and withdraws retired
 ingress before replacing its guard. VIP loss still triggers withdrawal if
 the NAT batch fails. New pair ingress requires a successful NAT batch.
+
+## Virtual Machine security group attachments (#725)
+
+The VM spec accepts an ordered `security_group_ids` UUID array. Omission leaves
+existing associations alone on PATCH, and an empty array detaches all groups.
+Only existing, non-deleting security groups in the VM's project can be attached.
+The write transaction locks the target groups and stores the array order in
+`vm_security_groups.position`.
+
+The VM provider uses each group's stored `pve_group` name and waits for it to
+appear in Proxmox before changing firewall rules or proceeding to boot. Rules
+inside a cluster group take effect through its references. The guest firewall
+and QEMU NIC firewall stay enabled after detach. The attachment step preserves
+guest policies and rules outside its own markers. Proxmox prepends new rules,
+so the provider uses digest-guarded rule moves to reconcile their order.
+[Proxmox firewall rule API](https://github.com/proxmox/pve-firewall/blob/master/src/PVE/API2/Firewall/Rules.pm)
+[Proxmox QEMU NIC configuration](https://github.com/proxmox/pve-docs/blob/master/generated/qm.1-synopsis.adoc)

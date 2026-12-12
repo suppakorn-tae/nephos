@@ -33,34 +33,10 @@ mod login;
 mod parse;
 pub(crate) mod quota;
 mod room;
+mod security_groups;
 
 use login::*;
 use parse::*;
-
-/// The fields a client may send; anything else is refused instead of ignored.
-const FIELDS: &[&str] = &[
-    "image_build_id",
-    "subnet_id",
-    "shape_id",
-    "vcpu",
-    "memory_mib",
-    "boot_disk_gib",
-    "boot_storage_class_id",
-    "cpu_type",
-    "cpu_limit",
-    "cpu_units",
-    "login_user",
-    "password_login",
-    "package_upgrade",
-    "serial_console",
-    "pinned_host_id",
-    "desired_power",
-    "backup_schedule",
-    "ssh_key_ids",
-    "ssh_public_keys",
-    "member_key_user_ids",
-    "password",
-];
 
 /// Create-only login fields: consumed by `prepare`, never part of the typed spec.
 const LOGIN_FIELDS: &[&str] = &[
@@ -126,6 +102,7 @@ impl KindSpecStore for VmSpecStore {
             let defaulted = with_defaults(patch.clone());
             check_login(&defaulted)?;
             let spec = parse(defaulted, project_id)?;
+            security_groups::validate(pool, project_id, &spec.security_group_ids).await?;
             return VmProvider::validate_spec(pool, &spec, None)
                 .await
                 .map_err(from_failure);
@@ -141,13 +118,17 @@ impl KindSpecStore for VmSpecStore {
             ));
         }
         let new_spec = parse(merged(&old_map, patch), project_id)?;
-        // Power and schedule changes do not depend on the image or quota.
-        let only_power_or_schedule = VmSpec {
+        if patch.contains_key("security_group_ids") {
+            security_groups::validate(pool, project_id, &new_spec.security_group_ids).await?;
+        }
+        // Power, schedule and group changes do not depend on the image or quota.
+        let only_power_schedule_or_groups = VmSpec {
             desired_power: old_spec.desired_power,
             backup_schedule: old_spec.backup_schedule.clone(),
+            security_group_ids: old_spec.security_group_ids.clone(),
             ..new_spec.clone()
         } == old_spec;
-        if only_power_or_schedule {
+        if only_power_schedule_or_groups {
             return Ok(());
         }
         if new_spec.boot_disk_gib < old_spec.boot_disk_gib {
@@ -279,6 +260,7 @@ impl KindSpecStore for VmSpecStore {
         .bind(spec.backup_schedule.as_ref().map(sqlx::types::Json))
         .execute(&mut *conn)
         .await?;
+        security_groups::sync(conn, resource_id, &spec.security_group_ids).await?;
         for key in keys
             .as_ref()
             .and_then(Value::as_array)
@@ -340,6 +322,9 @@ impl KindSpecStore for VmSpecStore {
                 format!("`{key}` cannot be changed after the VM is created"),
                 "create a new VM instead",
             ));
+        }
+        if patch.contains_key("security_group_ids") {
+            security_groups::sync(conn, resource_id, &new.security_group_ids).await?;
         }
         // A growing edit is re-checked under the quota row lock (CAP-01); a
         // power-only or shrinking edit is never blocked by a quota the

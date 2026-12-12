@@ -33,6 +33,7 @@ mod adoption_prepare;
 #[cfg(test)]
 mod adoption_prepare_tests;
 pub(crate) mod adoption_spec;
+pub(crate) mod firewall;
 
 /// One GiB in bytes.
 const GIB: i64 = 1 << 30;
@@ -242,6 +243,21 @@ impl VmProvider {
         // Step 4: cloud-init (network, SSH keys, user data).
         if !condition_true(r, &ConditionType::Configured) {
             return self.step_cloud_init(ctx, r, &mut row, &vm, now).await;
+        }
+
+        // Attach before boot and re-check on updates, including an empty list.
+        if let Err(error) = firewall::reconcile(ctx, &row).await {
+            if matches!(error, Error::SecurityGroupNotProvisioned) || transient(&error) {
+                return Ok(wait(error.to_string(), GUEST_POLL));
+            }
+            if condition_true(r, &ConditionType::Ready) {
+                // Firewall errors on an existing guest must never trigger VM cleanup.
+                let (reason, hint) = user_message(&error);
+                return Ok(Outcome::Failed(nephos_core::provider::UserError::new(
+                    reason, hint,
+                )));
+            }
+            return Err(error);
         }
 
         if row.restore_snapshot_id.is_some() && !condition_true(r, &ConditionType::Ready) {
