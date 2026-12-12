@@ -1,8 +1,10 @@
 //! Reconciles the ordered Proxmox security group references for a VM.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use pve_client::{PveClient, RuleAction, RuleKind, RuleSpec, VmFirewallOptions};
+use pve_client::{
+    GuardViolation, PveClient, Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions,
+};
 use uuid::Uuid;
 
 use crate::VmCtx;
@@ -34,7 +36,7 @@ pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
     )
 }
 
-pub(crate) async fn reconcile(ctx: &VmCtx, row: &VmRow) -> Result<()> {
+pub(super) async fn reconcile(ctx: &VmCtx, row: &VmRow) -> Result<()> {
     let ids = &row.spec.security_group_ids;
     let groups = if ids.is_empty() {
         Vec::new()
@@ -60,14 +62,26 @@ pub(crate) async fn reconcile(ctx: &VmCtx, row: &VmRow) -> Result<()> {
 
 async fn apply(pve: &PveClient, vmid: u32, groups: Vec<(Uuid, String)>) -> Result<()> {
     if !groups.is_empty() {
-        let available: HashSet<_> = pve
+        let available: HashMap<_, _> = pve
             .list_security_groups()
             .await?
             .into_iter()
-            .map(|group| group.group)
+            .map(|group| (group.group, group.comment))
             .collect();
-        if groups.iter().any(|(_, name)| !available.contains(name)) {
-            return Err(Error::SecurityGroupNotProvisioned);
+        for (id, name) in &groups {
+            let Some(comment) = available.get(name) else {
+                return Err(Error::SecurityGroupNotProvisioned);
+            };
+            if comment.as_deref() != Some(&format!("nephos-uid-{id}")) {
+                return Err(Error::Pve(
+                    GuardViolation::NotOwned {
+                        kind: "security group",
+                        id: name.clone(),
+                        why: "missing the matching Nephos resource marker".into(),
+                    }
+                    .into(),
+                ));
+            }
         }
         pve.set_vm_firewall_options(
             vmid,
@@ -89,24 +103,52 @@ async fn apply(pve: &PveClient, vmid: u32, groups: Vec<(Uuid, String)>) -> Resul
             )
         })
         .collect();
-    let ids: HashSet<_> = desired.iter().map(|rule| rule.id.as_str()).collect();
-    for rule in pve.vm_firewall_rules(vmid).await? {
-        if let Some(id) = rule.id
-            && id
-                .strip_prefix(ATTACHMENT_PREFIX)
-                .is_some_and(|id| id.parse::<Uuid>().is_ok())
-            && !ids.contains(id.as_str())
-        {
-            pve.delete_vm_firewall_rule(vmid, &id).await?;
-        }
-    }
-    // Proxmox prepends creates. Moving from the top down after all creates
-    // handles both new attachments and reorders without removing retained rules.
+    // Proxmox prepends each create. Ensure first so a late POST from a
+    // previous attempt can be detected alongside this attempt's reference.
     for rule in desired.iter().rev() {
         pve.ensure_vm_firewall_rule(vmid, rule).await?;
     }
+
+    let wanted: HashMap<_, _> = desired
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect();
+    let current = pve.vm_firewall_rules(vmid).await?;
+    let mut seen = HashSet::new();
+    let mut remove = HashSet::new();
+    for id in current.iter().filter_map(attachment_id) {
+        if !wanted.contains_key(id) || !seen.insert(id) {
+            remove.insert(id);
+        }
+    }
+    if desired.is_empty() && remove.is_empty() {
+        return Ok(());
+    }
+    for id in remove {
+        pve.delete_vm_firewall_rule(vmid, id).await?;
+        if let Some(rule) = wanted.get(id) {
+            pve.ensure_vm_firewall_rule(vmid, rule).await?;
+        }
+    }
+
+    // Move retained rules in place to preserve them when only order changes.
     for (pos, rule) in (0..).zip(&desired) {
         pve.move_vm_firewall_rule_up(vmid, &rule.id, pos).await?;
     }
+    let rules = pve.vm_firewall_rules(vmid).await?;
+    if !rules
+        .iter()
+        .filter_map(attachment_id)
+        .eq(desired.iter().map(|r| r.id.as_str()))
+    {
+        return Err(Error::SecurityGroupRulesChanged);
+    }
     Ok(())
+}
+
+fn attachment_id(rule: &Rule) -> Option<&str> {
+    rule.id.as_deref().filter(|id| {
+        id.strip_prefix(ATTACHMENT_PREFIX)
+            .is_some_and(|uuid| uuid.parse::<Uuid>().is_ok())
+    })
 }

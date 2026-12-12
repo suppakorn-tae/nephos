@@ -247,7 +247,11 @@ impl VmProvider {
 
         // Attach before boot and re-check on updates, including an empty list.
         if let Err(error) = firewall::reconcile(ctx, &row).await {
-            if matches!(error, Error::SecurityGroupNotProvisioned) || transient(&error) {
+            if matches!(
+                error,
+                Error::SecurityGroupNotProvisioned | Error::SecurityGroupRulesChanged
+            ) || transient(&error)
+            {
                 return Ok(wait(error.to_string(), GUEST_POLL));
             }
             if condition_true(r, &ConditionType::Ready) {

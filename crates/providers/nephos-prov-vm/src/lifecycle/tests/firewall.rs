@@ -1,38 +1,72 @@
-//! Exercises VM firewall attachment against the guarded Proxmox API.
+//! Exercises VM security groups through the production reconcile entry point.
+
+use nephos_core::condition::{Condition, ConditionStatus, ConditionType};
+use nephos_core::provider::Provider;
 
 use super::*;
-use crate::provider::firewall::reconcile;
+use crate::row::VmRow;
+
+const CONFIG: &str = "/nodes/node-1/qemu/10001/config";
+const OPTIONS: &str = "/nodes/node-1/qemu/10001/firewall/options";
+const RULES: &str = "/nodes/node-1/qemu/10001/firewall/rules";
 
 #[derive(Clone)]
 pub(super) struct MockFirewall {
+    config: Value,
     options: Value,
     groups: Value,
     rules: Vec<Value>,
+    interrupt_create: bool,
+    delayed_rule: Option<Value>,
 }
 
 impl MockFirewall {
+    fn new(row: &VmRow, groups: Value) -> Self {
+        Self {
+            config: json!({
+                "name": row.name, "cores": 2, "memory": 4096, "cpu": "x86-64-v3",
+                "hotplug": 1, "tags": format!("{TAG};nephos-uid-{}", row.id),
+                "description": format!("nephos-uid-{}", row.id),
+                "net0": format!("vnet=nxsub1,macaddr={}", row.status.mac_address),
+            }),
+            options: json!({"enable": 0, "digest": "options-digest"}),
+            groups,
+            rules: vec![json!({"type": "in", "action": "ACCEPT", "comment": "operator"})],
+            interrupt_create: false,
+            delayed_rule: None,
+        }
+    }
+
     pub(super) fn request(
         &mut self,
         method: &Method,
         path: &str,
         body: &str,
         query: Option<&str>,
-    ) -> Option<Value> {
-        let form: HashMap<_, _> = body
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .collect();
-        match (method, path) {
-            (&Method::GET, "/cluster/firewall/groups") => return Some(self.groups.clone()),
-            (&Method::GET, "/nodes/node-1/qemu/10001/firewall/options") => {
-                return Some(self.options.clone());
+    ) -> Option<Response> {
+        let form = || {
+            axum::extract::Query::<HashMap<String, String>>::try_from_uri(
+                &format!("/?{body}").parse().unwrap(),
+            )
+            .unwrap()
+            .0
+        };
+        let result = match (method, path) {
+            (&Method::GET, CONFIG) => self.config.clone(),
+            (&Method::PUT, CONFIG) => {
+                for (key, value) in form() {
+                    self.config[key] = json!(value);
+                }
+                Value::Null
             }
-            (&Method::PUT, "/nodes/node-1/qemu/10001/firewall/options") => {
-                assert_eq!(form["enable"], "1");
+            (&Method::GET, "/cluster/firewall/groups") => self.groups.clone(),
+            (&Method::GET, OPTIONS) => self.options.clone(),
+            (&Method::PUT, OPTIONS) => {
+                assert_eq!(form()["enable"], "1");
                 self.options["enable"] = json!(1);
-                return Some(Value::Null);
+                Value::Null
             }
-            (&Method::GET, "/nodes/node-1/qemu/10001/firewall/rules") => {
+            (&Method::GET, RULES) => {
                 let rules: Vec<_> = self
                     .rules
                     .iter()
@@ -44,37 +78,48 @@ impl MockFirewall {
                         rule
                     })
                     .collect();
-                return Some(json!(rules));
+                json!(rules)
             }
-            (&Method::POST, "/nodes/node-1/qemu/10001/firewall/rules") => {
-                self.rules.insert(
-                    0,
-                    json!({
-                        "type": form["type"], "action": form["action"],
-                        "comment": form["comment"].replace("%3A", ":"), "enable": 1,
-                    }),
-                );
-                return Some(Value::Null);
+            (&Method::POST, RULES) => {
+                let form = form();
+                let rule = json!({
+                    "type": form["type"], "action": form["action"],
+                    "comment": form["comment"], "enable": 1,
+                });
+                if std::mem::take(&mut self.interrupt_create) {
+                    // The first request is still in flight when the client retries.
+                    self.delayed_rule = Some(rule);
+                    return Some(StatusCode::GATEWAY_TIMEOUT.into_response());
+                }
+                if let Some(delayed) = self.delayed_rule.take() {
+                    self.rules.insert(0, delayed);
+                }
+                self.rules.insert(0, rule);
+                Value::Null
             }
-            _ => {}
-        }
-        let pos = path
-            .strip_prefix("/nodes/node-1/qemu/10001/firewall/rules/")?
-            .parse::<usize>()
-            .unwrap();
-        match *method {
-            Method::PUT if form.contains_key("moveto") => {
-                assert_eq!(form["digest"], "rules-digest");
-                let rule = self.rules.remove(pos);
-                self.rules.insert(form["moveto"].parse().unwrap(), rule);
+            _ => {
+                let pos = path
+                    .strip_prefix(RULES)?
+                    .strip_prefix('/')?
+                    .parse::<usize>()
+                    .unwrap();
+                match *method {
+                    Method::PUT => {
+                        let form = form();
+                        assert_eq!(form["digest"], "rules-digest");
+                        let rule = self.rules.remove(pos);
+                        self.rules.insert(form["moveto"].parse().unwrap(), rule);
+                    }
+                    Method::DELETE => {
+                        assert_eq!(query, Some("digest=rules-digest"));
+                        self.rules.remove(pos);
+                    }
+                    _ => panic!("unexpected {method} {path}"),
+                }
+                Value::Null
             }
-            Method::DELETE => {
-                assert_eq!(query, Some("digest=rules-digest"));
-                self.rules.remove(pos);
-            }
-            _ => panic!("unexpected {method} {path}"),
-        }
-        Some(Value::Null)
+        };
+        Some(axum::Json(json!({"data": result})).into_response())
     }
 }
 
@@ -96,14 +141,57 @@ async fn seed_group(pool: &sqlx::PgPool, project: Uuid, group: &str) -> Uuid {
     id
 }
 
-async fn test_row(pool: &sqlx::PgPool) -> crate::row::VmRow {
+async fn ready_vm(pool: &sqlx::PgPool) -> (VmRow, Resource<VmSpec, VmStatus>) {
     let (id, _) = seed_vm(pool).await;
-    crate::row::load(pool, id).await.unwrap().unwrap()
+    sqlx::query("update virtual_machines set desired_power = 'stopped' where id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let row = crate::row::load(pool, id).await.unwrap().unwrap();
+    let mut resource = stopped_resource(id);
+    for ty in [
+        ConditionType::Cloned,
+        ConditionType::Configured,
+        ConditionType::Ready,
+    ] {
+        resource.set_condition(Condition::new(
+            ty,
+            ConditionStatus::True,
+            resource.generation,
+            now(),
+        ));
+    }
+    (row, resource)
 }
 
-async fn actions(ctx: &VmCtx) -> Vec<String> {
+fn serve_ready_vm(f: &FakePve, row: &VmRow, firewall: MockFirewall) {
+    pool_member(f, row.status.vmid);
+    vm_config(f, row.status.vmid);
+    f.on("GET", "/nodes/node-1/storage/local-lvm/content", json!([]));
+    f.firewall(firewall);
+}
+
+async fn attach_ids(pool: &sqlx::PgPool, vm: Uuid, ids: &[Uuid]) {
+    sqlx::query("delete from vm_security_groups where vm_id = $1")
+        .bind(vm)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into vm_security_groups (vm_id, security_group_id, position)
+         select $1, id, (ordinality - 1)::smallint from unnest($2::uuid[]) with ordinality g(id)",
+    )
+    .bind(vm)
+    .bind(ids)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn actions(ctx: &VmCtx, vmid: u32) -> Vec<String> {
     ctx.pve
-        .vm_firewall_rules(10001)
+        .vm_firewall_rules(vmid)
         .await
         .unwrap()
         .iter()
@@ -111,55 +199,37 @@ async fn actions(ctx: &VmCtx) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn nic_flag_is_set_for_a_group_and_retained_after_detach() {
-    use crate::configure::{ConfigureInput, requested};
-    let mut resource = stopped_resource(Uuid::now_v7());
-    resource.spec.security_group_ids.push(Uuid::now_v7());
-    let input = ConfigureInput {
-        spec: &resource.spec,
-        status: &resource.status,
-        name: "example",
-        uid: resource.id.as_uuid(),
-        tag: TAG,
-        vnet_id: "nxsub1",
-        disk: None,
-        config: &Default::default(),
-    };
-    let nic = requested(&input)["net0"].clone();
-    assert!(nic.ends_with(",bridge=nxsub1,firewall=1"), "{nic}");
-    let config = [("net0".into(), json!(nic))].into();
-    let detached = VmSpec {
-        security_group_ids: Vec::new(),
-        ..resource.spec.clone()
-    };
-    let input = ConfigureInput {
-        spec: &detached,
-        config: &config,
-        ..input
-    };
-    assert_eq!(requested(&input)["net0"], nic);
-}
-
 #[tokio::test]
-async fn attaches_reorders_and_detaches_without_touching_foreign_rules() {
+async fn reconcile_attaches_retries_reorders_and_detaches_without_touching_foreign_rules() {
     let Some((_test, db)) = test_db().await else {
         assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
         return;
     };
-    let mut row = test_row(db.pool()).await;
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
     let project = row.spec.project_id.as_uuid();
-    let a = seed_group(db.pool(), project, "ngfirst").await;
-    let b = seed_group(db.pool(), project, "ngsecond").await;
+    let a = seed_group(pool, project, "ngfirst").await;
+    let b = seed_group(pool, project, "ngsecond").await;
     let (f, addr) = FakePve::start().await;
-    pool_member(&f, row.status.vmid);
-    vm_config(&f, row.status.vmid);
-    f.firewall(MockFirewall {
-        options: json!({"enable": 0, "digest": "options-digest"}),
-        groups: json!([{"group": "ngfirst"}, {"group": "ngsecond"}]),
-        rules: vec![json!({"type": "in", "action": "ACCEPT", "comment": "operator"})],
-    });
-    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([
+            {"group": "ngfirst", "comment": format!("nephos-uid-{a}")},
+            {"group": "ngsecond", "comment": format!("nephos-uid-{b}")}
+        ]),
+    );
+    firewall.interrupt_create = true;
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let vmid = row.status.vmid;
+
+    attach_ids(pool, row.id, &[a, b]).await;
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Progress(step) if step.name == "configure"));
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut resource).await,
+        Outcome::Wait(reason, _) if reason.as_str().contains("504")
+    ));
 
     for (ids, expected) in [
         (vec![a, b], vec!["ngfirst", "ngsecond", "ACCEPT"]),
@@ -167,48 +237,73 @@ async fn attaches_reorders_and_detaches_without_touching_foreign_rules() {
         (vec![a], vec!["ngfirst", "ACCEPT"]),
         (vec![], vec!["ACCEPT"]),
     ] {
-        row.spec.security_group_ids = ids;
-        reconcile(&ctx, &row).await.unwrap();
-        assert_eq!(actions(&ctx).await, expected);
-        assert!(ctx.pve.vm_firewall_options(10001).await.unwrap().enable);
+        attach_ids(pool, row.id, &ids).await;
+        let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+        assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+        assert_eq!(actions(&ctx, vmid).await, expected);
+        assert!(ctx.pve.vm_firewall_options(vmid).await.unwrap().enable);
+        let vm = ctx.pve.find_vm(vmid).await.unwrap().unwrap();
+        assert!(vm.config_str("net0").unwrap().ends_with(",firewall=1"));
 
         let mutations = f.mutation_count();
-        reconcile(&ctx, &row).await.unwrap();
+        let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+        assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+        assert_eq!(actions(&ctx, vmid).await, expected);
         assert_eq!(f.mutation_count(), mutations);
     }
 }
 
 #[tokio::test]
-async fn refuses_cross_project_and_waits_for_unpublished_groups_before_writing() {
+async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_groups() {
     let Some((_test, db)) = test_db().await else {
         assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
         return;
     };
-    let mut row = test_row(db.pool()).await;
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let project = row.spec.project_id.as_uuid();
     let other: Uuid =
         sqlx::query_scalar("insert into projects (name) values ('other') returning id")
-            .fetch_one(db.pool())
+            .fetch_one(pool)
             .await
             .unwrap();
-    let foreign = seed_group(db.pool(), other, "ngforeign").await;
-    let local = seed_group(db.pool(), row.spec.project_id.as_uuid(), "nglocal").await;
+    let foreign = seed_group(pool, other, "ngforeign").await;
+    let collision = seed_group(pool, project, "ngcollision").await;
+    let wrong_marker = seed_group(pool, project, "ngwrongmarker").await;
+    let unpublished = seed_group(pool, project, "ngunpublished").await;
     let (f, addr) = FakePve::start().await;
-    f.on(
-        "GET",
-        "/cluster/firewall/groups",
-        json!([{"group": "ngforeign"}]),
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([
+            {"group": "ngforeign", "comment": format!("nephos-uid-{foreign}")},
+            {"group": "ngcollision", "comment": "hand-made group"},
+            {"group": "ngwrongmarker", "comment": format!("nephos-uid-{foreign}")}
+        ]),
     );
-    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    firewall.config["net0"] = json!(format!(
+        "virtio={},bridge=nxsub1,firewall=1",
+        row.status.mac_address.to_ascii_uppercase()
+    ));
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
 
-    row.spec.security_group_ids = vec![foreign];
+    attach_ids(pool, row.id, &[foreign]).await;
     assert!(matches!(
-        reconcile(&ctx, &row).await,
-        Err(Error::SecurityGroupUnavailable)
+        VmProvider.reconcile(&ctx, &mut resource).await,
+        Outcome::Failed(error) if error.reason.contains("unavailable in this project")
     ));
-    row.spec.security_group_ids = vec![local];
+    for unowned in [collision, wrong_marker] {
+        attach_ids(pool, row.id, &[unowned]).await;
+        assert!(matches!(
+            VmProvider.reconcile(&ctx, &mut resource).await,
+            Outcome::Failed(error) if error.reason.contains("missing the matching Nephos resource marker")
+        ));
+    }
+    attach_ids(pool, row.id, &[unpublished]).await;
     assert!(matches!(
-        reconcile(&ctx, &row).await,
-        Err(Error::SecurityGroupNotProvisioned)
+        VmProvider.reconcile(&ctx, &mut resource).await,
+        Outcome::Wait(reason, _) if reason.as_str().contains("waiting for a VM security group")
     ));
+
     assert_eq!(f.mutation_count(), 0);
 }

@@ -89,9 +89,9 @@ impl FakePve {
         });
         let mut guard = state.lock().unwrap();
         if let Some(firewall) = &mut guard.firewall
-            && let Some(data) = firewall.request(&method, &path, &body, uri.query())
+            && let Some(response) = firewall.request(&method, &path, &body, uri.query())
         {
-            return axum::Json(json!({"data": data})).into_response();
+            return response;
         }
         // Model Proxmox: a power POST flips what `status/current` reports.
         if method == Method::POST
