@@ -11,6 +11,14 @@ impl VmProvider {
         snapshot: Uuid,
         now: OffsetDateTime,
     ) -> Result<Outcome> {
+        if let Some(vm) = ctx.pve.find_snapshot_clone(row.status.vmid, row.id).await? {
+            if vm.config.contains_key("lock") {
+                return Ok(wait("the snapshot clone is still locked", TASK_WAIT_AFTER));
+            }
+            row::set_task_upid(&ctx.pool, row.id, None).await?;
+            row.status.pve_task_upid = None;
+            return self.cloned(ctx, r, row, now, true).await;
+        }
         if let Some(upid) = &row.status.pve_task_upid {
             match ctx.pve.wait_task(&Upid::parse(upid)?, TASK_WAIT).await {
                 Ok(()) => {}
@@ -19,14 +27,6 @@ impl VmProvider {
                 }
                 Err(error) => return Err(error.into()),
             }
-        }
-        if let Some(vm) = ctx.pve.find_snapshot_clone(row.status.vmid, row.id).await? {
-            if vm.config.contains_key("lock") {
-                return Ok(wait("the snapshot clone is still locked", TASK_WAIT_AFTER));
-            }
-            row::set_task_upid(&ctx.pool, row.id, None).await?;
-            row.status.pve_task_upid = None;
-            return self.cloned(ctx, r, row, now, true).await;
         }
         if row.status.pve_task_upid.is_some()
             || ctx.pve.vmid_occupancy(row.status.vmid).await? == pve_client::VmidOccupancy::Occupied
@@ -58,6 +58,12 @@ impl VmProvider {
             ))?;
         let source_vmid =
             u32::try_from(vmid).map_err(|_| Error::SnapshotRestore("invalid source VMID"))?;
+        if ctx.pve.node_has_active_tasks(&node, source_vmid).await? {
+            return Ok(wait(
+                "the snapshot source has an active Proxmox task",
+                TASK_WAIT_AFTER,
+            ));
+        }
         let config =
             ctx.pve
                 .snapshot_config(source_vmid, &name)

@@ -51,6 +51,7 @@ async fn seed_restore(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
 
 fn source_pve(f: &FakePve, source: Uuid) {
     pool_member(f, 10002);
+    active_tasks(f, 10002, json!([]));
     f.on(
         "GET",
         "/cluster/status",
@@ -105,6 +106,19 @@ async fn restore_checks_reserved_vmid_after_a_lost_reply_and_configures_only_the
             clone.body
         );
     }
+
+    // The copy occupies its VMID before PVE makes it a pool member.
+    f.on_status(
+        "GET",
+        "/cluster/nextid",
+        400,
+        json!({"data":null,"errors":{"vmid":"VM 10001 already exists"}}),
+    );
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut r).await,
+        Outcome::Wait(..)
+    ));
+    assert_eq!(f.mutation_count(), 1);
 
     f.on(
         "GET",
@@ -194,7 +208,6 @@ async fn restore_failure_releases_the_vmid_address_and_quota_reservation() {
         json!({"status":"stopped","exitstatus":"clone failed"}),
     );
     active_tasks(&f, 10001, json!([]));
-    active_tasks(&f, 10002, json!([]));
     let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
     let mut r = stopped_resource(dest);
     assert!(matches!(
