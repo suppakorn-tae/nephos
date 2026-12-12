@@ -192,6 +192,9 @@ pub struct VmSpec {
     pub desired_power: DesiredPower,
     /// Optional Proxmox backup schedule. Null disables the per-VM job.
     pub backup_schedule: Option<crate::VmBackupSchedule>,
+    /// Same-project security groups, in evaluation order.
+    #[serde(default)]
+    pub security_group_ids: Vec<Uuid>,
 }
 
 /// What is true (the status columns of `virtual_machines`).

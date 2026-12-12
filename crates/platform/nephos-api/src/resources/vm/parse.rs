@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// The fields a client may send; anything else is refused instead of ignored.
+const FIELDS: &[&str] = &[
+    "image_build_id",
+    "subnet_id",
+    "shape_id",
+    "vcpu",
+    "memory_mib",
+    "boot_disk_gib",
+    "boot_storage_class_id",
+    "cpu_type",
+    "cpu_limit",
+    "cpu_units",
+    "login_user",
+    "password_login",
+    "package_upgrade",
+    "serial_console",
+    "pinned_host_id",
+    "desired_power",
+    "backup_schedule",
+    "security_group_ids",
+    "ssh_key_ids",
+    "ssh_public_keys",
+    "member_key_user_ids",
+    "password",
+];
+
 /// The Proxmox and database name of the default CPU model. `CpuType`'s serde
 /// name for it is `x86-64--v3` (kebab-case splits every digit run), so the
 /// API speaks the real name and converts at the edge.
@@ -115,6 +141,7 @@ pub(super) fn parse(mut map: Map<String, Value>, project_id: Uuid) -> Result<VmS
             "use HH:MM, an optional weekday (mon to sun), and a positive keep count",
         ));
     }
+    security_groups::check_ids(&spec.security_group_ids)?;
     Ok(spec)
 }
 

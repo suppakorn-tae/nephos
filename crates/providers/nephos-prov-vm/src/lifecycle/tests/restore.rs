@@ -52,6 +52,7 @@ async fn seed_restore(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
 
 fn source_pve(f: &FakePve, source: Uuid) {
     pool_member(f, 10002);
+    f.on("GET", "/nodes/node-1/qemu/10001/firewall/rules", json!([]));
     f.on("GET", DISKS, json!([]))
         .on("GET", "/nodes/node-1/tasks", json!([]));
     active_tasks(f, 10002, json!([]));
