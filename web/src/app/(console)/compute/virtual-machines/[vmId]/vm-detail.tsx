@@ -326,7 +326,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
           <Overview vm={vm} />
           <VmMetricsPanel projectId={projectId} vmId={vmId} />
           {projectId && vm.project_id === projectId && vm.id === vmId && !error ? (
-            <PublicIps key={`${projectId}:${vmId}`} projectId={projectId} machineId={vmId}
+            <PublicIps key={`public-ips:${projectId}:${vmId}`} projectId={projectId} machineId={vmId}
               canEdit={!deleting && !vm.deleting_at} />
           ) : null}
           <Volumes machineId={vmId} />
