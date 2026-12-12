@@ -59,11 +59,8 @@ impl VmProvider {
             }
         }
         r.spec = row.spec.clone();
-        if row.status.private_ip.is_none() {
-            let ip =
-                crate::gateway_bump::allocate_and_bump(&ctx.pool, id, row.spec.subnet_id).await?;
-            row.status.private_ip = Some(ip.to_string());
-        }
+        let ip = crate::gateway_bump::allocate_and_bump(&ctx.pool, id, row.spec.subnet_id).await?;
+        row.status.private_ip = Some(ip.to_string());
         r.status = row.status.clone();
         ensure_true(
             r,
