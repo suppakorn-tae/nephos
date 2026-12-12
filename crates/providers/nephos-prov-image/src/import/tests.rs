@@ -71,27 +71,30 @@ async fn format_mismatches_are_rejected_before_any_download() {
     .execute(pool)
     .await
     .unwrap();
-    let mut ordinary_tar = vec![0; 2048];
-    ordinary_tar[..10].copy_from_slice(b"readme.txt");
-    ordinary_tar[100..108].copy_from_slice(b"0000644\0");
-    ordinary_tar[108..116].copy_from_slice(b"0000000\0");
-    ordinary_tar[116..124].copy_from_slice(b"0000000\0");
-    ordinary_tar[124..136].copy_from_slice(b"00000000003\0");
-    ordinary_tar[136..148].copy_from_slice(b"00000000000\0");
-    ordinary_tar[148..156].fill(b' ');
-    ordinary_tar[156] = b'0';
-    ordinary_tar[257..265].copy_from_slice(b"ustar\0\x30\x30");
-    let sum: u32 = ordinary_tar[..512].iter().copied().map(u32::from).sum();
-    ordinary_tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    ordinary_tar[512..515].copy_from_slice(b"txt");
     let origin = Url::parse("https://example.com").unwrap();
     let images = Fake::default();
-    for (extension, bytes) in [
-        ("raw", b"PK\x03\x04zip".to_vec()),
-        ("img", b"PK\x05\x06zip".to_vec()),
-        ("raw", b"  <!doctype HTML><body>error".to_vec()),
-        ("img", b"\xef\xbb\xbf\n<HTML>error".to_vec()),
-        ("ova", ordinary_tar),
+    for (case, extension, bytes) in [
+        ("ZIP", "raw", b"PK\x03\x04zip".to_vec()),
+        ("empty ZIP", "img", b"PK\x05\x06zip".to_vec()),
+        ("DOCTYPE", "raw", b"  <!doctype HTML><body>error".to_vec()),
+        ("HTML tag", "img", b"\xef\xbb\xbf\n<HTML>error".to_vec()),
+        ("newline DOCTYPE", "raw", b"<!DOCTYPE\nhtml>".to_vec()),
+        (
+            "PUBLIC DOCTYPE",
+            "img",
+            b" \n<!DoCtYpE\n\t HtMl PUBLIC '-//W3C//DTD HTML 4.01//EN'>".to_vec(),
+        ),
+        (
+            "SYSTEM DOCTYPE",
+            "ova",
+            b"<!DOCTYPE\nhtml SYSTEM 'about:legacy-compat'>".to_vec(),
+        ),
+        ("ordinary tar", "ova", tar_fixture(b"readme.txt", b"txt")),
+        (
+            "plain-text OVF",
+            "ova",
+            tar_fixture(b"notes.ovf", b"This archive contains notes."),
+        ),
     ] {
         let mut source = Source::parse(
             &format!("https://example.com/image.{extension}"),
@@ -107,24 +110,47 @@ async fn format_mismatches_are_rejected_before_any_download() {
             listener.local_addr().unwrap()
         ))
         .unwrap();
-        let server = tokio::spawn(serve_probe(listener, bytes));
+        let range_end = if extension == "ova" { 4607 } else { 511 };
+        let server = tokio::spawn(serve_probe(listener, bytes, range_end));
         let result = download_source(pool, &images, build, &source, "nas").await;
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            images.state(|state| state.downloads),
+            0,
+            "{case} as .{extension}"
+        );
         assert!(
             matches!(result, Err(Error::InvalidSource)),
-            "{extension}: {result:?}"
+            "{case} as .{extension}: {result:?}"
         );
-        assert_eq!(images.state(|state| state.downloads), 0, "{extension}");
     }
 }
 
-async fn serve_probe(listener: tokio::net::TcpListener, bytes: Vec<u8>) {
+pub(super) fn tar_fixture(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut tar = vec![0; 512 + data.len().next_multiple_of(512) + 1024];
+    tar[..name.len()].copy_from_slice(name);
+    tar[100..108].copy_from_slice(b"0000644\0");
+    tar[108..116].copy_from_slice(b"0000000\0");
+    tar[116..124].copy_from_slice(b"0000000\0");
+    tar[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    tar[136..148].copy_from_slice(b"00000000000\0");
+    tar[148..156].fill(b' ');
+    tar[156] = b'0';
+    tar[257..265].copy_from_slice(b"ustar\0\x30\x30");
+    let sum: u32 = tar[..512].iter().copied().map(u32::from).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    tar[512..512 + data.len()].copy_from_slice(data);
+    tar
+}
+
+async fn serve_probe(listener: tokio::net::TcpListener, bytes: Vec<u8>, range_end: usize) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut line = String::new();
+    let expected_range = format!("range: bytes=0-{range_end}");
     let mut range = false;
     loop {
         line.clear();
@@ -132,7 +158,7 @@ async fn serve_probe(listener: tokio::net::TcpListener, bytes: Vec<u8>) {
         if line == "\r\n" {
             break;
         }
-        range |= line.trim_end() == "range: bytes=0-511";
+        range |= line.trim_end() == expected_range;
     }
     assert!(range);
     let response = format!(
