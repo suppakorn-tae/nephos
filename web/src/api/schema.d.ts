@@ -1386,6 +1386,30 @@ export interface paths {
         patch: operations["update_project"];
         trace?: never;
     };
+    "/api/projects/{id}/backups/uncovered-volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/backups/uncovered-volumes` lists the project's
+         *     block volumes that no backup covers: a volume is covered only while a
+         *     Virtual Machine is attached to it, because `vzdump` backs the Virtual
+         *     Machines' disks; an unattached one is in no Virtual Machine's backup.
+         * @description The list reflects the requesting project's own volumes; a non-member
+         *     receives the same `404` before any work is done (ACC-01).
+         */
+        get: operations["list_uncovered_volumes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/devices": {
         parameters: {
             query?: never;
@@ -3627,6 +3651,25 @@ export interface components {
             available: boolean;
             /** @description An active encrypted seed is linked: the factor is on. */
             enabled: boolean;
+        };
+        /**
+         * @description One block volume no backup covers (STO-08): a volume of the project that
+         *     is not attached to a Virtual Machine, so no `vzdump` of a Virtual Machine
+         *     includes it.
+         */
+        UncoveredVolumeView: {
+            /**
+             * Format: uuid
+             * @description The volume's id.
+             */
+            id: string;
+            /** @description The volume's name in the project. */
+            name: string;
+            /**
+             * Format: int32
+             * @description The volume's size in GiB.
+             */
+            size_gib: number;
         };
         /** @description Host settings to change. Omitted or null fields keep their current value. */
         UpdateHostRequest: {
@@ -8602,6 +8645,47 @@ export interface operations {
             };
             /** @description The project name is already taken, or the project is being deleted */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_uncovered_volumes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The uncovered volumes, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UncoveredVolumeView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member of the project */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
