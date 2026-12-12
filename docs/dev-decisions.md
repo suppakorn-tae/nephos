@@ -347,3 +347,16 @@ guest policies and rules outside its own markers. Proxmox prepends new rules,
 so the provider uses digest-guarded rule moves to reconcile their order.
 [Proxmox firewall rule API](https://github.com/proxmox/pve-firewall/blob/master/src/PVE/API2/Firewall/Rules.pm)
 [Proxmox QEMU NIC configuration](https://github.com/proxmox/pve-docs/blob/master/generated/qm.1-synopsis.adoc)
+
+The attachment API returns 403 for unavailable IDs so
+callers receive the same answer for foreign and missing groups. The provider
+requires both the same-project database row and an exact
+`nephos-uid-<group UUID>` comment on the matching Proxmox group. The cluster
+group provider (#724) must write this comment at creation. A same-name group
+with a different comment fails reconciliation. An absent group is retried.
+
+The VM step checks the rules again after creating references. A delayed create
+can duplicate a desired marker, so the step replaces that marker with a single
+reference and checks the final order and count before finishing. Lifecycle
+tests exercise attach, reorder and detach through the worker's reconcile entry
+point, including an interrupted POST that commits during the retry.

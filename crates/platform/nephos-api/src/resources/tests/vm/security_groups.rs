@@ -87,17 +87,16 @@ async fn group_attachments_reject_foreign_missing_and_duplicate_ids() {
     let world = seed_vm_world(server.pool(), own).await;
     let base = format!("/api/projects/{own}/vm");
 
-    for ids in [vec![foreign], vec![world.subnet], vec![local, local]] {
+    for (ids, status) in [
+        (vec![foreign], StatusCode::FORBIDDEN),
+        (vec![world.subnet], StatusCode::FORBIDDEN),
+        (vec![Uuid::now_v7()], StatusCode::FORBIDDEN),
+        (vec![local, local], StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
         let mut body = vm_body(&world);
         body["spec"]["security_group_ids"] = json!(ids);
         let response = post_json(&server, &base, body, Some(&token)).await;
-        assert_eq!(
-            response.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{}",
-            response.text
-        );
-        assert!(response.text.contains("security_group_ids"));
+        assert_eq!(response.status, status, "{}", response.text);
     }
 
     let mut body = vm_body(&world);
@@ -108,19 +107,14 @@ async fn group_attachments_reject_foreign_missing_and_duplicate_ids() {
     let path = format!("{base}/{vm}");
     let patch = json!({"security_group_ids": [foreign]});
     let response = patch_json(&server, &path, json!({"spec": patch}), Some(&token)).await;
-    assert_eq!(
-        response.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        response.text
-    );
+    assert_eq!(response.status, StatusCode::FORBIDDEN, "{}", response.text);
 
     // Bypass preflight to prove the store checks again on its write connection.
     let mut tx = server.pool().begin().await.unwrap();
     let store = VmSpecStore::new(server.pool().clone());
     assert!(matches!(
         store.update(&mut tx, vm, &patch).await,
-        Err(SpecError::Invalid { .. })
+        Err(SpecError::Forbidden)
     ));
     tx.rollback().await.unwrap();
     let detail = get_json(&server, &path, Some(&token)).await.json();

@@ -25,10 +25,8 @@ pub(super) fn check_ids(ids: &[Uuid]) -> Result<(), SpecError> {
 
 fn check_available(ids: &[Uuid], available: Vec<Uuid>) -> Result<(), SpecError> {
     if ids.len() != available.len() {
-        return Err(invalid(
-            "security_group_ids contains an unavailable security group",
-            "choose existing security groups in this project",
-        ));
+        // Use the same refusal for a foreign ID and an unavailable one.
+        return Err(SpecError::Forbidden);
     }
     Ok(())
 }

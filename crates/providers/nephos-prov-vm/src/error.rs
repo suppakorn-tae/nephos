@@ -14,6 +14,9 @@ pub enum Error {
     /// The cluster group provider has not published the desired group yet.
     #[error("waiting for a VM security group in Proxmox")]
     SecurityGroupNotProvisioned,
+    /// The managed VM references changed while the firewall was being applied.
+    #[error("the VM security group references changed during reconciliation")]
+    SecurityGroupRulesChanged,
     /// Install-only vendor data could not be attached safely.
     #[error("cannot configure Tailscale cloud-init: {0}")]
     TailscaleCloudInit(&'static str),

@@ -87,7 +87,9 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
             "the panel cannot talk to Proxmox".to_owned(),
             Some("check the Proxmox connection settings".to_owned()),
         ),
-        Error::ActiveDeleteTask(_) | Error::SecurityGroupNotProvisioned => (e.to_string(), None),
+        Error::ActiveDeleteTask(_)
+        | Error::SecurityGroupNotProvisioned
+        | Error::SecurityGroupRulesChanged => (e.to_string(), None),
         Error::SecurityGroupUnavailable => (
             e.to_string(),
             Some("choose existing security groups in this project".to_owned()),
