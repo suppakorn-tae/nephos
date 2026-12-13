@@ -359,13 +359,24 @@ async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_gro
     let collision = seed_group(pool, project, "ngcollision").await;
     let wrong_marker = seed_group(pool, project, "ngwrongmarker").await;
     let unpublished = seed_group(pool, project, "ngunpublished").await;
+    // An empty, unmarked group at the exact allocated name: an empty group
+    // carries no legacy evidence, so attachment must refuse to claim it.
+    let empty = seed_group(pool, project, "ngemptyplaceholder").await;
+    let allocated = format!("ng{:016x}", empty.as_u128() as u64);
+    sqlx::query("update security_groups set pve_group = $2 where id = $1")
+        .bind(empty)
+        .bind(&allocated)
+        .execute(pool)
+        .await
+        .unwrap();
     let (f, addr) = FakePve::start().await;
     let mut firewall = MockFirewall::new(
         &row,
         json!([
             {"group": "ngforeign", "comment": format!("nephos-uid-{foreign}")},
             {"group": "ngcollision", "comment": "hand-made group"},
-            {"group": "ngwrongmarker", "comment": format!("nephos-uid-{foreign}")}
+            {"group": "ngwrongmarker", "comment": format!("nephos-uid-{foreign}")},
+            {"group": allocated}
         ]),
     );
     firewall.config["net0"] = json!(format!(
@@ -387,6 +398,13 @@ async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_gro
             Outcome::Failed(error) if error.reason.contains("missing the matching Nephos resource marker")
         ));
     }
+    // The empty group at the allocated name carries no legacy evidence, so it
+    // is refused the same way instead of being claimed and stamped.
+    attach_ids(pool, row.id, &[empty]).await;
+    assert!(matches!(
+        VmProvider.reconcile(&ctx, &mut resource).await,
+        Outcome::Failed(error) if error.reason.contains("missing the matching Nephos resource marker")
+    ));
     attach_ids(pool, row.id, &[unpublished]).await;
     assert!(matches!(
         VmProvider.reconcile(&ctx, &mut resource).await,

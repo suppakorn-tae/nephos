@@ -664,6 +664,28 @@ async fn legacy_group_backfill_requires_independent_evidence() {
     assert!(matches!(err, GuardViolation::NotOwned { .. }));
     assert!(f.mutations().is_empty());
 
+    // An empty, unmarked group at the exact allocated name carries no
+    // evidence either way: an operator's empty group looks identical, so
+    // claiming or stamping it is refused and nothing is written.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group.clone())
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    let err = violation(
+        f.client()
+            .verify_security_group_owner(&name, id)
+            .await
+            .unwrap_err(),
+    );
+    assert!(matches!(err, GuardViolation::NotOwned { .. }));
+    let err = violation(f.client().owns_security_group(&name, id).await.unwrap_err());
+    assert!(matches!(err, GuardViolation::NotOwned { .. }));
+    assert!(f.mutations().is_empty());
+
     // A legacy group with provider-shaped rules receives the marker.
     let f = Fake::start().await;
     f.on("GET", "/cluster/firewall/groups", listed_group)

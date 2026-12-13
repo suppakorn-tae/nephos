@@ -484,3 +484,22 @@ async fn delete_refuses_a_same_name_group_with_a_foreign_marker() {
     assert!(state.groups.contains_key(&name));
     assert_ne!(state.comments[&name], format!("nephos-uid-{id}"));
 }
+
+#[tokio::test]
+async fn apply_and_delete_refuse_an_empty_unmarked_group_at_the_allocated_name() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    // An operator created an empty, unmarked group at the allocated name.
+    // Nothing proves this resource owns it — an empty group carries no
+    // legacy evidence — so neither publication nor deletion may write to
+    // it: the apply must not claim it and the delete must refuse it.
+    pve.lock().unwrap().groups.insert(name.clone(), Vec::new());
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(outcome(ctx.apply(id).await), Outcome::Failed(_)));
+    assert!(matches!(outcome(ctx.remove(id).await), Outcome::Failed(_)));
+    let state = pve.lock().unwrap();
+    assert_eq!(state.writes.len(), writes);
+    assert!(state.groups.contains_key(&name));
+    assert!(!state.comments.contains_key(&name));
+}

@@ -49,9 +49,16 @@ impl PveClient {
     }
 
     /// Whether a group's rules match the provider's shape: `sg-in-<n>`/`sg-out-<n>`
-    /// Nephos IDs and no `nephos-uid-` marker of another resource.
+    /// Nephos IDs and no `nephos-uid-` marker of another resource. An empty
+    /// group carries no evidence either way: an operator's empty group at the
+    /// allocated name looks exactly like a half-built one of ours, so only
+    /// rules in the provider's shape can prove a legacy group.
     pub(super) async fn legacy_group_rules(&self, group: &str) -> Result<bool> {
-        for rule in self.group_rules(group).await? {
+        let rules = self.group_rules(group).await?;
+        if rules.is_empty() {
+            return Ok(false);
+        }
+        for rule in &rules {
             let shaped = rule.id.as_deref().is_some_and(|id| {
                 ["sg-in-", "sg-out-"].iter().any(|prefix| {
                     id.strip_prefix(prefix).is_some_and(|slot| {
