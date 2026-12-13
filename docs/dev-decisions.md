@@ -388,3 +388,18 @@ Tae selected stock Proxmox support on #722. The panel delivers the ordered store
 The VPC provider currently creates unrestricted EVPN zones. Every enrolled cluster host can forward VPC traffic, so both exits and the other hosts receive all allocated subnets and each zone's VRF and VNet names. Allocations enter the snapshot before SDN apply and remain through SDN teardown until released. The last subnet removal sends an explicit empty snapshot. Rule and placement changes advance receiving hosts' desired revisions in the same database transaction. Identical lists and comment-only changes keep the existing enforcement revision.
 
 A host receives protocol 1.0 until its authenticated report advertises protocol 1.1. The first 1.1 snapshot has a fresh revision, and a host has converged when it supports 1.1 and reports that revision as applied. Upgrade every forwarding host before relying on VPC policy across the cluster. Legacy configurations leave the agent-managed table in place. An invalid snapshot is withheld so the agent retains the last applied table.
+
+## 2026-12-13 — 1:1 NAT pair rendering (#729)
+
+Use the detailed link dump as one snapshot of VXLAN IDs and VRF bridge
+membership. Confirm the target's table with `ip vrf show`. An unresolved
+pool interface, ambiguous mapping or invalid topology rejects the whole
+NAT batch before any host changes. Reject repeated private addresses even
+across different VRFs because the marked return lookup selects by guest
+source address and NET-02 requires non-overlapping VPC subnets.
+
+The node wire snapshot carries the VIP and pool interface. The routing
+renderer takes the pool prefix and gateway, all owning VPC subnets, and an
+agent-owned return table as explicit inputs from the policy owner (#894).
+The nft rules require local VIP ownership and the managed route realm at
+packet time. The pair policy's installation and lifecycle belong to #894.
