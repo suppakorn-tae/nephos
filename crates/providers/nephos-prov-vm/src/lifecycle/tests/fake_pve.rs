@@ -45,6 +45,16 @@ impl FakePve {
             .commit_delayed_rule();
     }
 
+    pub(super) fn publish_group_rules(&self, rules: Vec<Value>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .firewall
+            .as_mut()
+            .unwrap()
+            .set_group_rules(rules);
+    }
+
     pub(super) async fn start() -> (Self, SocketAddr) {
         let inner = Arc::new(Mutex::new(FakePveInner::default()));
         let app = Router::new()

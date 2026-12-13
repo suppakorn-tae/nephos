@@ -16,6 +16,9 @@ pub(super) struct MockFirewall {
     options: Value,
     groups: Value,
     rules: Vec<Value>,
+    /// Rules published inside the first security group; empty until the group
+    /// provider finishes installing them.
+    group_rules: Vec<Value>,
     interrupt_create: bool,
     delayed_rule: Option<Value>,
 }
@@ -34,6 +37,7 @@ impl MockFirewall {
             rules: vec![
                 json!({"type": "in", "action": "DROP", "comment": "operator", "source": "10.10.40.1"}),
             ],
+            group_rules: Vec::new(),
             interrupt_create: false,
             delayed_rule: None,
         }
@@ -41,6 +45,10 @@ impl MockFirewall {
 
     pub(super) fn commit_delayed_rule(&mut self) {
         self.rules.insert(0, self.delayed_rule.take().unwrap());
+    }
+
+    pub(super) fn set_group_rules(&mut self, rules: Vec<Value>) {
+        self.group_rules = rules;
     }
 
     pub(super) fn request(
@@ -66,6 +74,9 @@ impl MockFirewall {
                 Value::Null
             }
             (&Method::GET, "/cluster/firewall/groups") => self.groups.clone(),
+            (&Method::GET, path) if path.starts_with("/cluster/firewall/groups/") => {
+                json!(self.group_rules)
+            }
             (&Method::GET, OPTIONS) => self.options.clone(),
             (&Method::PUT, OPTIONS) => {
                 assert_eq!(form()["enable"], "1");
@@ -427,4 +438,260 @@ async fn stale_checkpoint_recovers_when_no_post_was_sent() {
         };
         assert_eq!(actions(&ctx, row.status.vmid).await, expected);
     }
+}
+
+#[tokio::test]
+async fn managed_rules_follow_operator_rules_and_end_with_the_baseline() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let project = row.spec.project_id.as_uuid();
+    let a = seed_group(pool, project, "ngordera").await;
+    let b = seed_group(pool, project, "ngorderb").await;
+    let (f, addr) = FakePve::start().await;
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([
+            {"group": "ngordera", "comment": format!("nephos-uid-{a}")},
+            {"group": "ngorderb", "comment": format!("nephos-uid-{b}")}
+        ]),
+    );
+    // An operator DROP that must outrank any group allow, plus an operator
+    // ACCEPT that must still precede the managed block (round 1 guarantee).
+    firewall.rules = vec![
+        json!({"type": "in", "action": "DROP", "comment": "operator deny", "source": "10.10.40.99"}),
+        json!({"type": "in", "action": "ACCEPT", "comment": "operator allow", "source": "10.10.40.1"}),
+    ];
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    attach_ids(pool, row.id, &[a, b]).await;
+    let mut outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    if matches!(&outcome, Outcome::Progress(step) if step.name == "configure") {
+        outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    }
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    // Operator rules first, group rules in the requested order, baseline last.
+    let rules = ctx.pve.vm_firewall_rules(row.status.vmid).await.unwrap();
+    let layout: Vec<(String, Option<String>)> = rules
+        .iter()
+        .map(|rule| (rule.fields["action"].clone(), rule.id.clone()))
+        .collect();
+    assert_eq!(
+        layout,
+        vec![
+            ("DROP".to_string(), None),
+            ("ACCEPT".to_string(), None),
+            ("ngordera".to_string(), Some(format!("vm-sg-{a}"))),
+            ("ngorderb".to_string(), Some(format!("vm-sg-{b}"))),
+            ("ACCEPT".to_string(), Some("vm-sg-same-vpc".to_string())),
+        ]
+    );
+    assert_eq!(rules.last().unwrap().fields["source"], "172.16.5.0/24");
+}
+
+#[tokio::test]
+async fn a_replay_after_the_grace_period_converges_with_a_late_create() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let group = seed_group(pool, row.spec.project_id.as_uuid(), "ngexpired").await;
+    attach_ids(pool, row.id, &[group]).await;
+    let (f, addr) = FakePve::start().await;
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([{"group": "ngexpired", "comment": format!("nephos-uid-{group}")}]),
+    );
+    firewall.interrupt_create = true;
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    // The first create is ambiguous: the checkpoint stays and the POST may
+    // still commit.
+    let mut outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    if matches!(&outcome, Outcome::Progress(step) if step.name == "configure") {
+        outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    }
+    assert!(matches!(outcome, Outcome::Wait(..)), "{outcome:?}");
+    // The request outlives the two-minute grace period.
+    sqlx::query(
+        "update resource_conditions set last_transition_at = now() - interval '3 minutes'
+         where resource_id = $1 and type = 'FirewallRuleCreatePending'",
+    )
+    .bind(row.id)
+    .execute(pool)
+    .await
+    .unwrap();
+    // The replay re-reads immediately before sending, so a create that landed
+    // late is observed instead of duplicated.
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let mut resource = ready_resource(row.id);
+    outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    if matches!(&outcome, Outcome::Progress(step) if step.name == "configure") {
+        outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    }
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    let marker = format!("nephos:vm-sg-{group}");
+    let count = |rules: Vec<pve_client::Rule>| {
+        rules
+            .iter()
+            .filter(|rule| rule.fields.get("comment").is_some_and(|c| c == &marker))
+            .count()
+    };
+    assert_eq!(
+        count(ctx.pve.vm_firewall_rules(row.status.vmid).await.unwrap()),
+        1
+    );
+    assert_eq!(
+        actions(&ctx, row.status.vmid).await,
+        ["DROP", "ngexpired", "ACCEPT"]
+    );
+    // The original POST now commits late: a duplicate lands after the
+    // completed reconcile. The next reconcile must still converge to one rule.
+    f.commit_delayed_firewall_rule();
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    assert_eq!(
+        count(ctx.pve.vm_firewall_rules(row.status.vmid).await.unwrap()),
+        1
+    );
+    assert_eq!(
+        actions(&ctx, row.status.vmid).await,
+        ["DROP", "ngexpired", "ACCEPT"]
+    );
+}
+
+#[tokio::test]
+async fn first_attachment_waits_for_the_groups_rules_to_be_published() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let group = seed_group(pool, row.spec.project_id.as_uuid(), "nghalfbuilt").await;
+    sqlx::query(
+        "insert into security_group_rules (security_group_id, position, direction, action, protocol)
+         values ($1, 0, 'in', 'accept', 'tcp'), ($1, 1, 'in', 'drop', 'any')",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .unwrap();
+    attach_ids(pool, row.id, &[group]).await;
+    let (f, addr) = FakePve::start().await;
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([{"group": "nghalfbuilt", "comment": format!("nephos-uid-{group}")}]),
+    );
+    firewall.config["net0"] = json!(format!(
+        "virtio={},bridge=nxsub1,firewall=1",
+        row.status.mac_address.to_ascii_uppercase()
+    ));
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    // The group is marked but its rules are not published yet: the first
+    // attachment must wait instead of enabling the guest firewall.
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    match &outcome {
+        Outcome::Wait(reason, _) => assert!(
+            reason.as_str().contains("waiting for a VM security group"),
+            "{reason:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(f.mutation_count(), 0);
+    // Publication completes; the attachment proceeds.
+    f.publish_group_rules(vec![
+        json!({"type": "in", "action": "ACCEPT", "enable": 1, "pos": 0, "comment": "nephos:sg-in-0"}),
+        json!({"type": "in", "action": "DROP", "enable": 1, "pos": 1, "comment": "nephos:sg-in-1"}),
+    ]);
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    assert_eq!(
+        actions(&ctx, row.status.vmid).await,
+        ["DROP", "nghalfbuilt", "ACCEPT"]
+    );
+}
+
+#[tokio::test]
+async fn detach_tracks_the_reference_removal_and_clears_stale_checkpoints() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let group = seed_group(pool, row.spec.project_id.as_uuid(), "ngdetach").await;
+    let (f, addr) = FakePve::start().await;
+    serve_ready_vm(
+        &f,
+        &row,
+        MockFirewall::new(
+            &row,
+            json!([{"group": "ngdetach", "comment": format!("nephos-uid-{group}")}]),
+        ),
+    );
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    attach_ids(pool, row.id, &[group]).await;
+    let mut outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    if matches!(&outcome, Outcome::Progress(step) if step.name == "configure") {
+        outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    }
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    // A crash between the checkpoint insert and the rule delete leaves the
+    // checkpoint behind; the detach must clear it once the rule is gone.
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         values ($1, 'FirewallRuleDeletePending', 'unknown', $2, 1)
+         on conflict (resource_id, type) do nothing",
+    )
+    .bind(row.id)
+    .bind(format!("vm-sg-{group}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    attach_ids(pool, row.id, &[]).await;
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    assert_eq!(actions(&ctx, row.status.vmid).await, ["DROP", "ACCEPT"]);
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from resource_conditions
+         where resource_id = $1 and type = 'FirewallRuleDeletePending'",
+    )
+    .bind(row.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
+    // A stale checkpoint for a re-attached reference is dropped on reconcile.
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         values ($1, 'FirewallRuleDeletePending', 'unknown', $2, 1)",
+    )
+    .bind(row.id)
+    .bind(format!("vm-sg-{group}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    attach_ids(pool, row.id, &[group]).await;
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from resource_conditions
+         where resource_id = $1 and type = 'FirewallRuleDeletePending'",
+    )
+    .bind(row.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
+    assert_eq!(
+        actions(&ctx, row.status.vmid).await,
+        ["DROP", "ngdetach", "ACCEPT"]
+    );
 }

@@ -16,6 +16,7 @@ use crate::spec::{VmSpec, VmStatus};
 const ATTACHMENT_PREFIX: &str = "vm-sg-";
 const BASELINE_ID: &str = "vm-sg-same-vpc";
 const PENDING_CREATE: &str = "FirewallRuleCreatePending";
+const PENDING_DELETE: &str = "FirewallRuleDeletePending";
 
 pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
     // Keep the guest's firewall enforced after detaching the last group.
@@ -48,7 +49,7 @@ pub(super) async fn reconcile(
     // the engine upsert a stale copy from the resource envelope after we clear it.
     resource
         .conditions
-        .retain(|c| c.kind.as_str() != PENDING_CREATE);
+        .retain(|c| c.kind.as_str() != PENDING_CREATE && c.kind.as_str() != PENDING_DELETE);
     let ids = &row.spec.security_group_ids;
     let groups = if ids.is_empty() {
         Vec::new()
@@ -83,14 +84,25 @@ async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<
     .bind(PENDING_CREATE)
     .fetch_optional(&ctx.pool)
     .await?;
-    let current = pve.vm_firewall_rules(vmid).await?;
+    let mut current = pve.vm_firewall_rules(vmid).await?;
     if let Some((id, started, expired)) = pending {
-        settle_create(ctx, row, &id, started, &current, expired).await?;
+        current = settle_create(ctx, row, &id, started, current, expired).await?;
     }
 
     let mut desired = Vec::new();
     for (id, group) in groups {
         if !pve.verify_security_group_owner(&group, id).await? {
+            return Err(Error::SecurityGroupNotProvisioned);
+        }
+        // The first attachment must not enable the guest firewall on a
+        // half-built group: require the stored rules to be published.
+        let stored: i64 = sqlx::query_scalar(
+            "select count(*) from security_group_rules where security_group_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&ctx.pool)
+        .await?;
+        if (pve.group_rules(&group).await?.len()) < stored as usize {
             return Err(Error::SecurityGroupNotProvisioned);
         }
         desired.push((
@@ -131,8 +143,51 @@ async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<
             remove.insert(id);
         }
     }
+    // Drop checkpoints for references no longer being removed: a re-attach or
+    // an external delete makes them stale, and a stale row would block the
+    // security group delete forever.
+    let removing: Vec<String> = remove.iter().copied().map(str::to_string).collect();
+    sqlx::query(
+        "delete from resource_conditions
+         where resource_id = $1 and type = $2 and reason <> all($3)",
+    )
+    .bind(row.id)
+    .bind(PENDING_DELETE)
+    .bind(&removing)
+    .execute(&ctx.pool)
+    .await?;
     for id in &remove {
+        // Track the reference removal so a concurrent security group delete
+        // sees the live reference: the association row is already gone after
+        // a detach. Only attachment references name a group.
+        let tracked = id
+            .strip_prefix(ATTACHMENT_PREFIX)
+            .is_some_and(|uuid| uuid.parse::<Uuid>().is_ok());
+        if tracked {
+            sqlx::query(
+                "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+                 select $1, $2, 'unknown', $3, generation from resources
+                 where id = $1 and deleting_at is null
+                 on conflict (resource_id, type) do nothing",
+            )
+            .bind(row.id)
+            .bind(PENDING_DELETE)
+            .bind(id)
+            .execute(&ctx.pool)
+            .await?;
+        }
         pve.delete_vm_firewall_rule(vmid, id).await?;
+        if tracked {
+            sqlx::query(
+                "delete from resource_conditions
+                 where resource_id = $1 and type = $2 and reason = $3",
+            )
+            .bind(row.id)
+            .bind(PENDING_DELETE)
+            .bind(id)
+            .execute(&ctx.pool)
+            .await?;
+        }
     }
     for (rule, group) in &desired {
         if !seen.contains(rule.id.as_str()) || remove.contains(rule.id.as_str()) {
@@ -244,7 +299,9 @@ async fn create_disabled(
             .vm_firewall_rules(row.status.vmid)
             .await
             .map_err(|_| Error::SecurityGroupCreatePending)?;
-        return settle_create(ctx, row, &rule.id, started, &rules, false).await;
+        return settle_create(ctx, row, &rule.id, started, rules, false)
+            .await
+            .map(|_| ());
     }
     clear_create(ctx, row, &rule.id, started).await?;
     result.map_err(Error::from)
@@ -264,16 +321,27 @@ async fn settle_create(
     row: &VmRow,
     id: &str,
     started: OffsetDateTime,
-    rules: &[Rule],
+    rules: Vec<Rule>,
     expired: bool,
-) -> Result<()> {
+) -> Result<Vec<Rule>> {
     // Give a request with an ambiguous result time to finish. If it never
     // reached Proxmox, a fresh rules read after the grace period frees the
     // checkpoint and lets the latest desired list drive reconciliation.
     if !expired && !rules.iter().any(|rule| managed_id(rule) == Some(id)) {
         return Err(Error::SecurityGroupCreatePending);
     }
-    clear_create(ctx, row, id, started).await
+    // The grace period has passed: the earlier request either committed or
+    // can no longer. Re-read immediately before the replay so a create that
+    // landed late is observed instead of duplicated; the fresh list keeps the
+    // single rule when it did, and the next reconciliation collapses any
+    // duplicate that arrives after this read.
+    let rules = if expired {
+        ctx.pve.vm_firewall_rules(row.status.vmid).await?
+    } else {
+        rules
+    };
+    clear_create(ctx, row, id, started).await?;
+    Ok(rules)
 }
 
 async fn clear_create(ctx: &VmCtx, row: &VmRow, id: &str, started: OffsetDateTime) -> Result<()> {
