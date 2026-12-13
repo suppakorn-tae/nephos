@@ -1,7 +1,7 @@
 # Egress reference — proven on the nested lab
 
-Issue #270 (spike for the egress work: NET-04, NET-12, NET-13, R-01). Every command in
-this document ran on the nested two-node Proxmox VE lab (the `pve-lab` workflow, driven
+Issue #270 (spike for the egress work: NET-04, NET-12, NET-13, R-01). The subnet SNAT
+commands ran on the nested two-node Proxmox VE lab (the `pve-lab` workflow, driven
 by `ci/lab/egress.sh` and judged by `ci/lab/check-egress.sh`) and passed the issue's four
 assertions **twice in a row** (runs 48335770740 and 48336788578, 2026-12-09, on commit
 711590c). The agent code (`nephos-node`, phase 2) copies these commands, adjusted to the
@@ -209,7 +209,7 @@ state is correct even if a re-run does not trigger a new election.
   the guard's `accept`-first ordering in mind so VPC return traffic is never guarded.
 - **Conntrack zones per VRF** (R-01's "if replies get mixed up"): not needed in the lab
   — SNAT is per-node and the VIP owner always holds the conntrack entry for its own
-  flows. Revisit on real hosts running several VRFs per node.
+  flows. The 1:1 NAT rules below zone the public-address flows separately.
 
 ## Measured failover (nested lab, 2026-12-09, identical in both green runs)
 
@@ -235,3 +235,88 @@ state is correct even if a re-run does not trigger a new election.
   parses the human-readable chain dump instead).
 - **Run 3 + 4** (48335770740, 48336788578): all four assertions pass, twice in a row,
   with the policy-route design above.
+
+## 1:1 NAT (IP-03, R-01)
+
+[#878](https://github.com/suppakorn-tae/nephos/issues/878) defines the renderer
+contract for an attached pseudo-public IP. The active exit node owns the public
+address and holds the conntrack entry for both directions. The rules apply to
+forwarded IPv4 traffic. The guest firewall still decides which inbound traffic
+reaches the guest. See the [firewall reference](firewall-reference.md).
+
+### Fixture inputs
+
+The [golden ruleset](../crates/bin/nephos-node/src/egress/fixtures/one_to_one.nft)
+is the full `nft -f` input, including `destroy table` and the final newline. Its
+`nat_rules` list contains these two entries with the same `vpc_id`:
+
+| Entry | Fields |
+|---|---|
+| `NatRule::OneToOne(OneToOneNat { … })` | `public_address = 10.10.40.101`, `private_address = 172.16.4.10`, `public_interface = "vmbr0.40"`, `vrf_id = 1001` |
+| `NatRule::EgressSnat(EgressSnat { … })` | `subnet = 172.16.4.0`, `vrf_device = "vrf_labz"`, `vrf_id = 1001`, `egress_interface = "vmbr0.40"`, `source_address = 10.10.40.10` |
+
+Use any valid resource IDs for `ip_id`, `vm_id`, `vpc_id`, and `subnet_id`. The
+fixture puts both source translations on the same interface so the same packet
+can match the `/32` and the `/24`. The zone is `1001`, and the fixture resolves
+the target VRF to `vrf_labz` with routing table `1001`.
+
+### Rules, in packet order
+
+1. **`zone`, prerouting filter at priority `-300`.** On the public side, match
+   the ingress interface and public `/32`. Drop that destination on a different
+   interface or when the address is absent from the pool interface. On the VPC
+   side, match the owning VRF, guest `/32`, and a route lookup that selects the
+   public interface. Set the same conntrack zone on both sides, before conntrack
+   looks up the packet at `-200`. The route check keeps other guest traffic,
+   including flows using a separate subnet-egress interface, in its existing zone.
+2. **`pre`, prerouting NAT at priority `-100`.** Match the public interface,
+   public `/32`, and zone, then `dnat ip to` the guest `/32`. This runs before
+   routing, the forward guard, and either source translation in `post`. The
+   router-side probe enters `vmbr0.40` on the active exit node. The lookup for
+   the translated guest address must use the owning VPC's routing table and
+   send the packet through that VRF, including its EVPN path to a remote guest.
+   The guest's reply returns from that VRF to the same exit node. The zone lets
+   conntrack find the original entry and reverse DNAT in postrouting, so the
+   probe sees the public address as the reply source. A reply to an outbound
+   1:1 SNAT flow takes the reverse path and is un-SNATed in prerouting.
+3. **`guard`, forward filter at priority `0`.** Put the pair rules before the
+   subnet exceptions. Allow translated packets arriving on the pool interface
+   in the pair's zone, then drop direct traffic from that interface to the
+   guest `/32`. Allow replies to inbound DNAT on the return leg in that zone,
+   even when the client is in a guarded private range. Drop traffic from the
+   mapped guest headed out the public interface without the pair's zone. The
+   existing private-range guard still applies to new outbound flows.
+4. **`post`, postrouting NAT at priority `100`.** Match the pair's zone, guest
+   `/32`, and public output interface. Emit this `snat ip to` before **all**
+   subnet `snat` rules. The first matching NAT rule establishes the binding for
+   a new flow. On a shared interface the guest gets `10.10.40.101`, and another
+   guest in the `/24` still gets `10.10.40.10`. Replies use the conntrack binding.
+
+### Routing and renderer boundaries
+
+- For a public-side packet after translation, the active exit must have a
+  policy lookup scoped to `iif vmbr0.40 to 172.16.4.10/32` in the owning VRF's
+  live table. Suppress the default route for that lookup and follow it with a
+  `prohibit` rule with the same selectors, ahead of any general egress or main
+  lookup. A missing guest route must stop there. The route back to the public
+  peer must select `vmbr0.40` from the guest on the same exit node. The VPC-side
+  `fib daddr . mark oifname` check uses the source address and packet mark, so
+  that return policy must be visible to a lookup with those selectors. These
+  are routing prerequisites for the fixture. `nft` alone cannot choose the VRF
+  or move the addresses and routes on failover.
+- Resolve the VRF by `vrf_id` against the host's live VRF table binding. The
+  1:1 entry carries no VRF device name, and the VPC can have no subnet SNAT
+  entry. Use the numeric `vrf_id` as the zone only in `1..=65535`. Reject an
+  unresolved or ambiguous binding, an out-of-range zone, a duplicate public
+  address, or multiple public addresses for the same `(vrf_id, private_address)`
+  before applying the batch. This keeps route selection and reverse NAT
+  unambiguous without sharing or truncating zone IDs.
+- Render pair rules in `(vrf_id, public_address, private_address, public_interface)`
+  order. Emit `zone` and `pre` only when a pair exists, before `guard`. Keep the
+  subnet rules byte-for-byte and in their existing order. Removing the last pair
+  removes both new chains and the pair's guard and SNAT rules on table replace.
+- [#729](https://github.com/suppakorn-tae/nephos/issues/729) owns the renderer and
+  golden tests for the mixed fixture, pair removal, and unchanged subnet-only
+  output. [#732](https://github.com/suppakorn-tae/nephos/issues/732) owns the
+  nested-lab proof of the routed packet path and failover. Hairpin traffic from
+  another VPC is covered by [#730](https://github.com/suppakorn-tae/nephos/issues/730).
