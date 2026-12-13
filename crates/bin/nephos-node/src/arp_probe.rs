@@ -6,7 +6,8 @@ use nephos_proto::{ArpProbeResult, ArpProbeTarget};
 
 use crate::host::{Host, HostError};
 
-pub(crate) const ARPING_ARGS: &[&str] = &["-D", "-c", "1", "-w", "2", "-I"];
+// Keep the interval in sync with the host runner's completion check.
+pub(crate) const ARPING_ARGS: &[&str] = &["-D", "-c", "1", "-i", "2", "-w", "3", "-I"];
 const SENT_ONE: &str = "Sent 1 probes (1 broadcast(s))";
 const SENT_NONE: &str = "Sent 0 probes (0 broadcast(s))";
 

@@ -47,8 +47,10 @@ fn reply_reports_conflict_with_the_sender_mac() {
                 "-D",
                 "-c",
                 "1",
-                "-w",
+                "-i",
                 "2",
+                "-w",
+                "3",
                 "-I",
                 INTERFACE,
                 "--",
@@ -227,8 +229,10 @@ fn rejects_non_probe_arping_invocations_before_spawn() {
         "-D",
         "-c",
         "1",
-        "-w",
+        "-i",
         "2",
+        "-w",
+        "3",
         "-I",
         "vmbr0.40",
         "--",
@@ -239,9 +243,9 @@ fn rejects_non_probe_arping_invocations_before_spawn() {
     let mut wrong_mode = args;
     wrong_mode[0] = "-U";
     let mut wrong_interface = args;
-    wrong_interface[6] = "-V";
+    wrong_interface[8] = "-V";
     let mut wrong_target = args;
-    wrong_target[8] = "example.com";
+    wrong_target[10] = "example.com";
     for (args, stdin) in [
         (&["-V"][..], None),
         (&extra[..], None),

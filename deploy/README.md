@@ -89,6 +89,19 @@ apt-get install iputils-arping strace
 Follow the enrolment instructions in [`nephos-node.service`](nephos-node.service).
 The agent runs as root and the unit permits the packet sockets used by `arping`.
 
+On an existing host, after installing the packages above, run these commands
+from the updated release's `deploy/` directory to install the unit, reload
+systemd, and restart the agent.
+
+```sh
+install -m 0644 nephos-node.service /etc/systemd/system/nephos-node.service
+systemctl daemon-reload
+systemctl restart nephos-node
+```
+
+Restarting with the previously installed unit leaves the `AF_PACKET`
+permission unset, so `arping` cannot open its packet sockets.
+
 ## Update
 
 ```sh
