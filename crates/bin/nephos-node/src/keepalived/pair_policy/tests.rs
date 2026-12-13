@@ -1,7 +1,11 @@
 //! Exercises the keepalived policy lifecycle against a stateful IPv4 routing fixture.
 
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+mod regressions;
+mod subnet;
 
 use nephos_proto::{
     ConfigSection, DesiredHostConfig, KeepalivedInstance, NatRule, PAIR_ROUTING_VERSION,
@@ -31,6 +35,16 @@ struct Kernel {
     fail_return: bool,
     fail_route_inventory: bool,
     ambiguous_vrf: bool,
+    fail_config_test: bool,
+    fail_nft: bool,
+    nft: String,
+    fail_delete_guest: Option<&'static str>,
+    exemption_eexist_once: bool,
+    fail_exemption: bool,
+    ignore_subnet_delete_once: bool,
+    late_vrf: bool,
+    detailed_read: bool,
+    pause_config: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 #[derive(Clone, Default)]
@@ -45,12 +59,43 @@ fn output(stdout: String) -> Output {
 }
 
 impl Host for FixtureHost {
-    fn run(&self, program: &str, args: &[&str], _: Option<&[u8]>) -> Result<Output, HostError> {
+    fn run(&self, program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, HostError> {
         let mut kernel = self.0.lock().unwrap();
+        if program == "keepalived" {
+            let pause = kernel.pause_config.take();
+            let failed = kernel.fail_config_test;
+            drop(kernel);
+            if let Some((started, release)) = pause {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            return if failed {
+                Err(failed_command(program, "config test rejected"))
+            } else {
+                Ok(output(String::new()))
+            };
+        }
+        if program == "sysctl" {
+            return Ok(output("net.ipv4.ip_forward = 1".to_owned()));
+        }
+        if program == "nft" {
+            return match args {
+                ["-c", "-f", "-"] => Ok(output(String::new())),
+                ["-f", "-"] if kernel.fail_nft => {
+                    Err(failed_command(program, "transaction rejected"))
+                }
+                ["-f", "-"] => {
+                    kernel.nft = String::from_utf8(stdin.unwrap().to_vec()).unwrap();
+                    Ok(output(String::new()))
+                }
+                ["list", "table", "inet", "nephos"] => Ok(output(kernel.nft.clone())),
+                _ => panic!("unexpected nft call {args:?}"),
+            };
+        }
         if program == "systemctl" {
             kernel.reloads += 1;
         }
-        if matches!(program, "getent" | "keepalived" | "systemctl") {
+        if matches!(program, "getent" | "systemctl") {
             return Ok(output(String::new()));
         }
         assert_eq!(program, "ip");
@@ -71,7 +116,11 @@ impl Host for FixtureHost {
             }
             ["-j", "-d", "link", "show", "type", "vrf"] => {
                 let links: Vec<Value> = serde_json::from_str(LINKS).unwrap();
-                json!(&links[3..]).to_string()
+                let mut vrfs = links[3..].to_vec();
+                if kernel.late_vrf && kernel.detailed_read {
+                    vrfs.push(json!({"ifname":"vrf_new","linkinfo":{"info_kind":"vrf","info_data":{"table":10401}}}));
+                }
+                json!(vrfs).to_string()
             }
             ["-j", "-d", "link", "show"] if kernel.ambiguous_vrf => {
                 let mut links: Vec<Value> = serde_json::from_str(LINKS).unwrap();
@@ -80,15 +129,13 @@ impl Host for FixtureHost {
                 links.push(tunnel);
                 json!(links).to_string()
             }
-            ["-j", "-d", "link", "show"] => LINKS.to_owned(),
-            ["vrf", "show", "vrf_labz"] => "vrf_labz 1001\n".to_owned(),
-            ["-4", "-j", "addr", "show"] => json!(kernel.addresses).to_string(),
-            ["-4", "route", "flush", "table", "98"] => {
-                kernel.operations.push(args[1..].join(" "));
-                assert!(kernel.rules.iter().all(|row| row["table"] != "98"));
-                kernel.routes.retain(|row| row["table"] != "98");
-                String::new()
+            ["-j", "-d", "link", "show"] => {
+                kernel.detailed_read = true;
+                LINKS.to_owned()
             }
+            ["vrf", "show", dev @ ("vrf_labz" | "vrf_renamed")] => format!("{dev} 1001\n"),
+            ["vrf", "show", _] => String::new(),
+            ["-4", "-j", "addr", "show"] => json!(kernel.addresses).to_string(),
             [
                 "-4",
                 object @ ("rule" | "route"),
@@ -103,26 +150,63 @@ impl Host for FixtureHost {
                         stderr: "return lookup failed".to_owned(),
                     });
                 }
+                if *op == "del"
+                    && fields.starts_with(&["pref", "801"])
+                    && kernel
+                        .fail_delete_guest
+                        .is_some_and(|guest| fields.contains(&guest))
+                {
+                    return Err(failed_command(program, "prohibit delete failed"));
+                }
+                if *op == "add" && fields.starts_with(&["pref", "850"]) && kernel.fail_exemption {
+                    return Err(failed_command(program, "exemption add failed"));
+                }
+                if *op == "del"
+                    && fields.starts_with(&["pref", "900"])
+                    && std::mem::take(&mut kernel.ignore_subnet_delete_once)
+                {
+                    return Ok(output(String::new()));
+                }
+                if *op == "add"
+                    && fields.starts_with(&["pref", "850"])
+                    && std::mem::take(&mut kernel.exemption_eexist_once)
+                {
+                    kernel.rules.push(rule(fields));
+                    return Err(failed_command(program, "RTNETLINK answers: File exists"));
+                }
                 let (rows, entry) = if *object == "rule" {
                     (&mut kernel.rules, rule(fields))
                 } else {
                     (&mut kernel.routes, route(fields))
                 };
                 if *op == "add" {
-                    assert!(!rows.contains(&entry), "duplicate {args:?}");
+                    if rows.contains(&entry) {
+                        return Err(failed_command(program, "RTNETLINK answers: File exists"));
+                    }
                     rows.push(entry);
                 } else {
-                    let index = rows
-                        .iter()
-                        .position(|row| row == &entry)
-                        .unwrap_or_else(|| panic!("deleting absent entry with {args:?}"));
-                    rows.remove(index);
+                    if let Some(index) = rows.iter().position(|row| row == &entry) {
+                        rows.remove(index);
+                    } else {
+                        return Err(failed_command(
+                            program,
+                            "RTNETLINK answers: No such file or directory",
+                        ));
+                    }
                 }
                 String::new()
             }
             _ => panic!("unexpected host call {args:?}"),
         };
         Ok(output(stdout))
+    }
+}
+
+fn failed_command(program: &str, stderr: &str) -> HostError {
+    HostError::Failed {
+        program: program.to_owned(),
+        code: 2,
+        stderr: stderr.to_owned(),
     }
 }
 
@@ -136,9 +220,21 @@ fn rule(args: &[&str]) -> Value {
             "lookup",
             "98",
             "protocol",
-            "0",
+            protocol,
         ] => {
-            json!({"priority":900,"src":subnet.trim_end_matches("/24"),"srclen":24,"table":"98","protocol":"0"})
+            json!({"priority":900,"src":subnet.trim_end_matches("/24"),"srclen":24,"table":"98","protocol":protocol})
+        }
+        [
+            "pref",
+            "850",
+            "to",
+            address,
+            "lookup",
+            table,
+            "protocol",
+            protocol,
+        ] => {
+            json!({"priority":850,"src":"all","dst":address.trim_end_matches("/32"),"table":table,"protocol":protocol})
         }
         [
             "pref",
@@ -270,7 +366,7 @@ impl Lab {
         let mut kernel = host.0.lock().unwrap();
         kernel
             .routes
-            .push(json!({"type":"1","dst":"default","table":"98","protocol":"3"}));
+            .push(json!({"type":"1","dst":"192.0.2.0/24","table":"98","protocol":"3"}));
         kernel.rules.extend([
             json!({"src":"all","priority":850,"dst":"172.16.4.1","table":"1001","protocol":"3"}),
             json!({"src":"all","priority":800,"dst":"172.16.4.11","table":"1001","protocol":"3"}),
@@ -563,138 +659,6 @@ fn missing_and_ambiguous_topology_closes_an_existing_pair() {
     assert!(ops[0].starts_with("rule del pref 800"));
 }
 
-fn subnet_egress_config() -> DesiredHostConfig {
-    let mut config = config();
-    config.nat_rules.push(
-        serde_json::from_value(json!({
-            "type":"egress_snat",
-            "vpc_id":"01936f8a-0000-7000-8000-000000000003",
-            "subnet_id":"01936f8a-0000-7000-8000-000000000004",
-            "subnet":"172.16.4.0",
-            "vrf_id":1001,
-            "vrf_device":"vrf_labz",
-            "source_address":"198.51.100.10",
-            "egress_interface":"vmbr1.98"
-        }))
-        .unwrap(),
-    );
-    config.vrf_routes.push(
-        serde_json::from_value(json!({
-            "vpc_id":"01936f8a-0000-7000-8000-000000000003",
-            "vrf_id":1001,
-            "default_via":"198.51.100.1",
-            "source_address":"198.51.100.11",
-            "egress_interface":"vmbr1.98",
-            "mtu":1450
-        }))
-        .unwrap(),
-    );
-    config.keepalived_instances.push(KeepalivedInstance {
-        name: "subnet-egress".to_owned(),
-        interface: "vmbr1.98".to_owned(),
-        virtual_router_id: 98,
-        priority: 150,
-        virtual_addresses: vec!["198.51.100.10".parse().unwrap()],
-    });
-    config
-}
-
-#[test]
-fn pair_hooks_leave_subnet_egress_and_gateway_exemption_with_their_vip() {
-    let lab = Lab::new();
-    let config = subnet_egress_config();
-    lab.apply(&config);
-    let script_dir = lab.dir.path().join("sbin");
-    let master = fs::read_to_string(script_dir.join("subnet-egress-master.sh")).unwrap();
-    let backup = fs::read_to_string(script_dir.join("subnet-egress-backup.sh")).unwrap();
-    let pair_backup = fs::read_to_string(script_dir.join("pool-a-backup.sh")).unwrap();
-    assert!(master.contains("lookup 98"));
-    assert!(master.contains("rule add pref 850"));
-    assert!(backup.contains("rule add pref 850"));
-    assert!(pair_backup.contains("keepalived-pairs"));
-    assert!(!pair_backup.contains("rule flush pref 900"));
-    assert!(!pair_backup.contains("rule del pref 850"));
-}
-
-#[test]
-fn backup_retains_subnet_policy_cleanup_after_the_last_snat_is_removed() {
-    let lab = Lab::new();
-    let mut config = subnet_egress_config();
-    lab.apply(&config);
-    config
-        .nat_rules
-        .retain(|rule| matches!(rule, NatRule::OneToOne(_)));
-    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
-    lab.apply(&config);
-
-    let backup = fs::read_to_string(lab.dir.path().join("sbin/subnet-egress-backup.sh")).unwrap();
-    assert!(backup.contains(
-        "ip -4 rule flush pref 900 lookup 98 protocol 0 || exit 1; ip route flush table 98"
-    ));
-    assert!(!backup.contains("rule add pref 850"));
-    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
-}
-
-#[test]
-fn apply_retires_every_removed_subnet_lookup_before_flushing_egress() {
-    let lab = Lab::new();
-    let mut config = subnet_egress_config();
-    let NatRule::EgressSnat(mut second) = config.nat_rules.last().unwrap().clone() else {
-        unreachable!();
-    };
-    second.subnet = "172.16.5.0".parse().unwrap();
-    second.subnet_id = "01936f8a-0000-7000-8000-000000000005".parse().unwrap();
-    config.nat_rules.push(NatRule::EgressSnat(second));
-    lab.apply(&config);
-    fs::write(lab.dir.path().join("vrrp/subnet-egress"), "MASTER").unwrap();
-    let mut kernel = lab.host.0.lock().unwrap();
-    kernel
-        .addresses
-        .push(json!({"ifname":"vmbr1.98","addr_info":[{"local":"198.51.100.10"}]}));
-    kernel.rules.retain(|row| row["priority"] != 900);
-    let foreign =
-        json!({"priority":900,"src":"172.16.4.0","srclen":24,"table":"99","protocol":"0"});
-    kernel.rules.push(foreign.clone());
-    for subnet in ["172.16.4.0", "172.16.5.0"] {
-        kernel
-            .rules
-            .push(json!({"priority":900,"src":subnet,"srclen":24,"table":"98","protocol":"0"}));
-    }
-    drop(kernel);
-
-    let removed = config.nat_rules.pop().unwrap();
-    lab.apply(&config);
-    assert_eq!(
-        lab.operations(),
-        ["rule del pref 900 from 172.16.5.0/24 lookup 98 protocol 0"]
-    );
-    assert_eq!(lab.host.0.lock().unwrap().routes.len(), 1);
-    config.nat_rules.push(removed);
-    lab.apply(&config);
-    lab.host.0.lock().unwrap().rules.push(json!({
-        "priority":900,"src":"172.16.5.0","srclen":24,"table":"98","protocol":"0"
-    }));
-
-    config
-        .nat_rules
-        .retain(|rule| matches!(rule, NatRule::OneToOne(_)));
-    lab.apply(&config);
-    assert_eq!(
-        lab.operations(),
-        [
-            "rule del pref 900 from 172.16.4.0/24 lookup 98 protocol 0",
-            "rule del pref 900 from 172.16.5.0/24 lookup 98 protocol 0",
-            "route flush table 98",
-        ]
-    );
-    let kernel = lab.host.0.lock().unwrap();
-    assert!(kernel.rules.contains(&foreign));
-    assert!(kernel.routes.is_empty());
-    drop(kernel);
-    lab.apply(&config);
-    assert!(lab.operations().is_empty());
-}
-
 #[test]
 fn apply_reports_observed_vip_loss_without_a_hook() {
     let lab = Lab::new();
@@ -727,14 +691,6 @@ fn missing_journal_recovers_shared_return_table_before_vip_loss() {
     lab.operations();
 
     fs::remove_file(&journal).unwrap();
-    lab.host.0.lock().unwrap().fail_route_inventory = true;
-    assert!(
-        lab.plane()
-            .apply(SECTION, &render(&config, SECTION).unwrap(), &config)
-            .is_err()
-    );
-    assert!(!journal.exists());
-    lab.host.0.lock().unwrap().fail_route_inventory = false;
     lab.apply(&config);
     assert!(
         lab.operations().is_empty(),

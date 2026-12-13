@@ -9,8 +9,6 @@
 //! under [`notify::SCRIPT_DIR`] and the conf references it by full path.
 
 #[cfg(test)]
-mod exemption_tests;
-#[cfg(test)]
 mod tests;
 
 mod notify;
@@ -22,7 +20,7 @@ pub mod state;
 use std::fs;
 use std::path::PathBuf;
 
-use nephos_proto::{ConfigSection, DesiredHostConfig, KeepalivedInstance, NatRule};
+use nephos_proto::{ConfigSection, DesiredHostConfig, KeepalivedInstance};
 use tracing::info;
 
 use crate::dataplane::{DataPlane, DataPlaneError};
@@ -99,14 +97,7 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
 }
 
 impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
-    /// The stored text, but `None` when the machine is not in the state the
-    /// section asks for: the conf at [`CONF_PATH`] differing from
-    /// `render_conf(instances)` (or missing), or any notify script the
-    /// instances' events need differing from what [`notify::scripts`]
-    /// renders (or missing). The scripts are part of the section's state
-    /// (#496), and the policy comes from the config, not from the stored text
-    /// (#486): a change in the egress sections re-renders the scripts even
-    /// when the instances themselves — and so the conf text — are unchanged.
+    /// Compare the config, scripts and live routing policy with the desired section.
     fn current(
         &self,
         section: ConfigSection,
@@ -127,13 +118,15 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
             fs::read_to_string(&self.conf_path).is_ok_and(|live| live == render_conf(&instances));
         let runtime = pair_policy::Runtime::new(&self.state_dir);
         let (targets, invalid) = pair_policy::targets(config, &instances);
-        let runtime_needed = runtime.exists() || has_pairs(config);
-        let scripts = self.scripts(&instances, config, &targets, runtime_needed);
+        let egress = policy::derive(config, &instances);
+        let scripts = notify::scripts(&instances, &self.state_dir);
         let scripts_in_place = self.scripts_in_place(&scripts);
         let in_place = conf_in_place
             && scripts_in_place
             && invalid.is_none()
-            && (!runtime_needed || runtime.current(&self.host, &targets).unwrap_or(false));
+            && runtime
+                .current(&self.host, &targets, &instances, &egress)
+                .unwrap_or(false);
         Ok(match in_place {
             true => Some(text),
             false => None,
@@ -151,34 +144,24 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
             if !valid_names(&instances) {
                 return Err(DataPlaneError::KeepalivedName);
             }
-            // The scripts land before the conf: a conf never references a
-            // script that is not on disk yet (#496). A conf `--config-test`
-            // then rejects leaves them behind, but they match the config that
-            // was asked for, and the next apply reconciles whatever it
-            // changes.
             let runtime = pair_policy::Runtime::new(&self.state_dir);
             let (targets, invalid) = pair_policy::targets(config, &instances);
-            let runtime_needed = runtime.exists() || has_pairs(config);
-            let scripts = self.scripts(&instances, config, &targets, runtime_needed);
+            let egress = policy::derive(config, &instances);
+            let scripts = notify::scripts(&instances, &self.state_dir);
             let conf = render_conf(&instances);
+            let empty = instances.is_empty();
             let configure = || {
-                policy::derive(config).withdraw_retired(&self.host)?;
                 let scripts_changed = !self.scripts_in_place(&scripts);
                 self.write_scripts(&scripts)?;
-                if !runtime_needed
-                    || scripts_changed
+                if scripts_changed
                     || !fs::read_to_string(&self.conf_path).is_ok_and(|live| live == conf)
                     || self.inner.current(section, config)?.as_deref() != Some(rendered)
                 {
-                    self.apply_conf(&conf, instances.is_empty())?;
+                    self.apply_conf(&conf, empty)?;
                 }
                 Ok(())
             };
-            if runtime_needed {
-                runtime.apply(&self.host, targets, configure)?;
-            } else {
-                configure()?;
-            }
+            runtime.apply(&self.host, targets, instances, egress, configure)?;
             if let Some(error) = invalid {
                 return Err(error.into());
             }
@@ -193,42 +176,6 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
             fs::read_to_string(self.script_dir.join(&script.file_name))
                 .is_ok_and(|live| live == script.content)
         })
-    }
-
-    fn scripts(
-        &self,
-        instances: &[KeepalivedInstance],
-        config: &DesiredHostConfig,
-        targets: &[pair_policy::Target],
-        runtime_needed: bool,
-    ) -> Vec<notify::NotifyScript> {
-        let pairs = (!targets.is_empty()).then_some(notify::PairNotify {
-            state_dir: &self.state_dir,
-            targets,
-        });
-        let snats: Vec<_> = config
-            .nat_rules
-            .iter()
-            .filter_map(|rule| match rule {
-                NatRule::EgressSnat(snat) => Some(snat),
-                NatRule::OneToOne(_) => None,
-            })
-            .collect();
-        notify::scripts(
-            instances,
-            &policy::derive(config),
-            pairs,
-            |instance, state| {
-                !runtime_needed
-                // With no subnet SNAT left, BACKUP still withdraws the reserved
-                // subnet policy table and lookup from the previous config.
-                || (state == "BACKUP" && snats.is_empty())
-                || snats.iter().any(|snat| {
-                    snat.egress_interface == instance.interface
-                        && instance.virtual_addresses.iter().any(|ip| *ip == snat.source_address)
-                })
-            },
-        )
     }
 
     /// Writes `conf` to a temp file next to the conf path, checks it with
@@ -357,13 +304,6 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
             .unwrap_or("keepalived.conf");
         self.conf_path.with_file_name(format!(".{name}.tmp"))
     }
-}
-
-fn has_pairs(config: &DesiredHostConfig) -> bool {
-    config
-        .nat_rules
-        .iter()
-        .any(|rule| matches!(rule, NatRule::OneToOne(_)))
 }
 
 fn valid_names(instances: &[KeepalivedInstance]) -> bool {

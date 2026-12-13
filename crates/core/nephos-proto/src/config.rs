@@ -12,7 +12,9 @@ use crate::error::{ProtocolError, Result};
 use crate::version::{Compatibility, PAIR_ROUTING_VERSION, ProtocolVersion};
 
 mod firewall;
+mod snat;
 pub use firewall::{FirewallAction, FirewallProtocol, VpcFirewall, VpcFirewallRule};
+pub use snat::EgressSnat;
 
 /// The MTU every VPC VM gets from its gateway's DHCP option 26 (AD-12), and
 /// the MTU the VRF egress routes carry: VXLAN costs 50 bytes and the switch and
@@ -206,41 +208,6 @@ impl OneToOneNat {
     fn validate(&self) -> Result<()> {
         require_non_empty("public_interface", &self.public_interface)?;
         require_vrf_id(self.vrf_id)?;
-        Ok(())
-    }
-}
-
-/// SNAT for one VPC subnet leaving through the egress network (NET-04, NET-07).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EgressSnat {
-    /// The VPC the subnet belongs to (`vpcs.id`).
-    pub vpc_id: ResourceId,
-    /// The subnet that gets internet access (`subnets.id`); per subnet, because
-    /// a subnet without SNAT is private (NET-07).
-    pub subnet_id: ResourceId,
-    /// The subnet's network address (`subnets.cidr`). Subnets are always `/24`
-    /// (NET-02), so the prefix length is not sent.
-    pub subnet: Ipv4Addr,
-    /// Routing table id of the VPC's VRF (`vpcs.vrf_vni`).
-    pub vrf_id: u32,
-    /// The VRF's network device name, e.g. `vrf_labz`: what the egress guard's
-    /// `iifname` rule matches on, which `vrf_id` (the routing table id) cannot
-    /// yield. Optional on the wire — a panel that does not send it decodes as
-    /// `""`.
-    #[serde(default)]
-    pub vrf_device: String,
-    /// The address on the egress network that the subnet's traffic is rewritten
-    /// to; IPv4 today, IPv6 when the egress network is dual stack.
-    pub source_address: IpAddr,
-    /// The egress interface, e.g. `vmbr0.98`.
-    pub egress_interface: String,
-}
-
-impl EgressSnat {
-    fn validate(&self) -> Result<()> {
-        require_vrf_id(self.vrf_id)?;
-        require_subnet("subnet", self.subnet)?;
-        require_non_empty("egress_interface", &self.egress_interface)?;
         Ok(())
     }
 }

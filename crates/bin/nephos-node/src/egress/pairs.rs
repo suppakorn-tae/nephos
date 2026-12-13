@@ -21,6 +21,8 @@ pub enum PairError {
     },
     #[error("1:1 NAT link inventory: {0}")]
     Links(#[from] serde_json::Error),
+    #[error("{0}")]
+    Policy(String),
     #[error(transparent)]
     Host(#[from] HostError),
 }

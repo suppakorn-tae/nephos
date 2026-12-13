@@ -1,11 +1,15 @@
 //! Associates pair specifications with one VRRP instance and validates shared topology.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nephos_proto::{DesiredHostConfig, KeepalivedInstance, NatRule, OneToOneNat};
 use serde::{Deserialize, Serialize};
 
-use crate::egress::pairs::{PairError, invalid, safe_name};
+use crate::dataplane::DataPlaneError;
+use crate::egress::pairs::{PairError, PoolRouting, invalid, resolve_each, safe_name};
+use crate::host::Host;
+
+use super::{FIRST_TABLE, Inventory, PairPolicy, Pool, kernel, runtime::Journal};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::keepalived) struct Target {
@@ -129,4 +133,81 @@ fn target(
         instance: instance.name.clone(),
         rule,
     })
+}
+
+pub(super) fn wanted(
+    host: &impl Host,
+    live: &Inventory,
+    journal: &Journal,
+    instance: Option<&str>,
+) -> Result<(Vec<PairPolicy>, Vec<DataPlaneError>), PairError> {
+    let mut rules = Vec::new();
+    let mut owners = BTreeMap::new();
+    for target in &journal.targets {
+        let rule = &target.rule;
+        if instance.is_none_or(|name| name == target.instance)
+            && live.holds(&rule.public_interface, rule.public_address)
+        {
+            owners.insert(rule.ip_id, target.instance.clone());
+            rules.push(NatRule::OneToOne(rule.clone()));
+        }
+    }
+    let resolved = resolve_each(&rules, host)?;
+    let mut blocked = live.blocked_tables(&journal.installed);
+    // The topology lookup can race creation of a VRF after the initial dump.
+    if !resolved.is_empty() {
+        blocked.extend(kernel::vrf_tables(host)?);
+    }
+    let mut used = blocked.clone();
+    let mut pools = BTreeMap::new();
+    for policy in &journal.installed {
+        used.insert(policy.return_table);
+        if !blocked.contains(&policy.return_table) {
+            pools.insert(policy.pool.clone(), policy.return_table);
+        }
+    }
+    let mut wanted = Vec::new();
+    let mut errors = Vec::new();
+    for resolved in resolved {
+        let result = resolved.and_then(|pair| {
+            let rule = pair.rule;
+            let routing = rule
+                .routing
+                .as_ref()
+                .ok_or_else(|| invalid(rule, "missing pool routing"))?;
+            let pool = Pool::new(&rule.public_interface, routing);
+            let return_table = pools
+                .get(&pool)
+                .copied()
+                .or_else(|| (FIRST_TABLE..=u32::MAX).find(|table| !used.contains(table)))
+                .ok_or_else(|| invalid(rule, "no free pair return routing table"))?;
+            pair.pool_subnets(&PoolRouting {
+                network: routing.pool_subnet.addr(),
+                prefix: routing.pool_subnet.prefix_len(),
+                gateway: pool.gateway,
+                return_table,
+                vpc_subnets: &routing.vpc_subnets,
+            })?;
+            used.insert(return_table);
+            pools.insert(pool.clone(), return_table);
+            Ok(PairPolicy {
+                instance: owners
+                    .remove(&rule.ip_id)
+                    .ok_or_else(|| invalid(rule, "missing keepalived owner"))?,
+                vip: rule.public_address,
+                guest: rule.private_address,
+                realm: rule.vrf_id,
+                vrf_table: pair.table,
+                return_table,
+                pool,
+            })
+        });
+        match result {
+            Ok(policy) => wanted.push(policy),
+            Err(failure) => {
+                errors.push(failure.into());
+            }
+        }
+    }
+    Ok((wanted, errors))
 }

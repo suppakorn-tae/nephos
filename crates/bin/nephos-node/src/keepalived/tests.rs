@@ -10,7 +10,7 @@ use nephos_proto::{
     ConfigSection, DesiredHostConfig, EgressSnat, KeepalivedInstance, NatRule, VrfEgressRoute,
 };
 
-use super::{KeepalivedPlane, notify, policy, render_conf};
+use super::{KeepalivedPlane, notify, render_conf};
 use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, Host, HostCall, HostError, Output};
 
@@ -22,7 +22,9 @@ impl Host for EmptyRouting {
             (
                 "ip",
                 ["-4", "-j", "-d", "-N", "rule", "show"]
-                | ["-4", "-j", "-N", "route", "show", "table", "all"],
+                | ["-4", "-j", "-d", "-N", "route", "show", "table", "all"]
+                | ["-j", "-d", "link", "show", "type", "vrf"]
+                | ["-4", "-j", "addr", "show"],
             ) => Ok(ok("[]")),
             _ => self.0.run(program, args, stdin),
         }
@@ -167,11 +169,6 @@ fn egress_config() -> DesiredHostConfig {
         mtu: 1450,
     }];
     config
-}
-
-/// The policy derived from [`egress_config`].
-fn egress_policy() -> policy::EgressPolicy {
-    policy::derive(&egress_config())
 }
 
 /// The reference's conf for node-1: priority 150, `state BACKUP`, VRID 98, the
@@ -501,100 +498,39 @@ fn existing_script_user_is_a_noop_and_the_cycle_is_settled() {
     );
 }
 
-/// #486 + #490 + #496: with one egress VPC configured, the MASTER notify line
-/// names the script file the plane writes, and that file's body installs the
-/// policy route — tear down first, the subnet route into the VRF, the
-/// connected and default routes out the egress interface, the gateway-ARP
-/// exemption (#490) below rule 900, and the `ip rule` last — while the same
-/// config always renders the same script, so re-running on every election flip
-/// converges instead of drifting (ARC-03). The body is #489's rendered body
-/// plus #490's exemption commands: the state write, then the policy commands,
-/// on one line.
 #[test]
-fn the_master_script_installs_the_policy_route_idempotently() {
-    let conf = render_conf(&[instance("nephos-egress", 150)]);
-    assert_eq!(
-        conf,
-        render_conf(&[instance("nephos-egress", 150)]),
-        "the same config must render the same conf"
+fn master_script_dispatches_to_the_locked_reconciler() {
+    assert!(
+        render_conf(&[instance("nephos-egress", 150)])
+            .contains(r#"    notify_master "/usr/local/sbin/nephos-egress-master.sh" root"#)
     );
-    let master_line = conf
-        .lines()
-        .find(|line| line.contains("notify_master"))
-        .expect("the master notify line");
-    assert_eq!(
-        master_line,
-        r#"    notify_master "/usr/local/sbin/nephos-egress-master.sh" root"#
+    let scripts = notify::scripts(
+        &[instance("nephos-egress", 150)],
+        Path::new("/run/nephos-node/vrrp"),
     );
-    let master = notify::render_scripts(&[instance("nephos-egress", 150)], &egress_policy())
-        .into_iter()
-        .find(|script| script.file_name == "nephos-egress-master.sh")
-        .expect("the master script");
-    assert_eq!(
-        master.content,
-        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf MASTER > /run/nephos-node/vrrp/nephos-egress; ip -4 rule flush pref 900 lookup 98 protocol 0 || exit 1; ip route flush table 98 2>/dev/null || true; ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1; ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1; ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1\n"
-    );
+    assert!(scripts[0].content.ends_with(
+        "exec '/usr/local/bin/nephos-node' keepalived-pairs '/run/nephos-node/vrrp' 'nephos-egress' MASTER\n"
+    ));
 }
 
-/// #486 + #490 + #496: the BACKUP script file re-asserts the gateway-ARP
-/// exemption (#490) first — the 850 rule may be gone with a previous master —
-/// and then only tears the policy down: the VPC's traffic rides the SDN's BGP
-/// steering in the VRF table from then on. It never installs the policy: no
-/// `replace`, no `ip rule add pref 900` on the backup.
 #[test]
-fn the_backup_script_reasserts_the_exemption_and_tears_the_policy_down() {
-    let conf = render_conf(&[instance("nephos-egress", 150)]);
-    let backup_line = conf
-        .lines()
-        .find(|line| line.contains("notify_backup"))
-        .expect("the backup notify line");
-    assert_eq!(
-        backup_line,
-        r#"    notify_backup "/usr/local/sbin/nephos-egress-backup.sh" root"#
-    );
-    let backup = notify::render_scripts(&[instance("nephos-egress", 150)], &egress_policy())
-        .into_iter()
-        .find(|script| script.file_name == "nephos-egress-backup.sh")
-        .expect("the backup script");
-    assert_eq!(
-        backup.content,
-        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip -4 rule flush pref 900 lookup 98 protocol 0 || exit 1; ip route flush table 98 2>/dev/null || true\n"
-    );
+fn backup_script_dispatches_to_the_locked_reconciler() {
     assert!(
-        !backup.content.contains("ip route replace")
-            && !backup.content.contains("ip rule add pref 900"),
-        "the backup installs no policy: {}",
-        backup.content
+        render_conf(&[instance("nephos-egress", 150)])
+            .contains(r#"    notify_backup "/usr/local/sbin/nephos-egress-backup.sh" root"#)
     );
-}
-
-/// The policy table is agent-private: its number mirrors the lab reference's
-/// proven 98 and is deliberately not the `virtual_router_id` — a host whose
-/// VRRP ids are renumbered keeps the same policy table, and flushing it can
-/// never touch the VRF table (e.g. 1001) where BGP/SDN routes live (#486).
-#[test]
-fn the_policy_table_is_independent_of_the_vrid() {
-    let mut renumbered = instance("renumbered", 150);
-    renumbered.virtual_router_id = 51;
-    let master = notify::render_scripts(&[renumbered], &egress_policy())
-        .into_iter()
-        .find(|script| script.file_name == "renumbered-master.sh")
-        .expect("the master script");
-    assert!(
-        master.content.contains("table 98") && master.content.contains("lookup 98"),
-        "the policy commands must use table 98, not VRID 51: {}",
-        master.content
+    let scripts = notify::scripts(
+        &[instance("nephos-egress", 150)],
+        Path::new("/run/nephos-node/vrrp"),
     );
-    assert!(
-        !master.content.contains("table 51") && !master.content.contains("lookup 51"),
-        "the policy table must not follow the VRID: {}",
-        master.content
-    );
+    assert!(scripts[1].content.ends_with(
+        "exec '/usr/local/bin/nephos-node' keepalived-pairs '/run/nephos-node/vrrp' 'nephos-egress' BACKUP\n"
+    ));
 }
 
 /// #496: the plane writes every instance's notify scripts as real files —
 /// 0755 regular files with a `#!/bin/sh` shebang, the bodies exactly what
-/// [`notify::render_scripts`] renders — before the conf lands, so keepalived
+/// [`notify::scripts`] renders — before the conf lands, so keepalived
 /// never finds a conf referencing a missing script. The lab's inline form
 /// never ran (keepalived 2.3.3 inhibits it under script security, lab run
 /// 48477563441); these files pass every check, and the conf references each
@@ -615,7 +551,10 @@ fn notify_scripts_are_written_as_files() {
         .apply(ConfigSection::Keepalived, &rendered, &egress_config())
         .unwrap();
 
-    let wanted = notify::render_scripts(&[instance("nephos-egress", 150)], &egress_policy());
+    let wanted = notify::scripts(
+        &[instance("nephos-egress", 150)],
+        &dir.path().join("run/vrrp"),
+    );
     assert_eq!(wanted.len(), 3, "one script per event");
     for script in &wanted {
         let path = dir.path().join("sbin").join(&script.file_name);
@@ -659,70 +598,37 @@ fn notify_scripts_are_written_as_files() {
     }
 }
 
-/// #496, the change tracker: the conf text depends only on the instances, but
-/// the egress policy rides in the script bodies — so a config that adds an
-/// egress section to the same instances must be seen as a change (the section
-/// is not in place) and rewrite the scripts, while the conf text stays the
-/// same. Without this the second `apply-file` would print `nothing to change`
-/// and the policy would never reach the scripts.
+/// Egress-only config changes must reconcile without changing the VRRP
+/// instance definitions or the commands that dispatch events.
 #[test]
-fn a_policy_change_rewrites_the_scripts_not_the_conf() {
+fn a_policy_change_updates_the_journal_without_reloading_keepalived() {
     let rendered = stored(&[instance("nephos-egress", 150)]);
-    let (plane, dir) = ka_plane(
-        &rendered,
-        [
-            user_exists(),
-            Ok(ok("")),
-            Ok(ok("")),
-            user_exists(),
-            Ok(ok("")),
-            Ok(ok("")),
-        ],
-    );
-    // First apply: no egress sections, the scripts only tear down.
+    let (plane, dir) = ka_plane(&rendered, [user_exists(), Ok(ok("")), Ok(ok(""))]);
     plane
         .apply(ConfigSection::Keepalived, &rendered, &empty_config())
         .unwrap();
     let conf = fs::read_to_string(dir.path().join("keepalived.conf")).unwrap();
+    let journal = dir.path().join("run/vrrp.nat-pairs.json");
+    let previous = fs::read_to_string(&journal).unwrap();
+    let config = egress_config();
     assert_eq!(
-        plane
-            .current(ConfigSection::Keepalived, &empty_config())
-            .unwrap()
-            .as_deref(),
-        Some(rendered.as_str()),
-        "the first apply settles the section"
-    );
-
-    // The same instances with one egress VPC: the conf would render the same
-    // text, but the scripts must carry the policy — the section is not in
-    // place until they do.
-    assert_eq!(
-        plane
-            .current(ConfigSection::Keepalived, &egress_config())
-            .unwrap(),
-        None,
-        "script bodies differing from the config's policy must mark the section out of date"
+        plane.current(ConfigSection::Keepalived, &config).unwrap(),
+        None
     );
     plane
-        .apply(ConfigSection::Keepalived, &rendered, &egress_config())
+        .apply(ConfigSection::Keepalived, &rendered, &config)
         .unwrap();
-    let master = fs::read_to_string(dir.path().join("sbin/nephos-egress-master.sh")).unwrap();
-    assert!(
-        master.contains("ip rule add pref 900 from 172.16.4.0/24 lookup 98"),
-        "the egress apply must install the policy into the master script: {master}"
-    );
+    assert_ne!(fs::read_to_string(journal).unwrap(), previous);
     assert_eq!(
         fs::read_to_string(dir.path().join("keepalived.conf")).unwrap(),
-        conf,
-        "the conf text must not change with the policy"
+        conf
     );
-    assert_eq!(
+    assert_eq!(plane.host().calls().len(), 3);
+    assert!(
         plane
-            .current(ConfigSection::Keepalived, &egress_config())
+            .current(ConfigSection::Keepalived, &config)
             .unwrap()
-            .as_deref(),
-        Some(rendered.as_str()),
-        "the egress apply settles the section"
+            .is_some()
     );
 }
 

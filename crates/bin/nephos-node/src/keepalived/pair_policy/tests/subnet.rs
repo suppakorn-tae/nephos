@@ -1,0 +1,344 @@
+//! Exercises subnet egress and gateway exemptions in the isolated routing fixture.
+
+use super::*;
+
+fn subnet_egress_config() -> DesiredHostConfig {
+    let mut config = config();
+    config.nat_rules.push(
+        serde_json::from_value(json!({
+            "type":"egress_snat",
+            "vpc_id":"01936f8a-0000-7000-8000-000000000003",
+            "subnet_id":"01936f8a-0000-7000-8000-000000000004",
+            "subnet":"172.16.4.0",
+            "vrf_id":1001,
+            "vrf_device":"vrf_labz",
+            "source_address":"198.51.100.10",
+            "egress_interface":"vmbr1.98"
+        }))
+        .unwrap(),
+    );
+    config.vrf_routes.push(
+        serde_json::from_value(json!({
+            "vpc_id":"01936f8a-0000-7000-8000-000000000003",
+            "vrf_id":1001,
+            "default_via":"198.51.100.1",
+            "source_address":"198.51.100.11",
+            "egress_interface":"vmbr1.98",
+            "mtu":1450
+        }))
+        .unwrap(),
+    );
+    config.keepalived_instances.push(KeepalivedInstance {
+        name: "subnet-egress".to_owned(),
+        interface: "vmbr1.98".to_owned(),
+        virtual_router_id: 98,
+        priority: 150,
+        virtual_addresses: vec!["198.51.100.10".parse().unwrap()],
+    });
+    config
+}
+
+const OWNER: &str = "subnet-egress";
+const TAG: &str = "243";
+
+fn hold_subnet_vip(lab: &Lab, held: bool) {
+    let mut kernel = lab.host.0.lock().unwrap();
+    kernel.addresses.retain(|link| link["ifname"] != "vmbr1.98");
+    if held {
+        kernel
+            .addresses
+            .push(json!({"ifname":"vmbr1.98","addr_info":[{"local":"198.51.100.10"}]}));
+    }
+}
+
+fn local_gateways(lab: &Lab, addresses: &[&str]) {
+    let mut kernel = lab.host.0.lock().unwrap();
+    kernel
+        .addresses
+        .retain(|link| link["ifname"] != "example-gw");
+    kernel.addresses.push(json!({
+        "ifname":"example-gw",
+        "addr_info": addresses.iter().map(|address| json!({ "local": address })).collect::<Vec<_>>()
+    }));
+}
+
+fn second_subnet(config: &mut DesiredHostConfig) {
+    let NatRule::EgressSnat(mut second) = config.nat_rules.last().unwrap().clone() else {
+        unreachable!();
+    };
+    second.subnet = "172.16.5.0".parse().unwrap();
+    second.subnet_id = "01936f8a-0000-7000-8000-000000000005".parse().unwrap();
+    config.nat_rules.push(NatRule::EgressSnat(second));
+}
+
+fn managed_lookups(lab: &Lab) -> usize {
+    lab.host
+        .0
+        .lock()
+        .unwrap()
+        .rules
+        .iter()
+        .filter(|row| row["priority"] == 900 && row["protocol"] == TAG)
+        .count()
+}
+
+#[test]
+fn first_apply_and_backup_preserve_foreign_table_98_routes_and_lookups() {
+    let lab = Lab::new();
+    let foreign_route = json!({"type":"1","dst":"192.0.2.0/24","scope":"253",
+        "table":"98","protocol":"3","dev":"vmbr1.98"});
+    let foreign_lookup =
+        json!({"priority":900,"src":"172.16.4.0","srclen":24,"table":"98","protocol":"3"});
+    {
+        let mut kernel = lab.host.0.lock().unwrap();
+        kernel.routes = vec![foreign_route.clone()];
+        kernel.rules.push(foreign_lookup.clone());
+    }
+    lab.apply(&empty_config());
+    assert!(lab.operations().is_empty());
+
+    let config = subnet_egress_config();
+    hold_subnet_vip(&lab, true);
+    lab.apply(&config);
+    assert_eq!(managed_lookups(&lab), 1);
+    hold_subnet_vip(&lab, false);
+    lab.event(OWNER, "BACKUP").unwrap();
+    let kernel = lab.host.0.lock().unwrap();
+    assert!(kernel.rules.contains(&foreign_lookup));
+    assert_eq!(kernel.routes, [foreign_route]);
+}
+
+#[test]
+fn retired_subnet_lookups_use_verified_exact_identity() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    second_subnet(&mut config);
+    hold_subnet_vip(&lab, true);
+    lab.apply(&config);
+
+    let foreign =
+        json!({"priority":900,"src":"172.16.5.0","srclen":24,"table":"98","protocol":"3"});
+    lab.host.0.lock().unwrap().rules.insert(0, foreign.clone());
+    config.nat_rules.pop();
+    lab.operations();
+    lab.host.0.lock().unwrap().ignore_subnet_delete_once = true;
+    let error = lab
+        .plane()
+        .apply(SECTION, &render(&config, SECTION).unwrap(), &config)
+        .unwrap_err();
+    assert!(error.to_string().contains("routing entry still present"));
+    assert_eq!(managed_lookups(&lab), 2);
+    assert!(
+        lab.operations()
+            .iter()
+            .all(|op| !op.starts_with("route del"))
+    );
+
+    lab.apply(&config);
+    assert_eq!(managed_lookups(&lab), 1);
+    let ops = lab.operations();
+    assert_eq!(
+        ops[0],
+        "rule del pref 900 from 172.16.5.0/24 lookup 98 protocol 243"
+    );
+    assert!(lab.host.0.lock().unwrap().rules.contains(&foreign));
+
+    config
+        .nat_rules
+        .retain(|rule| matches!(rule, NatRule::OneToOne(_)));
+    lab.apply(&config);
+    assert_eq!(managed_lookups(&lab), 0);
+    let ops = lab.operations();
+    assert!(ops[0].starts_with("rule del pref 900"));
+    assert!(
+        ops[1..]
+            .iter()
+            .all(|op| op.starts_with("route del") && op.ends_with("protocol 243"))
+    );
+    lab.apply(&config);
+    assert!(lab.operations().is_empty());
+}
+
+#[test]
+fn backup_with_two_exemptions_continues_after_verified_eexist() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    second_subnet(&mut config);
+    hold_subnet_vip(&lab, true);
+    local_gateways(&lab, &["172.16.4.7", "172.16.5.9"]);
+    lab.apply(&config);
+    assert_eq!(managed_lookups(&lab), 2);
+
+    hold_subnet_vip(&lab, false);
+    lab.operations();
+    {
+        let mut kernel = lab.host.0.lock().unwrap();
+        // One exemption vanishes from the dump and reappears immediately
+        // before the add, reproducing a concurrent EEXIST.
+        kernel
+            .rules
+            .retain(|row| row["priority"] != 850 || row["dst"] != "172.16.5.9");
+        kernel.exemption_eexist_once = true;
+    }
+    lab.event(OWNER, "BACKUP").unwrap();
+    let ops = lab.operations();
+    assert_eq!(
+        ops.iter()
+            .filter(|op| op.starts_with("rule del pref 900"))
+            .count(),
+        2
+    );
+    assert!(ops.iter().any(|op| op.starts_with("rule add pref 850")));
+    assert_eq!(managed_lookups(&lab), 0);
+    lab.event(OWNER, "BACKUP").unwrap();
+    assert!(lab.operations().is_empty());
+}
+
+#[test]
+fn backup_finishes_teardown_even_when_an_exemption_add_fails() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    second_subnet(&mut config);
+    hold_subnet_vip(&lab, true);
+    lab.apply(&config);
+    hold_subnet_vip(&lab, false);
+    local_gateways(&lab, &["172.16.4.7", "172.16.5.9"]);
+    lab.host.0.lock().unwrap().fail_exemption = true;
+    assert!(lab.event(OWNER, "BACKUP").is_err());
+    assert_eq!(managed_lookups(&lab), 0);
+    assert!(
+        lab.host
+            .0
+            .lock()
+            .unwrap()
+            .routes
+            .iter()
+            .all(|row| row["protocol"] != TAG)
+    );
+}
+
+#[test]
+fn delayed_subnet_backup_preserves_policy_while_the_egress_vip_is_held() {
+    let lab = Lab::new();
+    let config = subnet_egress_config();
+    hold_subnet_vip(&lab, true);
+    lab.apply(&config);
+    lab.operations();
+
+    lab.event(OWNER, "BACKUP").unwrap();
+    lab.event("pool-a", "BACKUP").unwrap();
+    assert_eq!(managed_lookups(&lab), 1);
+    assert!(lab.operations().is_empty());
+    assert_eq!(
+        fs::read_to_string(lab.dir.path().join("vrrp").join(OWNER)).unwrap(),
+        "MASTER"
+    );
+}
+
+#[test]
+fn queued_master_cannot_reinstall_subnet_retired_by_apply() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    hold_subnet_vip(&lab, true);
+    lab.apply(&config);
+    assert_eq!(managed_lookups(&lab), 1);
+    config.nat_rules.pop();
+    config.keepalived_instances.last_mut().unwrap().priority -= 1;
+    let (config_started, config_running) = mpsc::channel();
+    let (release_config, waiting_config) = mpsc::channel();
+    lab.host.0.lock().unwrap().pause_config = Some((config_started, waiting_config));
+
+    std::thread::scope(|threads| {
+        let applying = threads.spawn(|| lab.apply(&config));
+        config_running.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (started, starting) = mpsc::channel();
+        let (sent, result) = mpsc::channel();
+        let hook = &lab;
+        threads.spawn(move || {
+            started.send(()).unwrap();
+            sent.send(hook.event(OWNER, "MASTER")).unwrap();
+        });
+        starting.recv().unwrap();
+        let early = result.recv_timeout(Duration::from_millis(50));
+        release_config.send(()).unwrap();
+        applying.join().unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        result.recv().unwrap().unwrap();
+    });
+    assert_eq!(managed_lookups(&lab), 0);
+}
+
+#[test]
+fn current_detects_a_retired_subnet_lookup_with_unchanged_scripts() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    config.nat_rules.pop();
+    lab.apply(&config);
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
+    lab.host.0.lock().unwrap().rules.push(json!({
+        "priority":900,"src":"172.16.4.0","srclen":24,"table":"98","protocol":TAG
+    }));
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
+    lab.apply(&config);
+    assert_eq!(managed_lookups(&lab), 0);
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
+}
+
+#[test]
+fn installs_dynamic_gateway_exemption_before_policy_lookup() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    config
+        .keepalived_instances
+        .last_mut()
+        .unwrap()
+        .virtual_router_id = 51;
+    hold_subnet_vip(&lab, true);
+    local_gateways(&lab, &["172.16.4.7"]);
+    let NatRule::EgressSnat(snat) = config.nat_rules.last_mut().unwrap() else {
+        unreachable!()
+    };
+    snat.vrf_device = "vrf_renamed".into();
+    lab.apply(&config);
+    let ops = lab.operations();
+    let exemption = ops
+        .iter()
+        .position(|op| op == "rule add pref 850 to 172.16.4.7/32 lookup 1001 protocol 243");
+    let lookup = ops
+        .iter()
+        .position(|op| op == "rule add pref 900 from 172.16.4.0/24 lookup 98 protocol 243");
+    assert!(exemption.unwrap() < lookup.unwrap());
+    assert!(
+        ops.iter()
+            .any(|op| op.contains("dev vrf_renamed scope link table 98"))
+    );
+    assert!(
+        ops.iter()
+            .all(|op| !op.contains("table 51") && !op.contains("lookup 51"))
+    );
+}
+
+#[test]
+fn missing_gateway_address_skips_exemption_and_invalid_vrf_blocks_lookup() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    hold_subnet_vip(&lab, true);
+    lab.apply(&config);
+    assert!(lab.operations().iter().all(|op| !op.contains("pref 850")));
+
+    local_gateways(&lab, &["172.16.4.7"]);
+    let NatRule::EgressSnat(snat) = config.nat_rules.last_mut().unwrap() else {
+        unreachable!()
+    };
+    snat.vrf_device = "vrf_missing".into();
+    let error = lab
+        .plane()
+        .apply(SECTION, &render(&config, SECTION).unwrap(), &config)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no routing table for vrf_missing")
+    );
+    assert_eq!(managed_lookups(&lab), 0);
+}

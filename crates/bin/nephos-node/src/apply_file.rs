@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 use nephos_proto::{ConfigSection, DesiredHostConfig};
 
-use crate::dataplane::{DataPlane, DataPlaneError, SECTIONS, render, section_name};
+use crate::dataplane::{DataPlane, DataPlaneError, SECTIONS, apply_plan, render, section_name};
 
 /// What one apply-file run did.
 #[derive(Debug)]
@@ -60,9 +60,7 @@ pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileO
 
     let mut changed = Vec::new();
     let mut errors = Vec::new();
-    for section in plan {
-        let result =
-            render(&config, section).and_then(|wanted| dataplane.apply(section, &wanted, &config));
+    for (section, result) in apply_plan(dataplane, &config, plan) {
         match result {
             Ok(()) => changed.push(section),
             Err(error) => errors.push((section, error)),
@@ -160,7 +158,19 @@ mod tests {
             args: &[&str],
             stdin: Option<&[u8]>,
         ) -> Result<Output, HostError> {
-            self.0.run(program, args, stdin)
+            match (program, args) {
+                (
+                    "ip",
+                    ["-4", "-j", "-d", "-N", "rule", "show"]
+                    | ["-4", "-j", "-d", "-N", "route", "show", "table", "all"]
+                    | ["-j", "-d", "link", "show", "type", "vrf"]
+                    | ["-4", "-j", "addr", "show"],
+                ) => Ok(Output {
+                    stdout: "[]".to_owned(),
+                    ..ok()?
+                }),
+                _ => self.0.run(program, args, stdin),
+            }
         }
     }
 
@@ -210,11 +220,6 @@ mod tests {
             forwarding_on(),
             ok(),
             ok(),
-            Ok(Output {
-                success: true,
-                stdout: "[]".to_owned(),
-                stderr: String::new(),
-            }),
             // `getent passwd keepalived_script` finds no user on a fresh
             // host, so the plane creates it before `--config-test`.
             Err(HostError::Failed {
@@ -271,7 +276,6 @@ mod tests {
                 "sysctl",
                 "nft",
                 "nft",
-                "ip",
                 "getent",
                 "useradd",
                 "keepalived",
@@ -285,9 +289,8 @@ mod tests {
             calls[1].stdin, calls[2].stdin,
             "nft check and load read the same ruleset"
         );
-        assert_eq!(calls[3].args, ["-4", "-j", "-d", "-N", "rule", "show"]);
         assert_eq!(
-            calls[4..6]
+            calls[3..5]
                 .iter()
                 .map(|c| (c.program.as_str(), c.args.clone()))
                 .collect::<Vec<_>>(),

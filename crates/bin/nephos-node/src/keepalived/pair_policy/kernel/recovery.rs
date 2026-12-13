@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 
 use serde_json::Value;
 
-use crate::egress::pairs::{PairError, safe_name};
+use crate::dataplane::DataPlaneError;
+use crate::egress::pairs::safe_name;
 use crate::host::Host;
 
 use super::super::{FIRST_TABLE, PairPolicy, Pool, Target};
@@ -16,8 +17,8 @@ impl Inventory {
         &mut self,
         host: &impl Host,
         targets: &[Target],
-    ) -> Result<Vec<PairPolicy>, PairError> {
-        let mut rules: Vec<_> = self.rules.iter().filter_map(rule).collect();
+    ) -> (Vec<PairPolicy>, Vec<DataPlaneError>) {
+        let rules: Vec<_> = self.rules.iter().filter_map(rule).collect();
         let routes: Vec<_> = self.routes.iter().filter_map(route).collect();
         let installed: Vec<_> = targets
             .iter()
@@ -28,15 +29,46 @@ impl Inventory {
             .flat_map(|policy| policy.rules().into_iter().chain(policy.routes()))
             .collect();
         // Retire unclaimed ingress first, before removing any return paths.
-        rules.sort_by_key(|entry| entry.key["priority"].as_u64());
-        for entry in rules
+        let (ingress, remaining): (Vec<_>, Vec<_>) = rules
             .iter()
             .chain(&routes)
             .filter(|entry| !owned.contains(entry))
-        {
-            self.remove(host, entry)?;
+            .partition(|entry| entry.key["priority"] == 800);
+        let mut errors: Vec<_> = ingress
+            .into_iter()
+            .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from))
+            .collect();
+        if errors.is_empty() {
+            errors.extend(
+                remaining
+                    .into_iter()
+                    .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from)),
+            );
         }
-        Ok(installed)
+        (installed, errors)
+    }
+
+    pub(in crate::keepalived) fn withdraw_ingress(
+        host: &impl Host,
+        rules: Vec<Value>,
+        selected: Option<&[Entry]>,
+    ) -> Vec<DataPlaneError> {
+        let ingress: Vec<_> = rules
+            .iter()
+            .filter_map(rule)
+            .filter(|entry| {
+                entry.key["priority"] == 800
+                    && selected.is_none_or(|entries| entries.contains(entry))
+            })
+            .collect();
+        let mut live = Self {
+            rules,
+            ..Self::default()
+        };
+        ingress
+            .iter()
+            .filter_map(|entry| live.remove(host, entry).err().map(DataPlaneError::from))
+            .collect()
     }
 }
 

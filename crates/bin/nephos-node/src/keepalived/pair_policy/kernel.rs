@@ -5,7 +5,6 @@ mod recovery;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::egress::pairs::PairError;
@@ -17,23 +16,59 @@ use super::{PairPolicy, RETURN_MARK};
 /// preference or prefix owned by another process cannot match a deletion.
 const PROTOCOL: &str = "242";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Entry {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::keepalived) struct Entry {
     kind: Kind,
     args: String,
     key: Value,
+    protocol: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::keepalived) enum Kind {
     Rule,
     Route,
 }
 
 impl Entry {
-    fn new(kind: Kind, args: String, mut key: Value) -> Self {
-        key["protocol"] = json!(PROTOCOL);
-        Self { kind, args, key }
+    fn new(kind: Kind, args: String, key: Value) -> Self {
+        Self::tagged(kind, args, key, PROTOCOL)
+    }
+
+    pub(in crate::keepalived) fn tagged(
+        kind: Kind,
+        args: String,
+        mut key: Value,
+        protocol: &'static str,
+    ) -> Self {
+        key["protocol"] = json!(protocol);
+        Self {
+            kind,
+            args,
+            key,
+            protocol,
+        }
+    }
+
+    fn snapshot(&self, host: &impl Host) -> Result<Vec<Value>, PairError> {
+        match self.kind {
+            Kind::Rule => rules(host),
+            Kind::Route => routes(host),
+        }
+    }
+
+    pub(in crate::keepalived) fn matches(&self, row: &Value) -> bool {
+        let (Some(key), Some(row)) = (self.key.as_object(), row.as_object()) else {
+            return false;
+        };
+        key.iter().all(|(name, value)| row.get(name) == Some(value))
+            && row.keys().all(|name| {
+                key.contains_key(name)
+                    || match self.kind {
+                        Kind::Rule => name == "iif_detached",
+                        Kind::Route => name == "flags",
+                    }
+            })
     }
 
     pub(super) fn change(&self, host: &impl Host, verb: &str) -> Result<(), PairError> {
@@ -43,7 +78,7 @@ impl Entry {
         };
         let mut args = vec!["-4", object, verb];
         args.extend(self.args.split_ascii_whitespace());
-        args.extend(["protocol", PROTOCOL]);
+        args.extend(["protocol", self.protocol]);
         run_ok(host, "ip", &args, None)?;
         Ok(())
     }
@@ -116,40 +151,31 @@ impl PairPolicy {
 }
 
 #[derive(Default)]
-pub(super) struct Inventory {
-    rules: Vec<Value>,
-    routes: Vec<Value>,
+pub(in crate::keepalived) struct Inventory {
+    pub(in crate::keepalived) rules: Vec<Value>,
+    pub(in crate::keepalived) routes: Vec<Value>,
     vrfs: BTreeSet<u32>,
-    addresses: BTreeSet<(String, Ipv4Addr)>,
+    pub(super) addresses: BTreeSet<(String, Ipv4Addr)>,
 }
 
 impl Inventory {
     pub(super) fn read(host: &impl Host) -> Result<Self, PairError> {
-        let rules = dump(host, &["-4", "-j", "-d", "-N", "rule", "show"])?;
-        let routes = dump(
-            host,
-            &["-4", "-j", "-d", "-N", "route", "show", "table", "all"],
-        )?;
-        let vrfs = dump(host, &["-j", "-d", "link", "show", "type", "vrf"])?
-            .iter()
-            .filter_map(|link| {
-                link.pointer("/linkinfo/info_data/table")?
-                    .as_u64()?
-                    .try_into()
-                    .ok()
-            })
-            .collect();
-        let addresses = addresses(host)?;
         Ok(Self {
-            rules,
-            routes,
-            vrfs,
-            addresses,
+            rules: rules(host)?,
+            routes: routes(host)?,
+            vrfs: vrf_tables(host)?,
+            addresses: addresses(host)?,
         })
     }
 
-    pub(super) fn holds(&self, dev: &str, vip: Ipv4Addr) -> bool {
+    pub(in crate::keepalived) fn holds(&self, dev: &str, vip: Ipv4Addr) -> bool {
         self.addresses.contains(&(dev.to_owned(), vip))
+    }
+
+    pub(in crate::keepalived) fn gateway(&self, subnet: Ipv4Addr) -> Option<Ipv4Addr> {
+        self.addresses
+            .iter()
+            .find_map(|(_, ip)| (ip.octets()[..3] == subnet.octets()[..3]).then_some(*ip))
     }
 
     pub(super) fn blocked_tables(&self, installed: &[PairPolicy]) -> BTreeSet<u32> {
@@ -165,24 +191,10 @@ impl Inventory {
             self.rules
                 .iter()
                 .chain(&self.routes)
-                .filter(|row| !managed.iter().any(|entry| Self::matches(entry, row)))
+                .filter(|row| !managed.iter().any(|entry| entry.matches(row)))
                 .filter_map(|row| row["table"].as_str()?.parse::<u32>().ok()),
         );
         blocked
-    }
-
-    fn matches(entry: &Entry, row: &Value) -> bool {
-        let (Some(key), Some(row)) = (entry.key.as_object(), row.as_object()) else {
-            return false;
-        };
-        key.iter().all(|(name, value)| row.get(name) == Some(value))
-            && row.keys().all(|name| {
-                key.contains_key(name)
-                    || match entry.kind {
-                        Kind::Rule => name == "iif_detached",
-                        Kind::Route => name == "flags",
-                    }
-            })
     }
 
     fn entries(&mut self, entry: &Entry) -> &mut Vec<Value> {
@@ -192,33 +204,84 @@ impl Inventory {
         }
     }
 
-    pub(super) fn has(&self, entry: &Entry) -> bool {
+    pub(in crate::keepalived) fn has(&self, entry: &Entry) -> bool {
         let rows = match entry.kind {
             Kind::Rule => &self.rules,
             Kind::Route => &self.routes,
         };
-        rows.iter().filter(|row| Self::matches(entry, row)).count() == 1
+        rows.iter().filter(|row| entry.matches(row)).count() == 1
     }
 
-    pub(super) fn remove(&mut self, host: &impl Host, entry: &Entry) -> Result<(), PairError> {
+    pub(in crate::keepalived) fn remove(
+        &mut self,
+        host: &impl Host,
+        entry: &Entry,
+    ) -> Result<(), PairError> {
         let rows = self.entries(entry);
-        while let Some(index) = rows.iter().position(|row| Self::matches(entry, row)) {
-            entry.change(host, "del")?;
-            rows.swap_remove(index);
+        let mut count = rows.iter().filter(|row| entry.matches(row)).count();
+        while count > 0 {
+            let deleted = entry.change(host, "del");
+            let actual = entry.snapshot(host)?;
+            let remaining = actual.iter().filter(|row| entry.matches(row)).count();
+            *rows = actual;
+            if remaining >= count {
+                deleted?;
+                return Err(PairError::Policy(format!(
+                    "routing entry still present: {}",
+                    entry.args
+                )));
+            }
+            count = remaining;
         }
         Ok(())
     }
 
-    pub(super) fn add(&mut self, host: &impl Host, entry: &Entry) -> Result<(), PairError> {
+    pub(in crate::keepalived) fn add(
+        &mut self,
+        host: &impl Host,
+        entry: &Entry,
+    ) -> Result<(), PairError> {
         if !self.has(entry) {
             self.remove(host, entry)?;
             // An exclusive add cannot replace a route another process installed
             // after our inventory. Keep ingress closed if the add fails.
-            entry.change(host, "add")?;
-            self.entries(entry).push(entry.key.clone());
+            match entry.change(host, "add") {
+                Ok(()) => self.entries(entry).push(entry.key.clone()),
+                Err(error) => {
+                    // An already-existing entry only counts once we verify its
+                    // full identity. The kernel error text can be localized.
+                    *self.entries(entry) = entry.snapshot(host)?;
+                    if !self.has(entry) {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+pub(super) fn rules(host: &impl Host) -> Result<Vec<Value>, PairError> {
+    dump(host, &["-4", "-j", "-d", "-N", "rule", "show"])
+}
+
+fn routes(host: &impl Host) -> Result<Vec<Value>, PairError> {
+    dump(
+        host,
+        &["-4", "-j", "-d", "-N", "route", "show", "table", "all"],
+    )
+}
+
+pub(super) fn vrf_tables(host: &impl Host) -> Result<BTreeSet<u32>, PairError> {
+    Ok(dump(host, &["-j", "-d", "link", "show", "type", "vrf"])?
+        .iter()
+        .filter_map(|link| {
+            link.pointer("/linkinfo/info_data/table")?
+                .as_u64()?
+                .try_into()
+                .ok()
+        })
+        .collect())
 }
 
 fn dump(host: &impl Host, args: &[&str]) -> Result<Vec<Value>, PairError> {
@@ -226,7 +289,9 @@ fn dump(host: &impl Host, args: &[&str]) -> Result<Vec<Value>, PairError> {
     serde_json::from_str(&output.stdout).map_err(Into::into)
 }
 
-pub(super) fn addresses(host: &impl Host) -> Result<BTreeSet<(String, Ipv4Addr)>, PairError> {
+pub(in crate::keepalived) fn addresses(
+    host: &impl Host,
+) -> Result<BTreeSet<(String, Ipv4Addr)>, PairError> {
     let mut addresses = BTreeSet::new();
     for link in dump(host, &["-4", "-j", "addr", "show"])? {
         if let (Some(dev), Some(addrs)) = (link["ifname"].as_str(), link["addr_info"].as_array()) {

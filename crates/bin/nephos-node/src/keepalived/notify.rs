@@ -13,8 +13,7 @@
 use nephos_proto::KeepalivedInstance;
 use std::path::Path;
 
-use super::policy::EgressPolicy;
-use super::render::{MANAGED, STATE_DIR, sh_single_quoted};
+use super::render::{MANAGED, sh_single_quoted};
 
 /// Where the plane writes the notify scripts and the conf's `notify` lines
 /// reference them: the lab reference's proven directory — `ci/lab/egress.sh`
@@ -27,10 +26,7 @@ pub const SCRIPT_DIR: &str = "/usr/local/sbin";
 // The root-owned installation used by deploy/nephos-node.service and agent updates.
 const INSTALLED_AGENT: &str = "/usr/local/bin/nephos-node";
 
-/// The notify events in the order the conf and the scripts render them: the
-/// keepalived keyword and the state word the event's script writes to
-/// [`STATE_DIR`]. FAULT withdraws pair policy while retaining the existing
-/// subnet policy behavior.
+/// The keepalived keyword and state argument for each supported event.
 pub(crate) const EVENTS: [(&str, &str); 3] = [
     ("notify_master", "MASTER"),
     ("notify_backup", "BACKUP"),
@@ -66,66 +62,23 @@ pub(super) fn valid_instance_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
-pub(super) struct PairNotify<'a> {
-    pub state_dir: &'a Path,
-    pub targets: &'a [super::pair_policy::Target],
-}
-
 /// Every notify script for `instances`, in [`EVENTS`] order per instance.
-pub fn scripts(
-    instances: &[KeepalivedInstance],
-    policy: &EgressPolicy,
-    pairs: Option<PairNotify<'_>>,
-    runs_egress_policy: impl Fn(&KeepalivedInstance, &str) -> bool,
-) -> Vec<NotifyScript> {
+/// The agent reads accepted policy under its runtime lock when the hook runs.
+pub fn scripts(instances: &[KeepalivedInstance], state_dir: &Path) -> Vec<NotifyScript> {
+    let directory = sh_single_quoted(&state_dir.to_string_lossy());
     let mut scripts = Vec::new();
     for instance in instances {
-        for &(keyword, state) in &EVENTS {
-            let commands = match (keyword, runs_egress_policy(instance, state)) {
-                ("notify_master", true) => policy.master_commands(),
-                ("notify_backup", true) => policy.backup_commands(),
-                _ => Vec::new(),
-            };
-            let pair = pairs.as_ref().filter(|pairs| {
-                pairs
-                    .targets
-                    .iter()
-                    .any(|target| target.instance == instance.name)
-            });
-            let mut body = if let Some(pair) = pair {
-                let directory = sh_single_quoted(&pair.state_dir.to_string_lossy());
-                let instance = sh_single_quoted(&instance.name);
-                format!(
-                    "pair_status=0; '{INSTALLED_AGENT}' keepalived-pairs '{directory}' '{instance}' {state} || pair_status=$?"
-                )
-            } else {
-                format!(
-                    "printf {state} > {STATE_DIR}/{}",
-                    sh_single_quoted(&instance.name)
-                )
-            };
-            for command in commands {
-                body.push_str("; ");
-                body.push_str(&command);
-            }
-            if pair.is_some() {
-                body.push_str("; exit \"$pair_status\"");
-            }
+        let name = sh_single_quoted(&instance.name);
+        for (_, state) in EVENTS {
             scripts.push(NotifyScript {
                 file_name: file_name(&instance.name, state),
-                content: format!("#!/bin/sh\n# {MANAGED}\n{body}\n"),
+                content: format!(
+                    "#!/bin/sh\n# {MANAGED}\nexec '{INSTALLED_AGENT}' keepalived-pairs '{directory}' '{name}' {state}\n"
+                ),
             });
         }
     }
     scripts
-}
-
-#[cfg(test)]
-pub fn render_scripts(
-    instances: &[KeepalivedInstance],
-    policy: &EgressPolicy,
-) -> Vec<NotifyScript> {
-    scripts(instances, policy, None, |_, _| true)
 }
 
 /// The file-name-safe form of an instance name: every byte outside

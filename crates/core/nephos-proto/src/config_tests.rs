@@ -280,3 +280,56 @@ fn config_with_keepalived(instances: Vec<KeepalivedInstance>) -> DesiredHostConf
         agent_release: None,
     }
 }
+
+#[test]
+fn snat_vrf_device_is_validated_when_decoding_and_before_apply() {
+    let valid = EgressSnat {
+        vpc_id: id(3),
+        subnet_id: id(4),
+        subnet: Ipv4Addr::new(172, 16, 7, 0),
+        vrf_id: 7,
+        vrf_device: "vRf_12345678-.a".to_owned(),
+        source_address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        egress_interface: "vmbr1.98".to_owned(),
+    };
+    let mut wire = serde_json::to_value(&valid).unwrap();
+    assert_eq!(
+        serde_json::from_value::<EgressSnat>(wire.clone()).unwrap(),
+        valid
+    );
+    for name in [
+        "vRf_12345678-.ab",
+        "-option",
+        "vrf lab",
+        "vrf/other",
+        "vrf\tname",
+        "vrf_é",
+        ".",
+        "..",
+    ] {
+        wire["vrf_device"] = serde_json::json!(name);
+        let error = serde_json::from_value::<EgressSnat>(wire.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("vrf_device"),
+            "{name:?}: {error}"
+        );
+        let rule = EgressSnat {
+            vrf_device: name.to_owned(),
+            ..valid.clone()
+        };
+        assert!(matches!(
+            rule.validate(),
+            Err(ProtocolError::Invalid {
+                field: "vrf_device",
+                ..
+            })
+        ));
+    }
+    wire.as_object_mut().unwrap().remove("vrf_device");
+    assert!(
+        serde_json::from_value::<EgressSnat>(wire)
+            .unwrap()
+            .vrf_device
+            .is_empty()
+    );
+}

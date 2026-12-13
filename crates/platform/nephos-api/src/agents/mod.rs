@@ -334,7 +334,7 @@ async fn report(
     let supports_firewall = !VPC_FIREWALL_VERSION.is_newer_than(report.protocol_version);
     let updated = sqlx::query(
         "update hosts set applied_version = least($2, config_version), \
-         vrrp_state = coalesce($3, vrrp_state), agent_version = $4, agent_seen_at = now(),
+         vrrp_state = $3, agent_version = $4, agent_seen_at = now(),
          config_version = config_version + (not agent_vpc_firewall and $5)::int,
          agent_vpc_firewall = $5
          where id = $1 and agent_cert_fingerprint = $6",
