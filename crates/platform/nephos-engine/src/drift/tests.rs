@@ -643,13 +643,16 @@ async fn failed_deletion_does_not_hide_later_zone_drift() {
         return;
     };
     let project = zone_project(&pool).await;
-    let resource = insert_zone_resource(&pool, project, "nxfailed", 1001, true).await;
-    let operation = request_zone_deletion(&pool, resource).await;
-    sqlx::query("update operations set status = 'failed', finished_at = now() where id = $1")
-        .bind(operation)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let resource = insert_zone_resource(&pool, project, "nxfailed", 1001, false).await;
+    sqlx::query(
+        "insert into operations (project_id, resource_id, resource_kind, resource_name, action, status)
+         values ($1, $2, 'vpc', 'nxfailed', 'create', 'waiting')",
+    )
+    .bind(project)
+    .bind(resource)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let mut actual = zone_json("nxfailed", 1001);
     actual["exitnodes-primary"] = json!("node-2");
@@ -657,6 +660,16 @@ async fn failed_deletion_does_not_hide_later_zone_drift() {
         zones: vec![serde_json::from_value(actual).unwrap()],
         ..FakeProxmox::new()
     };
+    assert_eq!(zones::detect(&pool, &fake, zone_spec).await.unwrap(), 0);
+
+    let operation = request_zone_deletion(&pool, resource).await;
+    assert_eq!(zones::detect(&pool, &fake, zone_spec).await.unwrap(), 0);
+    sqlx::query("update operations set status = 'failed', finished_at = now() where id = $1")
+        .bind(operation)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     assert_eq!(zones::detect(&pool, &fake, zone_spec).await.unwrap(), 1);
     assert_eq!(
         zone_findings(&pool).await,

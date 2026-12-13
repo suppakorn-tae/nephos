@@ -17,7 +17,8 @@ struct DbZone {
     sdn_zone: String,
     vrf_vni: i32,
     ready: bool,
-    deleting: bool,
+    lifecycle_operation_id: Option<Uuid>,
+    lifecycle_active: bool,
     updated_at: OffsetDateTime,
 }
 
@@ -35,7 +36,7 @@ pub(super) async fn detect(
     let mut missing = HashSet::new();
     for (id, zone) in &before {
         if zone.ready
-            && !zone.deleting
+            && !zone.lifecycle_active
             && !actual_by_id.contains_key(id.as_str())
             && source.can_list_zone(id).await?
         {
@@ -48,13 +49,12 @@ pub(super) async fn detect(
         }
     }
 
-    // Bracket the Proxmox reads with database snapshots. A VPC can become ready
-    // or finish deleting while the requests are in flight.
+    // A lifecycle operation can start or finish while the Proxmox reads are in flight.
     let after = db_zones(pool).await?;
 
     let mut findings = 0;
     for (id, db_zone) in &before {
-        if !db_zone.ready || db_zone.deleting || after.get(id) != Some(db_zone) {
+        if db_zone.lifecycle_active || after.get(id) != Some(db_zone) {
             continue;
         }
         let (kind, fields) = match actual_by_id.get(id.as_str()) {
@@ -109,19 +109,20 @@ pub(super) async fn detect(
 }
 
 async fn db_zones(pool: &PgPool) -> Result<HashMap<String, DbZone>> {
-    // VPC deletion, including project teardown, uses an explicit delete
-    // operation. Its terminal state ends suppression even if the resource
-    // retains its delete marker for retries.
+    // An explicit delete supersedes provisioning, as in the reconciler. Keep
+    // terminal operations in the snapshot so a failed delete ends suppression
+    // even if a superseded provisioning operation still appears open.
     let rows: Vec<DbZone> = sqlx::query_as(
         "select r.id, r.project_id, v.sdn_zone, v.vrf_vni, r.updated_at,
                 r.status @> '{\"ready\": true}' as ready,
-                (r.deleting_at is not null and coalesce((
-                    select o.status in ('queued', 'running', 'waiting')
-                    from operations o
-                    where o.resource_id = r.id and o.action = 'delete'
-                    order by o.created_at desc, o.id desc limit 1
-                ), false)) as deleting
-         from vpcs v join resources r on r.id = v.id",
+                lifecycle.id as lifecycle_operation_id,
+                coalesce(lifecycle.status in ('queued', 'running', 'waiting'), false) as lifecycle_active
+         from vpcs v join resources r on r.id = v.id
+         left join lateral (
+             select o.id, o.status from operations o
+             where o.resource_id = r.id and o.action in ('create', 'update', 'reconcile', 'delete')
+             order by (o.action = 'delete') desc, o.created_at desc, o.id desc limit 1
+         ) lifecycle on true",
     )
     .fetch_all(pool)
     .await
