@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-14 — Create-time add-on integration (#777)
+
+- The add-on provider exposes `install.rs` from its crate root so a future VM create caller can validate exact version and tag selections against the enabled catalog and record them as pending within its transaction. Validation refuses missing requirements and cycles. Replaying a selection preserves its observed status.
+- The VM cloud-init renderer can extend vendor data with the ordered manifest scripts. It takes an explicit execution account for each add-on since the manifest has no account field and the bundled scripts have different privilege requirements.
+- VM create continues to reject unrecognized spec keys. Wiring selections into that path needs an API change. Attaching the generated vendor data also needs a supported way to stage per-VM snippets, and progress after first boot needs a way to collect installation results from the guest. The existing static Tailscale snippet can only be referenced after an operator has already staged it.
+
 ## 2026-12-13 — Agent self-update (#695)
 
 - After validating a fresh config for this host, the live cycle accepts only a release with higher SemVer precedence. The download must confirm the config digest in `X-Agent-SHA256`, match it byte for byte under SHA-256, and pass minisign verification with the built-in key and the workflow's signed release tag. An update failure is logged and reported through the existing config rejection report before any data-plane work. A same or older release is ignored and normal reconciliation proceeds.
