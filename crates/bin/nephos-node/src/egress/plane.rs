@@ -8,7 +8,7 @@ use nephos_proto::{ConfigSection, DesiredHostConfig, NatRule};
 use tracing::warn;
 
 use crate::dataplane::{DataPlane, DataPlaneError};
-use crate::egress::nft::render_nft;
+use crate::egress::nft::{render_nft, zone_bridge_matches};
 use crate::host::{Host, RealHost, run_ok};
 
 /// Applies the `nat_rules` section to the host and stores the rendered text
@@ -79,7 +79,24 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
                     .stdout
                     .lines()
                     .any(|line| line.trim() == "chain zone {");
-                Ok((wants_pairs == has_pairs).then_some(text))
+                if wants_pairs != has_pairs {
+                    return Ok(None);
+                }
+                if wants_pairs {
+                    let wanted = match render_nft(&config.nat_rules, &self.host) {
+                        Ok(wanted) => wanted,
+                        Err(error) => {
+                            warn!(%error, "cannot verify the 1:1 NAT bridge matches");
+                            return Ok(None);
+                        }
+                    };
+                    // The zone and forward guard bridge matches are replaced
+                    // together whenever the owning VRF's membership changes.
+                    if !zone_bridge_matches(&output.stdout).eq(zone_bridge_matches(&wanted)) {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(text))
             }
             Err(error) => {
                 warn!(%error, "cannot list the nephos nftables table; counting it as not in place");

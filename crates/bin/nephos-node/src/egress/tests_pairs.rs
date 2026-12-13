@@ -160,6 +160,65 @@ fn invalid_pairs_fail_before_discovery() {
 }
 
 #[test]
+fn one_vpc_cannot_use_two_vnis_in_a_batch() {
+    let first = pair();
+    let second = OneToOneNat {
+        ip_id: ResourceId::new(),
+        public_address: "10.10.40.102".parse().unwrap(),
+        private_address: "172.16.4.11".parse().unwrap(),
+        vrf_id: 4001,
+        ..first.clone()
+    };
+    let rules =
+        serde_json::to_string(&[NatRule::OneToOne(first), NatRule::OneToOne(second)]).unwrap();
+    let links = format!(
+        r#"{},
+        {{"ifname":"vrfvx_laby","master":"vrfbr_laby","linkinfo":{{"info_kind":"vxlan","info_data":{{"id":4001}}}}}},
+        {{"ifname":"vrfbr_laby","master":"vrf_laby","linkinfo":{{"info_kind":"bridge"}}}},
+        {{"ifname":"vrf_laby","linkinfo":{{"info_kind":"vrf","info_data":{{"table":1002}}}}}}
+        ]"#,
+        LINKS.strip_suffix(']').unwrap()
+    );
+    let (plane, _dir) = nat_plane(
+        Some("[]"),
+        [
+            Ok(ok(&links)),
+            Ok(ok("vrf_labz 1001\n")),
+            Ok(ok("vrf_laby 1002\n")),
+            forwarding_on(),
+            Ok(ok("")),
+            Ok(ok("")),
+        ],
+    );
+    let error = plane
+        .apply(ConfigSection::NatRules, &rules, &empty_config())
+        .unwrap_err();
+    assert!(error.to_string().contains("VPC bound to different VNIs"));
+    assert!(plane.host().calls().is_empty());
+}
+
+#[test]
+fn pair_vip_cannot_be_the_subnet_snat_source_on_its_pool_interface() {
+    let pair = NatRule::OneToOne(pair());
+    let separate = snat(1001, "172.16.4.0", "vrf_labz", "vmbr1.98", "10.10.40.101");
+    assert!(render_nft(&[separate, pair.clone()], &FakeHost::new(discovery())).is_ok());
+
+    let colliding = snat(1001, "172.16.4.0", "vrf_labz", "vmbr0.40", "10.10.40.101");
+    let rules = serde_json::to_string(&[colliding, pair]).unwrap();
+    let (plane, _dir) = nat_plane(
+        Some("[]"),
+        discovery()
+            .into_iter()
+            .chain([forwarding_on(), Ok(ok("")), Ok(ok(""))]),
+    );
+    let error = plane
+        .apply(ConfigSection::NatRules, &rules, &empty_config())
+        .unwrap_err();
+    assert!(error.to_string().contains("VIP shared with subnet SNAT"));
+    assert!(plane.host().calls().iter().all(|call| call.program == "ip"));
+}
+
+#[test]
 fn invalid_topology_does_not_replace_the_previous_batch() {
     let rules = serde_json::to_string(&[NatRule::OneToOne(pair())]).unwrap();
     let ambiguous = format!(
@@ -199,7 +258,9 @@ fn an_old_subnet_only_table_does_not_satisfy_a_stored_pair_snapshot() {
     let stored = serde_json::to_string(&config.nat_rules).unwrap();
     let (plane, _dir) = nat_plane(
         Some(&stored),
-        [Ok(ok("table inet nephos {\n}\n")), Ok(ok(NFT))],
+        [Ok(ok("table inet nephos {\n}\n")), Ok(ok(NFT))]
+            .into_iter()
+            .chain(discovery()),
     );
     assert_eq!(
         plane.current(ConfigSection::NatRules, &config).unwrap(),
@@ -208,5 +269,52 @@ fn an_old_subnet_only_table_does_not_satisfy_a_stored_pair_snapshot() {
     assert_eq!(
         plane.current(ConfigSection::NatRules, &config).unwrap(),
         Some(stored)
+    );
+}
+
+#[test]
+fn bridge_membership_changes_reconcile_an_unchanged_snapshot() {
+    let mut config = empty_config();
+    config.nat_rules = vec![
+        snat(1001, "172.16.4.0", "vrf_labz", "vmbr0.40", "10.10.40.10"),
+        NatRule::OneToOne(pair()),
+    ];
+    let section = ConfigSection::NatRules;
+    let stored = serde_json::to_string(&config.nat_rules).unwrap();
+    let links = LINKS
+        .replace(
+            r#""ifname":"labv","master":"vrf_labz""#,
+            r#""ifname":"labv""#,
+        )
+        .replace(
+            r#""ifname":"labw""#,
+            r#""ifname":"labw","master":"vrf_labz""#,
+        );
+    let discovery = || [Ok(ok(&links)), Ok(ok("vrf_labz 1001\n"))];
+    let reconciled = NFT.replace("\"labv\"", "\"labw\"");
+    let listed = reconciled.replace("\"labw\", \"vrfbr_labz\"", "\"vrfbr_labz\", \"labw\"");
+    let (plane, _dir) = nat_plane(
+        Some(&stored),
+        [Ok(ok(NFT))]
+            .into_iter()
+            .chain(discovery())
+            .chain(discovery())
+            .chain([forwarding_on(), Ok(ok("")), Ok(ok("")), Ok(ok(&listed))])
+            .chain(discovery()),
+    );
+    assert_eq!(plane.current(section, &config).unwrap(), None);
+    plane.apply(section, &stored, &config).unwrap();
+    assert_eq!(plane.current(section, &config).unwrap(), Some(stored));
+    assert_eq!(
+        plane
+            .host()
+            .calls()
+            .into_iter()
+            .filter(|call| call.program == "nft" && call.stdin.is_some())
+            .collect::<Vec<_>>(),
+        [
+            nft_call(&["-c", "-f", "-"], Some(&reconciled)),
+            nft_call(&["-f", "-"], Some(&reconciled)),
+        ]
     );
 }

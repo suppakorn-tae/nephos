@@ -25,7 +25,7 @@ pub enum PairError {
     Host(#[from] HostError),
 }
 
-fn invalid(rule: &OneToOneNat, reason: &'static str) -> PairError {
+pub(super) fn invalid(rule: &OneToOneNat, reason: &'static str) -> PairError {
     PairError::Invalid {
         ip_id: rule.ip_id,
         reason,
@@ -103,6 +103,7 @@ pub(crate) fn resolve<'a>(
     });
     let (mut public, mut private) = (BTreeSet::new(), BTreeSet::new());
     let mut vpcs = BTreeMap::new();
+    let mut vnis = BTreeMap::new();
     for pair in &pairs {
         if !(1..=65535).contains(&pair.vrf_id) || !safe_name(&pair.public_interface) {
             return Err(invalid(pair, "invalid VNI or pool interface"));
@@ -119,6 +120,11 @@ pub(crate) fn resolve<'a>(
             && vpc != pair.vpc_id
         {
             return Err(invalid(pair, "VNI shared by different VPCs"));
+        }
+        if let Some(vni) = vnis.insert(pair.vpc_id, pair.vrf_id)
+            && vni != pair.vrf_id
+        {
+            return Err(invalid(pair, "VPC bound to different VNIs"));
         }
     }
     // One detailed snapshot supplies both VXLAN IDs and bridge membership.

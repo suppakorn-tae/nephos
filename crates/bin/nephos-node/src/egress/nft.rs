@@ -1,6 +1,8 @@
 //! Renders the `nat_rules` egress section into the `inet nephos` nftables table
 //! that `docs/egress-reference.md` proved on the lab, as one `nft -f` file.
 
+use std::collections::BTreeSet;
+
 use nephos_proto::{EgressSnat, NatRule, OneToOneNat};
 
 use super::pairs::{self, Pair, PairError, RETURN_MARK};
@@ -57,6 +59,15 @@ pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairErr
             NatRule::OneToOne(_) => None,
         })
         .collect();
+    for pair in &pairs {
+        // Replies to subnet SNAT must stay out of the VIP's conntrack zone.
+        if snats.iter().any(|snat| {
+            snat.source_address == pair.rule.public_address
+                && snat.egress_interface == pair.rule.public_interface
+        }) {
+            return Err(pairs::invalid(pair.rule, "VIP shared with subnet SNAT"));
+        }
+    }
     // Deterministic order: the same input always renders the same text.
     snats.sort_by_key(|snat| (snat.vrf_id, snat.subnet));
     let set = guarded_set();
@@ -172,6 +183,26 @@ fn zone(pair: &Pair<'_>) -> String {
     )
 }
 
+/// The bridge sets on the zone chain's guest-source rules. nft can list the
+/// anonymous set elements in a different order than the renderer emitted them.
+pub(super) fn zone_bridge_matches(table: &str) -> impl Iterator<Item = (&str, BTreeSet<&str>)> {
+    table
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "chain zone {")
+        .skip(1)
+        .take_while(|line| *line != "}")
+        .filter_map(|line| {
+            let (bridges, rule) = line.strip_prefix("iifname {")?.split_once('}')?;
+            let source = rule
+                .trim_start()
+                .strip_prefix("ip saddr ")?
+                .split_ascii_whitespace()
+                .next()?;
+            Some((source, bridges.split(',').map(str::trim).collect()))
+        })
+}
+
 fn pre(pair: &Pair<'_>) -> String {
     let OneToOneNat {
         public_address,
@@ -211,7 +242,7 @@ fn guard(pair: &Pair<'_>) -> String {
             .iter()
             .chain([public_interface, vrf])
             .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>(),
+            .collect::<BTreeSet<_>>(),
     );
     format!(
         "        iifname {public_interface:?} ip daddr {private_address} ct zone {vrf_id} oifname {bridges} rt classid & 0x0000ffff == {vrf_id} counter accept
