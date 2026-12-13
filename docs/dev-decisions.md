@@ -2,6 +2,11 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-13 — Agent release delivery (#694)
+
+- `GET /api/agent/v1/releases/{version}` uses the same enrolled-client certificate check as `/config`. The agent listener requires a client certificate during the TLS handshake. A request that reaches the router without a verified enrolled identity gets 401. Unknown or unverified releases get 404. Successful downloads return the binary and the stored hex digest in `X-Agent-SHA256` after recomputing SHA-256 over the exact response bytes. A missing or altered cache file returns an error.
+- Main has no per-host update target field. The rolling agents step (#697) sets `update_runs.state` to `agents` and writes the current host UUID as a string in `update_runs.steps.agent_host_id` while the run is unfinished. `/config` advertises that run's verified release to the named host when the target has higher SemVer precedence than the reported agent version. Missing targets, competing active agents runs and unknown agent versions leave `agent_release` absent.
+
 ## 2026-12-13 — Built-in add-on catalog (#774)
 
 - The server seeds the catalog after database migrations. It uses the JSON manifest format from #773 in the existing `addons.manifest` column. The existing `default_tag` column holds preferred tags for upstream sources.

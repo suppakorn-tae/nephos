@@ -16,6 +16,7 @@ base64 = "0.22"
 cf-client = { workspace = true }
 des = "0.9"
 futures = { workspace = true }
+hex = "0.4"
 nephos-core = { workspace = true }
 nephos-engine = { workspace = true }
 ipnet = { workspace = true }
@@ -40,6 +41,7 @@ http-body = "1"
 bytes = "1"
 futures-util = "0.3"
 hyper = { workspace = true }
+semver = "1"
 tower = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -59,6 +61,7 @@ sha-crypt = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]
 chrono = "0.4"
+tempfile = "3"
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 x509-parser = "0.18"

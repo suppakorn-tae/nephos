@@ -4,8 +4,9 @@
 //!   client certificate. It is the only unauthenticated agent route; the token is the credential.
 //! - `GET /api/agent/v1/config` returns the host's complete [`DesiredHostConfig`].
 //! - `POST /api/agent/v1/report` records the applied version and the host's health.
+//! - `GET /api/agent/v1/releases/{version}` downloads a verified agent binary.
 //!
-//! The last two identify the host by the fingerprint of its verified client certificate. The TLS
+//! These three identify the host by the fingerprint of its verified client certificate. The TLS
 //! layer that verifies the certificate puts a [`ClientCertFingerprint`] in the request
 //! extensions; without it the routes answer `401`, so nothing is reachable by header spoofing.
 //! These routes are for agents, not the dashboard, so they are not in the OpenAPI document.
@@ -41,6 +42,8 @@ pub const ENROL_PATH: &str = "/api/agent/v1/enrol";
 pub const CONFIG_PATH: &str = "/api/agent/v1/config";
 /// Path of `POST` report.
 pub const REPORT_PATH: &str = "/api/agent/v1/report";
+/// Path of `GET` agent binary downloads.
+pub const RELEASE_PATH: &str = "/api/agent/v1/releases/{version}";
 
 /// The fingerprint of the client certificate the TLS layer verified for this request.
 ///
@@ -82,6 +85,8 @@ enum AgentError {
     BadToken,
     #[error("no host with this name and Proxmox node is registered on the panel")]
     UnknownHost,
+    #[error("no verified agent release for this version")]
+    ReleaseNotFound,
     #[error("this host is already enrolled; ask an administrator to reset it")]
     AlreadyEnrolled,
     #[error("the report is for a different host than the certificate")]
@@ -98,7 +103,7 @@ impl IntoResponse for AgentError {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::Unauthenticated | Self::BadToken => StatusCode::UNAUTHORIZED,
-            Self::UnknownHost => StatusCode::NOT_FOUND,
+            Self::UnknownHost | Self::ReleaseNotFound => StatusCode::NOT_FOUND,
             Self::AlreadyEnrolled => StatusCode::CONFLICT,
             Self::WrongHost => StatusCode::FORBIDDEN,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -149,6 +154,7 @@ mod ca;
 mod ca_store;
 pub(crate) mod gateways;
 pub mod mtls;
+mod release;
 
 pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
 pub use ca::RcgenCa;
@@ -163,11 +169,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(ENROL_PATH, post(enrol))
         .route(CONFIG_PATH, get(config))
         .route(REPORT_PATH, post(report))
+        .route(RELEASE_PATH, get(release::download))
         .route(admin::HOSTS_PATH, get(admin::list_hosts))
         .route(admin::TOKENS_PATH, post(admin::create_token))
         .route(admin::RESET_PATH, post(admin::reset_host))
         // The admin routes need the signed-in caller (`401` without a session,
-        // `403` without the admin flag); enrol, config and report do not use it.
+        // `403` without the admin flag); the agent routes do not use it.
         .layer(from_fn_with_state(state.clone(), resolve_caller))
 }
 
@@ -279,7 +286,7 @@ async fn config(
         gateways: gateways::gateways_for_host(&state, host_id).await?,
         arp_probes: Vec::new(),
         vpc_firewalls: None,
-        agent_release: None,
+        agent_release: release::for_host(state.db().pool(), host_id).await?,
     };
     // A config that does not validate must not reach an agent: it keeps its last
     // good config (#199) and the panel answers `500` instead.
@@ -377,3 +384,6 @@ mod ca_tests;
 
 #[cfg(test)]
 mod mtls_tests;
+
+#[cfg(test)]
+mod release_tests;
