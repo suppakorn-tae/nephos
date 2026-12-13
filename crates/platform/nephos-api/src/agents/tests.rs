@@ -384,6 +384,7 @@ async fn config_and_report_need_a_verified_certificate() {
 #[tokio::test]
 async fn pull_then_report_records_the_applied_version() {
     let Some(server) = Server::start(true, None).await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
         return;
     };
     let host = server.add_host("node-1").await;
@@ -422,7 +423,8 @@ async fn pull_then_report_records_the_applied_version() {
     .unwrap();
     assert_eq!((applied, vrrp.as_deref(), seen), (4, Some("MASTER"), true));
 
-    // Reporting twice is the same as once; a version beyond what the panel wrote is clamped.
+    // A live report with no instances clears the previous MASTER. Its
+    // applied version is still clamped to the version issued by the panel.
     let (status, _) = server
         .call(
             Method::POST,
@@ -432,12 +434,13 @@ async fn pull_then_report_records_the_applied_version() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let applied: i64 = sqlx::query_scalar("select applied_version from hosts where id = $1")
-        .bind(host)
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(applied, 4);
+    let host_state: (i64, Option<String>) =
+        sqlx::query_as("select applied_version, vrrp_state from hosts where id = $1")
+            .bind(host)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(host_state, (4, None));
 
     // A report for another host is refused.
     let other = Uuid::now_v7();
@@ -450,6 +453,50 @@ async fn pull_then_report_records_the_applied_version() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn rejected_snapshot_preserves_master_until_vrrp_is_observed() {
+    let Some(server) = Server::start(false, None).await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let host = server.add_host("example-node").await;
+    sqlx::query("update hosts set agent_cert_fingerprint = 'fixture-fp' where id = $1")
+        .bind(host)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    for (state, rejected, expected) in [
+        (Some("MASTER"), false, Some("MASTER")),
+        (None, true, Some("MASTER")),
+        (Some("future-state"), true, Some("MASTER")),
+        (Some("BACKUP"), true, Some("BACKUP")),
+        (None, false, None),
+    ] {
+        let mut report = report_body(host, 3, state);
+        if rejected {
+            report["outcome"] = json!("rejected");
+            report["refused_version"] = json!(4);
+        }
+        let (status, body) = server
+            .call(
+                Method::POST,
+                super::REPORT_PATH,
+                Some("fixture-fp"),
+                Some(report),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let actual: Option<String> =
+            sqlx::query_scalar("select vrrp_state from hosts where id = $1")
+                .bind(host)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert_eq!(actual.as_deref(), expected);
+    }
 }
 
 #[tokio::test]

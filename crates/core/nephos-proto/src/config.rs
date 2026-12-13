@@ -4,14 +4,17 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use ipnet::Ipv4Net;
 use nephos_core::ResourceId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
-use crate::version::{Compatibility, ProtocolVersion};
+use crate::version::{Compatibility, PAIR_ROUTING_VERSION, ProtocolVersion};
 
 mod firewall;
+mod snat;
 pub use firewall::{FirewallAction, FirewallProtocol, VpcFirewall, VpcFirewallRule};
+pub use snat::EgressSnat;
 
 /// The MTU every VPC VM gets from its gateway's DHCP option 26 (AD-12), and
 /// the MTU the VRF egress routes carry: VXLAN costs 50 bytes and the switch and
@@ -69,14 +72,17 @@ pub struct AgentRelease {
 }
 
 impl DesiredHostConfig {
-    /// Checks the invariants the docs state — non-empty identifiers and
-    /// interfaces, VRRP numbers in range, `/24` subnets, unique reservations and
-    /// VRRP ids — so a bad config fails at the sender, before an agent writes
-    /// half of it with nftables. It is not a policy engine: it never decides
-    /// what *should* be in the config.
+    /// Checks protocol and section invariants before a config is sent or applied.
     pub fn validate(&self) -> Result<()> {
         self.validate_vpc_firewalls()?;
         for rule in &self.nat_rules {
+            if PAIR_ROUTING_VERSION.is_newer_than(self.protocol_version)
+                && matches!(rule, NatRule::OneToOne(pair) if pair.routing.is_some())
+            {
+                return Err(ProtocolError::Inconsistent(
+                    "1:1 NAT routing requires protocol 1.2 or later",
+                ));
+            }
             rule.validate()?;
         }
         for route in &self.vrf_routes {
@@ -175,53 +181,33 @@ pub struct OneToOneNat {
     pub public_address: Ipv4Addr,
     /// The VM's address inside the VPC (`172.16.n.x`), reached through the VRF.
     pub private_address: Ipv4Addr,
-    /// Routing table id of the VPC's VRF (`vpcs.vrf_vni`, NET-01). The NAT
-    /// crosses that VRF boundary, so the per-VRF conntrack zone matters (R-01).
+    /// L3 VXLAN VNI (`vpcs.vrf_vni`, NET-01), also the conntrack zone and
+    /// routing realm. The node resolves the Linux VRF table independently.
     pub vrf_id: u32,
     /// The interface carrying the pool's VLAN, e.g. `vmbr0.40`. Per rule because
     /// more than one pool may exist on different VLANs (IP-05).
     pub public_interface: String,
+    /// Pool and VPC routing inputs, available since protocol 1.2.
+    /// The pair's routing policy requires these inputs to activate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<OneToOneRouting>,
+}
+
+/// Configured routing topology for a pseudo-public address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneToOneRouting {
+    /// The configured IPv4 pool subnet (IP-01).
+    pub pool_subnet: Ipv4Net,
+    /// The configured next hop on that subnet (IP-01).
+    pub pool_gateway: Ipv4Addr,
+    /// Every owning VPC subnet, including private subnets, as /24 network addresses.
+    pub vpc_subnets: Vec<Ipv4Addr>,
 }
 
 impl OneToOneNat {
     fn validate(&self) -> Result<()> {
         require_non_empty("public_interface", &self.public_interface)?;
         require_vrf_id(self.vrf_id)?;
-        Ok(())
-    }
-}
-
-/// SNAT for one VPC subnet leaving through the egress network (NET-04, NET-07).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EgressSnat {
-    /// The VPC the subnet belongs to (`vpcs.id`).
-    pub vpc_id: ResourceId,
-    /// The subnet that gets internet access (`subnets.id`); per subnet, because
-    /// a subnet without SNAT is private (NET-07).
-    pub subnet_id: ResourceId,
-    /// The subnet's network address (`subnets.cidr`). Subnets are always `/24`
-    /// (NET-02), so the prefix length is not sent.
-    pub subnet: Ipv4Addr,
-    /// Routing table id of the VPC's VRF (`vpcs.vrf_vni`).
-    pub vrf_id: u32,
-    /// The VRF's network device name, e.g. `vrf_labz`: what the egress guard's
-    /// `iifname` rule matches on, which `vrf_id` (the routing table id) cannot
-    /// yield. Optional on the wire — a panel that does not send it decodes as
-    /// `""`.
-    #[serde(default)]
-    pub vrf_device: String,
-    /// The address on the egress network that the subnet's traffic is rewritten
-    /// to; IPv4 today, IPv6 when the egress network is dual stack.
-    pub source_address: IpAddr,
-    /// The egress interface, e.g. `vmbr0.98`.
-    pub egress_interface: String,
-}
-
-impl EgressSnat {
-    fn validate(&self) -> Result<()> {
-        require_vrf_id(self.vrf_id)?;
-        require_subnet("subnet", self.subnet)?;
-        require_non_empty("egress_interface", &self.egress_interface)?;
         Ok(())
     }
 }

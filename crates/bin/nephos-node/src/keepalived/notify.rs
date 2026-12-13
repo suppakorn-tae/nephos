@@ -7,14 +7,13 @@
 //! file). Each (instance, event) pair therefore gets a root:root 0755 regular
 //! file with a `#!/bin/sh` shebang under [`SCRIPT_DIR`], and the conf's
 //! `notify` lines reference it by full path with the per-line `root` user.
-//! The bodies are #489's rendered bodies unchanged: the state-file write
-//! followed by the event's policy commands ([`policy`](super::policy)
-//! renders those; #490 adds to them and composes with this carrier).
+//! Each hook records the election state and reconciles the policies owned by
+//! that instance.
 
 use nephos_proto::KeepalivedInstance;
+use std::path::Path;
 
-use super::policy::EgressPolicy;
-use super::render::{MANAGED, STATE_DIR, sh_single_quoted};
+use super::render::{MANAGED, sh_single_quoted};
 
 /// Where the plane writes the notify scripts and the conf's `notify` lines
 /// reference them: the lab reference's proven directory — `ci/lab/egress.sh`
@@ -24,11 +23,10 @@ use super::render::{MANAGED, STATE_DIR, sh_single_quoted};
 /// script, and the slug encoding can never let an instance name steer the
 /// write outside this directory.
 pub const SCRIPT_DIR: &str = "/usr/local/sbin";
+// The root-owned installation used by deploy/nephos-node.service and agent updates.
+const INSTALLED_AGENT: &str = "/usr/local/bin/nephos-node";
 
-/// The notify events in the order the conf and the scripts render them: the
-/// keepalived keyword and the state word the event's script writes to
-/// [`STATE_DIR`]. The FAULT script carries no policy commands: a faulted
-/// instance neither installs nor tears anything down.
+/// The keepalived keyword and state argument for each supported event.
 pub(crate) const EVENTS: [(&str, &str); 3] = [
     ("notify_master", "MASTER"),
     ("notify_backup", "BACKUP"),
@@ -56,36 +54,27 @@ pub fn file_name(instance_name: &str, state: &str) -> String {
     format!("{}-{}.sh", slug(instance_name), state.to_ascii_lowercase())
 }
 
-/// Every notify script for `instances`, in [`EVENTS`] order per instance. The
-/// body writes the state first so the report sees the state even when a later
-/// policy command fails; the MASTER body then carries the policy install
-/// commands, the BACKUP body the teardown (#486), and the FAULT body only the
-/// state write. The bodies are exactly the strings #489 rendered into the
-/// inline `sh -c` commands, unchanged — this issue changes the carrier, not
-/// the content.
-pub fn render_scripts(
-    instances: &[KeepalivedInstance],
-    policy: &EgressPolicy,
-) -> Vec<NotifyScript> {
+pub(super) fn valid_instance_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+/// Every notify script for `instances`, in [`EVENTS`] order per instance.
+/// The agent reads accepted policy under its runtime lock when the hook runs.
+pub fn scripts(instances: &[KeepalivedInstance], state_dir: &Path) -> Vec<NotifyScript> {
+    let directory = sh_single_quoted(&state_dir.to_string_lossy());
     let mut scripts = Vec::new();
     for instance in instances {
-        for &(keyword, state) in &EVENTS {
-            let commands = match keyword {
-                "notify_master" => policy.master_commands(),
-                "notify_backup" => policy.backup_commands(),
-                _ => Vec::new(),
-            };
-            let mut body = format!(
-                "printf {state} > {STATE_DIR}/{}",
-                sh_single_quoted(&instance.name)
-            );
-            for command in commands {
-                body.push_str("; ");
-                body.push_str(&command);
-            }
+        let name = sh_single_quoted(&instance.name);
+        for (_, state) in EVENTS {
             scripts.push(NotifyScript {
                 file_name: file_name(&instance.name, state),
-                content: format!("#!/bin/sh\n# {MANAGED}\n{body}\n"),
+                content: format!(
+                    "#!/bin/sh\n# {MANAGED}\nexec '{INSTALLED_AGENT}' keepalived-pairs '{directory}' '{name}' {state}\n"
+                ),
             });
         }
     }
@@ -94,12 +83,8 @@ pub fn render_scripts(
 
 /// The file-name-safe form of an instance name: every byte outside
 /// `[A-Za-z0-9._-]` becomes `%XX` (uppercase hex; the percent sign itself is
-/// encoded, so the form is injective). An instance name reaches here
-/// unvalidated — the proto only requires it non-empty — and the same name is
-/// embedded verbatim in the conf, so without this a name could steer the
-/// write outside [`SCRIPT_DIR`] (`../`) or put two instances on one file;
-/// the encoding keeps every name recoverable and two different names on
-/// different files. The lab's `nephos_egress` is unchanged.
+/// encoded, so the form is injective). The encoding keeps this path helper
+/// safe even when called independently of the plane's name validation.
 fn slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.bytes() {

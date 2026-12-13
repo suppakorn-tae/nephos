@@ -33,12 +33,17 @@ pub enum DataPlaneError {
     /// A 1:1 NAT pair could not be bound to the host's routing topology.
     #[error(transparent)]
     NatPair(#[from] crate::egress::PairError),
+    #[error("invalid keepalived instance or interface name")]
+    KeepalivedName,
     /// Invalid VPC firewall input.
     #[error(transparent)]
     FirewallConfig(#[from] nephos_proto::ProtocolError),
     /// nft accepted the VPC firewall transaction but the loaded table differs.
     #[error("VPC firewall table did not match desired state after replace")]
     FirewallReadBack,
+    /// Keepalived policy reconciliation continued after independent failures.
+    #[error("{0}")]
+    KeepalivedPolicy(String),
     /// The section could not be rendered.
     #[error("render {section}: {source}")]
     Render {
@@ -116,6 +121,25 @@ pub trait DataPlane: Send + Sync {
         rendered: &str,
         config: &DesiredHostConfig,
     ) -> Result<(), DataPlaneError>;
+}
+
+/// Apply the plan in order, keeping the previous keepalived policy if NAT
+/// could not load its new guard. Independent sections still get their turn.
+pub fn apply_plan(
+    dataplane: &impl DataPlane,
+    config: &DesiredHostConfig,
+    sections: impl IntoIterator<Item = ConfigSection>,
+) -> impl Iterator<Item = (ConfigSection, Result<(), DataPlaneError>)> {
+    let mut nat_failed = false;
+    sections.into_iter().filter_map(move |section| {
+        if section == ConfigSection::Keepalived && nat_failed {
+            return None;
+        }
+        let result =
+            render(config, section).and_then(|wanted| dataplane.apply(section, &wanted, config));
+        nat_failed |= section == ConfigSection::NatRules && result.is_err();
+        Some((section, result))
+    })
 }
 
 /// Renders each section into a file under the state directory. The commands

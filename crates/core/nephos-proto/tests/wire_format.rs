@@ -44,6 +44,7 @@ fn config() -> DesiredHostConfig {
                 private_address: Ipv4Addr::new(172, 16, 7, 5),
                 vrf_id: 7,
                 public_interface: "vmbr0.40".to_owned(),
+                routing: None,
             }),
             NatRule::EgressSnat(EgressSnat {
                 vpc_id: id(4),
@@ -197,7 +198,7 @@ fn rejected_report() -> AgentReport {
 const ENROLMENT_REQUEST_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "token": "nephos-join-example",
   "hostname": "node-1",
@@ -209,7 +210,7 @@ const ENROLMENT_REQUEST_JSON: &str = r#"{
 const ENROLMENT_RESPONSE_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "panel_url": "https://cloud.example.com",
   "host_id": "01936f8a-0000-7000-8000-000000000003",
@@ -220,7 +221,7 @@ const ENROLMENT_RESPONSE_JSON: &str = r#"{
 const CONFIG_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "host_id": "01936f8a-0000-7000-8000-000000000001",
   "version": 7,
@@ -299,7 +300,7 @@ const CONFIG_JSON: &str = r#"{
 const REPORT_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "host_id": "01936f8a-0000-7000-8000-000000000001",
   "agent_version": "0.0.0",
@@ -345,7 +346,7 @@ const REPORT_JSON: &str = r#"{
 const REJECTED_REPORT_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "host_id": "01936f8a-0000-7000-8000-000000000001",
   "agent_version": "0.0.0",
@@ -391,14 +392,14 @@ const REJECTED_REPORT_JSON: &str = r#"{
 const MESSAGE_REJECTED_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "received_version": {
     "major": 2,
     "minor": 0
   },
   "reason": "unknown_major",
-  "detail": "this panel speaks protocol 1.1"
+  "detail": "this panel speaks protocol 1.2"
 }"#;
 
 /// Wraps a pinned-JSON test: the fixture serializes to exactly `expected`, and
@@ -506,7 +507,7 @@ fn message_rejected_wire_format_is_stable() {
         protocol_version: PROTOCOL_VERSION,
         received_version: ProtocolVersion::new(2, 0),
         reason: RejectReason::UnknownMajor,
-        detail: "this panel speaks protocol 1.1".to_owned(),
+        detail: "this panel speaks protocol 1.2".to_owned(),
     };
     rejected.validate().expect("valid rejection");
     assert_pinned(&rejected, MESSAGE_REJECTED_JSON, "MessageRejected");
@@ -554,13 +555,13 @@ fn a_newer_minor_config_decodes_but_is_not_applied() {
     let error = config
         .check_supported_by(PROTOCOL_VERSION)
         .expect_err("must be refused");
-    assert!(matches!(
+    assert_eq!(
         error,
         ProtocolError::UnsupportedVersion {
-            needed: ProtocolVersion { major: 1, minor: 4 },
-            supported: ProtocolVersion { major: 1, minor: 1 },
+            needed: ProtocolVersion::new(1, 4),
+            supported: PROTOCOL_VERSION,
         }
-    ));
+    );
 
     // An agent at the config's minor, or ahead of it, applies the config; one
     // behind it does not.
@@ -660,13 +661,14 @@ fn a_rule_kind_this_build_does_not_know_is_refused_not_guessed() {
     // Rule 2/4, config side: a new NatRule kind is not degradable — an agent must
     // not skip a rule it cannot apply, so the whole config is refused.
     let mut value: serde_json::Value = serde_json::from_str(CONFIG_JSON).expect("JSON");
-    value["protocol_version"]["minor"] = 2.into();
+    let newer = ProtocolVersion::new(PROTOCOL_VERSION.major, PROTOCOL_VERSION.minor + 1);
+    value["protocol_version"]["minor"] = newer.minor.into();
     value["nat_rules"][0]["type"] = "port_forward".into();
     let body = serde_json::to_vec(&value).expect("bytes");
 
     let rejected = decode::<DesiredHostConfig>(&body, PROTOCOL_VERSION).expect_err("refused");
     assert_eq!(rejected.reason, RejectReason::UnsupportedMinor);
-    assert_eq!(rejected.received_version, ProtocolVersion::new(1, 2));
+    assert_eq!(rejected.received_version, newer);
     rejected.validate().expect("a valid rejection");
 
     // The same breakage in a minor this build implements is malformed, not "new".

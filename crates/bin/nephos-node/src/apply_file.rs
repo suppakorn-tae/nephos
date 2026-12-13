@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 use nephos_proto::{ConfigSection, DesiredHostConfig};
 
-use crate::dataplane::{DataPlane, DataPlaneError, SECTIONS, render, section_name};
+use crate::dataplane::{DataPlane, DataPlaneError, SECTIONS, apply_plan, render, section_name};
 
 /// What one apply-file run did.
 #[derive(Debug)]
@@ -60,9 +60,7 @@ pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileO
 
     let mut changed = Vec::new();
     let mut errors = Vec::new();
-    for section in plan {
-        let result =
-            render(&config, section).and_then(|wanted| dataplane.apply(section, &wanted, &config));
+    for (section, result) in apply_plan(dataplane, &config, plan) {
         match result {
             Ok(()) => changed.push(section),
             Err(error) => errors.push((section, error)),
@@ -160,7 +158,19 @@ mod tests {
             args: &[&str],
             stdin: Option<&[u8]>,
         ) -> Result<Output, HostError> {
-            self.0.run(program, args, stdin)
+            match (program, args) {
+                (
+                    "ip",
+                    ["-4", "-j", "-d", "-N", "rule", "show"]
+                    | ["-4", "-j", "-d", "-N", "route", "show", "table", "all"]
+                    | ["-j", "-d", "link", "show", "type", "vrf"]
+                    | ["-4", "-j", "addr", "show"],
+                ) => Ok(Output {
+                    stdout: "[]".to_owned(),
+                    ..ok()?
+                }),
+                _ => self.0.run(program, args, stdin),
+            }
         }
     }
 
@@ -199,10 +209,10 @@ mod tests {
         let recorder = Arc::new(Recording::new(rendered.clone()));
         // The commands the chain runs for CONFIG on a fresh state dir, in
         // order: the IPv4 forwarding prerequisite (the config has nat_rules),
-        // nft check + load, the keepalived script-user check + conf test +
-        // reload (#484). The route plane installs nothing (#486), so no `ip`
-        // command runs in the first pass. No gateways, so no `pct` command
-        // runs at all. The last two responses are the second run's read-only
+        // nft check + load, the keepalived policy inventory, script-user
+        // check, conf test and reload (#484). The route plane installs
+        // nothing (#486), and the config has no gateways. The last two
+        // responses are the second run's read-only
         // checks: the nephos table still exists, and the VRF table holds only
         // the SDN's BGP steering default — which the route plane must not
         // delete or even plan a change over.

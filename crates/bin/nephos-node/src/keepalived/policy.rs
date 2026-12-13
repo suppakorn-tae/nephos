@@ -1,116 +1,48 @@
-//! The egress policy route the keepalived notify scripts install (#486), and
-//! the gateway-ARP exemption that keeps it from breaking the gateway's ARP
-//! (#490).
-//!
-//! The lab reference (`ci/lab/egress.sh`) proved the shape: on MASTER, an
-//! `ip rule` at preference 900 sends every VPC subnet's traffic into a private
-//! routing table (98) whose default goes out the egress interface — so the VIP
-//! and the egress path move together. On BACKUP the rule is torn down and the
-//! VPC's traffic rides the SDN's BGP steering in the VRF table instead. Rule
-//! 900 also matches the ARP requests VPC senders make, though: without an
-//! exemption below it, the kernel's ARP locality check enters table 98 first
-//! for the node's own VPC gateway address and stops answering ARP for it
-//! (#490) — the reference prevents that with `ip rule add pref 850 to
-//! <vpc-gateway> lookup <vrf-table>`, which both scripts install. This module
-//! derives those commands from the config and renders them into the notify
-//! scripts; [`super::render_conf`] embeds them.
+//! Reconciles the subnet SNAT routing table and the gateway ARP exemptions (#486, #490).
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use nephos_proto::{DesiredHostConfig, NatRule};
+use nephos_proto::{DesiredHostConfig, KeepalivedInstance, NatRule};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use super::render::sh_single_quoted;
+use crate::dataplane::DataPlaneError;
+use crate::egress::pairs::{PairError, safe_name};
+use crate::host::{Host, run_ok};
 
-/// The routing table the egress policy route lives in, and the `ip rule`'s
-/// lookup target. The number mirrors the lab reference's proven value
-/// (`ci/lab/egress.sh`, table 98) and is deliberately **not** the VRRP
-/// `virtual_router_id` — also 98 in the lab, by coincidence: the two live in
-/// different namespaces (a routing table id vs. a VRRP id), and coupling them
-/// would break any host whose VRRP ids are renumbered. The table is
-/// agent-private: BGP/SDN routes live in the VRF table (e.g. 1001) and the
-/// main table, never here, so flushing it cannot delete a route the agent does
-/// not own (#486).
-pub const EGRESS_TABLE: u32 = 98;
+use super::pair_policy::{Entry, Inventory, Kind, policy_result};
 
-/// The preference of the `ip rule` that points VPC traffic at [`EGRESS_TABLE`].
-/// A lower preference is evaluated first, so 900 wins over the kernel's VRF
-/// (`l3mdev`) rules (preference 1000) on the MASTER: the VPC's traffic follows
-/// the policy route instead of the VRF table's BGP steering. With the rule
-/// absent (BACKUP), the l3mdev rules take over and steering works as before.
-pub const EGRESS_RULE_PREF: u32 = 900;
+const TABLE: &str = "98";
+const PROTOCOL: &str = "243";
 
-/// The preference of the gateway-ARP exemption rule (#490), below
-/// [`EGRESS_RULE_PREF`]: rule 900 matches an ARP request by its sender (a VPC
-/// address), so without the exemption the kernel's ARP locality check for the
-/// node's own VPC gateway address enters table 98 first, finds a non-local
-/// match, and MASTER stops answering ARP for the gateway — container-to-
-/// gateway pings and same-subnet traffic die. A lower preference is evaluated
-/// first, so the gateway's lookups resolve in the VRF table (which carries the
-/// `local` route for the gateway) instead; container-to-container traffic still
-/// matches table 98. The value mirrors the lab reference's proven pref 850
-/// (`ci/lab/egress.sh`). The reference keeps the rule alive on BACKUP too —
-/// ARP reachability of the gateway does not depend on which node owns the
-/// egress VIP — so both scripts install it.
-pub const GATEWAY_EXEMPT_RULE_PREF: u32 = 850;
-
-/// VPC subnets are always /24 (NET-02): the mask is not sent on the wire, so
-/// the prefix length is fixed here.
-const VPC_PREFIX: u8 = 24;
-
-/// The egress VLAN's connected network: the /24 that holds the VRF route's
-/// source address (the reference's `198.51.100.11` gives `198.51.100.0/24`).
-/// The connected route makes the default's next hop reachable inside the
-/// policy table, exactly as the reference's master script installs it.
-const EGRESS_PREFIX: u8 = 24;
-
-/// One egress next hop in the policy table: the default's gateway and the
-/// connected network beside it, on one interface.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Egress {
-    /// The default route's next hop on the egress network.
-    via: Ipv4Addr,
-    /// The egress interface, e.g. `vmbr1.98`.
-    dev: String,
-    /// The /24 network address of the VRF route's source address.
-    net: Ipv4Addr,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Subnet {
+    vip: Ipv4Addr,
+    interface: String,
+    network: Ipv4Addr,
+    vrf: String,
+    gateway: Ipv4Addr,
+    egress_device: String,
+    egress_network: Ipv4Addr,
 }
 
-/// The egress policy derived from a config: what the notify scripts install on
-/// MASTER and tear down on BACKUP. A host without egress sections derives an
-/// empty policy, and the scripts then only tear down — a config that drops
-/// every egress section still cleans up after itself.
-///
-/// The derivation assumes one egress group per host (as the lab has): every
-/// VPC's VRF route shares the same gateway and egress interface, and the
-/// per-egress routes below are deduplicated, so several VPCs on one egress
-/// network install the connected route and the default exactly once.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EgressPolicy {
-    /// One `(subnet, VRF device)` pair per VPC that has both an SNAT rule and
-    /// a VRF egress route, sorted for a stable render.
-    vpc_routes: Vec<(Ipv4Addr, String)>,
-    /// The deduplicated egress next hops, sorted for a stable render.
-    egresses: Vec<Egress>,
-}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct EgressPolicy(Vec<Subnet>);
 
-/// Derives the [`EgressPolicy`] from the whole config: the VPC subnet and its
-/// VRF device from the `EgressSnat` rule, the gateway, egress interface and
-/// connected network from the same VPC's `VrfEgressRoute` (joined on `vpc_id`).
-///
-/// A rule is skipped — nothing installed for it — when it has no VRF device
-/// (a panel that does not send one decodes as `""`), when its VPC has no VRF
-/// egress route, or when the route's addresses are not IPv4: table 98 is an
-/// IPv4 table, and a policy route without a usable default would blackhole
-/// VPC traffic instead of falling back to steering.
-pub fn derive(config: &DesiredHostConfig) -> EgressPolicy {
-    let mut vpc_routes = BTreeSet::new();
-    let mut egresses = BTreeSet::new();
+pub(super) fn derive(config: &DesiredHostConfig, instances: &[KeepalivedInstance]) -> EgressPolicy {
+    let mut subnets = BTreeSet::new();
     for rule in &config.nat_rules {
         let NatRule::EgressSnat(snat) = rule else {
             continue;
         };
-        if snat.vrf_device.is_empty() {
+        let IpAddr::V4(vip) = snat.source_address else {
+            continue;
+        };
+        let owners = instances.iter().filter(|instance| {
+            instance.interface == snat.egress_interface && instance.virtual_addresses.contains(&vip)
+        });
+        if !safe_name(&snat.vrf_device) || owners.count() != 1 {
             continue;
         }
         let Some(route) = config
@@ -120,140 +52,281 @@ pub fn derive(config: &DesiredHostConfig) -> EgressPolicy {
         else {
             continue;
         };
-        let (IpAddr::V4(via), IpAddr::V4(source)) = (route.default_via, route.source_address)
+        let (IpAddr::V4(gateway), IpAddr::V4(source)) = (route.default_via, route.source_address)
         else {
             continue;
         };
-        vpc_routes.insert((snat.subnet, snat.vrf_device.clone()));
-        egresses.insert(Egress {
-            via,
-            dev: route.egress_interface.clone(),
-            net: network_of(source, EGRESS_PREFIX),
+        if !safe_name(&route.egress_interface) {
+            continue;
+        }
+        let [a, b, c, _] = source.octets();
+        subnets.insert(Subnet {
+            vip,
+            interface: snat.egress_interface.clone(),
+            network: snat.subnet,
+            vrf: snat.vrf_device.clone(),
+            gateway,
+            egress_device: route.egress_interface.clone(),
+            egress_network: Ipv4Addr::new(a, b, c, 0),
         });
     }
-    EgressPolicy {
-        vpc_routes: vpc_routes.into_iter().collect(),
-        egresses: egresses.into_iter().collect(),
+    EgressPolicy(subnets.into_iter().collect())
+}
+
+#[derive(Default)]
+struct Plan {
+    routes: Vec<Entry>,
+    exemptions: Vec<Entry>,
+    lookups: Vec<Entry>,
+}
+
+impl Plan {
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.routes
+            .iter()
+            .chain(&self.exemptions)
+            .chain(&self.lookups)
     }
 }
 
 impl EgressPolicy {
-    /// The commands the MASTER notify script runs after writing its state file:
-    /// tear any previous policy down, then rebuild it. Safe on every election
-    /// flip: the teardown runs first, the subnet routes are `replace`, the
-    /// gateway-ARP exemption goes in **before** rule 900, and the `ip rule` is
-    /// added last — a failure mid-way leaves no rule pointing at a half-built
-    /// table, so VPC traffic falls back to the main table's BGP steering
-    /// instead of blackholing, and a script that dies between the exemption and
-    /// rule 900 leaves 850 without 900 — harmless, while the reverse (900
-    /// without 850) is the ARP gap (#490). The order mirrors the reference's
-    /// master script.
-    pub fn master_commands(&self) -> Vec<String> {
-        let mut commands = self.teardown_commands();
-        for (subnet, dev) in &self.vpc_routes {
-            let dev = sh_single_quoted(dev);
-            commands.push(format!(
-                "ip route replace {subnet}/{VPC_PREFIX} dev {dev} table {EGRESS_TABLE} || exit 1"
-            ));
-        }
-        for egress in &self.egresses {
-            let dev = sh_single_quoted(&egress.dev);
-            commands.push(format!(
-                "ip route add {}/{EGRESS_PREFIX} dev {dev} scope link table {EGRESS_TABLE} || exit 1",
-                egress.net,
-            ));
-        }
-        for egress in &self.egresses {
-            let dev = sh_single_quoted(&egress.dev);
-            commands.push(format!(
-                "ip route add default via {} dev {dev} table {EGRESS_TABLE} || exit 1",
-                egress.via,
-            ));
-        }
-        commands.extend(self.exemption_commands());
-        for (subnet, _) in &self.vpc_routes {
-            commands.push(format!(
-                "ip rule add pref {EGRESS_RULE_PREF} from {subnet}/{VPC_PREFIX} lookup {EGRESS_TABLE} || exit 1"
-            ));
-        }
-        commands
+    fn live_lookup(&self, live: &Inventory, network: Ipv4Addr) -> bool {
+        self.0
+            .iter()
+            .any(|subnet| subnet.network == network && live.holds(&subnet.interface, subnet.vip))
     }
 
-    /// The commands the BACKUP notify script runs after writing its state
-    /// file: reassert the gateway-ARP exemption first — ARP reachability of the
-    /// gateway is independent of which node owns the egress VIP, and the
-    /// reference keeps pref 850 alive on backup too (#490) — then tear the
-    /// policy down and leave egress to the SDN's BGP steering in the VRF table.
-    /// The teardown is best-effort (`|| true`) — there is nothing to fail on a
-    /// node that was never MASTER.
-    pub fn backup_commands(&self) -> Vec<String> {
-        let mut commands = self.exemption_commands();
-        commands.extend(self.teardown_commands());
-        commands
+    pub(super) fn withdraw_lost(
+        &self,
+        host: &impl Host,
+        live: &mut Inventory,
+        instance: Option<&KeepalivedInstance>,
+    ) -> Vec<DataPlaneError> {
+        let mut entries = Vec::new();
+        for subnet in &self.0 {
+            if instance.is_none_or(|owner| {
+                owner.interface == subnet.interface && owner.virtual_addresses.contains(&subnet.vip)
+            }) && !self.live_lookup(live, subnet.network)
+            {
+                let lookup = lookup(subnet.network);
+                push_unique(&mut entries, lookup.legacy());
+                push_unique(&mut entries, lookup);
+            }
+        }
+        entries
+            .iter()
+            .filter_map(|entry| live.remove(host, entry).err().map(Into::into))
+            .collect()
     }
 
-    /// The gateway-ARP exemption (#490): one best-effort `del` of a previous
-    /// pref-850 rule, then one block per VPC route that (re)installs it —
-    /// idempotent on every election flip, like the rest of the policy.
-    ///
-    /// A block discovers the gateway at election time — the node's own address
-    /// inside the VPC subnet, filtered out of `ip -4 -o addr show` by the
-    /// configured subnet (the anycast gateway; the config carries no gateway
-    /// address, and `.1` is a convention, not config) — reads the VRF's table
-    /// id dynamically, and adds `ip rule pref 850 to <gateway> lookup
-    /// <vrf-table>`. A host with no address in the subnet logs and skips: a
-    /// node that does not host the gateway has no local ARP to protect. A VRF
-    /// whose table cannot be read fails the script loudly (the reference's
-    /// behaviour) rather than skipping silently.
-    ///
-    /// With no VPC routes there is no exemption and nothing to reassert, so the
-    /// notify scripts stay pure teardown.
-    fn exemption_commands(&self) -> Vec<String> {
-        if self.vpc_routes.is_empty() {
-            return Vec::new();
+    fn legacy(&self, plan: &Plan) -> Vec<(bool, Entry)> {
+        let mut entries = Vec::new();
+        for subnet in &self.0 {
+            push_unique(&mut entries, lookup(subnet.network).legacy());
         }
-        // The blocks carry their own single quotes as shell syntax (the awk
-        // programs, the `case` pattern). The file carrier (notify.rs) joins
-        // command bodies VERBATIM into a root-owned `#!/bin/sh` file, so each
-        // block is pushed as the raw shell command it must run as — the
-        // conf-era `sh_single_quoted` escaping must NOT be applied here: its
-        // `'\''` sequences exist only for keepalived's conf splitter to
-        // resolve, and in a raw file body they reach the shell literally and
-        // break it ("Unterminated quoted string"). The config's subnet and
-        // VRF device interpolate raw, exactly as #489's commands effectively
-        // do for every value the panel can carry (interface names exclude
-        // `'`; subnets are dotted quads — #489's per-part escaping is the
-        // identity for those values, raw-vs-escaped byte-identical). `$`
-        // appears only in the shell syntax for the runtime-discovered values
-        // (the gateway, the table id); no config value reaches the shell
-        // through a variable.
-        let mut commands = vec![format!(
-            "ip rule del pref {GATEWAY_EXEMPT_RULE_PREF} 2>/dev/null || true"
-        )];
-        for (subnet, dev) in &self.vpc_routes {
-            let raw = format!(
-                "gw=$(ip -4 -o addr show to {subnet}/{VPC_PREFIX} | awk 'NR==1 {{ print $4 }}' | cut -d/ -f1); \
-                 if [ -n \"$gw\" ]; then \
-                 t=$(ip vrf show {dev} | awk '{{ print $2 }}'); \
-                 case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for {dev}\" >&2; exit 1;; esac; \
-                 ip rule add pref {GATEWAY_EXEMPT_RULE_PREF} to \"$gw\" lookup \"$t\" || exit 1; \
-                 else echo \"gateway ARP exemption skipped: no local address in {subnet}/{VPC_PREFIX}\" >&2; fi"
-            );
-            commands.push(raw);
+        let mut legacy: Vec<_> = entries.into_iter().map(|entry| (true, entry)).collect();
+        legacy.extend(plan.exemptions.iter().map(|entry| (false, entry.legacy())));
+        let mut routes = Vec::new();
+        for subnet in &self.0 {
+            for route in [
+                connected(subnet.network, &subnet.vrf),
+                connected(subnet.egress_network, &subnet.egress_device),
+                default_route(subnet.gateway, &subnet.egress_device),
+            ] {
+                push_unique(&mut routes, route.legacy());
+            }
         }
-        commands
+        legacy.extend(routes.into_iter().map(|entry| (false, entry)));
+        legacy
     }
 
-    fn teardown_commands(&self) -> Vec<String> {
-        vec![
-            format!("ip rule del pref {EGRESS_RULE_PREF} 2>/dev/null || true"),
-            format!("ip route flush table {EGRESS_TABLE} 2>/dev/null || true"),
-        ]
+    fn plan(&self, host: &impl Host, live: &Inventory) -> (Plan, Vec<DataPlaneError>) {
+        let mut plan = Plan::default();
+        let mut errors = Vec::new();
+        let mut links = Vec::new();
+        let mut defaults = Vec::new();
+        for subnet in &self.0 {
+            if let Some(address) = live.gateway(subnet.network) {
+                match vrf_table(host, &subnet.vrf) {
+                    Ok(table) => push_unique(&mut plan.exemptions, exemption(address, table)),
+                    Err(error) => {
+                        errors.push(error.into());
+                        continue;
+                    }
+                }
+            } else {
+                tracing::debug!(subnet = %subnet.network, "gateway ARP exemption skipped: no local address");
+            }
+            if live.holds(&subnet.interface, subnet.vip) {
+                push_unique(&mut plan.routes, connected(subnet.network, &subnet.vrf));
+                push_unique(
+                    &mut links,
+                    connected(subnet.egress_network, &subnet.egress_device),
+                );
+                push_unique(
+                    &mut defaults,
+                    default_route(subnet.gateway, &subnet.egress_device),
+                );
+                push_unique(&mut plan.lookups, lookup(subnet.network));
+            }
+        }
+        plan.routes.extend(links);
+        plan.routes.extend(defaults);
+        (plan, errors)
+    }
+
+    pub(super) fn current(&self, host: &impl Host, live: &Inventory) -> bool {
+        let (plan, errors) = self.plan(host, live);
+        errors.is_empty()
+            && plan.entries().all(|entry| live.has(entry))
+            && self
+                .legacy(&plan)
+                .iter()
+                .all(|(_, entry)| !live.contains(entry))
+            && managed(live)
+                .iter()
+                .all(|entry| plan.entries().any(|wanted| wanted == entry))
+    }
+
+    pub(super) fn reconcile(
+        &self,
+        host: &impl Host,
+        live: &mut Inventory,
+    ) -> Result<(), DataPlaneError> {
+        let (plan, mut errors) = self.plan(host, live);
+        // Remove lookups before changing the routes or exemptions they depend on.
+        let ready = plan
+            .routes
+            .iter()
+            .chain(&plan.exemptions)
+            .all(|entry| live.has(entry));
+        let mut lookup_failed = false;
+        let mut entries = self.legacy(&plan);
+        entries.extend(managed(live).into_iter().map(|entry| {
+            let lookup = live
+                .rules
+                .iter()
+                .any(|row| row["priority"] == 900 && entry.matches(row));
+            (lookup, entry)
+        }));
+        entries.sort_by_key(|(lookup, _)| !lookup);
+        for (lookup, entry) in entries {
+            let keep = plan.entries().any(|wanted| *wanted == entry);
+            if lookup_failed && !lookup {
+                // A surviving lookup can still use the shared routes and exemptions.
+                continue;
+            }
+            if (!keep || (lookup && !ready))
+                && let Err(error) = live.remove(host, &entry)
+            {
+                lookup_failed |= lookup;
+                errors.push(error.into());
+            }
+        }
+        if lookup_failed {
+            return policy_result(errors);
+        }
+        for entry in plan.routes.iter().chain(&plan.exemptions) {
+            if let Err(error) = live.add(host, entry) {
+                errors.push(error.into());
+            }
+        }
+        if errors.is_empty() {
+            for entry in &plan.lookups {
+                if let Err(error) = live.add(host, entry) {
+                    errors.push(error.into());
+                }
+            }
+        }
+        policy_result(errors)
     }
 }
 
-/// The network address of `addr` under a `/prefix` mask.
-fn network_of(addr: Ipv4Addr, prefix: u8) -> Ipv4Addr {
-    let mask = u32::MAX << (32 - prefix);
-    Ipv4Addr::from(u32::from(addr) & mask)
+fn push_unique(entries: &mut Vec<Entry>, entry: Entry) {
+    if !entries.contains(&entry) {
+        entries.push(entry);
+    }
+}
+
+fn vrf_table(host: &impl Host, device: &str) -> Result<u32, PairError> {
+    let output = run_ok(host, "ip", &["vrf", "show", device], None)?;
+    let mut fields = output.stdout.split_whitespace();
+    if let (Some(name), Some(id), None) = (fields.next(), fields.next(), fields.next())
+        && name == device
+        && let Ok(table) = id.parse::<u32>()
+        && !matches!(table, 0 | 253..=255)
+    {
+        return Ok(table);
+    }
+    Err(PairError::Policy(format!("no routing table for {device}")))
+}
+
+fn lookup(network: Ipv4Addr) -> Entry {
+    Entry::tagged(
+        Kind::Rule,
+        format!("pref 900 from {network}/24 lookup {TABLE}"),
+        json!({"priority":900,"src":network,"srclen":24,"table":TABLE}),
+        PROTOCOL,
+    )
+}
+
+fn exemption(address: Ipv4Addr, table: u32) -> Entry {
+    Entry::tagged(
+        Kind::Rule,
+        format!("pref 850 to {address}/32 lookup {table}"),
+        json!({"priority":850,"src":"all","dst":address,"table":table.to_string()}),
+        PROTOCOL,
+    )
+}
+
+fn connected(network: Ipv4Addr, device: &str) -> Entry {
+    let dst = format!("{network}/24");
+    Entry::tagged(
+        Kind::Route,
+        format!("{dst} dev {device} scope link table {TABLE}"),
+        json!({"type":"1","dst":dst,"table":TABLE,"scope":"253","dev":device}),
+        PROTOCOL,
+    )
+}
+
+fn default_route(gateway: Ipv4Addr, device: &str) -> Entry {
+    Entry::tagged(
+        Kind::Route,
+        format!("default via {gateway} dev {device} table {TABLE}"),
+        json!({"type":"1","dst":"default","table":TABLE,"scope":"0","dev":device,"gateway":gateway}),
+        PROTOCOL,
+    )
+}
+
+fn managed(live: &Inventory) -> Vec<Entry> {
+    let mut rules: Vec<_> = live.rules.iter().filter_map(managed_rule).collect();
+    // Policy lookups must go before their dependencies.
+    rules.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+    rules
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .chain(live.routes.iter().filter_map(managed_route))
+        .collect()
+}
+
+fn managed_rule(row: &Value) -> Option<(u64, Entry)> {
+    let priority = row["priority"].as_u64()?;
+    let entry = match priority {
+        900 => lookup(row["src"].as_str()?.parse().ok()?),
+        850 => exemption(
+            row["dst"].as_str()?.parse().ok()?,
+            row["table"].as_str()?.parse().ok()?,
+        ),
+        _ => return None,
+    };
+    entry.matches(row).then_some((priority, entry))
+}
+
+fn managed_route(row: &Value) -> Option<Entry> {
+    let device = row["dev"].as_str().filter(|dev| safe_name(dev))?;
+    let entry = match row["dst"].as_str()? {
+        "default" => default_route(row["gateway"].as_str()?.parse().ok()?, device),
+        prefix => connected(prefix.strip_suffix("/24")?.parse().ok()?, device),
+    };
+    entry.matches(row).then_some(entry)
 }

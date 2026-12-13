@@ -8,7 +8,7 @@ use nephos_proto::{
 };
 use tracing::{info, warn};
 
-use crate::dataplane::{DataPlane, SECTIONS, render, section_name};
+use crate::dataplane::{DataPlane, SECTIONS, apply_plan, render, section_name};
 use crate::keepalived::{STATE_DIR, state::read_states};
 use crate::panel::Panel;
 use crate::state::{StateDir, StateError};
@@ -145,13 +145,15 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
 
         let mut changed = Vec::new();
         let mut messages = Vec::new();
-        for change in &plan {
-            let result = render(&config, change.section)
-                .and_then(|wanted| self.dataplane.apply(change.section, &wanted, &config));
+        for (section, result) in apply_plan(
+            &self.dataplane,
+            &config,
+            plan.iter().map(|change| change.section),
+        ) {
             match result {
-                Ok(()) => changed.push(change.section),
+                Ok(()) => changed.push(section),
                 Err(error) => messages.push(ApplyMessage {
-                    section: change.section,
+                    section,
                     severity: Severity::Error,
                     resource_id: None,
                     message: error.to_string(),
