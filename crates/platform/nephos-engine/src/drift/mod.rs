@@ -83,8 +83,10 @@ pub trait ProxmoxSource: Send + Sync {
     /// All Nephos-managed VMs in the pool (tagged, in-range VMID).
     /// Non-Nephos guests are never returned.
     async fn list_vms(&self) -> Result<Vec<VmSummary>>;
-    /// Zones whose IDs match the Nephos SDN ownership rule.
-    async fn list_zones(&self) -> Result<Vec<Zone>>;
+    /// Applied zones whose IDs match the Nephos SDN ownership rule.
+    async fn list_running_zones(&self) -> Result<Vec<Zone>>;
+    /// Whether an owned zone would be visible to the current token.
+    async fn can_list_zone(&self, id: &str) -> Result<bool>;
 }
 
 #[async_trait]
@@ -93,8 +95,12 @@ impl ProxmoxSource for pve_client::PveClient {
         self.list_vms().await.map_err(Error::Proxmox)
     }
 
-    async fn list_zones(&self) -> Result<Vec<Zone>> {
-        self.list_zones().await.map_err(Error::Proxmox)
+    async fn list_running_zones(&self) -> Result<Vec<Zone>> {
+        self.list_running_zones().await.map_err(Error::Proxmox)
+    }
+
+    async fn can_list_zone(&self, id: &str) -> Result<bool> {
+        self.can_list_zone(id).await.map_err(Error::Proxmox)
     }
 }
 

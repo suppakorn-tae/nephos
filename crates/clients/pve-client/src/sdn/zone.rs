@@ -1,8 +1,10 @@
 //! Wire types and creation parameters for Proxmox SDN zones.
 
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::names::{self, Form, flex_u32, split_list};
+use super::names::{self, Form, VNI_MAX, flex_bool, flex_u32, split_list};
+use crate::client::PveClient;
 use crate::error::{Error, Result};
 
 /// What to create for a VPC: an `evpn` zone with its own VRF.
@@ -41,6 +43,34 @@ pub struct Zone {
     pub exit_node_primary: Option<String>,
     /// Nodes the zone spans. Empty means every node.
     pub nodes: Vec<String>,
+    /// Other settings supported by the EVPN zone plugin.
+    pub settings: ZoneSettings,
+}
+
+/// Optional zone overrides, with absent values left to Proxmox defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ZoneSettings {
+    pub ipam: Option<String>,
+    #[serde(default, deserialize_with = "flex_u32")]
+    pub mtu: Option<u32>,
+    pub rt_import: Option<String>,
+    pub rt_export: Option<String>,
+    pub dns: Option<String>,
+    pub reversedns: Option<String>,
+    pub dnszone: Option<String>,
+    #[serde(default)]
+    pub secondary_controllers: Vec<String>,
+    #[serde(default, deserialize_with = "flex_u32")]
+    pub vxlan_port: Option<u32>,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub advertise_subnets: bool,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub disable_arp_nd_suppression: bool,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub exitnodes_local_routing: bool,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub bridge_disable_mac_learning: bool,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +85,8 @@ struct ZoneRaw {
     #[serde(rename = "exitnodes-primary")]
     exit_node_primary: Option<String>,
     nodes: Option<String>,
+    #[serde(flatten)]
+    settings: ZoneSettings,
 }
 
 impl From<ZoneRaw> for Zone {
@@ -67,7 +99,48 @@ impl From<ZoneRaw> for Zone {
             exit_nodes: split_list(r.exitnodes.as_deref()),
             exit_node_primary: r.exit_node_primary,
             nodes: split_list(r.nodes.as_deref()),
+            settings: r.settings,
         }
+    }
+}
+
+impl Zone {
+    /// A partial row proves presence but cannot establish configuration drift.
+    pub fn has_required_fields(&self) -> bool {
+        !self.kind.is_empty()
+            && (self.kind != "evpn"
+                || (self.controller.as_ref().is_some_and(|id| !id.is_empty())
+                    && self
+                        .vrf_vxlan
+                        .is_some_and(|vni| (1..=VNI_MAX).contains(&vni))))
+    }
+}
+
+impl PveClient {
+    /// List the applied Nephos zones, including zones with pending edits or removal.
+    pub async fn list_running_zones(&self) -> Result<Vec<Zone>> {
+        let zones: Vec<Zone> = self
+            .get(&["cluster", "sdn", "zones"], &[("running", "1".into())])
+            .await?;
+        Ok(zones
+            .into_iter()
+            .filter(|z| names::is_zone(&z.id))
+            .collect())
+    }
+
+    /// Whether a zone would be visible in listings to the current token.
+    pub async fn can_list_zone(&self, id: &str) -> Result<bool> {
+        names::owned_zone(id)?;
+        let path = format!("/sdn/zones/{id}");
+        let permissions: Value = self
+            .get(&["access", "permissions"], &[("path", path.clone())])
+            .await?;
+        // A privilege's value is a propagation flag. A local grant suffices
+        // at this exact path, including when the response represents it as 0.
+        Ok(["SDN.Audit", "SDN.Allocate"].iter().any(|privilege| {
+            let grant = &permissions[&path][*privilege];
+            grant.is_boolean() || matches!(grant.as_u64(), Some(0 | 1))
+        }))
     }
 }
 

@@ -25,7 +25,7 @@ pub use self::names::{GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, VNI_MA
 use crate::client::PveClient;
 use crate::error::{Error, GuardViolation, Result};
 use crate::task::Upid;
-pub use zone::{Zone, ZoneSpec};
+pub use zone::{Zone, ZoneSettings, ZoneSpec};
 
 /// What to create for a subnet's VNet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +174,7 @@ impl PveClient {
         self.get(&["cluster", "sdn", "zones"], &[]).await
     }
 
-    /// The Nephos zones (foreign zones are dropped, ISO-01).
+    /// Configured Nephos zones, including staged changes (ISO-01).
     pub async fn list_zones(&self) -> Result<Vec<Zone>> {
         Ok(self
             .all_zones()

@@ -101,6 +101,7 @@ impl FakeSdn {
             exit_nodes: spec.exit_nodes,
             exit_node_primary: spec.exit_node_primary,
             nodes: spec.nodes,
+            settings: Default::default(),
         });
         self
     }
@@ -125,6 +126,7 @@ impl SdnClient for FakeSdn {
                 exit_nodes: spec.exit_nodes.clone(),
                 exit_node_primary: spec.exit_node_primary.clone(),
                 nodes: spec.nodes.clone(),
+                settings: Default::default(),
             });
             self.created.lock().unwrap().push(spec.id.clone());
             Ok(true)

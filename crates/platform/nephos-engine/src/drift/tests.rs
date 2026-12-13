@@ -107,8 +107,12 @@ impl ProxmoxSource for FakeProxmox {
         Ok(self.vms.lock().expect("fake lock").clone())
     }
 
-    async fn list_zones(&self) -> Result<Vec<Zone>> {
+    async fn list_running_zones(&self) -> Result<Vec<Zone>> {
         Ok(self.zones.clone())
+    }
+
+    async fn can_list_zone(&self, _id: &str) -> Result<bool> {
+        Ok(true)
     }
 }
 
@@ -436,57 +440,29 @@ async fn reports_zone_drift_without_flagging_zones_in_sync_or_in_flight() {
     let Some((_test, pool)) = test_db().await else {
         return;
     };
-    let project: Uuid =
-        sqlx::query_scalar("insert into projects (name) values ('test-project') returning id")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let project = zone_project(&pool).await;
     let mut resource_ids = Vec::new();
-    for (name, zone, vni, ready, deleting) in [
-        ("matching", "nxmatch", 1001, true, false),
-        ("missing", "nxmiss", 1002, true, false),
-        ("changed", "nxchange", 1003, true, false),
-        ("new", "nxnew", 1004, false, false),
-        ("deleting", "nxdelete", 1005, true, true),
-        ("primary", "nxprim", 1006, true, false),
+    for (zone, vni, ready) in [
+        ("nxmatch", 1001, true),
+        ("nxmiss", 1002, true),
+        ("nxchange", 1003, true),
+        ("nxnew", 1004, false),
+        ("nxdelete", 1005, true),
+        ("nxprim", 1006, true),
     ] {
-        let id: Uuid = sqlx::query_scalar(
-            "with resource as (
-                 insert into resources (project_id, kind, name, status, deleting_at)
-                 values ($1, 'vpc', $2, $5, case when $6 then now() end) returning id
-             )
-             insert into vpcs (id, sdn_zone, vrf_vni)
-             select id, $3, $4 from resource returning id",
-        )
-        .bind(project)
-        .bind(name)
-        .bind(zone)
-        .bind(vni)
-        .bind(json!({ "ready": ready }))
-        .bind(deleting)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        resource_ids.push(id);
+        resource_ids.push(insert_zone_resource(&pool, project, zone, vni, ready).await);
     }
-    let zone_spec = |id, vrf_vxlan| ZoneSpec {
-        id,
-        controller: "evpn1".into(),
-        vrf_vxlan,
-        exit_nodes: vec!["node-1".into(), "node-2".into()],
-        exit_node_primary: Some("node-1".into()),
-        nodes: vec![],
-    };
+    request_zone_deletion(&pool, resource_ids[4]).await;
     let fake = FakeProxmox {
         zones: serde_json::from_value(json!([
             {"zone": "nxmatch", "type": "evpn", "vrf-vxlan": "1001", "controller": "evpn1",
              "exitnodes": "node-2,node-1", "exitnodes-primary": "node-1"},
             {"zone": "nxchange", "type": "simple", "vrf-vxlan": 1999, "controller": "other",
              "exitnodes": "node-2", "exitnodes-primary": "node-2", "nodes": "node-2"},
-            {"zone": "nxdelete", "type": "evpn"},
+            {"zone": "nxdelete", "type": "evpn", "vrf-vxlan": 1005, "controller": "other"},
             {"zone": "nxprim", "type": "evpn", "vrf-vxlan": 1006, "controller": "evpn1",
              "exitnodes": "node-1,node-2", "exitnodes-primary": "node-2"},
-            {"zone": "nxextra", "type": "evpn"},
+            zone_json("nxextra", 1007),
         ]))
         .unwrap(),
         ..FakeProxmox::new()
@@ -533,4 +509,263 @@ async fn reports_zone_drift_without_flagging_zones_in_sync_or_in_flight() {
     );
     assert_eq!(repair_once(&pool, &fake).await.unwrap(), 0);
     assert!(fake.mutating_calls().is_empty());
+}
+
+async fn zone_project(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar("insert into projects (name) values ('test-project') returning id")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn insert_zone_resource(
+    pool: &PgPool,
+    project: Uuid,
+    zone: &str,
+    vni: i32,
+    ready: bool,
+) -> Uuid {
+    sqlx::query_scalar(
+        "with resource as (
+             insert into resources (project_id, kind, name, status)
+             values ($1, 'vpc', $2, $4) returning id
+         )
+         insert into vpcs (id, sdn_zone, vrf_vni)
+         select id, $2, $3 from resource returning id",
+    )
+    .bind(project)
+    .bind(zone)
+    .bind(vni)
+    .bind(json!({ "ready": ready }))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn request_zone_deletion(pool: &PgPool, resource: Uuid) -> Uuid {
+    let mut tx = pool.begin().await.unwrap();
+    let operation = crate::reconcile::request_delete(&mut tx, resource, None)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    operation
+}
+
+fn zone_spec(id: String, vrf_vxlan: u32) -> ZoneSpec {
+    ZoneSpec {
+        id,
+        controller: "evpn1".into(),
+        vrf_vxlan,
+        exit_nodes: vec!["node-1".into(), "node-2".into()],
+        exit_node_primary: Some("node-1".into()),
+        nodes: vec![],
+    }
+}
+
+fn zone_json(id: &str, vni: i32) -> serde_json::Value {
+    json!({
+        "zone": id, "type": "evpn", "vrf-vxlan": vni, "controller": "evpn1",
+        "exitnodes": "node-1,node-2", "exitnodes-primary": "node-1",
+        "mac": "02:00:00:00:00:01",
+    })
+}
+
+async fn zone_findings(pool: &PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "select detail from audit_log
+         where action = 'drift.detected' and target_kind = 'sdn_zone'
+         order by detail->>'zone_id'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn fake_pve(app: axum::Router) -> pve_client::PveClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = pve_client::Config::new(
+        &url,
+        "nephos@pve!panel",
+        "00000000-1111-2222-3333-444444444444",
+    )
+    .unwrap();
+    pve_client::PveClient::new(config).unwrap()
+}
+
+#[tokio::test]
+async fn skips_lifecycle_transitions_during_the_proxmox_read() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let project = zone_project(&pool).await;
+    let creating = insert_zone_resource(&pool, project, "nxcreate", 1001, false).await;
+    let deleting = insert_zone_resource(&pool, project, "nxdelete", 1002, true).await;
+    let starting_delete = insert_zone_resource(&pool, project, "nxstart", 1003, true).await;
+    request_zone_deletion(&pool, deleting).await;
+    let pve = fake_pve(axum::Router::new().route(
+        "/api2/json/cluster/sdn/zones",
+        axum::routing::get({
+            let pool = pool.clone();
+            move || async move {
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query("update resources set status = '{\"ready\": true}' where id = $1")
+                    .bind(creating)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("delete from resources where id = $1")
+                    .bind(deleting)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                crate::reconcile::request_delete(&mut tx, starting_delete, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tx.commit().await.unwrap();
+                let mut changed = zone_json("nxstart", 1003);
+                changed["exitnodes-primary"] = json!("node-2");
+                axum::Json(json!({"data": [zone_json("nxdelete", 1002), changed]}))
+            }
+        }),
+    ))
+    .await;
+    assert_eq!(zones::detect(&pool, &pve, zone_spec).await.unwrap(), 0);
+    assert!(zone_findings(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_deletion_does_not_hide_later_zone_drift() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let project = zone_project(&pool).await;
+    let resource = insert_zone_resource(&pool, project, "nxfailed", 1001, true).await;
+    let operation = request_zone_deletion(&pool, resource).await;
+    sqlx::query("update operations set status = 'failed', finished_at = now() where id = $1")
+        .bind(operation)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut actual = zone_json("nxfailed", 1001);
+    actual["exitnodes-primary"] = json!("node-2");
+    let fake = FakeProxmox {
+        zones: vec![serde_json::from_value(actual).unwrap()],
+        ..FakeProxmox::new()
+    };
+    assert_eq!(zones::detect(&pool, &fake, zone_spec).await.unwrap(), 1);
+    assert_eq!(
+        zone_findings(&pool).await,
+        [
+            json!({"zone_id": "nxfailed", "drift_kind": "changed", "differing_fields": ["exitnodes-primary"]})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn compares_running_zones_when_correction_and_deletion_are_staged() {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let project = zone_project(&pool).await;
+    insert_zone_resource(&pool, project, "nxfix", 1001, true).await;
+    insert_zone_resource(&pool, project, "nxdelete", 1002, true).await;
+    let pve = fake_pve(axum::Router::new().route(
+        "/api2/json/cluster/sdn/zones",
+        axum::routing::get(|Query(query): Query<HashMap<String, String>>| async move {
+            let mut corrected = zone_json("nxfix", 1001);
+            if query.get("running").map(String::as_str) == Some("1") {
+                corrected["exitnodes-primary"] = json!("node-2");
+                axum::Json(json!({"data": [corrected, zone_json("nxdelete", 1002)]}))
+            } else {
+                axum::Json(json!({"data": [corrected]}))
+            }
+        }),
+    ))
+    .await;
+    assert_eq!(zones::detect(&pool, &pve, zone_spec).await.unwrap(), 1);
+    assert_eq!(
+        zone_findings(&pool).await,
+        [
+            json!({"zone_id": "nxfix", "drift_kind": "changed", "differing_fields": ["exitnodes-primary"]})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reports_individual_evpn_setting_overrides() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let project = zone_project(&pool).await;
+    let mut fake = FakeProxmox::new();
+    for (zone, vni, field, value) in [
+        ("nxipam", 1001, "ipam", json!("pve")),
+        ("nxmtu", 1002, "mtu", json!("1400")),
+        ("nxrtexp", 1003, "rt-export", json!("64512:1003")),
+        ("nxrtimp", 1004, "rt-import", json!("64512:1004")),
+    ] {
+        insert_zone_resource(&pool, project, zone, vni, true).await;
+        let mut row = zone_json(zone, vni);
+        row[field] = value;
+        fake.zones.push(serde_json::from_value(row).unwrap());
+    }
+    assert_eq!(zones::detect(&pool, &fake, zone_spec).await.unwrap(), 4);
+    let fields: Vec<_> = zone_findings(&pool)
+        .await
+        .into_iter()
+        .map(|row| row["differing_fields"].clone())
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            json!(["ipam"]),
+            json!(["mtu"]),
+            json!(["rt-export"]),
+            json!(["rt-import"])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn incomplete_and_permission_omitted_zones_do_not_produce_findings() {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let project = zone_project(&pool).await;
+    insert_zone_resource(&pool, project, "nxnovni", 1001, true).await;
+    insert_zone_resource(&pool, project, "nxnoctrl", 1002, true).await;
+    insert_zone_resource(&pool, project, "nxhidden", 1003, true).await;
+    let pve = fake_pve(
+        axum::Router::new()
+            .route(
+                "/api2/json/cluster/sdn/zones",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": [
+                        {"zone": "nxnovni", "type": "evpn", "controller": "evpn1"},
+                        {"zone": "nxnoctrl", "type": "evpn", "vrf-vxlan": 1002}
+                    ]}))
+                }),
+            )
+            .route(
+                "/api2/json/access/permissions",
+                axum::routing::get(|Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["path"], "/sdn/zones/nxhidden");
+                    axum::Json(json!({"data": {"/sdn/zones/nxhidden": {}}}))
+                }),
+            ),
+    )
+    .await;
+    assert_eq!(zones::detect(&pool, &pve, zone_spec).await.unwrap(), 0);
+    assert!(zone_findings(&pool).await.is_empty());
 }
