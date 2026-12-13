@@ -18,6 +18,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 
+mod upload;
+
 /// A running API router with its own fresh, migrated database.
 struct TestServer {
     app: Router,

@@ -495,6 +495,24 @@ before configuring it or cleaning it up. A replacement lease also checks for
 in-flight tasks before cleaning up, marking the interrupted build failed and
 releasing the VMID.
 
+## Project image uploads (#784)
+
+The upload route takes the project image name and format in the query and streams
+the binary body into an anonymous temporary file. It shares the URL import's
+32 GiB limit, disk reserve, format checks and test-boot job. The project and image
+name identify the submission. A retry with the same format and digest returns
+the existing build.
+
+The build stores the format and a private PostgreSQL large object reference while
+pending. The bytes, build and existing import job commit together, so separate
+API and worker processes can use the same database and a replacement worker can
+resume. PostgreSQL unlinks the upload in the transaction that settles or deletes
+the build. The API and worker use the same database role to access the private
+large objects. In a split deployment, upgrade workers before enabling the new
+API so every worker recognizes upload jobs. After a successful test boot the
+image lives on the configured shared image storage. Size PostgreSQL storage and
+WAL for concurrent pending uploads.
+
 ## SDN zone drift (#880)
 
 Compare the ownership-filtered running Proxmox zone configuration against the VPC allocation and the provider's zone specification. Compare node membership as sets and check optional EVPN settings against the provider's defaults. Proxmox generates the anycast MAC and Nephos has no stored baseline for it. Compare VPC state before and after the Proxmox reads to suppress findings during lifecycle transitions. A ready zone becomes eligible again when a delete operation fails. Missing findings require visibility at the exact zone ACL path, and partial rows establish presence only. A failed listing yields no zone findings, and zone findings never enter repair. #811 already checks Virtual Machine membership in the Nephos pool through its ownership filter.

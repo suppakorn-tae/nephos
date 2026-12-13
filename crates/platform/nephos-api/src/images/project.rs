@@ -1,12 +1,13 @@
-//! Project-scoped URL imports and their build status.
+//! Project-scoped image admission and build status.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use nephos_core::resource::is_valid_name;
 use nephos_engine::queue::{NewJob, Queue};
-use nephos_prov_image::import::{JOB_TYPE, Source};
+use nephos_prov_image::import::{JOB_TYPE, Source, StagedUpload};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -42,10 +43,11 @@ pub struct ImportProjectImage {
 
 const SELECT: &str = "select r.id, r.release as name, b.id as build_id, b.test_result::text
     from image_releases r join image_builds b on b.release_id = r.id
-    where r.project_id = $1 and b.import_url is not null and ($2::uuid is null or r.id = $2)
+    where r.project_id = $1 and (b.import_url is not null or b.import_upload_format is not null)
+      and ($2::uuid is null or r.id = $2)
     order by r.release, b.id";
 
-/// Lists a project's URL images, including pending and failed imports.
+/// Lists a project's images, including pending and failed imports.
 #[utoipa::path(
     get, path = "/api/projects/{project_id}/images", tag = "images",
     params(("project_id" = Uuid, Path, description = "Project ID")),
@@ -120,21 +122,52 @@ pub async fn import_project_image(
     Json(body): Json<ImportProjectImage>,
 ) -> Result<(StatusCode, Json<ProjectImage>), Error> {
     let pool = state.db().pool();
-    project_member(pool, &caller, project)
-        .await?
-        .require_write()?;
-    if !is_valid_name(&body.name) {
-        return Err(Error::BadRequest(
-            "use a project image name with lower-case letters, digits and dashes",
-        ));
-    }
+    authorize_submission(pool, &caller, project, &body.name).await?;
     let origin = state
         .image_import_origin
         .as_ref()
         .ok_or(Error::BadRequest("URL image imports are disabled"))?;
     let source = Source::parse(&body.url, &body.sha256, origin).map_err(Error::BadRequest)?;
-    let checksum = source.stored_checksum();
+    let image = submit(pool, project, &body.name, Submission::Url(source)).await?;
+    Ok((StatusCode::ACCEPTED, Json(image)))
+}
 
+pub(super) async fn authorize_submission(
+    pool: &PgPool,
+    caller: &Caller,
+    project: Uuid,
+    name: &str,
+) -> Result<(), Error> {
+    project_member(pool, caller, project)
+        .await?
+        .require_write()?;
+    if !is_valid_name(name) {
+        return Err(Error::BadRequest(
+            "use a project image name with lower-case letters, digits and dashes",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) enum Submission {
+    Url(Source),
+    Upload(StagedUpload),
+}
+
+pub(super) async fn submit(
+    pool: &PgPool,
+    project: Uuid,
+    name: &str,
+    submission: Submission,
+) -> Result<ProjectImage, Error> {
+    let (url, format, checksum) = match &submission {
+        Submission::Url(source) => (
+            Some(source.url().to_owned()),
+            None,
+            source.stored_checksum(),
+        ),
+        Submission::Upload(upload) => (None, Some(upload.format()), upload.stored_checksum()),
+    };
     let mut tx = pool.begin().await?;
     nephos_store::projects::lock_for_resource_write(&mut tx, project).await?;
     let created: Option<Uuid> = sqlx::query_scalar(
@@ -143,17 +176,33 @@ pub async fn import_project_image(
          on conflict (source_id, project_id, release) do nothing returning id",
     )
     .bind(project)
-    .bind(&body.name)
+    .bind(name)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = created {
+        let (reason, oid, size) = match submission {
+            Submission::Url(_) => ("manual", None, None),
+            Submission::Upload(upload) => {
+                let size = upload.size();
+                let oid = upload
+                    .store(&mut tx)
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+                ("upload", Some(oid), Some(size))
+            }
+        };
         let build_id: Uuid = sqlx::query_scalar(
-            "insert into image_builds (release_id, serial, reason, checksum, import_url)
-             values ($1, $1::uuid::text, 'manual', $2, $3) returning id",
+            "insert into image_builds (release_id, serial, reason, checksum, import_url,
+                                       import_upload_format, import_upload_oid, size_bytes)
+             values ($1, $1::uuid::text, $2::build_reason, $3, $4, $5, $6, $7) returning id",
         )
         .bind(id)
+        .bind(reason)
         .bind(&checksum)
-        .bind(source.url())
+        .bind(&url)
+        .bind(format)
+        .bind(oid)
+        .bind(size)
         .fetch_one(&mut *tx)
         .await?;
         Queue::new(pool)
@@ -167,15 +216,18 @@ pub async fn import_project_image(
     let image = sqlx::query_as(
         "select r.id, r.release as name, b.id as build_id, b.test_result::text
          from image_releases r join image_builds b on b.release_id = r.id
-         where r.project_id = $1 and r.release = $2 and b.import_url = $3 and b.checksum = $4",
+         where r.project_id = $1 and r.release = $2 and b.checksum = $3
+           and b.import_url is not distinct from $4
+           and b.import_upload_format is not distinct from $5",
     )
     .bind(project)
-    .bind(&body.name)
-    .bind(source.url())
+    .bind(name)
     .bind(&checksum)
+    .bind(url)
+    .bind(format)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::Conflict("the project image name is already in use"))?;
     tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(image)))
+    Ok(image)
 }

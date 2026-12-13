@@ -7,13 +7,14 @@
 //! are readable by any signed-in caller.
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use crate::AppState;
 use crate::auth::resolve_caller;
 
 mod handlers;
 pub(crate) mod project;
+pub(crate) mod upload;
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +56,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(project::list_project_images).post(project::import_project_image),
         )
         .route(project::PROJECT_IMAGE, get(project::get_project_image))
+        .route(
+            upload::PROJECT_IMAGE_UPLOAD,
+            post(upload::upload_project_image),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             resolve_caller,

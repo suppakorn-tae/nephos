@@ -1,0 +1,129 @@
+//! Accepts a streamed disk image for the project image build queue.
+
+use std::path::Path as FsPath;
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures::TryStreamExt;
+use nephos_prov_image::import::{Error as ImportError, MAX_SOURCE_BYTES, StagedUpload};
+use serde::Deserialize;
+use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type};
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    auth::{Caller, Error, ErrorView},
+};
+
+use super::project::{ProjectImage, Submission, authorize_submission, submit};
+
+pub(super) const PROJECT_IMAGE_UPLOAD: &str = "/api/projects/{project_id}/images/upload";
+
+/// Project image metadata supplied alongside the raw image body.
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    name: String,
+    format: String,
+}
+
+struct UploadBody;
+
+impl utoipa::ToSchema for UploadBody {}
+
+impl utoipa::PartialSchema for UploadBody {
+    fn schema() -> utoipa::openapi::RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary)))
+            .into()
+    }
+}
+
+/// Uploads a project image and queues the shared import and test-boot job.
+#[utoipa::path(
+    post, path = "/api/projects/{project_id}/images/upload", tag = "images",
+    params(
+        ("project_id" = Uuid, Path, description = "Project ID"),
+        ("name" = String, Query, description = "Project-unique name (lower-case letters, digits and dashes)"),
+        ("format" = String, Query, description = "Image format: qcow2, raw, img or ova"),
+    ),
+    request_body(content = inline(UploadBody), content_type = "application/octet-stream", description = "Image bytes, up to 32 GiB"),
+    responses(
+        (status = 202, description = "Upload accepted or already submitted", body = ProjectImage),
+        (status = 400, description = "Invalid upload input, image format or body", body = ErrorView),
+        (status = 401, description = "Not signed in", body = ErrorView),
+        (status = 403, description = "Project write access required", body = ErrorView),
+        (status = 404, description = "Project not found", body = ErrorView),
+        (status = 409, description = "Name already in use or project is deleting", body = ErrorView),
+        (status = 413, description = "Image exceeds the 32 GiB upload limit", body = ErrorView),
+        (status = 415, description = "Expected application/octet-stream", body = ErrorView),
+    )
+)]
+pub async fn upload_project_image(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(project): Path<Uuid>,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<(StatusCode, Json<ProjectImage>), Response> {
+    let pool = state.db().pool();
+    authorize_submission(pool, &caller, project, &query.name)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
+    {
+        return Err(upload_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send image bytes as application/octet-stream",
+        ));
+    }
+    let upload =
+        receive_upload(&query.format, body, MAX_SOURCE_BYTES, &std::env::temp_dir()).await?;
+    let image = submit(pool, project, &query.name, Submission::Upload(upload))
+        .await
+        .map_err(IntoResponse::into_response)?;
+    Ok((StatusCode::ACCEPTED, Json(image)))
+}
+
+pub(super) async fn receive_upload(
+    format: &str,
+    body: Body,
+    limit: u64,
+    directory: &FsPath,
+) -> Result<StagedUpload, Response> {
+    let stream = body.into_data_stream().map_err(|_| ImportError::UploadBody);
+    StagedUpload::receive(format, stream, limit, directory)
+        .await
+        .map_err(|error| match error {
+            ImportError::SizeLimit => upload_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the project image exceeds the upload limit",
+            ),
+            ImportError::InvalidSource => {
+                Error::BadRequest("send a valid qcow2, raw, img or ova image").into_response()
+            }
+            ImportError::UploadBody => {
+                Error::BadRequest("the upload body could not be read").into_response()
+            }
+            other => Error::Internal(other.to_string()).into_response(),
+        })
+}
+
+fn upload_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(ErrorView {
+            error: message.to_owned(),
+        }),
+    )
+        .into_response()
+}

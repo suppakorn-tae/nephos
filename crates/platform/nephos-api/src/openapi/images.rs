@@ -16,6 +16,7 @@ use utoipa::OpenApi;
         crate::images::project::list_project_images,
         crate::images::project::get_project_image,
         crate::images::project::import_project_image,
+        crate::images::upload::upload_project_image,
     ),
     components(schemas(
         crate::images::SourceView,

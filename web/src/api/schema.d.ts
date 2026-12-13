@@ -1853,11 +1853,28 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Lists a project's URL images, including pending and failed imports. */
+        /** Lists a project's images, including pending and failed imports. */
         get: operations["list_project_images"];
         put?: never;
         /** Queues an import. The same project, name, URL and checksum return the existing build. */
         post: operations["import_project_image"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/images/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Uploads a project image and queues the shared import and test-boot job. */
+        post: operations["upload_project_image"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10852,6 +10869,102 @@ export interface operations {
             };
             /** @description Name already in use or project is deleting */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    upload_project_image: {
+        parameters: {
+            query: {
+                /** @description Project-unique name (lower-case letters, digits and dashes) */
+                name: string;
+                /** @description Image format: qcow2, raw, img or ova */
+                format: string;
+            };
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Image bytes, up to 32 GiB */
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description Upload accepted or already submitted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectImage"];
+                };
+            };
+            /** @description Invalid upload input, image format or body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project write access required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Name already in use or project is deleting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Image exceeds the 32 GiB upload limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Expected application/octet-stream */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };

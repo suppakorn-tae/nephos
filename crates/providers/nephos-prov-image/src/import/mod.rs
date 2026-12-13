@@ -7,6 +7,7 @@ mod test_boot;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod upload;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -19,9 +20,11 @@ use crate::download::{Error as DownloadError, PveImageOps};
 use crate::templates::SharedStorage;
 use crate::testboot::{PveOps, TestBootConfig};
 use test_boot::{resume_test_boot, test_template};
-use transfer::{download_source, eligible_node};
+use transfer::{TransferSource, download_source, eligible_node};
+use upload::{StoredUpload, upload_checksum};
 
-pub use source::{Source, configured_origin};
+pub use source::{MAX_SOURCE_BYTES, Source, configured_origin};
+pub use upload::StagedUpload;
 
 /// Queue type and dedupe-key prefix for a project image build.
 pub const JOB_TYPE: &str = "image_import";
@@ -35,11 +38,12 @@ pub fn build_id(key: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
-/// Fails a pending URL import once there is no transfer or clone to reconcile.
+/// Fails a pending project image once there is no transfer or clone to reconcile.
 pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query(
         "update image_builds set test_result = 'failed', tested_at = now()
-                 where id = $1 and import_url is not null and test_result = 'pending'
+                 where id = $1 and (import_url is not null or import_upload_format is not null)
+                   and test_result = 'pending'
                    and import_test_vmid is null
                    and (import_download_node is null or nas_volid is not null)",
     )
@@ -68,6 +72,10 @@ pub enum Error {
     InterruptedTestBoot,
     #[error("the source did not serve the declared image format")]
     InvalidSource,
+    #[error("the project image exceeds the upload limit")]
+    SizeLimit,
+    #[error("the upload body could not be read")]
+    UploadBody,
     #[error("the image test clone still requires cleanup")]
     CleanupPending,
     #[error("test VMID allocation: {0}")]
@@ -104,20 +112,53 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-/// Worker access to the guarded Proxmox client and the trusted source origin.
+#[derive(sqlx::FromRow)]
+struct PendingImport {
+    import_url: Option<String>,
+    import_upload_format: Option<String>,
+    import_upload_oid: Option<sqlx::postgres::types::Oid>,
+    size_bytes: Option<i64>,
+    checksum: String,
+    nas_volid: Option<String>,
+}
+
+impl PendingImport {
+    fn source(&self, origin: Option<&Url>) -> Result<Box<dyn TransferSource + Send>, Error> {
+        let sha256 = self
+            .checksum
+            .strip_prefix("sha256:")
+            .ok_or(Error::InvalidSource)?;
+        if let Some(url) = &self.import_url {
+            return Ok(Box::new(
+                Source::from_stored(url, sha256, origin).map_err(|_| Error::InvalidSource)?,
+            ));
+        }
+        Ok(Box::new(StoredUpload {
+            format: self
+                .import_upload_format
+                .clone()
+                .ok_or(Error::InvalidSource)?,
+            oid: self.import_upload_oid.ok_or(Error::InvalidSource)?,
+            size: self.size_bytes.ok_or(Error::InvalidSource)?,
+            checksum: upload_checksum(sha256)?,
+        }))
+    }
+}
+
+/// Worker access to the guarded Proxmox client and the optional trusted URL origin.
 pub struct ImportWorker {
     pve: PveClient,
-    origin: Url,
+    origin: Option<Url>,
     storage: String,
     directory: Option<PathBuf>,
 }
 
 impl ImportWorker {
-    /// Enables imports only for a deployment with an explicit trusted origin.
+    /// Enables project uploads and reads the trusted origin for optional URL imports.
     pub fn configured(pve: PveClient) -> Option<Self> {
         Some(Self {
             pve: pve.with_write_quorum(),
-            origin: configured_origin()?,
+            origin: configured_origin(),
             storage: std::env::var("NEPHOS_IMAGE_IMPORT_STORAGE")
                 .ok()
                 .filter(|storage| !storage.is_empty())
@@ -137,20 +178,20 @@ impl ImportWorker {
             .bind(format!("{JOB_TYPE}:{build}"))
             .execute(&mut *tx)
             .await?;
-        let row = sqlx::query_as::<_, (String, String, Option<String>)>(
-            "select b.import_url, b.checksum, b.nas_volid from image_builds b
+        let row = sqlx::query_as::<_, PendingImport>(
+            "select b.import_url, b.import_upload_format, b.import_upload_oid, b.size_bytes,
+                    b.checksum, b.nas_volid from image_builds b
              join image_releases r on r.id = b.release_id join projects p on p.id = r.project_id
-             where b.id = $1 and b.import_url is not null and b.test_result = 'pending'
+             where b.id = $1 and (b.import_url is not null or b.import_upload_format is not null)
+               and b.test_result = 'pending'
                and (p.deleting_at is null or b.import_test_vmid is not null
                  or b.template_vmid is not null or b.import_download_node is not null)",
         )
         .bind(build)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((url, checksum, volume)) = row {
-            let result = self
-                .run_pending(pool, build, &url, &checksum, volume.as_deref())
-                .await;
+        if let Some(row) = row {
+            let result = self.run_pending(pool, build, &row).await;
             if let Err(error) = result {
                 // Quorum can disappear after the last check and before a
                 // request or its background task reports a refusal.
@@ -183,9 +224,7 @@ impl ImportWorker {
         &self,
         pool: &PgPool,
         build: Uuid,
-        url: &str,
-        checksum: &str,
-        volume: Option<&str>,
+        row: &PendingImport,
     ) -> Result<(), Error> {
         let vmid_min = i32::try_from(self.pve.guard().min_vmid()).map_err(|_| Error::NoStorage)?;
         let config = TestBootConfig {
@@ -197,20 +236,18 @@ impl ImportWorker {
             return Ok(());
         }
 
-        let sha256 = checksum
-            .strip_prefix("sha256:")
-            .ok_or(Error::InvalidSource)?;
-        let source =
-            Source::from_stored(url, sha256, &self.origin).map_err(|_| Error::InvalidSource)?;
+        let source = row.source(self.origin.as_ref())?;
         let images = PveImageOps::new(self.pve.clone());
-        let storage = volume
+        let storage = row
+            .nas_volid
+            .as_deref()
             .and_then(|vol| vol.split_once(':'))
             .map_or(self.storage.as_str(), |(storage, _)| storage);
         let (node, storage) = download_source(
             pool,
             &images,
             build,
-            &source,
+            &*source,
             storage,
             self.directory.as_deref(),
         )
