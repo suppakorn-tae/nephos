@@ -1,4 +1,4 @@
-//! The agent's connection to the panel: fetch the desired config, send the report.
+//! The agent's connection to the panel for configs, reports and release downloads.
 
 use std::time::Duration;
 
@@ -14,6 +14,8 @@ pub const REPORT_PATH: &str = "/api/agent/v1/report";
 pub const ENROL_PATH: &str = "/api/agent/v1/enrol";
 /// Maximum number of config bytes the agent accepts from the panel.
 pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+// The panel's verified release endpoint serves binaries up to this size.
+const MAX_RELEASE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 4 * 1024;
 
 /// Why a panel call failed. Either way the data plane is left as it is.
@@ -22,7 +24,7 @@ pub enum PanelError {
     /// The panel could not be reached (down, network, TLS).
     #[error("panel unreachable: {0}")]
     Unreachable(String),
-    /// The panel returned more config bytes than the agent accepts.
+    /// The panel response exceeded its size limit.
     #[error("panel response is larger than {limit} bytes")]
     TooLarge {
         /// Maximum accepted size in bytes.
@@ -36,6 +38,9 @@ pub enum PanelError {
         /// The body, for the log.
         body: String,
     },
+    /// The release response did not confirm the digest from the config.
+    #[error("release response X-Agent-SHA256 is missing or differs from the config")]
+    ReleaseDigest,
 }
 
 /// What the cycle needs from the panel; a fake in tests, [`HttpPanel`] in production.
@@ -43,6 +48,12 @@ pub enum PanelError {
 pub trait Panel: Send + Sync {
     /// The raw JSON body of this host's desired config.
     async fn fetch_config(&self) -> Result<Vec<u8>, PanelError>;
+    /// Downloads a release whose response digest matches the config.
+    async fn fetch_release(
+        &self,
+        version: &semver::Version,
+        sha256: &str,
+    ) -> Result<Vec<u8>, PanelError>;
     /// Sends one report.
     async fn send_report(&self, report: &AgentReport) -> Result<(), PanelError>;
 }
@@ -71,7 +82,7 @@ impl HttpPanel {
     }
 
     #[cfg(test)]
-    fn plain(base: &str) -> Self {
+    pub(crate) fn plain(base: &str) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
@@ -145,6 +156,30 @@ impl Panel for HttpPanel {
             .map_err(|e| PanelError::Unreachable(e.to_string()))?;
         let response = check(response).await?;
         read_capped(response, MAX_CONFIG_BYTES).await
+    }
+
+    async fn fetch_release(
+        &self,
+        version: &semver::Version,
+        sha256: &str,
+    ) -> Result<Vec<u8>, PanelError> {
+        let url = format!("{}/api/agent/v1/releases/{version}", self.base);
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| PanelError::Unreachable(e.to_string()))?;
+        let response = check(response).await?;
+        if response
+            .headers()
+            .get("x-agent-sha256")
+            .and_then(|v| v.to_str().ok())
+            != Some(sha256)
+        {
+            return Err(PanelError::ReleaseDigest);
+        }
+        read_capped(response, MAX_RELEASE_BYTES).await
     }
 
     async fn send_report(&self, report: &AgentReport) -> Result<(), PanelError> {

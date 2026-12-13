@@ -2,6 +2,11 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-13 — Agent self-update (#695)
+
+- After validating a fresh config for this host, the live cycle accepts only a release with higher SemVer precedence. The download must confirm the config digest in `X-Agent-SHA256`, match it byte for byte under SHA-256, and pass minisign verification with the built-in key and the workflow's signed release tag. An update failure is logged and reported through the existing config rejection report before any data-plane work. A same or older release is ignored and normal reconciliation proceeds.
+- The replacement is staged beside the running executable with its ordinary permission bits and synced before rename. The running inode is locked and checked against the installed path to prevent a second process on the old inode from overwriting a newer install. After rename the agent exits successfully. The systemd unit restarts it after two seconds, and the next cycle reports the new agent version.
+
 ## 2026-12-13 — Agent release delivery (#694)
 
 - `GET /api/agent/v1/releases/{version}` uses the same enrolled-client certificate check as `/config`. The agent listener requires a client certificate during the TLS handshake. A request that reaches the router without a verified enrolled identity gets 401. Malformed, unknown or unverified versions get 404. Successful downloads return the binary and the stored hex digest in `X-Agent-SHA256` after recomputing SHA-256 over the exact response bytes. The router holds one binary buffer of at most 128 MiB until its last response bytes are released. Additional downloads receive 503 while that buffer is in use. A missing or altered cache file returns an error.

@@ -13,7 +13,7 @@ use crate::state::StateDir;
 
 pub(crate) const HOST: &str = "01936f8a-0000-7000-8000-000000000007";
 
-fn config_json(version: u64, probes: bool) -> Vec<u8> {
+pub(crate) fn config_json(version: u64, probes: bool) -> Vec<u8> {
     let arp = if probes {
         r#"[{"ip_id":"01936f8a-0000-7000-8000-000000000009","address":"10.10.40.5","interface":"vmbr0","interval_seconds":30}]"#
     } else {
@@ -51,6 +51,13 @@ impl Panel for FakePanel {
             .unwrap()
             .clone()
             .ok_or_else(|| PanelError::Unreachable("connection refused".into()))
+    }
+    async fn fetch_release(
+        &self,
+        _version: &semver::Version,
+        _sha256: &str,
+    ) -> Result<Vec<u8>, PanelError> {
+        Err(PanelError::Unreachable("release download failed".into()))
     }
     async fn send_report(&self, report: &AgentReport) -> Result<(), PanelError> {
         self.reports.lock().unwrap().push(report.clone());

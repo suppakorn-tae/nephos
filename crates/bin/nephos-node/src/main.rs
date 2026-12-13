@@ -10,6 +10,7 @@ mod host;
 mod keepalived;
 mod panel;
 mod state;
+mod update;
 mod vpc_firewall;
 
 #[cfg(test)]

@@ -121,6 +121,16 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
             );
             return Ok(CycleOutcome::Stale);
         }
+        if !dry_run
+            && let Some(release) = &config.agent_release
+            && let Err(error) = crate::update::apply(&self.panel, release).await
+        {
+            let detail = format!("agent update to {} failed: {error:#}", release.version);
+            warn!(%detail, "keeping the current agent executable");
+            self.report_rejection(last.as_ref(), Some(&config), detail)
+                .await;
+            return Ok(CycleOutcome::Rejected);
+        }
 
         let mut plan = Vec::new();
         for section in SECTIONS {
