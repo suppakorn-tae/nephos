@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use ipnet::IpNet;
 use nephos_store::vpc_firewall::{Action, Direction, Protocol};
-use pve_client::{IpSetEntrySpec, PveClient, RuleAction, RuleKind, RuleSpec};
+use pve_client::{IpSetEntrySpec, OwnershipEvidence, PveClient, RuleAction, RuleKind, RuleSpec};
 use uuid::Uuid;
 
 use crate::Error;
@@ -85,10 +85,12 @@ pub(super) async fn apply_rules(
     id: Uuid,
     group: &str,
     desired: &[RuleSpec],
+    evidence: Option<OwnershipEvidence>,
 ) -> Result<(), Error> {
     // Create the group without the ownership marker: a first attachment must
     // not observe a marker on an empty, half-built group.
-    if !pve.ensure_security_group(group, None).await? && !pve.owns_security_group(group, id).await?
+    if !pve.ensure_security_group(group, None).await?
+        && !pve.owns_security_group(group, id, evidence).await?
     {
         return Err(Error::Firewall(pve_client::Error::Config(
             "security group disappeared during publication".into(),
@@ -178,10 +180,11 @@ pub(super) async fn remove_group(
     id: Uuid,
     group: &str,
     owners: &[String],
+    evidence: Option<OwnershipEvidence>,
 ) -> Result<(), Error> {
     // Verify ownership before any destructive cleanup: a same-name group whose
     // marker belongs to another resource is left untouched.
-    pve.owns_security_group(group, id).await?;
+    pve.owns_security_group(group, id, evidence).await?;
     let name = set_name(id);
     let qualified = format!("+dc/{name}");
     let unqualified = format!("+{name}");

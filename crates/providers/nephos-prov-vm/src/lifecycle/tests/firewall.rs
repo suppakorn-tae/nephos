@@ -74,6 +74,22 @@ impl MockFirewall {
                 Value::Null
             }
             (&Method::GET, "/cluster/firewall/groups") => self.groups.clone(),
+            (&Method::POST, "/cluster/firewall/groups") => {
+                // Ownership marker publication on an existing group: a
+                // digest-guarded rename writing the comment.
+                let form = form();
+                assert_eq!(form["rename"], form["group"]);
+                assert_eq!(form["digest"], "group-digest");
+                let group = form["group"].clone();
+                let comment = form["comment"].clone();
+                self.groups
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|g| g["group"] == json!(group))
+                    .unwrap()["comment"] = json!(comment);
+                Value::Null
+            }
             (&Method::GET, path) if path.starts_with("/cluster/firewall/groups/") => {
                 json!(self.group_rules)
             }
@@ -359,24 +375,13 @@ async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_gro
     let collision = seed_group(pool, project, "ngcollision").await;
     let wrong_marker = seed_group(pool, project, "ngwrongmarker").await;
     let unpublished = seed_group(pool, project, "ngunpublished").await;
-    // An empty, unmarked group at the exact allocated name: an empty group
-    // carries no legacy evidence, so attachment must refuse to claim it.
-    let empty = seed_group(pool, project, "ngemptyplaceholder").await;
-    let allocated = format!("ng{:016x}", empty.as_u128() as u64);
-    sqlx::query("update security_groups set pve_group = $2 where id = $1")
-        .bind(empty)
-        .bind(&allocated)
-        .execute(pool)
-        .await
-        .unwrap();
     let (f, addr) = FakePve::start().await;
     let mut firewall = MockFirewall::new(
         &row,
         json!([
             {"group": "ngforeign", "comment": format!("nephos-uid-{foreign}")},
             {"group": "ngcollision", "comment": "hand-made group"},
-            {"group": "ngwrongmarker", "comment": format!("nephos-uid-{foreign}")},
-            {"group": allocated}
+            {"group": "ngwrongmarker", "comment": format!("nephos-uid-{foreign}")}
         ]),
     );
     firewall.config["net0"] = json!(format!(
@@ -398,13 +403,6 @@ async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_gro
             Outcome::Failed(error) if error.reason.contains("missing the matching Nephos resource marker")
         ));
     }
-    // The empty group at the allocated name carries no legacy evidence, so it
-    // is refused the same way instead of being claimed and stamped.
-    attach_ids(pool, row.id, &[empty]).await;
-    assert!(matches!(
-        VmProvider.reconcile(&ctx, &mut resource).await,
-        Outcome::Failed(error) if error.reason.contains("missing the matching Nephos resource marker")
-    ));
     attach_ids(pool, row.id, &[unpublished]).await;
     assert!(matches!(
         VmProvider.reconcile(&ctx, &mut resource).await,
@@ -412,6 +410,57 @@ async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_gro
     ));
 
     assert_eq!(f.mutation_count(), 0);
+}
+
+#[tokio::test]
+async fn reconcile_adopts_a_legacy_empty_group_backfilling_the_marker() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let project = row.spec.project_id.as_uuid();
+    // An interrupted create (or a provider predating the ownership marker)
+    // left an empty, unmarked group at the allocated name. The live row is
+    // the durable allocation evidence: the attachment claims the group and
+    // backfills the marker before relying on it.
+    let group = seed_group(pool, project, "ngemptyplaceholder").await;
+    let allocated = format!("ng{:016x}", group.as_u128() as u64);
+    sqlx::query("update security_groups set pve_group = $2 where id = $1")
+        .bind(group)
+        .bind(&allocated)
+        .execute(pool)
+        .await
+        .unwrap();
+    attach_ids(pool, row.id, &[group]).await;
+    let (f, addr) = FakePve::start().await;
+    let mut firewall = MockFirewall::new(
+        &row,
+        json!([{"group": allocated, "digest": "group-digest"}]),
+    );
+    firewall.config["net0"] = json!(format!(
+        "virtio={},bridge=nxsub1,firewall=1",
+        row.status.mac_address.to_ascii_uppercase()
+    ));
+    serve_ready_vm(&f, &row, firewall);
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    let mut outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    if matches!(&outcome, Outcome::Progress(step) if step.name == "configure") {
+        outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    }
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    // The empty group was adopted: the marker is backfilled on it.
+    let groups = ctx.pve.list_security_groups().await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0].comment.as_deref(),
+        Some(format!("nephos-uid-{group}").as_str())
+    );
+    assert_eq!(
+        actions(&ctx, row.status.vmid).await,
+        vec!["DROP", allocated.as_str(), "ACCEPT"]
+    );
 }
 
 #[tokio::test]

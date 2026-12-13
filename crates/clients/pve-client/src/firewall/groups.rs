@@ -6,6 +6,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::ownership::OwnershipEvidence;
 use super::rule::{Rule, RuleScope, RuleSpec};
 use crate::client::PveClient;
 use crate::error::{Error, Result};
@@ -96,9 +97,16 @@ impl PveClient {
     }
 
     /// Verify an existing group's marker or backfill it on a legacy Nephos group.
-    /// Returns false when the group has not been published yet.
-    pub async fn verify_security_group_owner(&self, group: &str, id: Uuid) -> Result<bool> {
-        let Some(current) = self.owned_group_entry(group, id).await? else {
+    /// Returns false when the group has not been published yet. `evidence` is
+    /// the caller's allocation evidence: an empty, unmarked group at the
+    /// allocated name is claimed only when it supplies it.
+    pub async fn verify_security_group_owner(
+        &self,
+        group: &str,
+        id: Uuid,
+        evidence: Option<OwnershipEvidence>,
+    ) -> Result<bool> {
+        let Some(current) = self.owned_group_entry(group, id, evidence).await? else {
             return Ok(false);
         };
         let marker = format!("nephos-uid-{id}");
@@ -110,9 +118,16 @@ impl PveClient {
 
     /// Whether `group` belongs to this resource without publishing the marker.
     /// False when the group is absent; refuses a foreign group at the name. A
-    /// legacy group counts as owned until the caller republishes it.
-    pub async fn owns_security_group(&self, group: &str, id: Uuid) -> Result<bool> {
-        Ok(self.owned_group_entry(group, id).await?.is_some())
+    /// legacy group counts as owned until the caller republishes it. An empty,
+    /// unmarked group counts as owned only with the caller's allocation
+    /// evidence for a live row.
+    pub async fn owns_security_group(
+        &self,
+        group: &str,
+        id: Uuid,
+        evidence: Option<OwnershipEvidence>,
+    ) -> Result<bool> {
+        Ok(self.owned_group_entry(group, id, evidence).await?.is_some())
     }
 
     /// Publish the ownership marker on a group whose rules are installed. A

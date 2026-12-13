@@ -65,8 +65,8 @@ pub use console::{ConsoleSocket, ConsoleTicket};
 pub use create::VmCreate;
 pub use error::{Error, GuardViolation, Result};
 pub use firewall::{
-    FirewallOptions, IpSet, IpSetEntry, IpSetEntrySpec, LogLevel, Policy, Rule, RuleAction,
-    RuleKind, RuleSpec, SecurityGroup, VmFirewallOptions, VnetFirewallOptions,
+    FirewallOptions, IpSet, IpSetEntry, IpSetEntrySpec, LogLevel, OwnershipEvidence, Policy, Rule,
+    RuleAction, RuleKind, RuleSpec, SecurityGroup, VmFirewallOptions, VnetFirewallOptions,
 };
 pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
 pub use lxc::{Lxc, LxcCreate, LxcNet, PreparedLxcCreate, PreparedLxcNets, PreparedLxcTask};

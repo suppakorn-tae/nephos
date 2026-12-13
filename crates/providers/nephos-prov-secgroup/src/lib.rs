@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use nephos_core::kinds::Kind;
 use nephos_core::provider::{Outcome, Provider, UserError, ValidationFailure};
 use nephos_core::resource::Resource;
-use pve_client::PveClient;
+use pve_client::{OwnershipEvidence, PveClient};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -63,7 +63,16 @@ impl SecgroupCtx {
         for (peer, addresses) in sets {
             firewall::sync_set(&self.pve, peer, addresses).await?;
         }
-        firewall::apply_rules(&self.pve, id, &group, &rules).await
+        // The live row is the durable allocation evidence: it derives the
+        // group name, so an empty legacy group at that name is ours to claim.
+        firewall::apply_rules(
+            &self.pve,
+            id,
+            &group,
+            &rules,
+            OwnershipEvidence::new(id, &group),
+        )
+        .await
     }
 
     async fn remove(&self, id: Uuid) -> Result<(), Error> {
@@ -108,7 +117,14 @@ impl SecgroupCtx {
             }
         }
         let owners = snapshot::project_groups(&mut tx, project, id).await?;
-        firewall::remove_group(&self.pve, id, &group, &owners).await
+        firewall::remove_group(
+            &self.pve,
+            id,
+            &group,
+            &owners,
+            OwnershipEvidence::new(id, &group),
+        )
+        .await
     }
 
     /// Refresh live, referenced peer sets even when no rule owner's spec changed.

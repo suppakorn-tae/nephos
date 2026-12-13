@@ -577,7 +577,11 @@ On reconcile or first attachment, a legacy group receives the marker through a
 digest-guarded update only with independent evidence of ownership: the exact
 name allocated from the ID, no comment, and rules in the provider's shape that
 carry no foreign marker. A comment or content that does not match fails the
-ownership check and the group is left untouched.
+ownership check and the group is left untouched. An empty legacy group carries
+no rule evidence, so it is adopted only when the caller positively establishes
+the live `security_groups` row whose UUID derives the group name (the client
+has no store access, so the provider supplies that evidence); without it the
+group is left untouched.
 
 Proxmox prepends creates. The VM provider creates rules disabled, moves them
 behind operator rules with the ruleset digest, then enables them in place.

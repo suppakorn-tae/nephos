@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::error::{Error, GuardViolation, Result};
 use crate::guard::valid_name;
@@ -75,6 +76,14 @@ pub(crate) fn owned_vnet(id: &str) -> Result<()> {
 /// A security group Nephos owns.
 pub(crate) fn owned_group(id: &str) -> Result<()> {
     owned("security group", id, GROUP_PREFIX, GROUP_MAX, true)
+}
+
+/// The security group name a resource UUID allocates: `ng` followed by the
+/// low 64 bits of the UUID as 16 lowercase hex digits. The derivation is
+/// deterministic from the row, so a live row is durable allocation evidence
+/// for the group at this name.
+pub(crate) fn group_name(id: Uuid) -> String {
+    format!("{GROUP_PREFIX}{:016x}", id.as_u128() as u64)
 }
 
 /// An IP set Nephos owns.

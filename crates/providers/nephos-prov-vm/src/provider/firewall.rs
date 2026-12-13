@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use nephos_core::resource::Resource;
-use pve_client::{Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions};
+use pve_client::{OwnershipEvidence, Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -91,7 +91,13 @@ async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<
 
     let mut desired = Vec::new();
     for (id, group) in groups {
-        if !pve.verify_security_group_owner(&group, id).await? {
+        // The stored row is live (the query above filters deleting groups) and
+        // derives the group name: it is the allocation evidence that lets the
+        // client claim an empty legacy group at the allocated name.
+        if !pve
+            .verify_security_group_owner(&group, id, OwnershipEvidence::new(id, &group))
+            .await?
+        {
             return Err(Error::SecurityGroupNotProvisioned);
         }
         // The first attachment must not enable the guest firewall on a

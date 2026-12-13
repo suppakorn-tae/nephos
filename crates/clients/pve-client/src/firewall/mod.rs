@@ -20,6 +20,7 @@ mod rule;
 
 pub use groups::{IpSet, IpSetEntry, IpSetEntrySpec, SecurityGroup};
 pub use options::{FirewallOptions, LogLevel, Policy, VmFirewallOptions, VnetFirewallOptions};
+pub use ownership::OwnershipEvidence;
 pub use rule::{Rule, RuleAction, RuleKind, RuleSpec};
 
 use self::groups::check_rule_id;

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use common::{Fake, Req};
 use pve_client::{
-    Error, GuardViolation, IpSetEntrySpec, LogLevel, Policy, RuleAction, RuleKind, RuleSpec,
-    VmFirewallOptions, VnetFirewallOptions,
+    Error, GuardViolation, IpSetEntrySpec, LogLevel, OwnershipEvidence, Policy, RuleAction,
+    RuleKind, RuleSpec, VmFirewallOptions, VnetFirewallOptions,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -621,10 +621,17 @@ async fn legacy_group_backfill_requires_independent_evidence() {
     let id = Uuid::now_v7();
     let name = format!("ng{:016x}", id.as_u128() as u64);
     let marker = format!("nephos-uid-{id}");
+    let evidence = OwnershipEvidence::new(id, &name);
+    assert!(evidence.is_some(), "the allocated name carries evidence");
+    assert!(
+        OwnershipEvidence::new(id, "ng0000000000000000").is_none(),
+        "a name no row derives carries no evidence"
+    );
     let listed_group = json!([{"group": name, "digest": "d1"}]);
 
     // A group at the exact allocated name with foreign content is refused and
-    // left untouched: its rule carries no Nephos ID.
+    // left untouched: its rule carries no Nephos ID. Allocation evidence does
+    // not override the rule shape.
     let f = Fake::start().await;
     f.on("GET", "/cluster/firewall/groups", listed_group.clone())
         .on(
@@ -635,7 +642,7 @@ async fn legacy_group_backfill_requires_independent_evidence() {
         .on("POST", "/cluster/firewall/groups", Value::Null);
     let err = violation(
         f.client()
-            .verify_security_group_owner(&name, id)
+            .verify_security_group_owner(&name, id, evidence)
             .await
             .unwrap_err(),
     );
@@ -657,16 +664,17 @@ async fn legacy_group_backfill_requires_independent_evidence() {
         .on("POST", "/cluster/firewall/groups", Value::Null);
     let err = violation(
         f.client()
-            .verify_security_group_owner(&name, id)
+            .verify_security_group_owner(&name, id, evidence)
             .await
             .unwrap_err(),
     );
     assert!(matches!(err, GuardViolation::NotOwned { .. }));
     assert!(f.mutations().is_empty());
 
-    // An empty, unmarked group at the exact allocated name carries no
-    // evidence either way: an operator's empty group looks identical, so
-    // claiming or stamping it is refused and nothing is written.
+    // An empty, unmarked group at the exact allocated name carries no rule
+    // evidence: without the caller's allocation evidence an operator's empty
+    // group looks identical, so claiming or stamping it is refused and nothing
+    // is written.
     let f = Fake::start().await;
     f.on("GET", "/cluster/firewall/groups", listed_group.clone())
         .on(
@@ -677,16 +685,53 @@ async fn legacy_group_backfill_requires_independent_evidence() {
         .on("POST", "/cluster/firewall/groups", Value::Null);
     let err = violation(
         f.client()
-            .verify_security_group_owner(&name, id)
+            .verify_security_group_owner(&name, id, None)
             .await
             .unwrap_err(),
     );
     assert!(matches!(err, GuardViolation::NotOwned { .. }));
-    let err = violation(f.client().owns_security_group(&name, id).await.unwrap_err());
+    let err = violation(
+        f.client()
+            .owns_security_group(&name, id, None)
+            .await
+            .unwrap_err(),
+    );
     assert!(matches!(err, GuardViolation::NotOwned { .. }));
     assert!(f.mutations().is_empty());
 
-    // A legacy group with provider-shaped rules receives the marker.
+    // The same empty group is claimed when the caller supplies the allocation
+    // evidence of the live row that derives this name: the durable row proves
+    // the group is ours, so the marker is backfilled.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group.clone())
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    assert!(
+        f.client()
+            .owns_security_group(&name, id, evidence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.client()
+            .verify_security_group_owner(&name, id, evidence)
+            .await
+            .unwrap()
+    );
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    let stamped = form(&mutations[0]);
+    assert_eq!(stamped["group"], name);
+    assert_eq!(stamped["rename"], name);
+    assert_eq!(stamped["comment"], marker);
+    assert_eq!(stamped["digest"], "d1");
+
+    // A legacy group with provider-shaped rules receives the marker without
+    // any caller evidence: the rule shape is independent evidence.
     let f = Fake::start().await;
     f.on("GET", "/cluster/firewall/groups", listed_group)
         .on(
@@ -700,15 +745,15 @@ async fn legacy_group_backfill_requires_independent_evidence() {
         .on("POST", "/cluster/firewall/groups", Value::Null);
     assert!(
         f.client()
-            .verify_security_group_owner(&name, id)
+            .verify_security_group_owner(&name, id, None)
             .await
             .unwrap()
     );
     let mutations = f.mutations();
     assert_eq!(mutations.len(), 1);
-    let form = form(&mutations[0]);
-    assert_eq!(form["group"], name);
-    assert_eq!(form["rename"], name);
-    assert_eq!(form["comment"], marker);
-    assert_eq!(form["digest"], "d1");
+    let published = form(&mutations[0]);
+    assert_eq!(published["group"], name);
+    assert_eq!(published["rename"], name);
+    assert_eq!(published["comment"], marker);
+    assert_eq!(published["digest"], "d1");
 }

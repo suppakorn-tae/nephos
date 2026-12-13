@@ -486,18 +486,61 @@ async fn delete_refuses_a_same_name_group_with_a_foreign_marker() {
 }
 
 #[tokio::test]
-async fn apply_and_delete_refuse_an_empty_unmarked_group_at_the_allocated_name() {
+async fn a_legacy_empty_group_with_a_live_row_is_adopted_and_deleted() {
     let db = TestDatabase::new().await.unwrap();
     let (ctx, pve, project) = fixture(&db).await;
     let (id, name) = group(&ctx, project, "owner").await;
-    // An operator created an empty, unmarked group at the allocated name.
-    // Nothing proves this resource owns it — an empty group carries no
-    // legacy evidence — so neither publication nor deletion may write to
-    // it: the apply must not claim it and the delete must refuse it.
+    // An interrupted create (or a provider predating the ownership marker)
+    // left an empty, unmarked group at the allocated name. The live row is the
+    // durable allocation evidence: the group is ours to claim.
+    pve.lock().unwrap().groups.insert(name.clone(), Vec::new());
+    ctx.apply(id).await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        // The empty group is adopted: the marker is backfilled and there are
+        // no stored rules to install.
+        assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
+        assert!(state.groups[&name].is_empty());
+    }
+    // The adopted group is deletable as well.
+    ctx.remove(id).await.unwrap();
+    assert!(pve.lock().unwrap().groups.is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_group_at_the_allocated_name_without_a_live_row_is_refused() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, _project) = fixture(&db).await;
+    // No live row allocates this name: an operator's empty group at a name no
+    // security-group row derives. Without the row there is no allocation
+    // evidence, so the ownership gate behind both attach and delete refuses
+    // and nothing is written.
+    let id = Uuid::now_v7();
+    let name = format!("ng{:016x}", id.as_u128() as u64);
     pve.lock().unwrap().groups.insert(name.clone(), Vec::new());
     let writes = pve.lock().unwrap().writes.len();
-    assert!(matches!(outcome(ctx.apply(id).await), Outcome::Failed(_)));
-    assert!(matches!(outcome(ctx.remove(id).await), Outcome::Failed(_)));
+    let err = ctx
+        .pve
+        .owns_security_group(&name, id, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        pve_client::Error::Guard(pve_client::GuardViolation::NotOwned { .. })
+    ));
+    let err = ctx
+        .pve
+        .verify_security_group_owner(&name, id, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        pve_client::Error::Guard(pve_client::GuardViolation::NotOwned { .. })
+    ));
+    // The provider never reaches Proxmox for an id with no live row either:
+    // both jobs find nothing to do and leave the group untouched.
+    assert!(matches!(outcome(ctx.apply(id).await), Outcome::Done));
+    assert!(matches!(outcome(ctx.remove(id).await), Outcome::Done));
     let state = pve.lock().unwrap();
     assert_eq!(state.writes.len(), writes);
     assert!(state.groups.contains_key(&name));
