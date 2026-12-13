@@ -33,7 +33,7 @@ const FIXED16: [[u8; 16]; 6] = [
     [
         0, 0, 0, 0, 0, 0, 0x5c, 0x62, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0, 0,
     ],
-    [0, 0, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0x18, 0x18, 0, 0, 0],
 ];
 
 pub(super) fn visible(frame: &[[u8; 4]], width: usize, height: usize) -> bool {
@@ -62,10 +62,16 @@ pub(super) fn visible(frame: &[[u8; 4]], width: usize, height: usize) -> bool {
                         })
                     })
                 });
+                let blank = |left, right| {
+                    (0..16).all(|row| (left..right).all(|col| pixel(col, y + row) == background))
+                };
                 if matches
-                    // A getty prompt follows a space or starts the line.
-                    && (x == 0 || (0..16).all(|row| (x - cell..x).all(|col| pixel(col, y + row) == background)))
-                    // The remainder is blank, apart from a possible underline cursor.
+                    // Getty writes "login:" alone or after a single hostname.
+                    && (x == 0
+                        || (x >= 2 * cell
+                            && blank(x - cell, x)
+                            && (0..x - cell).step_by(cell).all(|left| !blank(left, left + cell))))
+                    // Nothing follows except a possible underline cursor.
                     && (2..12).all(|row| (x + word_width..width).all(|col| pixel(col, y + row) == background))
                 {
                     return true;

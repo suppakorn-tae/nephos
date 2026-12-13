@@ -14,11 +14,44 @@ impl PveClient {
         path: &[&str],
         query: &[(&str, String)],
     ) -> Result<T> {
-        let data = self.send(Method::GET, path, query, &[]).await?;
+        let data = self.send_unchecked(Method::GET, path, query, &[]).await?;
         serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()))
     }
 
     pub(crate) async fn send(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, String)],
+        form: &[(&str, String)],
+    ) -> Result<Value> {
+        if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+            self.verify_write_quorum().await?;
+        }
+        self.send_unchecked(method, path, query, form).await
+    }
+
+    /// Checks live quorum immediately before submitting each write on this client.
+    #[must_use]
+    pub fn with_write_quorum(mut self) -> Self {
+        self.config.require_write_quorum = true;
+        self
+    }
+
+    pub(crate) async fn verify_write_quorum(&self) -> Result<()> {
+        if self.config.require_write_quorum
+            && !self
+                .cluster_status()
+                .await
+                .map_err(|error| Error::QuorumUnavailable(Box::new(error)))?
+                .quorate
+        {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
+    async fn send_unchecked(
         &self,
         method: Method,
         path: &[&str],

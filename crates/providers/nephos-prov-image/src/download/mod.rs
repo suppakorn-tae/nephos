@@ -65,6 +65,8 @@ pub type OpsResult<T> = std::result::Result<T, PveError>;
 /// mutating calls return `None` instead of a task when there is nothing to do.
 #[async_trait::async_trait]
 pub trait ImageOps: Send + Sync {
+    /// Nodes currently online, for selecting a project import host.
+    async fn online_nodes(&self) -> OpsResult<Vec<String>>;
     /// `download-url` onto shared storage; `None` when the volume is there.
     async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>>;
     /// Check for active writers and the reserved project volume.
@@ -143,6 +145,17 @@ impl PveImageOps {
 
 #[async_trait::async_trait]
 impl ImageOps for PveImageOps {
+    async fn online_nodes(&self) -> OpsResult<Vec<String>> {
+        Ok(self
+            .client
+            .nodes()
+            .await?
+            .into_iter()
+            .filter(|node| node.status == "online")
+            .map(|node| node.node)
+            .collect())
+    }
+
     async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>> {
         self.client.download_url(req).await
     }

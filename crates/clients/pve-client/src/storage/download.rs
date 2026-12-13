@@ -184,6 +184,7 @@ impl PveClient {
             )?
             .timeout(timeout)
             .multipart(form);
+        self.verify_write_quorum().await?;
         upid_from(&Self::response(request).await?)
     }
 

@@ -14,6 +14,7 @@
 //! Proxmox is asked (ARC-03); every step is safe to run twice.
 
 mod build;
+pub(crate) use build::claim_template_vmid_in;
 #[cfg(test)]
 mod tests;
 

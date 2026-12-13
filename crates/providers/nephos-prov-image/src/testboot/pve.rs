@@ -45,14 +45,12 @@ impl VmOps for PveOps {
                 });
             }
         }
-        let source_token = source
-            .config_str("description")
-            .filter(|description| Uuid::parse_str(description).is_ok());
+        let source_token = create_token(source.config_str("description").as_deref());
         match self.client.find_vm(vmid).await? {
             Some(vm)
                 if let Some(clone_name) = vm.config_str("name")
-                    && source_token.as_ref().is_none_or(|token| {
-                        vm.config_str("description").as_ref() == Some(token)
+                    && source_token.is_none_or(|token| {
+                        create_token(vm.config_str("description").as_deref()) == Some(token)
                     })
                     // Older reservations used the VMID-only name. The
                     // inherited template token identifies their build.
@@ -134,6 +132,86 @@ impl VmOps for PveOps {
                 Err(e @ PveError::Guard(_)) => Err(e),
                 Err(_) => Ok(false),
             },
+        }
+    }
+}
+
+fn create_token(description: Option<&str>) -> Option<Uuid> {
+    let description = description?.trim();
+    // A few older templates used a bare UUID as the description.
+    Uuid::parse_str(
+        description
+            .strip_prefix("nephos-create-token=")
+            .unwrap_or(description),
+    )
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
+
+    use super::*;
+    use crate::testutil::mock_pve;
+
+    #[tokio::test]
+    async fn clone_recovery_checks_project_token_for_current_and_legacy_names() {
+        let token = "nephos-create-token=0190e0a0-0000-7000-8000-000000000001";
+        let other = "nephos-create-token=0190e0a0-0000-7000-8000-000000000002";
+        for (name, description, owned) in [
+            ("nephos-test-current", other, false),
+            ("nephos-test-current", token, true),
+            ("nephos-test-boot-10002", token, true),
+            ("nephos-test-boot-10002", other, false),
+        ] {
+            let pve = mock_pve(
+                Router::new()
+                    .route(
+                        "/api2/json/pools/nephos",
+                        get(async || {
+                            Json(json!({"data": {"members": [
+                                {"type": "qemu", "vmid": 10001, "node": "node-1"},
+                                {"type": "qemu", "vmid": 10002, "node": "node-1"}
+                            ]}}))
+                        }),
+                    )
+                    .route(
+                        "/api2/json/nodes/node-1/tasks",
+                        get(async || Json(json!({"data": []}))),
+                    )
+                    .route(
+                        "/api2/json/nodes/node-1/qemu/10001/config",
+                        get(async move || {
+                            Json(json!({"data": {
+                                "tags": pve_client::DEFAULT_TAG, "description": token
+                            }}))
+                        }),
+                    )
+                    .route(
+                        "/api2/json/nodes/node-1/qemu/10002/config",
+                        get(async move || {
+                            Json(json!({"data": {
+                                "tags": pve_client::DEFAULT_TAG, "name": name, "description": description
+                            }}))
+                        }),
+                    ),
+            )
+            .await;
+            let result = PveOps::new(pve)
+                .recover_clone(10001, 10002, "nephos-test-current")
+                .await;
+            if owned {
+                assert!(result.unwrap());
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(PveError::Guard(GuardViolation::NotOwned { .. }))
+                    ),
+                    "{result:?}"
+                );
+            }
         }
     }
 }

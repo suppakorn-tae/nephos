@@ -67,6 +67,7 @@ pub struct Config {
     pub request_timeout: Duration,
     /// Delay between task status polls.
     pub task_poll_interval: Duration,
+    pub(crate) require_write_quorum: bool,
 }
 
 impl Config {
@@ -101,6 +102,7 @@ impl Config {
             guard: Guard::default(),
             request_timeout: Duration::from_secs(30),
             task_poll_interval: Duration::from_secs(1),
+            require_write_quorum: false,
         })
     }
 }

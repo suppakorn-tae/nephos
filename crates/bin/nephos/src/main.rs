@@ -198,7 +198,7 @@ async fn serve() -> anyhow::Result<()> {
                 tokio::select! { () = interrupt => {} () = terminate => {} }
                 let _ = signal_tx.send(());
             });
-            let embedded = worker::start_embedded(&config, state.db().pool(), &shutdown_tx).await?;
+            let embedded = worker::start_embedded(&config, state.db().pool(), &shutdown_tx);
             // Agent mTLS listener: when a CA is installed, bind NEPHOS_AGENT_LISTEN
             // and serve the agent routes over mutual TLS. Without a CA, the agent
             // listener stays off.

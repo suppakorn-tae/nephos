@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const COPIED: u64 = 1 << 63;
 const COMPRESSED: u64 = 1 << 62;
+const COMPRESSION_TYPE: u64 = 1 << 3;
 const MAX_L1_ENTRIES: u64 = 32 * 1024 * 1024 / 8;
 const MAX_REFCOUNT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -66,6 +67,11 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                     && (104..=self.cluster).contains(&header_size)
                     && header_size.is_multiple_of(8),
             )?;
+            let mut compression = [0];
+            if header_size > 104 {
+                self.read_at(104, &mut compression).await?;
+            }
+            valid(compression[0] == u8::from(flags & COMPRESSION_TYPE != 0))?;
             refcount_bits = 1 << order;
             if flags & 16 != 0 {
                 valid(cluster_bits >= 14)?;
@@ -113,18 +119,14 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
             valid(metadata.insert(offset / self.cluster, references).is_none())?;
         }
         let mut data = BTreeMap::new();
-        for (offset, (references, _)) in l2 {
-            self.l2(
-                offset,
-                l2_entry_size,
-                version,
-                &metadata,
-                &mut data,
-                references,
-            )
-            .await?;
+        for (offset, table) in l2 {
+            self.l2(offset, l2_entry_size, version, &metadata, &mut data, table)
+                .await?;
         }
-        metadata.append(&mut data);
+        for (cluster, (references, copied)) in data {
+            valid(copied.is_none_or(|copied| copied == (references == 1)))?;
+            metadata.insert(cluster, references);
+        }
         self.check_counts(metadata, &table, refcount_bits).await
     }
 
@@ -243,8 +245,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
         entry_size: u64,
         version: u64,
         metadata: &BTreeMap<u64, u64>,
-        data: &mut BTreeMap<u64, u64>,
-        references: u64,
+        data: &mut BTreeMap<u64, (u64, Option<bool>)>,
+        (references, active): (u64, Option<bool>),
     ) -> io::Result<()> {
         let mut table = vec![0; self.cluster as usize];
         self.read_at(offset, &mut table).await?;
@@ -265,7 +267,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                         && metadata.range(clusters.clone()).next().is_none(),
                 )?;
                 for cluster in clusters {
-                    *data.entry(cluster).or_default() += references;
+                    data.entry(cluster).or_default().0 += references;
                 }
             } else {
                 let data_offset = value & OFFSET_MASK;
@@ -274,7 +276,13 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                 if data_offset != 0 {
                     let cluster = data_offset / self.cluster;
                     valid(self.fits_cluster(data_offset) && !metadata.contains_key(&cluster))?;
-                    *data.entry(cluster).or_default() += references;
+                    let (count, copied) = data.entry(cluster).or_default();
+                    *count += references;
+                    if active.is_some() {
+                        let flag = value & COPIED != 0;
+                        valid(copied.is_none_or(|copied| copied == flag))?;
+                        *copied = Some(flag);
+                    }
                 } else {
                     valid(value & COPIED == 0)?;
                 }

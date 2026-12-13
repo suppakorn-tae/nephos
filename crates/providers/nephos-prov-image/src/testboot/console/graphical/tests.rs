@@ -138,17 +138,60 @@ fn draw_login(pixels: &mut [[u8; 4]]) {
         0x00000000f000000000007800000000,
         0x000000000000000000000000000000,
     ];
-    for (pixels, row) in pixels
-        .as_chunks_mut::<120>()
-        .0
-        .iter_mut()
-        .skip(16)
-        .zip(rows)
-    {
+    draw_rows(&mut pixels[120 * 16..], rows);
+}
+
+fn draw_rows(pixels: &mut [[u8; 4]], rows: [u128; 16]) {
+    for (pixels, row) in pixels.as_chunks_mut::<120>().0.iter_mut().zip(rows) {
         for (x, pixel) in pixels.iter_mut().enumerate() {
             if row & (1 << (119 - x)) != 0 {
                 *pixel = [204, 204, 204, 0];
             }
         }
     }
+}
+
+#[test]
+fn lat15_fixed16_login_prompt_counts_as_graphical_boot() {
+    // Font bytes from the packaged Lat15-Fixed16 console font.
+    let rows = [
+        0x000000000000000000000000000000_u128,
+        0x000000000000000000000000000000_u128,
+        0x000000000000000000000000000000_u128,
+        0x000000000018000018000008000000_u128,
+        0x000000000008000008000008000000_u128,
+        0x000000000008000008000200000000_u128,
+        0x3c423c765c083c00083c3a185c1800_u128,
+        0x424242496208420008424408621800_u128,
+        0x422402494208420008424408420000_u128,
+        0x7e183e4942087e0008424408420000_u128,
+        0x401842494208400008423808420000_u128,
+        0x402442494208400008422008421800_u128,
+        0x424246496208420008423c08421800_u128,
+        0x3c423a495c3e3c003e3c423e420000_u128,
+        0x000000004000000000004200000000_u128,
+        0x000000004000000000003c00000000_u128,
+    ];
+    let mut pixels = vec![[12, 12, 12, 0]; 120 * 16];
+    draw_rows(&mut pixels, rows);
+    assert!(login::visible(&pixels, 120, 16));
+}
+
+#[test]
+fn a_boot_status_line_ending_in_login_is_not_a_prompt() {
+    let mut pixels = vec![[12, 12, 12, 0]; 160 * 32];
+    let mut line = vec![[12, 12, 12, 0]; 120 * 32];
+    draw_login(&mut line);
+    for (row, example) in pixels
+        .as_chunks_mut::<160>()
+        .0
+        .iter_mut()
+        .zip(line.as_chunks::<120>().0)
+        .skip(16)
+    {
+        // Prepend a status word and a space to the existing VGA16 prompt.
+        row[..32].copy_from_slice(&example[..32]);
+        row[40..].copy_from_slice(example);
+    }
+    assert!(!login::visible(&pixels, 160, 32));
 }

@@ -17,6 +17,14 @@ impl PveClient {
     /// one. Proxmox refuses a running VM, so stop it first.
     pub async fn make_template(&self, vmid: u32) -> Result<Option<Upid>> {
         let guest = self.require_guest(GuestKind::Vm, vmid).await?;
+        if self.config.require_write_quorum
+            && self.node_has_active_vm_mutations(&guest.node, vmid).await?
+        {
+            return Err(crate::Error::Locked {
+                vmid,
+                lock: "active task".into(),
+            });
+        }
         if is_template(&guest.config) {
             return Ok(None);
         }

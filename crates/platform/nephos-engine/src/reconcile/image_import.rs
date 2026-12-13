@@ -41,6 +41,10 @@ impl Reconciler {
                 Ok(ReconcileOutcome::Current)
             }
             Err(error @ Error::LeaseLost(_)) => Err(error),
+            Err(Error::ImageImport(nephos_prov_image::import::Error::ReadOnly)) => {
+                let run_after = self.put_back(job.id, worker, RECHECK_AFTER).await?;
+                Ok(ReconcileOutcome::Waiting { run_after })
+            }
             Err(error) => {
                 self.put_back(job.id, worker, StdDuration::from_secs(60))
                     .await?;

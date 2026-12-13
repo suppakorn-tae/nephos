@@ -1,6 +1,6 @@
 //! Creates and recovers the shared Proxmox template for one downloaded build.
 
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{SharedStorage, finish, to_vmid};
@@ -126,25 +126,33 @@ async fn mark_created(pool: &PgPool, build_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// Allocates a VMID and stores it on the build; when another run stored one
-/// first, that one wins and ours goes back.
+/// Allocates a VMID and stores it on the build in one transaction.
 async fn claim_template_vmid(pool: &PgPool, build_id: Uuid, min: i32) -> Result<i32> {
-    let vmid = nephos_ipam::allocate_vmid(pool, nephos_ipam::VmidPurpose::Template, min).await?;
-    let done = sqlx::query(
-        "update image_builds set template_vmid = $2 where id = $1 and template_vmid is null",
-    )
-    .bind(build_id)
-    .bind(vmid)
-    .execute(pool)
-    .await?;
-    if done.rows_affected() == 1 {
+    let mut tx = pool.begin().await?;
+    let vmid = claim_template_vmid_in(&mut tx, build_id, min).await?;
+    tx.commit().await?;
+    Ok(vmid)
+}
+
+/// Reserves the stable template VMID in the caller's checkpoint transaction.
+pub(crate) async fn claim_template_vmid_in(
+    conn: &mut PgConnection,
+    build_id: Uuid,
+    min: i32,
+) -> Result<i32> {
+    let current: Option<i32> =
+        sqlx::query_scalar("select template_vmid from image_builds where id = $1 for update")
+            .bind(build_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if let Some(vmid) = current {
         return Ok(vmid);
     }
-    let _ = nephos_ipam::release_vmid(pool, vmid).await;
-    Ok(
-        sqlx::query_scalar("select template_vmid from image_builds where id = $1")
-            .bind(build_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    let vmid = nephos_ipam::allocate_vmid_in(conn, nephos_ipam::VmidPurpose::Template, min).await?;
+    sqlx::query("update image_builds set template_vmid = $2 where id = $1")
+        .bind(build_id)
+        .bind(vmid)
+        .execute(conn)
+        .await?;
+    Ok(vmid)
 }

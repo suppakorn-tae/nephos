@@ -27,6 +27,7 @@ tracing = { workspace = true }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+flate2 = "1"
 des = "0.9"
 hex = "0.4"
 roxmltree = "0.21"
@@ -43,6 +44,7 @@ nephos-ipam = { workspace = true }
 nephos-store = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [lints]

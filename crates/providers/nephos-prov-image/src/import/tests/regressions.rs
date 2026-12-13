@@ -1,0 +1,455 @@
+//! Regression coverage for validated image bytes and resumable import checkpoints.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use axum::{Json, Router, http::StatusCode, routing::get};
+use serde_json::json;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::testutil::mock_pve;
+
+#[tokio::test]
+async fn qcow2_keeps_active_copied_flags_consistent_with_refcounts() {
+    let mut image = qcow2_with_data();
+    image[2048] = 0;
+    assert_invalid("qcow2", image.clone()).await;
+
+    // Both data references point to the same allocated cluster.
+    let shared = 2560_u64.to_be_bytes();
+    image[2056..2064].copy_from_slice(&shared);
+    image[1035] = 2;
+    format::validate("qcow2", Cursor::new(&image))
+        .await
+        .unwrap();
+    image[2048] = 0x80;
+    assert_invalid("qcow2", image).await;
+}
+
+#[tokio::test]
+async fn qcow2_requires_the_supported_compression_type_and_feature_bit_to_agree() {
+    let mut image = qcow2_fixture();
+    image[7] = 3;
+    image[79] = 8;
+    image[99] = 4;
+    image[103] = 104;
+    assert_invalid("qcow2", image).await;
+
+    image[103] = 112;
+    image[104] = 1;
+    format::validate("qcow2", Cursor::new(image)).await.unwrap();
+    image[104] = 2;
+    assert_invalid("qcow2", image).await;
+    image[79] = 0;
+    image[104] = 1;
+    assert_invalid("qcow2", image).await;
+    image[104] = 0;
+    format::validate("qcow2", Cursor::new(image)).await.unwrap();
+}
+
+#[tokio::test]
+async fn vmdk_requires_an_intact_zlib_grain_of_the_declared_size() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let vmdk = |size: usize, corrupt: bool| {
+        let mut disk = stream_optimized_disk();
+        disk.resize(129 * 512, 0);
+        for table in [22, 27] {
+            disk[table * 512..table * 512 + 4].copy_from_slice(&128_u32.to_le_bytes());
+        }
+        let grain = &mut disk[128 * 512..];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![0; size]).unwrap();
+        let mut data = encoder.finish().unwrap();
+        if corrupt {
+            let checksum = data.last_mut().unwrap();
+            *checksum ^= 1;
+        }
+        grain[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        grain[12..12 + data.len()].copy_from_slice(&data);
+        let descriptor = vmdk_descriptor().replace("65536", &disk.len().to_string());
+        tar_fixture(&[("image.ovf", descriptor.as_bytes()), ("root.vmdk", &disk)])
+    };
+    format::validate("ova", Cursor::new(vmdk(65536, false)))
+        .await
+        .unwrap();
+    assert_invalid("ova", vmdk(65536, true)).await;
+    assert_invalid("ova", vmdk(65024, false)).await;
+}
+
+#[tokio::test]
+async fn ova_rejects_disk_filename_with_tilde_even_when_the_member_matches() {
+    let descriptor = DESCRIPTOR.replace("root.raw", "root~disk.raw");
+    assert_invalid(
+        "ova",
+        tar_fixture(&[
+            ("image.ovf", descriptor.as_bytes()),
+            ("root~disk.raw", &raw_disk()),
+        ]),
+    )
+    .await;
+}
+
+async fn assert_invalid(extension: &str, bytes: impl AsRef<[u8]>) {
+    assert!(matches!(
+        format::validate(extension, Cursor::new(bytes.as_ref())).await,
+        Err(Error::InvalidSource)
+    ));
+}
+
+#[tokio::test]
+async fn missing_pinned_transfer_and_permanent_origin_error_settle_once() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let build = seed_project_build(pool, None).await;
+    sqlx::query(
+        "update image_builds set import_download_node = 'node-1', import_download_storage = 'nas',
+         size_bytes = 1024 where id = $1",
+    )
+    .bind(build)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut source = Source::parse(
+        "https://example.com/disk.raw",
+        &sha256(&raw_disk()),
+        &Url::parse("https://example.com").unwrap(),
+    )
+    .unwrap();
+    source.url = Url::parse(&format!("http://{}/disk.raw", origin.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            origin,
+            Router::new().route("/disk.raw", get(async || StatusCode::NOT_FOUND)),
+        )
+        .await
+        .unwrap()
+    });
+
+    let images = Fake::default();
+    let directory = tempfile::tempdir().unwrap();
+    let error = download_source(pool, &images, build, &source, "nas", Some(directory.path()))
+        .await
+        .unwrap_err();
+    let mut tx = pool.begin().await.unwrap();
+    settle_error(&mut tx, build, error).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        images.state(|s| (s.project_transfer_checks, s.downloads)),
+        (2, 0)
+    );
+    let result: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "select test_result::text, import_download_node, import_download_storage from image_builds where id = $1"
+    ).bind(build).fetch_one(pool).await.unwrap();
+    assert_eq!(result, ("failed".into(), None, None));
+    assert!(
+        mark_failed(&mut pool.acquire().await.unwrap(), build)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn template_create_and_conversion_timeouts_leave_the_build_pending() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let build = seed_project_build(pool, Some("nas:import/disk.raw")).await;
+    let images = Fake::default();
+    let vms = passing_test_boot();
+    let config = fast_config();
+    let shared = SharedStorage {
+        node: "example-online".into(),
+        storage: "nas".into(),
+        vmid_min: nephos_ipam::DEFAULT_VMID_MIN,
+        task_timeout: Duration::from_secs(1),
+    };
+    for operation in ["qmcreate", "qmtemplate"] {
+        images.state(|s| s.hold_template_task = Some(operation));
+        let error = test_template(pool, &images, &vms, &shared, config.clone(), build)
+            .await
+            .unwrap_err();
+        let mut tx = pool.begin().await.unwrap();
+        let Err(Error::Download(DownloadError::Pve(PveError::TaskTimeout { upid, .. }))) =
+            settle_error(&mut tx, build, error).await
+        else {
+            panic!("template task should remain pending");
+        };
+        assert!(upid.contains(operation));
+        tx.commit().await.unwrap();
+        assert_eq!(build_label(pool, build).await, "pending");
+    }
+    images.state(|s| s.hold_template_task = None);
+    test_template(pool, &images, &vms, &shared, config, build)
+        .await
+        .unwrap();
+    assert_eq!(images.state(|s| s.creates), 1);
+    assert_eq!(build_label(pool, build).await, "full");
+}
+
+#[tokio::test]
+async fn quorum_pause_before_clone_submission_releases_the_unused_checkpoint() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let build = seed_project_build(pool, Some("nas:import/disk.raw")).await;
+    let images = Fake::default();
+    let shared = SharedStorage {
+        node: "example-online".into(),
+        storage: "nas".into(),
+        vmid_min: nephos_ipam::DEFAULT_VMID_MIN,
+        task_timeout: Duration::from_secs(1),
+    };
+    let error = test_template(
+        pool,
+        &images,
+        &crate::testboot::tests::read_only_test_boot(),
+        &shared,
+        fast_config(),
+        build,
+    )
+    .await
+    .unwrap_err();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        settle_error(&mut tx, build, error).await,
+        Err(Error::ReadOnly)
+    ));
+    tx.commit().await.unwrap();
+    let cleared: bool = sqlx::query_scalar(
+        "select import_test_vmid is null and import_test_started_at is null
+         and test_result = 'pending' from image_builds where id = $1",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(cleared);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from vmids")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1
+    );
+    test_template(
+        pool,
+        &images,
+        &passing_test_boot(),
+        &shared,
+        fast_config(),
+        build,
+    )
+    .await
+    .unwrap();
+    assert_eq!(build_label(pool, build).await, "full");
+}
+
+#[tokio::test]
+async fn offline_and_maintenance_hosts_are_skipped_for_project_imports() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_hosts(pool).await;
+    let images = Fake::default();
+    images.state(|s| {
+        s.online_nodes = Some(vec!["example-maintenance".into(), "example-online".into()])
+    });
+    assert_eq!(
+        eligible_node(pool, &images, "nas").await.unwrap(),
+        "example-online"
+    );
+    images.state(|s| s.online_nodes = Some(vec!["example-maintenance".into()]));
+    assert!(matches!(
+        eligible_node(pool, &images, "nas").await,
+        Err(Error::NoStorage)
+    ));
+}
+
+#[tokio::test]
+async fn worker_rechecks_quorum_at_submission_and_reuses_the_template_reservation() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_hosts(pool).await;
+    let directory = tempfile::tempdir().unwrap();
+    let build = seed_downloaded(pool, directory.path()).await;
+    let quorate = Arc::new(AtomicBool::new(true));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let preparing = Arc::new(AtomicBool::new(true));
+    let router = Router::new()
+        .route("/api2/json/nodes", get(async || Json(json!({"data": [
+            {"node": "example-offline", "status": "offline"},
+            {"node": "example-maintenance", "status": "online"},
+            {"node": "example-online", "status": "online"}
+        ]}))))
+        .route("/api2/json/pools/nephos", get(async || Json(json!({"data": {"members": []}}))))
+        .route("/api2/json/nodes/example-online/tasks", get({
+            let quorate = quorate.clone();
+            move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let quorate = quorate.clone();
+                let preparing = preparing.clone();
+                async move {
+                    if query.contains_key("vmid") && preparing.swap(false, Ordering::SeqCst) {
+                        quorate.store(false, Ordering::SeqCst);
+                    }
+                    Json(json!({"data": []}))
+                }
+            }
+        }))
+        .route("/api2/json/nodes/example-maintenance/tasks", get(async || Json(json!({"data": []}))))
+        .route("/api2/json/nodes/example-online/storage/nas/content", get(async move || {
+            Json(json!({"data": [{"volid": format!("nas:import/nephos-{build}.qcow2"), "content": "import", "size": 2048}]}))
+        }))
+        .route("/api2/json/cluster/status", get({
+            let quorate = quorate.clone();
+            move || {
+                let quorate = quorate.clone();
+                async move { Json(json!({"data": [{"type": "cluster", "name": "example", "quorate": u8::from(quorate.load(Ordering::SeqCst))}]})) }
+            }
+        }))
+        .route("/api2/json/nodes/example-online/qemu", axum::routing::post({
+            let writes = writes.clone();
+            move || {
+                let writes = writes.clone();
+                async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::GATEWAY_TIMEOUT
+                }
+            }
+        }));
+    let worker = test_worker(mock_pve(router).await, directory.path());
+    assert!(matches!(
+        worker.run(pool, build).await,
+        Err(Error::ReadOnly)
+    ));
+    assert_eq!(build_label(pool, build).await, "pending");
+    let checkpoint = || {
+        sqlx::query_as::<_, (i32, Uuid)>(
+            "select template_vmid, template_create_token from image_builds where id = $1",
+        )
+        .bind(build)
+        .fetch_one(pool)
+    };
+    let pin = checkpoint().await.unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    quorate.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        worker.run(pool, build).await,
+        Err(Error::Download(DownloadError::Pve(PveError::Api {
+            status: 504,
+            ..
+        })))
+    ));
+    assert_eq!(build_label(pool, build).await, "pending");
+    assert_eq!(checkpoint().await.unwrap(), pin);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn project_rename_completes_while_import_waits_on_proxmox() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let directory = tempfile::tempdir().unwrap();
+    let build = seed_downloaded(pool, directory.path()).await;
+    let started = Arc::new(Notify::new());
+    let resumed = Arc::new(Notify::new());
+    let pve = mock_pve(Router::new()
+        .route("/api2/json/nodes", get(async || Json(json!({"data": []}))))
+        .route("/api2/json/nodes/example-online/tasks", get(async || Json(json!({"data": []}))))
+        .route("/api2/json/nodes/example-online/storage/nas/content", get({
+            let started = started.clone();
+            let resumed = resumed.clone();
+            move || {
+                let started = started.clone();
+                let resumed = resumed.clone();
+                async move {
+                    started.notify_one();
+                    resumed.notified().await;
+                    Json(json!({"data": [{"volid": format!("nas:import/nephos-{build}.qcow2"), "content": "import", "size": 2048}]}))
+                }
+            }
+        })))
+    .await;
+    let worker = test_worker(pve, directory.path());
+    let run = worker.run(pool, build);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("worker settled before the mock replied: {result:?}"),
+        () = started.notified() => {}
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        sqlx::query("update projects set name = 'renamed' where name = 'images'").execute(pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    resumed.notify_one();
+    assert!(matches!(run.await, Err(Error::NoStorage)));
+}
+
+async fn seed_downloaded(pool: &PgPool, directory: &std::path::Path) -> Uuid {
+    let build = seed_project_build(pool, Some("nas:import/disk.qcow2")).await;
+    let bytes = qcow2_fixture();
+    let filename = format!("nephos-{build}.qcow2");
+    tokio::fs::write(directory.join(&filename), bytes)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update image_builds set checksum = $2, nas_volid = $3,
+         import_download_node = 'example-online', import_download_storage = 'nas',
+         size_bytes = $4 where id = $1",
+    )
+    .bind(build)
+    .bind(format!("sha256:{}", sha256(&bytes)))
+    .bind(format!("nas:import/{filename}"))
+    .bind(bytes.len() as i64)
+    .execute(pool)
+    .await
+    .unwrap();
+    build
+}
+
+async fn seed_hosts(pool: &PgPool) {
+    sqlx::query(
+        "with h as (insert into hosts (id, name, pve_node, cpu_threads, memory_mib, maintenance)
+           values ('0190e0a0-0000-7000-8000-000000000001', 'example-offline', 'example-offline', 4, 8192, false),
+                  ('0190e0a0-0000-7000-8000-000000000002', 'example-maintenance', 'example-maintenance', 4, 8192, true),
+                  ('0190e0a0-0000-7000-8000-000000000003', 'example-online', 'example-online', 4, 8192, false) returning id)
+         insert into host_storages (host_id, pve_storage) select id, 'nas' from h",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn test_worker(pve: PveClient, directory: &std::path::Path) -> ImportWorker {
+    ImportWorker {
+        pve: pve.with_write_quorum(),
+        origin: Url::parse("https://example.com").unwrap(),
+        storage: "nas".into(),
+        directory: Some(directory.to_owned()),
+    }
+}
+
+async fn build_label(pool: &PgPool, build: Uuid) -> String {
+    sqlx::query_scalar("select test_result::text from image_builds where id = $1")
+        .bind(build)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}

@@ -447,3 +447,37 @@ async fn make_template_is_guarded_and_retry_safe() {
     // below the VMID floor nothing is sent, not even a read
     assert!(matches!(c.make_template(100).await, Err(Error::Guard(_))));
 }
+
+#[tokio::test]
+async fn project_upload_checks_live_quorum_before_sending_bytes() {
+    let f = Fake::start().await;
+    let client = f.client().with_write_quorum();
+    let image = project_image();
+    let upload = || {
+        client.upload_project_image(
+            &image,
+            "verified-image".into(),
+            std::time::Duration::from_secs(1),
+        )
+    };
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type": "cluster", "name": "example", "quorate": 0}]),
+    );
+    assert!(matches!(upload().await, Err(Error::ReadOnly)));
+    assert!(f.mutations().is_empty());
+
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type": "cluster", "name": "example", "quorate": 1}]),
+    );
+    f.on(
+        "POST",
+        "/nodes/node-1/storage/backup-nfs/upload",
+        json!(UPID),
+    );
+    assert_eq!(upload().await.unwrap().as_str(), UPID);
+    assert_eq!(f.mutations().len(), 1);
+}

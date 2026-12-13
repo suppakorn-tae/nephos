@@ -77,7 +77,7 @@ pub(super) fn disk(bytes: &[u8]) -> Option<Disk> {
     let mut references = elements(refs)?;
     let file = take(&mut references, "File")?;
     let file_id = attr(file, "id").filter(|id| identifier(id))?;
-    let file_name = attr(file, "href").filter(|name| identifier(name))?;
+    let file_name = attr(file, "href").filter(|name| identifier(name) && !name.contains('~'))?;
     let size = optional_u64(attr(file, "size"))?;
     if references.next().is_some()
         || !empty(file)

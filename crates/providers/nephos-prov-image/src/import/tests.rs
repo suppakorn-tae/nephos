@@ -1,6 +1,7 @@
 //! Project imports persist test-boot failures with the existing provider fakes.
 
 mod oversize;
+mod regressions;
 
 use std::io::Cursor;
 

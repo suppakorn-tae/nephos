@@ -66,6 +66,7 @@ enum Console {
 #[derive(Debug, Clone)]
 struct Plan {
     pause_clone: bool,
+    clone_read_only: bool,
     serial_login: bool,
     graphical_boot: bool,
     occupied_by_another_vm: bool,
@@ -97,6 +98,7 @@ impl Default for Plan {
     fn default() -> Self {
         Self {
             pause_clone: false,
+            clone_read_only: false,
             serial_login: false,
             graphical_boot: false,
             occupied_by_another_vm: false,
@@ -126,7 +128,6 @@ struct Observed {
     boot_polls: usize,
     last_command: Vec<String>,
 }
-
 /// A fake [`VmOps`] the tests script, recording every call.
 pub(crate) struct Fake {
     plan: Plan,
@@ -181,6 +182,7 @@ fn status(exited: bool, exitcode: Option<i32>, out: Option<&str>) -> AgentExecSt
 impl VmOps for Fake {
     async fn clone_vm(&self, req: &CloneRequest) -> Result<Option<Upid>, PveError> {
         self.record(format!("clone {}", req.new_vmid));
+        self.plan.check_clone_quorum()?;
         if req.new_vmid < VMID_FLOOR {
             return Err(PveError::Guard(GuardViolation::VmidOutOfRange {
                 vmid: req.new_vmid,
@@ -795,4 +797,4 @@ async fn run_keeps_the_build_pending_when_the_cleanup_fails() {
 }
 
 mod import;
-pub(crate) use import::{interrupted_test_boot, passing_test_boot};
+pub(crate) use import::{interrupted_test_boot, passing_test_boot, read_only_test_boot};

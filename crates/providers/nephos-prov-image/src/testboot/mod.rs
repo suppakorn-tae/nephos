@@ -53,6 +53,9 @@ pub enum Error {
     /// A Proxmox call failed or a guard refused it (ISO-01/02).
     #[error("proxmox: {0}")]
     Pve(#[from] pve_client::Error),
+    /// The quorum guard refused the initial clone before submitting it.
+    #[error("test clone submission paused: {0}")]
+    ClonePaused(#[source] PveError),
     /// The build has no template yet: the download must finish first.
     #[error("build {0} has no template yet; the download must finish first")]
     NoTemplate(Uuid),
@@ -301,7 +304,14 @@ impl<'a> TestBoot<'a> {
             target_node: None,
             storage: None,
         };
-        if let Some(upid) = ops.clone_vm(&clone_req).await? {
+        let clone = ops
+            .clone_vm(&clone_req)
+            .await
+            .map_err(|error| match error {
+                PveError::ReadOnly | PveError::QuorumUnavailable(_) => Error::ClonePaused(error),
+                _ => error.into(),
+            })?;
+        if let Some(upid) = clone {
             ops.wait_task(&upid, config.task_timeout).await?;
         }
         if !ops

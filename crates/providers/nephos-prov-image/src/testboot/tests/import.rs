@@ -58,6 +58,23 @@ async fn occupied_test_vmid_is_never_configured_or_cleaned_up() {
 }
 
 /// A real test boot over a scripted guest with working cloud-init and agent.
+impl Plan {
+    pub(super) fn check_clone_quorum(&self) -> Result<(), PveError> {
+        if self.clone_read_only {
+            Err(PveError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn read_only_test_boot() -> impl VmOps {
+    Fake::scripted(Plan {
+        clone_read_only: true,
+        ..Plan::default()
+    })
+}
+
 pub(crate) fn passing_test_boot() -> impl VmOps {
     Fake::scripted(Plan::default())
 }

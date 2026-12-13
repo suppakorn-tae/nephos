@@ -29,6 +29,7 @@ pub(crate) struct State {
     pub vms: std::collections::BTreeMap<u32, bool>,
     pub downloads: u32,
     pub project_transfer_checks: u32,
+    pub online_nodes: Option<Vec<String>>,
     pub creates: u32,
     pub vm_lookups: u32,
     /// VMID -> the create token in its description, until it is tagged.
@@ -38,6 +39,7 @@ pub(crate) struct State {
     pub clones: Vec<(u32, u32, Option<String>)>,
     pub fail_download_with: Option<String>,
     pub hold_project_copy: bool,
+    pub hold_template_task: Option<&'static str>,
     pub project_image_directory: Option<PathBuf>,
 }
 
@@ -52,6 +54,14 @@ impl Fake {
 
 #[async_trait::async_trait]
 impl ImageOps for Fake {
+    async fn online_nodes(&self) -> OpsResult<Vec<String>> {
+        Ok(self.state(|s| {
+            s.online_nodes
+                .clone()
+                .unwrap_or_else(|| vec!["node-1".into()])
+        }))
+    }
+
     async fn project_image_transfer(
         &self,
         image: &ProjectImage,
@@ -177,7 +187,11 @@ impl ImageOps for Fake {
     }
 
     async fn wait_task(&self, upid: &Upid, _timeout: Duration) -> OpsResult<()> {
-        if upid.as_str().contains(":imgcopy:") && self.state(|s| s.hold_project_copy) {
+        if self.state(|s| {
+            s.hold_project_copy && upid.as_str().contains(":imgcopy:")
+                || s.hold_template_task
+                    .is_some_and(|task| upid.as_str().split(':').nth(5) == Some(task))
+        }) {
             return Err(PveError::TaskTimeout {
                 upid: upid.to_string(),
                 secs: 600,

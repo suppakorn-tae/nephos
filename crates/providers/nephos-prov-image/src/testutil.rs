@@ -122,3 +122,15 @@ pub async fn hold_template_vmid(pool: &PgPool, vmid: i32) {
         .await
         .expect("vmid row");
 }
+
+/// Serves a guarded Proxmox mock on loopback for provider tests.
+pub(crate) async fn mock_pve(router: axum::Router) -> pve_client::PveClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    pve_client::PveClient::new(
+        pve_client::Config::new(&format!("http://{addr}"), "nephos@pve!test", "test-token")
+            .unwrap(),
+    )
+    .unwrap()
+}

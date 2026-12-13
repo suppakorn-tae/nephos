@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, io, ops::Range};
 
+use flate2::{Decompress, FlushDecompress, Status};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
 
 use super::ovf::Disk;
@@ -53,6 +54,7 @@ pub(super) async fn validate(
     let mut layout = Layout {
         start,
         grain_size,
+        capacity,
         grains: capacity.div_ceil(grain_size),
         grains_start: overhead,
         metadata: descriptor_end..overhead,
@@ -92,6 +94,7 @@ pub(super) async fn validate(
 struct Layout {
     start: u64,
     grain_size: u64,
+    capacity: u64,
     grains: u64,
     grains_start: u64,
     metadata: Range<u64>,
@@ -170,10 +173,17 @@ impl Layout {
                 header[8], header[9], header[10], header[11],
             ]));
             let end = grain + (bytes + 12).div_ceil(SECTOR);
+            let grain_bytes = self.grain_size * SECTOR;
             if lba != index * self.grain_size
-                || bytes == 0
+                || !(1..=2 * grain_bytes - 12).contains(&bytes)
                 || end > data_end
                 || !self.reserve(grain, end, true)
+                || !inflate_grain(
+                    reader,
+                    bytes,
+                    ((self.capacity - lba) * SECTOR).min(grain_bytes)..=grain_bytes,
+                )
+                .await?
             {
                 return Ok(false);
             }
@@ -216,6 +226,44 @@ impl Layout {
         self.occupied.insert(first, (end, grain));
         true
     }
+}
+
+async fn inflate_grain(
+    reader: &mut (impl AsyncRead + Unpin),
+    mut bytes: u64,
+    output_size: std::ops::RangeInclusive<u64>,
+) -> io::Result<bool> {
+    let mut decoder = Decompress::new(true);
+    let mut input = [0; 8192];
+    let mut output = [0; 8192];
+    while bytes != 0 {
+        let count = bytes.min(input.len() as u64) as usize;
+        reader.read_exact(&mut input[..count]).await?;
+        bytes -= count as u64;
+        let mut pending = &input[..count];
+        loop {
+            let (before_in, before_out) = (decoder.total_in(), decoder.total_out());
+            let Ok(status) = decoder.decompress(pending, &mut output, FlushDecompress::None) else {
+                return Ok(false);
+            };
+            pending = &pending[(decoder.total_in() - before_in) as usize..];
+            if decoder.total_out() > *output_size.end() {
+                return Ok(false);
+            }
+            if status == Status::StreamEnd {
+                return Ok(bytes == 0
+                    && pending.is_empty()
+                    && output_size.contains(&decoder.total_out()));
+            }
+            if pending.is_empty() && decoder.total_out() - before_out < output.len() as u64 {
+                break;
+            }
+            if decoder.total_in() == before_in && decoder.total_out() == before_out {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn marker(
