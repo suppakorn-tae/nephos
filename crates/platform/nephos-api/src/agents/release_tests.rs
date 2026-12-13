@@ -5,6 +5,7 @@ use axum::http::{Method, Request, StatusCode};
 use futures::StreamExt as _;
 use nephos_store::updates::{Release, create_run, insert_release, update_run};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use tempfile::TempDir;
 use time::OffsetDateTime;
@@ -26,14 +27,24 @@ pub(super) async fn add_release(
     version: &str,
     verified: bool,
 ) -> Release {
+    add_release_with_binary(pool, cache, version, verified, BINARY).await
+}
+
+async fn add_release_with_binary(
+    pool: &PgPool,
+    cache: &TempDir,
+    version: &str,
+    verified: bool,
+    binary: &[u8],
+) -> Release {
     let path = cache.path().join(version);
-    tokio::fs::write(&path, BINARY).await.unwrap();
+    tokio::fs::write(&path, binary).await.unwrap();
     let now = OffsetDateTime::now_utc();
     let release = Release {
         version: version.into(),
         notes: String::new(),
         published_at: now,
-        agent_sha256: "197d6ea1e1929e69542a7fca222a416c982f4100dcd156dbe057227b1692356d".into(),
+        agent_sha256: hex::encode(Sha256::digest(binary)),
         agent_minisig: "stored signature".into(),
         agent_path: path.to_str().unwrap().to_owned(),
         verified_at: verified.then_some(now),
@@ -87,7 +98,8 @@ async fn download_rejects_malformed_versions() {
 async fn download_holds_its_buffer_slot_until_the_last_bytes_are_released() {
     let server = Server::start(false).await.expect("test postgres");
     let cache = tempfile::tempdir().unwrap();
-    add_release(&server.pool, &cache, "1.10.0", true).await;
+    let mut binary = vec![0xa5; 64 * 1024 + 1];
+    let release = add_release_with_binary(&server.pool, &cache, "1.10.0", true, &binary).await;
     let host = server.add_host("node-1").await;
     set_host_version(&server.pool, host, "node-1", None).await;
     let download = || {
@@ -105,16 +117,41 @@ async fn download_holds_its_buffer_slot_until_the_last_bytes_are_released() {
         download().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let mut body = response.into_body().into_data_stream();
-    let bytes = body.next().await.unwrap().unwrap();
-    assert_eq!(bytes.as_ref(), BINARY);
+    let (parts, body) = response.into_parts();
+    let mut body = body.into_data_stream();
+    let mut last_chunk = body.next().await.unwrap().unwrap();
+    let mut received = last_chunk.to_vec();
+    while let Some(chunk) = body.next().await {
+        last_chunk = chunk.unwrap();
+        received.extend_from_slice(&last_chunk);
+    }
+    assert_eq!(received.len(), binary.len(), "incomplete release body");
+    assert!(
+        received == binary,
+        "release body differs from cached binary"
+    );
+    assert_eq!(
+        parts.headers["x-agent-sha256"],
+        hex::encode(Sha256::digest(&received))
+    );
     drop(body);
     assert_eq!(
         download().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    drop(bytes);
+    drop(last_chunk);
     assert_eq!(download().await.unwrap().status(), StatusCode::OK);
+
+    // Corrupt a byte past the first frame while preserving the length and stored digest.
+    *binary.last_mut().unwrap() ^= 1;
+    tokio::fs::write(&release.agent_path, &binary)
+        .await
+        .unwrap();
+    assert_eq!(
+        download().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "same-length tampered release was not rejected"
+    );
 }
 
 async fn set_host_version(pool: &PgPool, id: Uuid, name: &str, version: Option<&str>) {
