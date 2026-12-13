@@ -10,7 +10,7 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use pve_client::{
     CloneRequest, DownloadUrlRequest, Error as PveError, GuardViolation, PveClient, StorageContent,
@@ -65,8 +65,23 @@ pub type OpsResult<T> = std::result::Result<T, PveError>;
 /// mutating calls return `None` instead of a task when there is nothing to do.
 #[async_trait::async_trait]
 pub trait ImageOps: Send + Sync {
+    /// Nodes currently online, for selecting a project import host.
+    async fn online_nodes(&self) -> OpsResult<Vec<String>>;
     /// `download-url` onto shared storage; `None` when the volume is there.
     async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>>;
+    /// Check for active writers and the reserved project volume.
+    async fn project_image_transfer(
+        &self,
+        image: &pve_client::ProjectImage,
+        directory: &Path,
+    ) -> OpsResult<pve_client::ProjectImageTransfer>;
+    /// Upload validated project image bytes.
+    async fn upload_project_image(
+        &self,
+        image: &pve_client::ProjectImage,
+        file: tokio::fs::File,
+        timeout: Duration,
+    ) -> OpsResult<Upid>;
     /// Delete a Nephos-written volume; `None` when it is already gone.
     async fn delete_volume(
         &self,
@@ -130,8 +145,38 @@ impl PveImageOps {
 
 #[async_trait::async_trait]
 impl ImageOps for PveImageOps {
+    async fn online_nodes(&self) -> OpsResult<Vec<String>> {
+        Ok(self
+            .client
+            .nodes()
+            .await?
+            .into_iter()
+            .filter(|node| node.status == "online")
+            .map(|node| node.node)
+            .collect())
+    }
+
     async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>> {
         self.client.download_url(req).await
+    }
+
+    async fn project_image_transfer(
+        &self,
+        image: &pve_client::ProjectImage,
+        directory: &Path,
+    ) -> OpsResult<pve_client::ProjectImageTransfer> {
+        self.client.project_image_transfer(image, directory).await
+    }
+
+    async fn upload_project_image(
+        &self,
+        image: &pve_client::ProjectImage,
+        file: tokio::fs::File,
+        timeout: Duration,
+    ) -> OpsResult<Upid> {
+        self.client
+            .upload_project_image(image, file.into(), timeout)
+            .await
     }
 
     async fn delete_volume(
@@ -144,12 +189,17 @@ impl ImageOps for PveImageOps {
     }
 
     async fn create_vm_from_import(&self, spec: &ImportVm) -> OpsResult<Option<Upid>> {
+        let import_volid = if spec.import_volid.ends_with(".ova") {
+            self.client.ova_disk(&spec.node, &spec.import_volid).await?
+        } else {
+            spec.import_volid.clone()
+        };
         let req = VmCreate::new(
             &spec.node,
             spec.vmid,
             &spec.name,
             &spec.storage,
-            &spec.import_volid,
+            import_volid,
             spec.create_token.to_string(),
         );
         self.client.create_vm(&req).await
@@ -244,20 +294,30 @@ pub async fn download_build(
             Err(e) => return Err(e.into()),
         }
     }
+    record_download(pool, req.build_id, &volid, &req.checksum).await?;
+    Ok(volid)
+}
+
+pub(crate) async fn record_download(
+    pool: &PgPool,
+    build: Uuid,
+    volid: &str,
+    checksum: &Checksum,
+) -> Result<()> {
     sqlx::query(
         "update image_builds set nas_volid = $2, checksum = $3 \
          where id = $1 and removed_at is null",
     )
-    .bind(req.build_id)
-    .bind(&volid)
+    .bind(build)
+    .bind(volid)
     .bind(format!(
         "{}:{}",
-        req.checksum.algorithm().as_str(),
-        req.checksum.hex()
+        checksum.algorithm().as_str(),
+        checksum.hex()
     ))
     .execute(pool)
     .await?;
-    Ok(volid)
+    Ok(())
 }
 
 /// Throws a bad download away: the volume goes (Proxmox usually already did

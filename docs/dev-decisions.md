@@ -448,6 +448,53 @@ agent-owned return table as explicit inputs from the policy owner (#894).
 The nft rules require local VIP ownership and the managed route realm at
 packet time. The pair policy's installation and lifecycle belong to #894.
 
+## Project image URLs (#783)
+
+Set `NEPHOS_IMAGE_IMPORT_ORIGIN` to a trusted HTTPS image origin on the API and
+worker. Leave it unset to disable URL imports. The worker fetches the file
+directly over HTTPS with redirects disabled. Use `NEPHOS_IMAGE_IMPORT_STORAGE` to select shared
+file storage with `import` and `images` content, defaulting to `backup-nfs`.
+Mount the same storage's `import` directory read-only on the worker to verify
+the final size and SHA-256 after Proxmox copies the upload. The worker reads
+`/mnt/pve/<storage>/import` by default. Set `NEPHOS_IMAGE_IMPORT_DIR` when the
+worker's mount uses a different path.
+When enabled in `NEPHOS_ROLE=all`, the process starts the worker alongside the
+API. A split deployment runs the API and worker roles separately.
+
+Imports require the published SHA-256 checksum. The worker stages the source
+in an anonymous local temporary file, validates the image and SHA-256, and
+sends the same bytes to the Proxmox storage upload API with the digest. The
+worker and Proxmox API node both need temporary disk space for the image.
+The worker accepts at most 32 GiB per source and leaves a 512 MiB reserve on
+its temporary filesystem.
+Raw and img both land as raw disks and
+require a partition table. The URL endpoint accepts qcow2, raw, img and OVA.
+
+OVA imports implement the DSP8023 OVF 1.x structure used by Proxmox for a
+single BIOS Virtual Machine with one disk. The worker parses the complete
+UTF-8 descriptor, capped at 1 MiB, from the first USTAR member. It checks
+required sections and references, accepts regular hardware items with an
+omitted or explicit `normal` bound, and checks the disk's declared capacity
+and format against its streamed payload. Supported disk formats are
+partitioned raw, qcow2 and self-contained stream-optimized VMDK. An optional
+manifest must match both the descriptor and disk using SHA-1 or SHA-256.
+Standalone descriptors, certificates, UEFI appliances, hardware ranges and
+chunked or tar-level compressed members fail validation. [DMTF OVF specification](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf)
+
+The worker pins the transfer node and storage after validation. A replacement
+lease waits for active copy tasks from its API token before using the reserved
+volume. An ambiguous transfer keeps the build pending. A guest agent reply
+or a login prompt on the serial console or Linux graphical virtual terminal
+provides boot evidence. A booting guest with a working console earns Basic
+when the agent or cloud-init is unavailable. The project image
+name identifies a submission.
+An identical retry returns the existing build, and a different source or
+checksum for that name conflicts. The worker reserves the test VMID before
+issuing the clone request. It verifies the clone's build-specific identity
+before configuring it or cleaning it up. A replacement lease also checks for
+in-flight tasks before cleaning up, marking the interrupted build failed and
+releasing the VMID.
+
 ## SDN zone drift (#880)
 
 Compare the ownership-filtered running Proxmox zone configuration against the VPC allocation and the provider's zone specification. Compare node membership as sets and check optional EVPN settings against the provider's defaults. Proxmox generates the anycast MAC and Nephos has no stored baseline for it. Compare VPC state before and after the Proxmox reads to suppress findings during lifecycle transitions. A ready zone becomes eligible again when a delete operation fails. Missing findings require visibility at the exact zone ACL path, and partial rows establish presence only. A failed listing yields no zone findings, and zone findings never enter repair. #811 already checks Virtual Machine membership in the Nephos pool through its ownership filter.

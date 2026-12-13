@@ -108,6 +108,12 @@ pub enum Error {
         /// The lock Proxmox reports (`create`, `backup`, ...).
         lock: String,
     },
+    /// A guarded write was paused because the cluster has lost quorum.
+    #[error("the cluster is read-only")]
+    ReadOnly,
+    /// A guarded write was paused because quorum could not be verified.
+    #[error("could not verify quorum: {0}")]
+    QuorumUnavailable(#[source] Box<Error>),
     /// A string is not a valid task ID (UPID).
     #[error("invalid task ID: {0}")]
     InvalidUpid(String),

@@ -1,0 +1,189 @@
+//! Checkpoints project test clones and resumes tests on verified clones.
+
+use nephos_ipam::{VmidPurpose, allocate_vmid_in, release_vmid_in};
+use serde_json::Value;
+
+use crate::builds::{TestResult, store::get_build_for_testing};
+use crate::download::ImageOps;
+use crate::templates::{claim_template_vmid_in, make_build_template};
+use crate::testboot::{self, TestBoot, TestBootRequest, VmOps, test_vm_name};
+
+use super::*;
+
+#[derive(sqlx::FromRow)]
+struct TestCheckpoint {
+    vmid: Option<i32>,
+    template: Option<i32>,
+    submission_settled: bool,
+    distro: String,
+    active: bool,
+}
+
+pub(super) async fn resume_test_boot(
+    pool: &PgPool,
+    vms: &dyn VmOps,
+    config: &TestBootConfig,
+    build: Uuid,
+) -> Result<bool, Error> {
+    let checkpoint = sqlx::query_as::<_, TestCheckpoint>(
+        "select b.import_test_vmid as vmid, b.template_vmid as template,
+                b.import_test_started_at < now() - interval '2 minutes' as submission_settled,
+                r.distro, p.deleting_at is null as active
+         from image_builds b join image_releases r on r.id = b.release_id
+         join projects p on p.id = r.project_id
+         where b.id = $1 and b.import_test_started_at is not null and b.test_result = 'pending'",
+    )
+    .bind(build)
+    .fetch_optional(pool)
+    .await?;
+    let Some(TestCheckpoint {
+        vmid,
+        template,
+        submission_settled,
+        distro,
+        active,
+    }) = checkpoint
+    else {
+        return Ok(false);
+    };
+    if let Some(vmid) = vmid {
+        let template = template.ok_or(testboot::Error::NoTemplate(build))?;
+        let template =
+            u32::try_from(template).map_err(|_| testboot::Error::BadTemplate(build, template))?;
+        let target = u32::try_from(vmid).map_err(|_| testboot::Error::BadVmid(vmid))?;
+        let req = TestBootRequest {
+            template_vmid: template,
+            vmid: target,
+            name: test_vm_name(build, target),
+            distro,
+        };
+        match vms.recover_clone(template, target, &req.name).await {
+            Ok(true) if active => {
+                let outcome = TestBoot::run_clone(vms, config, &req).await?;
+                finish_test(pool, build, vmid, outcome.label, outcome.packages).await?;
+                return Ok(true);
+            }
+            Ok(true) => TestBoot::cleanup(vms, config, &req).await?,
+            Ok(false) if !submission_settled => return Err(Error::CleanupPending),
+            Ok(false) | Err(PveError::Guard(pve_client::GuardViolation::NotOwned { .. })) => {}
+            Err(error) => return Err(testboot::Error::from(error).into()),
+        }
+        finish_test(pool, build, vmid, TestResult::Failed, None).await?;
+    }
+    Err(Error::InterruptedTestBoot)
+}
+
+pub(super) async fn test_template(
+    pool: &PgPool,
+    images: &dyn ImageOps,
+    vms: &dyn VmOps,
+    shared: &SharedStorage,
+    config: TestBootConfig,
+    build: Uuid,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    if lock_import_project(&mut tx, build).await? {
+        claim_template_vmid_in(&mut tx, build, shared.vmid_min).await?;
+    } else {
+        // An interrupted create can still be running after the project starts
+        // deleting. Finish reconciliation for its existing reservation.
+        let started: bool = sqlx::query_scalar(
+            "select template_vmid is not null from image_builds where id = $1 and test_result = 'pending'",
+        )
+        .bind(build)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if !started {
+            return Err(Error::BuildSettled);
+        }
+    }
+    tx.commit().await?;
+    make_build_template(pool, images, shared, build).await?;
+    let row = get_build_for_testing(pool, build)
+        .await
+        .map_err(testboot::Error::from)?;
+    let template = row
+        .template_vmid
+        .ok_or(testboot::Error::NoTemplate(build))?;
+    let template_vmid =
+        u32::try_from(template).map_err(|_| testboot::Error::BadTemplate(build, template))?;
+
+    let mut tx = pool.begin().await?;
+    if !lock_import_project(&mut tx, build).await? {
+        return Err(Error::BuildSettled);
+    }
+    let allocated = allocate_vmid_in(&mut tx, VmidPurpose::Vm, config.vmid_min).await?;
+    let vmid = u32::try_from(allocated).map_err(|_| testboot::Error::BadVmid(allocated))?;
+    let checkpoint = sqlx::query(
+        "update image_builds set import_test_started_at = now(), import_test_vmid = $2
+         where id = $1 and import_test_started_at is null and test_result = 'pending'",
+    )
+    .bind(build)
+    .bind(allocated)
+    .execute(&mut *tx)
+    .await?;
+    if checkpoint.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(Error::InterruptedTestBoot);
+    }
+    tx.commit().await?;
+
+    let req = TestBootRequest {
+        template_vmid,
+        vmid,
+        name: test_vm_name(build, vmid),
+        distro: row.distro,
+    };
+    match TestBoot::run_steps(vms, &config, &req).await {
+        Ok(outcome) => finish_test(pool, build, allocated, outcome.label, outcome.packages).await,
+        Err(testboot::Error::Pve(PveError::Guard(pve_client::GuardViolation::NotOwned {
+            ..
+        }))) => finish_test(pool, build, allocated, TestResult::Failed, None).await,
+        Err(testboot::Error::ClonePaused(_)) => {
+            // The quorum check refused the original clone request before
+            // submission. Clear its unused reservation so the boot can retry.
+            let mut tx = pool.begin().await?;
+            let reset = sqlx::query(
+                "update image_builds set import_test_started_at = null, import_test_vmid = null
+                 where id = $1 and import_test_vmid = $2 and test_result = 'pending'",
+            )
+            .bind(build)
+            .bind(allocated)
+            .execute(&mut *tx)
+            .await?;
+            if reset.rows_affected() == 1 {
+                release_vmid_in(&mut tx, allocated).await?;
+            }
+            tx.commit().await?;
+            Err(Error::ReadOnly)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn finish_test(
+    pool: &PgPool,
+    build: Uuid,
+    vmid: i32,
+    label: TestResult,
+    packages: Option<Value>,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query(
+        "update image_builds set test_result = $3, tested_at = now(),
+                packages = $4, import_test_vmid = null
+         where id = $1 and import_test_vmid = $2",
+    )
+    .bind(build)
+    .bind(vmid)
+    .bind(label)
+    .bind(packages)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 1 {
+        release_vmid_in(&mut tx, vmid).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

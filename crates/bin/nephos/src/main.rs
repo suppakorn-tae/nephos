@@ -23,8 +23,6 @@ use nephos_engine::gate::{ClusterGate, POLL_INTERVAL, QuorumSource};
 use nephos_engine::maintenance::{VMID_REAP_INTERVAL, run_vmid_reaper};
 use nephos_engine::operations::Registry;
 use nephos_engine::operations::adapter::TypedProvider;
-use nephos_engine::queue::Queue;
-use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
@@ -38,6 +36,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod worker;
+use worker::Engine;
 /// Nephos: an on-premise cloud on Proxmox VE.
 #[derive(Debug, Parser)]
 #[command(name = "nephos", version, about, long_about = None)]
@@ -199,6 +198,7 @@ async fn serve() -> anyhow::Result<()> {
                 tokio::select! { () = interrupt => {} () = terminate => {} }
                 let _ = signal_tx.send(());
             });
+            let embedded = worker::start_embedded(&config, state.db().pool(), &shutdown_tx);
             // Agent mTLS listener: when a CA is installed, bind NEPHOS_AGENT_LISTEN
             // and serve the agent routes over mutual TLS. Without a CA, the agent
             // listener stays off.
@@ -233,6 +233,9 @@ async fn serve() -> anyhow::Result<()> {
                 })
                 .await
                 .context("serve the HTTP API")?;
+            if let Some(worker) = embedded {
+                worker.await.context("join embedded worker")??;
+            }
             info!("HTTP API drained; exiting");
         }
         Role::Worker => {
@@ -304,45 +307,19 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
     // The one batched SDN applier (AD-05): applies staged SDN edits once for
     // everything requested and records how far it got.
-    tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());
+    tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve.clone())).run());
     tokio::spawn(run_drift_detector(
         pool.clone(),
         drift_source,
         nephos_prov_vpc::zone_spec,
         DRIFT_INTERVAL,
     ));
-    Ok(Engine::new(pool, registry, gate))
-}
-/// The engine the worker role runs: queue, reconciler (with the cluster
-/// gate), registry.
-struct Engine {
-    queue: Queue,
-    reconciler: Reconciler,
-}
-impl Engine {
-    fn new(pool: PgPool, registry: Registry, gate: ClusterGate) -> Self {
-        let queue = Queue::new(&pool);
-        let reconciler = Reconciler::new(pool, queue.clone(), registry).with_gate(gate);
-        Self { queue, reconciler }
-    }
-
-    /// Runs one due reconcile job.
-    async fn run_once(&self) -> anyhow::Result<Option<ReconcileOutcome>> {
-        self.reconciler
-            .run_once()
-            .await
-            .context("run one reconcile job")
-    }
-
-    /// The job queue.
-    fn queue(&self) -> &Queue {
-        &self.queue
-    }
-
-    /// The provider registry (for introspection/logging).
-    fn registry(&self) -> &Registry {
-        self.reconciler.registry()
-    }
+    Ok(Engine::new(
+        pool,
+        registry,
+        gate,
+        nephos_prov_image::import::ImportWorker::configured(pve),
+    ))
 }
 /// The default VPC /16 subnets are allocated from (NET-02).
 fn default_vpc_range() -> Ipv4Net {

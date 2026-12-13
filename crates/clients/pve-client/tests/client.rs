@@ -237,6 +237,32 @@ fn upid() -> Upid {
 }
 
 #[tokio::test]
+async fn vm_mutation_check_excludes_the_console_proxy() {
+    let f = Fake::start().await;
+    let client = f.client();
+    let path = "/nodes/node-1/tasks";
+    f.on("GET", path, json!([{"type": "vncproxy"}]));
+    assert!(client.node_has_active_tasks("node-1", 10001).await.unwrap());
+    assert!(
+        !client
+            .node_has_active_vm_mutations("node-1", 10001)
+            .await
+            .unwrap()
+    );
+    f.on(
+        "GET",
+        path,
+        json!([{"type": "vncproxy"}, {"type": "qmstart"}]),
+    );
+    assert!(
+        client
+            .node_has_active_vm_mutations("node-1", 10001)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn wait_task_polls_until_stopped() {
     let f = Fake::start().await;
     f.on_seq(

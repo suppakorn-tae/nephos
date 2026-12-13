@@ -190,6 +190,16 @@ impl PveClient {
         {
             return Ok(None);
         }
+        if self.config.require_write_quorum
+            && self
+                .node_has_active_vm_mutations(&req.node, req.vmid)
+                .await?
+        {
+            return Err(Error::Locked {
+                vmid: req.vmid,
+                lock: "active task".into(),
+            });
+        }
         let cloudinit = req.cloudinit_storage.as_deref().unwrap_or(&req.storage);
         let mut form: Vec<(String, String)> = vec![
             ("vmid".into(), req.vmid.to_string()),

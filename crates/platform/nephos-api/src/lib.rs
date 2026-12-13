@@ -108,6 +108,7 @@ pub struct AppState {
     /// the backup routes then connect through the configured Proxmox
     /// connection, and answer `503` when there is none.
     vm_backups: Option<Arc<dyn nephos_prov_vm::VmBackups>>,
+    image_import_origin: Option<reqwest::Url>,
 }
 
 impl AppState {
@@ -156,6 +157,7 @@ impl AppState {
             vm_snapshots: None,
             backup_job: None,
             vm_backups: None,
+            image_import_origin: nephos_prov_image::import::configured_origin(),
         }
     }
 

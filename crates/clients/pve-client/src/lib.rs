@@ -77,6 +77,7 @@ pub use sdn::{
     Vnet, VnetSpec, Zone, ZoneSettings, ZoneSpec,
 };
 pub use snapshot::{CreateSnapshotRequest, Snapshot};
+pub use storage::download::{ProjectImage, ProjectImageTransfer};
 pub use storage::{Checksum, ChecksumAlgorithm, DownloadUrlRequest, StorageContent, StorageVolume};
 pub use task::Upid;
 pub use types::{

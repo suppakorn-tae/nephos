@@ -7,9 +7,10 @@
 //!
 //! Storage is cluster-shared and is not a VM, so the ISO-01/02 guard does not
 //! apply here. Every name that becomes a URL path segment is still validated,
-//! and a volume can only be deleted from the storage named in its own volume
-//! ID.
+//! and a volume can only be deleted from the storage named in its volume ID.
 mod appliance;
+pub(crate) mod download;
+mod ova;
 mod templates;
 
 use std::net::ToSocketAddrs;
@@ -414,47 +415,6 @@ impl PveClient {
             .unwrap_or_default();
         self.get(&["nodes", node, "storage", storage, "content"], &query)
             .await
-    }
-
-    /// Import a file with `POST .../download-url` (IMG-06).
-    ///
-    /// Retry-safe: when the target volume is already there, the download is not
-    /// started again and `None` is returned. Proxmox verifies the checksum; a
-    /// mismatch fails the task and the volume is not kept.
-    pub async fn download_url(&self, req: &DownloadUrlRequest) -> Result<Option<Upid>> {
-        req.validate()?;
-        let volume = req.volume_id();
-        if self
-            .storage_content(&req.node, &req.storage, Some(req.content))
-            .await?
-            .iter()
-            .any(|v| v.volid == volume)
-        {
-            return Ok(None);
-        }
-        let form = vec![
-            ("url", req.url.clone()),
-            ("content", req.content.as_str().to_owned()),
-            ("filename", req.filename.clone()),
-            ("checksum", req.checksum.hex().to_owned()),
-            (
-                "checksum-algorithm",
-                req.checksum.algorithm().as_str().to_owned(),
-            ),
-            (
-                "verify-certificates",
-                if req.verify_tls { "1" } else { "0" }.to_owned(),
-            ),
-        ];
-        let upid = self
-            .send(
-                reqwest::Method::POST,
-                &["nodes", &req.node, "storage", &req.storage, "download-url"],
-                &[],
-                &form,
-            )
-            .await?;
-        Ok(Some(upid_from(&upid)?))
     }
 
     /// Delete one volume from a storage (for example a failed or superseded

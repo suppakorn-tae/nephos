@@ -1,0 +1,47 @@
+//! Engine wiring shared by the standalone and embedded workers.
+
+use anyhow::Context;
+use nephos_engine::gate::ClusterGate;
+use nephos_engine::operations::Registry;
+use nephos_engine::queue::Queue;
+use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
+use sqlx::PgPool;
+
+/// The engine the worker role runs: queue, reconciler (with the cluster
+/// gate), registry.
+pub(crate) struct Engine {
+    queue: Queue,
+    reconciler: Reconciler,
+}
+impl Engine {
+    pub(crate) fn new(
+        pool: PgPool,
+        registry: Registry,
+        gate: ClusterGate,
+        image_import: Option<nephos_prov_image::import::ImportWorker>,
+    ) -> Self {
+        let queue = Queue::new(&pool);
+        let reconciler = Reconciler::new(pool, queue.clone(), registry)
+            .with_gate(gate)
+            .with_image_import(image_import);
+        Self { queue, reconciler }
+    }
+
+    /// Runs one due reconcile job.
+    pub(crate) async fn run_once(&self) -> anyhow::Result<Option<ReconcileOutcome>> {
+        self.reconciler
+            .run_once()
+            .await
+            .context("run one reconcile job")
+    }
+
+    /// The job queue.
+    pub(crate) fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// The provider registry (for introspection/logging).
+    pub(crate) fn registry(&self) -> &Registry {
+        self.reconciler.registry()
+    }
+}

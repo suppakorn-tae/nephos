@@ -13,6 +13,7 @@ use crate::AppState;
 use crate::auth::resolve_caller;
 
 mod handlers;
+pub(crate) mod project;
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,11 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(handlers::FAMILIES_PATH, get(handlers::list_families))
         .route(handlers::BUILDS_PATH, get(handlers::list_builds))
+        .route(
+            project::PROJECT_IMAGES,
+            get(project::list_project_images).post(project::import_project_image),
+        )
+        .route(project::PROJECT_IMAGE, get(project::get_project_image))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             resolve_caller,

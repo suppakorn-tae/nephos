@@ -18,7 +18,11 @@ use tokio::sync::broadcast;
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
-use crate::{Engine, shutdown_signal};
+mod engine;
+mod startup;
+pub(crate) use engine::Engine;
+pub use startup::run_worker;
+pub(crate) use startup::start_embedded;
 
 /// Starts security pulls when the worker has an explicit shared image destination.
 pub(crate) fn start_security_pull(vm: &VmCtx, gate: nephos_engine::gate::ClusterGate) {
@@ -174,36 +178,6 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// The backoff ceiling.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-
-/// Runs `workers` reconcile loops as tasks sharing `engine`, joins them on
-/// SIGINT/SIGTERM, and returns `Ok(())` once every loop has finished its
-/// current job.
-pub async fn run_worker(engine: Engine, workers: usize) -> anyhow::Result<()> {
-    let engine = Arc::new(engine);
-    let pool = engine.queue().pool().clone();
-    let channel = engine.queue().channel().to_owned();
-
-    run_worker_tasks(
-        workers,
-        |signal_tx| {
-            // Only one task awaits the OS signal; the channel fans it out.
-            tokio::spawn(async move {
-                shutdown_signal().await;
-                info!("shutdown signalled; joining workers");
-                let _ = signal_tx.send(());
-            });
-        },
-        |mut shutdown_rx| {
-            let engine = Arc::clone(&engine);
-            let pool = pool.clone();
-            let channel = channel.clone();
-            async move { worker_task(engine, pool, channel, &mut shutdown_rx).await }
-        },
-    )
-    .await?;
-    info!(worker_count = workers, "workers joined; exiting");
-    Ok(())
-}
 
 async fn run_worker_tasks<F>(
     workers: usize,

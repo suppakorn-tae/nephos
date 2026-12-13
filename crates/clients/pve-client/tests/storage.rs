@@ -4,9 +4,11 @@ mod common;
 
 use common::{Fake, UPID};
 use pve_client::{
-    Checksum, ChecksumAlgorithm, DownloadUrlRequest, Error, StorageContent, StorageVolume,
+    Checksum, ChecksumAlgorithm, DownloadUrlRequest, Error, ProjectImage, ProjectImageTransfer,
+    StorageContent, StorageVolume,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn sha256() -> Checksum {
     Checksum::new(ChecksumAlgorithm::Sha256, &"ab".repeat(32)).unwrap()
@@ -85,6 +87,121 @@ async fn download_url_sends_the_checksum_and_is_retry_safe() {
     );
     assert_eq!(f.client().download_url(&req).await.unwrap(), None);
     assert_eq!(f.mutations().len(), 1);
+}
+
+#[tokio::test]
+async fn project_image_upload_sends_validated_bytes_without_a_source_url() {
+    let f = Fake::start().await;
+    let image = project_image();
+    let task = "UPID:node-1:1:2:3:imgcopy::nephos@pve!panel:";
+    f.on(
+        "POST",
+        "/nodes/node-1/storage/backup-nfs/upload",
+        json!(task),
+    );
+    let upid = f
+        .client()
+        .upload_project_image(
+            &image,
+            "verified-image".into(),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upid.as_str(), task);
+    let post = &f.mutations()[0];
+    assert!(post.path.ends_with("/upload"));
+    for field in [
+        image.filename.as_str(),
+        image.checksum.hex(),
+        "sha256",
+        "verified-image",
+    ] {
+        assert!(post.body.contains(field));
+    }
+    let algorithm = post.body.find("name=\"checksum-algorithm\"").unwrap();
+    let checksum = post.body.find("name=\"checksum\"").unwrap();
+    let file = post.body.find("name=\"filename\"").unwrap();
+    assert!(algorithm < checksum && checksum < file);
+    assert!(!post.body.contains("name=\"url\""));
+}
+
+#[tokio::test]
+async fn project_transfer_checks_active_tasks_before_using_a_volume() {
+    let f = Fake::start().await;
+    let image = project_image();
+    let directory = tempfile::tempdir().unwrap();
+    let legacy = format!(
+        "UPID:node-1:1:2:3:download:{}:nephos@pve!panel:",
+        image.filename
+    );
+    let task_list = "/nodes/node-1/tasks?source=active&typefilter=download&limit=2147483647";
+    f.on("GET", task_list, json!([{"upid": legacy}]));
+    let client = f.client();
+    assert!(matches!(
+        client.project_image_transfer(&image, directory.path()).await.unwrap(),
+        ProjectImageTransfer::Downloading(task) if task.as_str() == legacy
+    ));
+
+    f.on("GET", task_list, json!([]));
+    f.on(
+        "GET",
+        "/nodes",
+        json!([{"node": "node-2", "status": "online"}]),
+    );
+    let upload_list = "/nodes/node-2/tasks?source=active&typefilter=imgcopy&limit=2147483647";
+    f.on(
+        "GET",
+        upload_list,
+        json!([{"upid": "UPID:node-2:1:2:3:imgcopy::nephos@pve!panel:"}]),
+    );
+    assert_eq!(
+        client
+            .project_image_transfer(&image, directory.path())
+            .await
+            .unwrap(),
+        ProjectImageTransfer::Copying
+    );
+    f.on("GET", upload_list, json!([]));
+    f.on(
+        "GET",
+        "/nodes/node-1/storage/backup-nfs/content",
+        json!([{"volid": image.volume_id()}]),
+    );
+    let file = directory.path().join(&image.filename);
+    for invalid in [b"verified".as_slice(), b"corrupted-data"] {
+        tokio::fs::write(&file, invalid).await.unwrap();
+        assert_eq!(
+            client
+                .project_image_transfer(&image, directory.path())
+                .await
+                .unwrap(),
+            ProjectImageTransfer::Missing
+        );
+    }
+    tokio::fs::write(file, b"verified-image").await.unwrap();
+    assert_eq!(
+        client
+            .project_image_transfer(&image, directory.path())
+            .await
+            .unwrap(),
+        ProjectImageTransfer::Ready
+    );
+    assert!(f.mutations().is_empty());
+}
+
+fn project_image() -> ProjectImage {
+    ProjectImage {
+        node: "node-1".into(),
+        storage: "backup-nfs".into(),
+        filename: "nephos-019399d4-311c-743e-88ef-e2b18a14be9f.qcow2".into(),
+        checksum: Checksum::new(
+            ChecksumAlgorithm::Sha256,
+            &hex::encode(Sha256::digest(b"verified-image")),
+        )
+        .unwrap(),
+        size: 14,
+    }
 }
 
 #[tokio::test]
@@ -329,4 +446,38 @@ async fn make_template_is_guarded_and_retry_safe() {
 
     // below the VMID floor nothing is sent, not even a read
     assert!(matches!(c.make_template(100).await, Err(Error::Guard(_))));
+}
+
+#[tokio::test]
+async fn project_upload_checks_live_quorum_before_sending_bytes() {
+    let f = Fake::start().await;
+    let client = f.client().with_write_quorum();
+    let image = project_image();
+    let upload = || {
+        client.upload_project_image(
+            &image,
+            "verified-image".into(),
+            std::time::Duration::from_secs(1),
+        )
+    };
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type": "cluster", "name": "example", "quorate": 0}]),
+    );
+    assert!(matches!(upload().await, Err(Error::ReadOnly)));
+    assert!(f.mutations().is_empty());
+
+    f.on(
+        "GET",
+        "/cluster/status",
+        json!([{"type": "cluster", "name": "example", "quorate": 1}]),
+    );
+    f.on(
+        "POST",
+        "/nodes/node-1/storage/backup-nfs/upload",
+        json!(UPID),
+    );
+    assert_eq!(upload().await.unwrap().as_str(), UPID);
+    assert_eq!(f.mutations().len(), 1);
 }

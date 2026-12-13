@@ -382,3 +382,90 @@ async fn list_builds_returns_empty_until_builds_exist() {
     assert_eq!(builds.status, StatusCode::OK, "{}", builds.text);
     assert_eq!(builds.json().as_array().expect("an array").len(), 0);
 }
+
+#[tokio::test]
+async fn project_url_import_queues_once_and_stays_private() {
+    let Some(mut server) = TestServer::start().await else {
+        return;
+    };
+    server.state.image_import_origin = Some(reqwest::Url::parse("https://example.com").unwrap());
+    server.app = crate::router(server.state.clone());
+    let (owner, token) = signed_in(&server, "image-owner", false).await;
+    let (_, outsider) = signed_in(&server, "image-outsider", false).await;
+    let project =
+        nephos_store::projects::create_project(server.pool(), "images", None, owner.id, None)
+            .await
+            .unwrap();
+    let path = format!("/api/projects/{}/images", project.id);
+    let body = json!({"name": "my-image", "url": "https://example.com/my-image.qcow2", "sha256": "ab".repeat(32)});
+    let mut bad = body.clone();
+    bad["url"] = json!("https://example.com/my-image.zip");
+    let rejected = post_json(&server, &path, bad, Some(&token)).await;
+    assert_eq!(
+        rejected.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        rejected.text
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from jobs")
+            .fetch_one(server.pool())
+            .await
+            .unwrap(),
+        0
+    );
+
+    let (first, retry) = tokio::join!(
+        post_json(&server, &path, body.clone(), Some(&token)),
+        post_json(&server, &path, body.clone(), Some(&token))
+    );
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.text);
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.text);
+    let image = first.json();
+    assert_eq!(retry.json(), image);
+    assert_eq!(image["test_result"], "pending");
+    let ids: Vec<String> =
+        sqlx::query_scalar("select dedupe_key from jobs where job_type = 'image_import'")
+            .fetch_all(server.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        ids,
+        [format!(
+            "image_import:{}",
+            image["build_id"].as_str().unwrap()
+        )]
+    );
+
+    // Job completion must not let an HTTP retry enqueue the build again.
+    sqlx::query("delete from jobs where job_type = 'image_import'")
+        .execute(server.pool())
+        .await
+        .unwrap();
+    let completed_retry = post_json(&server, &path, body, Some(&token)).await;
+    assert_eq!(completed_retry.status, StatusCode::ACCEPTED);
+    assert_eq!(completed_retry.json(), image);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from jobs")
+            .fetch_one(server.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        get_json(&server, &path, Some(&token)).await.json(),
+        json!([image.clone()])
+    );
+    let detail = format!("{path}/{}", image["id"].as_str().unwrap());
+    assert_eq!(
+        get_json(&server, &detail, Some(&outsider)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(get_json(&server, &detail, Some(&token)).await.json(), image);
+    assert_eq!(
+        get_json(&server, "/api/images/builds", Some(&outsider))
+            .await
+            .json(),
+        json!([])
+    );
+}

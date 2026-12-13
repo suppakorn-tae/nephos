@@ -13,11 +13,16 @@ use utoipa::OpenApi;
         crate::images::list_source_releases,
         crate::images::list_families,
         crate::images::list_builds,
+        crate::images::project::list_project_images,
+        crate::images::project::get_project_image,
+        crate::images::project::import_project_image,
     ),
     components(schemas(
         crate::images::SourceView,
         crate::images::FamilyView,
         crate::images::BuildView,
+        crate::images::project::ProjectImage,
+        crate::images::project::ImportProjectImage,
         crate::images::CreateSourceRequest,
         crate::images::UpdateSourceRequest,
     ))

@@ -160,6 +160,15 @@ impl FakeGuest {
 
 #[async_trait::async_trait]
 impl VmOps for FakeGuest {
+    async fn recover_clone(
+        &self,
+        _template: u32,
+        _vmid: u32,
+        _name: &str,
+    ) -> Result<bool, PveError> {
+        Ok(self.state(|state| state.vm_exists))
+    }
+
     async fn clone_vm(&self, req: &CloneRequest) -> Result<Option<Upid>, PveError> {
         self.state(|s| {
             s.calls.push(format!("clone {}", req.new_vmid));

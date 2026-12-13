@@ -14,7 +14,7 @@
 //!
 //! The nested template has an empty disk and no guest OS by design (see
 //! `ci/pve/README.md`), so its clones boot into nothing the guest can boot:
-//! the agent stays silent and the expected label is *Basic*. The lifecycle
+//! the agent stays silent and the expected label is *Failed*. The lifecycle
 //! itself — clone, configure, start, observe, and the cleanup that removes
 //! the test VM again — must pass for real, and twice (ARC-03).
 #![cfg(feature = "contract")]
@@ -99,25 +99,9 @@ async fn test_boot_labels_and_cleans_up_after_itself() {
     let first = TestBoot::run_steps(&ops, &config(), &request(vmid))
         .await
         .expect("the test boot runs through");
-    // No guest OS means no agent: the honest label of the nested fixture is
-    // Basic (boots, console works). A Full label is only accepted when both
-    // the agent really answered and cloud-init really reported done.
-    assert!(
-        matches!(first.label, TestResult::Basic | TestResult::Full),
-        "the nested template must at least boot to a working console, got {:?}",
-        first.label
-    );
-    assert!(
-        first.signals.booted,
-        "the clone reached the running power state"
-    );
+    assert_eq!(first.label, TestResult::Failed);
+    assert!(!first.signals.booted, "the empty disk cannot boot a guest");
     assert!(first.signals.console, "a console ticket was issued");
-    if first.label == TestResult::Basic {
-        assert!(
-            !(first.signals.agent && first.signals.cloud_init),
-            "Basic while both answered would be a mislabel"
-        );
-    }
     // The accepted criterion: after itself, the test VM is gone. Not from
     // the recorded calls — from Proxmox itself.
     assert!(

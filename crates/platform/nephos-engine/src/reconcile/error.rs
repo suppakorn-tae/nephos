@@ -12,6 +12,9 @@ pub enum Error {
     /// A queue operation failed.
     #[error("queue: {0}")]
     Queue(#[from] crate::queue::Error),
+    /// A project image import step failed.
+    #[error("project image import: {0}")]
+    ImageImport(#[from] nephos_prov_image::import::Error),
     /// A project finalize step failed.
     #[error("project: {0}")]
     Project(#[from] crate::project::Error),

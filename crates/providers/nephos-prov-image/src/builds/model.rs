@@ -41,7 +41,7 @@ impl TestResult {
 /// What one test boot observed about a clone of a build's template.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TestSignals {
-    /// The VM reached the running power state before the boot deadline.
+    /// The test observed evidence that the guest OS booted.
     pub booted: bool,
     /// A console ticket was issued while it ran (serial or display).
     pub console: bool,

@@ -51,7 +51,7 @@ impl Reconciler {
     /// Releases the lease of `job_id` and makes it due again in `after`, with
     /// a fresh retry budget: waiting is not a failure. Only while `worker`
     /// holds the lease, so a second call changes nothing.
-    async fn put_back(
+    pub(super) async fn put_back(
         &self,
         job_id: Uuid,
         worker: &WorkerId,

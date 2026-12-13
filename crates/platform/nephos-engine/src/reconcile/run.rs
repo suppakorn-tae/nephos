@@ -209,6 +209,20 @@ impl Reconciler {
         worker: &WorkerId,
         resource_id: Uuid,
     ) -> Result<Run> {
+        self.with_heartbeat(
+            job,
+            worker,
+            self.reconcile(resource_id, job.operation_id, true),
+        )
+        .await
+    }
+
+    pub(super) async fn with_heartbeat<T>(
+        &self,
+        job: &Job,
+        worker: &WorkerId,
+        run: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let (lost_tx, lost_rx) = tokio::sync::oneshot::channel::<()>();
         let heartbeat = tokio::spawn(heartbeat(
             self.queue.clone(),
@@ -220,7 +234,7 @@ impl Reconciler {
         // Aborts the heartbeat however this function ends.
         let _stop = AbortOnDrop(heartbeat);
         tokio::select! {
-            result = self.reconcile(resource_id, job.operation_id, true) => result,
+            result = run => result,
             _ = lost_rx => {
                 tracing::warn!(job_id = %job.id, "job lease lost while it ran; run stopped");
                 Err(Error::LeaseLost(job.id))

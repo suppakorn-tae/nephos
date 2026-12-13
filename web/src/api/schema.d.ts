@@ -1846,6 +1846,41 @@ export interface paths {
         patch: operations["update_resource"];
         trace?: never;
     };
+    "/api/projects/{project_id}/images": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists a project's URL images, including pending and failed imports. */
+        get: operations["list_project_images"];
+        put?: never;
+        /** Queues an import. The same project, name, URL and checksum return the existing build. */
+        post: operations["import_project_image"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/images/{image_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Gets a single project's image and its current test-boot result. */
+        get: operations["get_project_image"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/shapes": {
         parameters: {
             query?: never;
@@ -2865,6 +2900,15 @@ export interface components {
             /** @description The host name. */
             name: string;
         };
+        /** @description Import a new project image from a direct link on the configured HTTPS origin. */
+        ImportProjectImage: {
+            /** @description Project-unique name (lower-case letters, digits and dashes). */
+            name: string;
+            /** @description The expected SHA-256 digest as 64 hex digits. */
+            sha256: string;
+            /** @description Direct HTTPS URL with a qcow2, raw, img or OVA extension, free of credentials, query and fragment. */
+            url: string;
+        };
         /** @description A pseudo-public IP pool with its current usage and allocatable capacity. */
         IpPoolView: {
             enabled: boolean;
@@ -3164,6 +3208,23 @@ export interface components {
             timezone?: string | null;
             /** @description Unique, lower-case username. */
             username: string;
+        };
+        /** @description A named image owned by a project, with the status of its imported build. */
+        ProjectImage: {
+            /**
+             * Format: uuid
+             * @description Supply this ID when creating a Virtual Machine from a tested build.
+             */
+            build_id: string;
+            /**
+             * Format: uuid
+             * @description Image family ID.
+             */
+            id: string;
+            /** @description Project-unique name. */
+            name: string;
+            /** @description The test-boot result: pending, full, basic or failed. */
+            test_result: string;
         };
         /** @description One project's live resource usage and configured quota. */
         ProjectUsageView: {
@@ -10678,6 +10739,162 @@ export interface operations {
             };
             /** @description The server cannot change this kind yet */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_project_images: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project images */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectImage"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    import_project_image: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportProjectImage"];
+            };
+        };
+        responses: {
+            /** @description Import accepted or already submitted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectImage"];
+                };
+            };
+            /** @description Invalid image input or URL imports disabled */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project write access required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Name already in use or project is deleting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    get_project_image: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+                /** @description Image ID */
+                image_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project image */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectImage"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project or image not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

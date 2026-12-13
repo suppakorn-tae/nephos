@@ -127,6 +127,7 @@ pub async fn reap_orphan_vmid(pool: &PgPool, grace_minutes: i32) -> Result<u64> 
                and not exists (select 1 from vpc_gateways g where g.ct_vmid = v.vmid) \
                and not exists (select 1 from vpc_gateways g where g.stale_ct_vmid = v.vmid) \
                and not exists (select 1 from image_builds b where b.template_vmid = v.vmid) \
+               and not exists (select 1 from image_builds b where b.import_test_vmid = v.vmid) \
                and not exists (select 1 from host_image_cache c where c.template_vmid = v.vmid) \
                and not exists (select 1 from quarantined_vmids q where q.vmid = v.vmid)",
         )

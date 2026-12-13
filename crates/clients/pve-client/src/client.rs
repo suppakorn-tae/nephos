@@ -2,14 +2,14 @@
 //! guard (ISO-01/02): the VMID range first, then a fresh read of pool
 //! membership and tags, and only then the real request.
 
+mod transport;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, StatusCode, redirect};
-use serde::de::DeserializeOwned;
+use reqwest::{Method, redirect};
 use serde_json::Value;
-use tracing::debug;
 
 use crate::config::{Config, TlsTrust, parse_fingerprint, pinned_tls_config};
 use crate::error::{Error, GuardViolation, Result};
@@ -557,78 +557,6 @@ impl PveClient {
             tokio::time::sleep(self.config.task_poll_interval).await;
         }
     }
-
-    // ---- transport (crate-private: no caller outside this crate can skip the
-    // guard, and the sibling modules use the same request path) --------------
-
-    pub(crate) async fn get<T: DeserializeOwned>(
-        &self,
-        path: &[&str],
-        query: &[(&str, String)],
-    ) -> Result<T> {
-        let data = self.send(Method::GET, path, query, &[]).await?;
-        serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()))
-    }
-
-    pub(crate) async fn send(
-        &self,
-        method: Method,
-        path: &[&str],
-        query: &[(&str, String)],
-        form: &[(&str, String)],
-    ) -> Result<Value> {
-        let mut url = self.config.base_url.clone();
-        url.path_segments_mut()
-            .map_err(|()| Error::Config("base URL cannot carry a path".into()))?
-            .pop_if_empty()
-            .extend(["api2", "json"])
-            .extend(path);
-        debug!(%method, path = %url.path(), "proxmox request");
-        let mut req = self.http.request(method, url);
-        if !query.is_empty() {
-            req = req.query(query);
-        }
-        if !form.is_empty() {
-            req = req.form(form);
-        }
-        let resp = req.send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                message: api_message(status, &body),
-            });
-        }
-        let mut envelope: Value =
-            serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(envelope
-            .get_mut("data")
-            .map(Value::take)
-            .unwrap_or(Value::Null))
-    }
-
-    /// Like [`Self::send`], with form keys built at run time (`net0`, ...).
-    pub(crate) async fn send_owned(
-        &self,
-        method: Method,
-        path: &[&str],
-        form: &[(String, String)],
-    ) -> Result<Value> {
-        let form: Vec<(&str, String)> = form.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        self.send(method, path, &[], &form).await
-    }
-
-    /// A request with a form body, deserialised into `T`.
-    pub(crate) async fn send_form<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &[&str],
-        form: &[(&str, String)],
-    ) -> Result<T> {
-        let data = self.send(method, path, &[], form).await?;
-        serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()))
-    }
 }
 
 /// Which Proxmox guest kind a guarded call is about. The pool, config and
@@ -702,16 +630,4 @@ pub(crate) fn upid_from(data: &Value) -> Result<Upid> {
         Some(s) => Upid::parse(s),
         None => Err(Error::Decode("expected a task ID (UPID)".into())),
     }
-}
-
-fn api_message(status: StatusCode, body: &str) -> String {
-    let from_json = serde_json::from_str::<Value>(body).ok().and_then(|v| {
-        let msg = v.get("message")?.as_str()?.to_owned();
-        let errors = v.get("errors").map(Value::to_string);
-        Some(match errors {
-            Some(e) if e != "null" => format!("{msg} {e}"),
-            _ => msg,
-        })
-    });
-    from_json.unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned())
 }

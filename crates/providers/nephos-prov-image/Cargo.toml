@@ -26,6 +26,17 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
+futures = { workspace = true }
+flate2 = "1"
+des = "0.9"
+hex = "0.4"
+roxmltree = "0.21"
+sha1 = "0.11"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+tokio-util = { version = "0.7", features = ["io"] }
+rustix = { version = "1", features = ["fs"] }
 # The Proxmox side of the test boot goes through the guarded client (ARC-01);
 # the test VM's VMID is allocated by the database (ARC-03).
 pve-client = { workspace = true }
@@ -33,6 +44,7 @@ nephos-ipam = { workspace = true }
 nephos-store = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [lints]

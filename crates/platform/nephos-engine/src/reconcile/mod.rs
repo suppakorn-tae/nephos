@@ -61,6 +61,7 @@ use self::adoption_dispatch::adoption_pending;
 mod delete;
 mod error;
 mod finalize;
+mod image_import;
 use self::error::{Error, Result};
 mod run;
 mod sql;
@@ -95,6 +96,7 @@ pub struct Reconciler {
     pool: PgPool,
     queue: Queue,
     registry: Registry,
+    image_import: Option<nephos_prov_image::import::ImportWorker>,
     /// Pauses provider steps while Proxmox has no quorum (NFR-06).
     gate: Option<ClusterGate>,
     /// How long a claimed job is leased; renewed at a third of it while it runs.
@@ -113,6 +115,7 @@ impl Reconciler {
             pool,
             queue,
             registry,
+            image_import: None,
             gate: None,
             lease: LEASE,
         }
@@ -201,6 +204,9 @@ impl Reconciler {
         };
         if job.job_type == crate::project::FINALIZE_JOB {
             return self.run_finalize(&job, &worker).await.map(Some);
+        }
+        if job.job_type == nephos_prov_image::import::JOB_TYPE {
+            return self.run_image_import(&job, &worker).await.map(Some);
         }
         let Some(resource_id) = job.resource_id else {
             let err = Error::ResourceNotFound(job.id.to_string());

@@ -543,9 +543,9 @@ pub async fn list_builds(
 ) -> Result<Json<Vec<BuildView>>, Error> {
     let pool = state.db().pool();
     let rows: Vec<BuildRow> = sqlx::query_as(
-        "select id, release_id, serial, reason::text, test_result::text, pulled_at \
-         from image_builds \
-         where removed_at is null \
+        "select b.id, b.release_id, b.serial, b.reason::text, b.test_result::text, b.pulled_at \
+         from image_builds b join image_releases r on b.release_id = r.id \
+         where b.removed_at is null and r.project_id is null \
          order by pulled_at desc",
     )
     .fetch_all(pool)

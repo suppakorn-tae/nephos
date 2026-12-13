@@ -27,17 +27,6 @@ const VMID_FLOOR: u32 = 10_000;
 // ---- pure helpers ---------------------------------------------------------
 
 #[test]
-fn test_vm_name_carries_the_vmid_and_stays_a_valid_name() {
-    assert_eq!(test_vm_name(10_042), "nephos-test-boot-10042");
-    let name = test_vm_name(10_042);
-    assert!(
-        name.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')),
-        "a name Proxmox would take"
-    );
-}
-
-#[test]
 fn package_command_picks_the_distro_tool() {
     let ubuntu = package_command("ubuntu").expect("ubuntu has a package tool");
     assert_eq!(ubuntu.first().expect("program"), "dpkg-query");
@@ -76,6 +65,11 @@ enum Console {
 /// The scripted behaviour of one fake Proxmox.
 #[derive(Debug, Clone)]
 struct Plan {
+    pause_clone: bool,
+    clone_read_only: bool,
+    serial_login: bool,
+    graphical_boot: bool,
+    occupied_by_another_vm: bool,
     /// The test VM is still there from an earlier run: the clone finds it
     /// and has nothing left to do.
     clone_finds_existing: bool,
@@ -103,6 +97,11 @@ struct Plan {
 impl Default for Plan {
     fn default() -> Self {
         Self {
+            pause_clone: false,
+            clone_read_only: false,
+            serial_login: false,
+            graphical_boot: false,
+            occupied_by_another_vm: false,
             clone_finds_existing: false,
             start_task: true,
             running_after_polls: 0,
@@ -124,13 +123,16 @@ struct Observed {
     calls: Vec<String>,
     vm_exists: bool,
     vm_running: bool,
+    clone_in_flight: bool,
+    read_only: bool,
+    /// The start request is refused by Proxmox itself: status and message.
+    start_refusal: Option<(u16, String)>,
     deleted: bool,
     boot_polls: usize,
     last_command: Vec<String>,
 }
-
 /// A fake [`VmOps`] the tests script, recording every call.
-struct Fake {
+pub(crate) struct Fake {
     plan: Plan,
     observed: Mutex<Observed>,
 }
@@ -141,22 +143,6 @@ impl Fake {
             plan,
             observed: Mutex::new(Observed::default()),
         }
-    }
-
-    fn record(&self, call: impl Into<String>) {
-        self.observed
-            .lock()
-            .expect("no poisoning")
-            .calls
-            .push(call.into());
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.observed.lock().expect("no poisoning").calls.clone()
-    }
-
-    fn observed(&self) -> Observed {
-        self.observed.lock().expect("no poisoning").clone()
     }
 }
 
@@ -183,6 +169,7 @@ fn status(exited: bool, exitcode: Option<i32>, out: Option<&str>) -> AgentExecSt
 impl VmOps for Fake {
     async fn clone_vm(&self, req: &CloneRequest) -> Result<Option<Upid>, PveError> {
         self.record(format!("clone {}", req.new_vmid));
+        self.plan.check_clone_quorum()?;
         if req.new_vmid < VMID_FLOOR {
             return Err(PveError::Guard(GuardViolation::VmidOutOfRange {
                 vmid: req.new_vmid,
@@ -194,8 +181,9 @@ impl VmOps for Fake {
             // The clone is already there: nothing left to do (ARC-03).
             return Ok(None);
         }
-        let found_existing = self.plan.clone_finds_existing;
+        let found_existing = self.plan.clone_finds_existing || self.plan.occupied_by_another_vm;
         o.vm_exists = true;
+        o.clone_in_flight = self.plan.pause_clone;
         drop(o);
         if found_existing {
             return Ok(None);
@@ -203,13 +191,44 @@ impl VmOps for Fake {
         Ok(Some(upid("qmclone")))
     }
 
+    async fn recover_clone(
+        &self,
+        _template: u32,
+        vmid: u32,
+        _name: &str,
+    ) -> Result<bool, PveError> {
+        self.record(format!("recover {vmid}"));
+        let observed = self.observed();
+        if observed.clone_in_flight {
+            return Err(PveError::Locked {
+                vmid,
+                lock: "clone".into(),
+            });
+        }
+        if self.plan.occupied_by_another_vm {
+            return Err(GuardViolation::NotOwned {
+                kind: "image test clone",
+                id: vmid.to_string(),
+                why: "VMID is occupied by another guest".into(),
+            }
+            .into());
+        }
+        Ok(observed.vm_exists)
+    }
+
     async fn wait_task(&self, upid: &Upid, _timeout: Duration) -> Result<(), PveError> {
         self.record(format!("wait {}", upid.as_str()));
+        if self.plan.pause_clone && upid.as_str().contains(":qmclone:") {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 
     async fn set_vm_config(&self, vmid: u32, update: &VmConfigUpdate) -> Result<(), PveError> {
         self.record(format!("config {vmid} {update:?}"));
+        if self.observed().read_only {
+            return Err(PveError::ReadOnly);
+        }
         Ok(())
     }
 
@@ -218,6 +237,9 @@ impl VmOps for Fake {
         let mut o = self.observed.lock().expect("no poisoning");
         if !o.vm_exists {
             return Err(PveError::Config(format!("fake: no such vm {vmid}")));
+        }
+        if let Some((status, message)) = &o.start_refusal {
+            return Err(import::api_refusal(*status, message));
         }
         if !self.plan.never_runs {
             o.vm_running = true;
@@ -249,6 +271,9 @@ impl VmOps for Fake {
         let mut o = self.observed.lock().expect("no poisoning");
         if !o.vm_exists {
             return Ok(None); // already gone: nothing left to do
+        }
+        if o.read_only {
+            return Err(PveError::ReadOnly);
         }
         o.vm_exists = false;
         o.deleted = true;
@@ -323,6 +348,10 @@ impl VmOps for Fake {
         Ok(status(true, Some(127), None))
     }
 
+    async fn console_booted(&self, _vmid: u32, _deadline: Duration) -> Result<bool, PveError> {
+        Ok(self.plan.serial_login || self.plan.graphical_boot)
+    }
+
     async fn console_ok(&self, vmid: u32) -> Result<bool, PveError> {
         self.record(format!("console {vmid}"));
         match self.plan.console {
@@ -336,7 +365,7 @@ impl VmOps for Fake {
     }
 }
 
-fn fast_config() -> TestBootConfig {
+pub(crate) fn fast_config() -> TestBootConfig {
     TestBootConfig {
         vmid_min: i32::try_from(VMID_FLOOR).expect("the floor fits the allocation range"),
         task_timeout: Duration::from_millis(20),
@@ -353,7 +382,7 @@ fn request() -> TestBootRequest {
     TestBootRequest {
         template_vmid: 10_000,
         vmid: 10_042,
-        name: test_vm_name(10_042),
+        name: test_vm_name(uuid::Uuid::now_v7(), 10_042),
         distro: "ubuntu".to_owned(),
     }
 }
@@ -453,14 +482,14 @@ async fn full_label_when_cloud_init_and_the_agent_answer() {
 }
 
 #[tokio::test]
-async fn basic_label_when_the_agent_never_answers() {
+async fn unbootable_guest_with_a_console_ticket_fails() {
     let plan = Plan {
         agent_up: false,
         ..Default::default()
     };
     let (outcome, fake) = run_scripted(plan).await;
-    assert_eq!(outcome.label, TestResult::Basic);
-    assert!(outcome.signals.booted && outcome.signals.console);
+    assert_eq!(outcome.label, TestResult::Failed);
+    assert!(!outcome.signals.booted && outcome.signals.console);
     assert!(!outcome.signals.agent && !outcome.signals.cloud_init);
     assert!(
         outcome.packages.is_none(),
@@ -527,7 +556,7 @@ async fn the_boot_deadline_decides_and_a_dead_console_fails_the_build() {
     };
     let (outcome, fake) = run_scripted(plan).await;
     assert_eq!(outcome.label, TestResult::Failed);
-    assert!(outcome.signals.booted);
+    assert!(!outcome.signals.booted);
     assert!(!outcome.signals.console);
     assert!(
         !outcome.signals.agent,
@@ -762,3 +791,9 @@ async fn run_keeps_the_build_pending_when_the_cleanup_fails() {
         .expect("the build is readable");
     assert_eq!(build.test_result, TestResult::Pending);
 }
+
+mod import;
+pub(crate) use import::{
+    interrupted_test_boot, passing_test_boot, paused_after_clone, plain_api_refusal_test_boot,
+    read_only_test_boot, server_error_test_boot, start_refused_test_boot,
+};
