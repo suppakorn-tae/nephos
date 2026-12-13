@@ -19,6 +19,24 @@ pub(crate) mod upload;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
+pub(crate) struct ImportSettings {
+    origin: Option<reqwest::Url>,
+    upload_budget: Option<i64>,
+}
+
+impl ImportSettings {
+    pub(crate) fn configured() -> Self {
+        Self {
+            origin: nephos_prov_image::import::configured_origin(),
+            upload_budget: std::env::var("NEPHOS_IMAGE_UPLOAD_STAGING_BYTES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|bytes| *bytes > 0),
+        }
+    }
+}
+
 pub use handlers::{
     __path_create_source, __path_delete_source, __path_get_source, __path_list_builds,
     __path_list_families, __path_list_source_releases, __path_list_sources, __path_update_source,

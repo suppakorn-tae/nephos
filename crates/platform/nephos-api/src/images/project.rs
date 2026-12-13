@@ -7,12 +7,12 @@ use nephos_core::resource::is_valid_name;
 use nephos_engine::queue::{NewJob, Queue};
 use nephos_prov_image::import::{JOB_TYPE, Source, StagedUpload};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction, postgres::types::Oid};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Caller, Error, project_member};
+use crate::auth::{Caller, Credential, Error, project_member};
 
 pub(super) const PROJECT_IMAGES: &str = "/api/projects/{project_id}/images";
 pub(super) const PROJECT_IMAGE: &str = "/api/projects/{project_id}/images/{image_id}";
@@ -124,11 +124,12 @@ pub async fn import_project_image(
     let pool = state.db().pool();
     authorize_submission(pool, &caller, project, &body.name).await?;
     let origin = state
-        .image_import_origin
+        .image_import
+        .origin
         .as_ref()
         .ok_or(Error::BadRequest("URL image imports are disabled"))?;
     let source = Source::parse(&body.url, &body.sha256, origin).map_err(Error::BadRequest)?;
-    let image = submit(pool, project, &body.name, Submission::Url(source)).await?;
+    let image = submit(pool, &caller, project, &body.name, Submission::Url(source)).await?;
     Ok((StatusCode::ACCEPTED, Json(image)))
 }
 
@@ -151,11 +152,12 @@ pub(super) async fn authorize_submission(
 
 pub(super) enum Submission {
     Url(Source),
-    Upload(StagedUpload),
+    Upload { upload: StagedUpload, budget: i64 },
 }
 
 pub(super) async fn submit(
     pool: &PgPool,
+    caller: &Caller,
     project: Uuid,
     name: &str,
     submission: Submission,
@@ -166,10 +168,27 @@ pub(super) async fn submit(
             None,
             source.stored_checksum(),
         ),
-        Submission::Upload(upload) => (None, Some(upload.format()), upload.stored_checksum()),
+        Submission::Upload { upload, .. } => {
+            (None, Some(upload.format()), upload.stored_checksum())
+        }
     };
     let mut tx = pool.begin().await?;
+    let (reason, oid, size) = match submission {
+        Submission::Url(_) => ("manual", None, None),
+        Submission::Upload { upload, budget } => {
+            project_member(&mut *tx, caller, project)
+                .await?
+                .require_write()?;
+            let size = upload.size();
+            let oid = store_new_upload(&mut tx, project, name, upload, budget).await?;
+            ("upload", oid, Some(size))
+        }
+    };
+    // An upload can take minutes. Take the project lock and recheck write
+    // access only when ready to admit the build, serializing role changes
+    // with admission without blocking them while transferring bytes.
     nephos_store::projects::lock_for_resource_write(&mut tx, project).await?;
+    require_current_write(&mut tx, caller, project).await?;
     let created: Option<Uuid> = sqlx::query_scalar(
         "insert into image_releases (project_id, distro, release, display_name, offered)
          values ($1, 'custom', $2, $2, true)
@@ -180,17 +199,6 @@ pub(super) async fn submit(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = created {
-        let (reason, oid, size) = match submission {
-            Submission::Url(_) => ("manual", None, None),
-            Submission::Upload(upload) => {
-                let size = upload.size();
-                let oid = upload
-                    .store(&mut tx)
-                    .await
-                    .map_err(|e| Error::Internal(e.to_string()))?;
-                ("upload", Some(oid), Some(size))
-            }
-        };
         let build_id: Uuid = sqlx::query_scalar(
             "insert into image_builds (release_id, serial, reason, checksum, import_url,
                                        import_upload_format, import_upload_oid, size_bytes)
@@ -228,6 +236,84 @@ pub(super) async fn submit(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::Conflict("the project image name is already in use"))?;
-    tx.commit().await?;
+    if created.is_none() && oid.is_some() {
+        // The existing result wins. A rollback discards unused upload bytes.
+        tx.rollback().await?;
+    } else {
+        tx.commit().await?;
+    }
     Ok(image)
+}
+
+async fn require_current_write(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    project: Uuid,
+) -> Result<(), Error> {
+    let mut caller = caller.clone();
+    let (session, token) = match &caller.credential {
+        Credential::Session { token_hash } => (Some(token_hash.as_slice()), None),
+        Credential::ApiToken { id } => (None, Some(*id)),
+    };
+    caller.user.is_admin = sqlx::query_scalar(
+        "select u.is_admin from users u where u.id = $1 and u.disabled_at is null and (
+            exists (select 1 from sessions s where s.user_id = u.id and s.token_hash = $2
+                    and s.expires_at > statement_timestamp())
+            or exists (select 1 from api_tokens t where t.user_id = u.id and t.id = $3
+                       and t.revoked_at is null and t.expires_at > statement_timestamp())
+         ) for share of u",
+    )
+    .bind(caller.id())
+    .bind(session)
+    .bind(token)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::Unauthorized)?;
+    project_member(conn, &caller, project)
+        .await?
+        .require_write()
+}
+
+async fn store_new_upload(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    name: &str,
+    upload: StagedUpload,
+    budget: i64,
+) -> Result<Option<Oid>, Error> {
+    // Serialize the pending-byte budget across API processes until commit.
+    let reserved: bool = sqlx::query_scalar(
+        "select pg_try_advisory_xact_lock(hashtextextended('project_image_upload_budget', 0))",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !reserved {
+        return Err(Error::Conflict("image upload staging is busy, try again"));
+    }
+    let existing: bool = sqlx::query_scalar(
+        "select exists (select 1 from image_releases
+         where project_id = $1 and source_id is null and release = $2)",
+    )
+    .bind(project)
+    .bind(name)
+    .fetch_one(&mut **tx)
+    .await?;
+    if existing {
+        return Ok(None);
+    }
+    let fits: bool = sqlx::query_scalar(
+        "select coalesce(sum(size_bytes), 0) <= $1::bigint
+         from image_builds where import_upload_oid is not null",
+    )
+    .bind(budget - upload.size())
+    .fetch_one(&mut **tx)
+    .await?;
+    if !fits {
+        return Err(Error::Conflict("image upload staging is full, try again"));
+    }
+    upload
+        .store(tx)
+        .await
+        .map(Some)
+        .map_err(|error| Error::Internal(error.to_string()))
 }

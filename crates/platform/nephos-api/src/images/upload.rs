@@ -12,6 +12,7 @@ use axum::{
 use futures::TryStreamExt;
 use nephos_prov_image::import::{Error as ImportError, MAX_SOURCE_BYTES, StagedUpload};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type};
 use uuid::Uuid;
 
@@ -23,6 +24,7 @@ use crate::{
 use super::project::{ProjectImage, Submission, authorize_submission, submit};
 
 pub(super) const PROJECT_IMAGE_UPLOAD: &str = "/api/projects/{project_id}/images/upload";
+static ADMISSION: Semaphore = Semaphore::const_new(1);
 
 /// Project image metadata supplied alongside the raw image body.
 #[derive(Deserialize)]
@@ -52,16 +54,17 @@ impl utoipa::PartialSchema for UploadBody {
         ("name" = String, Query, description = "Project-unique name (lower-case letters, digits and dashes)"),
         ("format" = String, Query, description = "Image format: qcow2, raw, img or ova"),
     ),
-    request_body(content = inline(UploadBody), content_type = "application/octet-stream", description = "Image bytes, up to 32 GiB"),
+    request_body(content = inline(UploadBody), content_type = "application/octet-stream", description = "Image bytes, up to 32 GiB subject to the deployment's upload budget"),
     responses(
         (status = 202, description = "Upload accepted or already submitted", body = ProjectImage),
         (status = 400, description = "Invalid upload input, image format or body", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Project write access required", body = ErrorView),
         (status = 404, description = "Project not found", body = ErrorView),
-        (status = 409, description = "Name already in use or project is deleting", body = ErrorView),
-        (status = 413, description = "Image exceeds the 32 GiB upload limit", body = ErrorView),
+        (status = 409, description = "Name already in use, project is deleting, or upload staging is busy or full", body = ErrorView),
+        (status = 413, description = "Image exceeds the upload limit", body = ErrorView),
         (status = 415, description = "Expected application/octet-stream", body = ErrorView),
+        (status = 503, description = "Upload staging is disabled", body = ErrorView),
     )
 )]
 pub async fn upload_project_image(
@@ -86,11 +89,29 @@ pub async fn upload_project_image(
             "send image bytes as application/octet-stream",
         ));
     }
-    let upload =
-        receive_upload(&query.format, body, MAX_SOURCE_BYTES, &std::env::temp_dir()).await?;
-    let image = submit(pool, project, &query.name, Submission::Upload(upload))
+    let budget = state.image_import.upload_budget.ok_or_else(|| {
+        upload_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "image upload staging is disabled",
+        )
+    })?;
+    let limit = MAX_SOURCE_BYTES.min(budget as u64);
+    let upload = receive_upload(&query.format, body, limit, &std::env::temp_dir()).await?;
+    // Wait outside the pool so each API process can use only one database
+    // connection at a time to copy uploads.
+    let _permit = ADMISSION
+        .acquire()
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|error| Error::Internal(error.to_string()).into_response())?;
+    let image = submit(
+        pool,
+        &caller,
+        project,
+        &query.name,
+        Submission::Upload { upload, budget },
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     Ok((StatusCode::ACCEPTED, Json(image)))
 }
 

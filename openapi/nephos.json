@@ -8342,7 +8342,7 @@
           }
         ],
         "requestBody": {
-          "description": "Image bytes, up to 32 GiB",
+          "description": "Image bytes, up to 32 GiB subject to the deployment's upload budget",
           "content": {
             "application/octet-stream": {
               "schema": {
@@ -8405,7 +8405,7 @@
             }
           },
           "409": {
-            "description": "Name already in use or project is deleting",
+            "description": "Name already in use, project is deleting, or upload staging is busy or full",
             "content": {
               "application/json": {
                 "schema": {
@@ -8415,7 +8415,7 @@
             }
           },
           "413": {
-            "description": "Image exceeds the 32 GiB upload limit",
+            "description": "Image exceeds the upload limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -8426,6 +8426,16 @@
           },
           "415": {
             "description": "Expected application/octet-stream",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upload staging is disabled",
             "content": {
               "application/json": {
                 "schema": {

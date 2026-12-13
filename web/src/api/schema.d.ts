@@ -10893,7 +10893,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Image bytes, up to 32 GiB */
+        /** @description Image bytes, up to 32 GiB subject to the deployment's upload budget */
         requestBody: {
             content: {
                 "application/octet-stream": string;
@@ -10945,7 +10945,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Name already in use or project is deleting */
+            /** @description Name already in use, project is deleting, or upload staging is busy or full */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10954,7 +10954,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Image exceeds the 32 GiB upload limit */
+            /** @description Image exceeds the upload limit */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -10965,6 +10965,15 @@ export interface operations {
             };
             /** @description Expected application/octet-stream */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Upload staging is disabled */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

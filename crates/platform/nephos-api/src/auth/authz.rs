@@ -151,8 +151,8 @@ impl ProjectMember {
 /// An administrator reaches every project as owner (ACC-02); a non-member —
 /// including a signed-in user with no membership — receives `404`, so the
 /// project's existence is not revealed (ACC-01).
-pub async fn project_member(
-    pool: &PgPool,
+pub async fn project_member<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     caller: &Caller,
     project_id: Uuid,
 ) -> Result<ProjectMember, Error> {
@@ -160,7 +160,7 @@ pub async fn project_member(
         let deleting: Option<bool> =
             sqlx::query_scalar("select deleting_at is not null from projects where id = $1")
                 .bind(project_id)
-                .fetch_optional(pool)
+                .fetch_optional(executor)
                 .await?;
         // For admins, the route still decides how to handle a missing project.
         (ProjectRole::Owner, deleting.unwrap_or(false))
@@ -172,7 +172,7 @@ pub async fn project_member(
         )
         .bind(project_id)
         .bind(caller.id())
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?
         .ok_or(Error::NotFound)?;
         (role.parse()?, deleting)

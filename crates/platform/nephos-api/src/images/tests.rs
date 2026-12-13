@@ -390,7 +390,7 @@ async fn project_url_import_queues_once_and_stays_private() {
     let Some(mut server) = TestServer::start().await else {
         return;
     };
-    server.state.image_import_origin = Some(reqwest::Url::parse("https://example.com").unwrap());
+    server.state.image_import.origin = Some(reqwest::Url::parse("https://example.com").unwrap());
     server.app = crate::router(server.state.clone());
     let (owner, token) = signed_in(&server, "image-owner", false).await;
     let (_, outsider) = signed_in(&server, "image-outsider", false).await;
