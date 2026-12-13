@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use nephos_core::kinds::Kind;
 use nephos_core::provider::{Outcome, Provider, UserError, ValidationFailure};
 use nephos_core::resource::Resource;
-use pve_client::PveClient;
+use pve_client::{OwnershipEvidence, PveClient};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -36,6 +36,8 @@ pub enum Error {
     Firewall(#[from] pve_client::Error),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("waiting for Virtual Machines to detach the security group")]
+    Attached,
 }
 
 // A peer set is shared by multiple owners. Serialize their Proxmox reads and
@@ -61,7 +63,16 @@ impl SecgroupCtx {
         for (peer, addresses) in sets {
             firewall::sync_set(&self.pve, peer, addresses).await?;
         }
-        firewall::apply_rules(&self.pve, &group, &rules).await
+        // The live row is the durable allocation evidence: it derives the
+        // group name, so an empty legacy group at that name is ours to claim.
+        firewall::apply_rules(
+            &self.pve,
+            id,
+            &group,
+            &rules,
+            OwnershipEvidence::new(id, &group),
+        )
+        .await
     }
 
     async fn remove(&self, id: Uuid) -> Result<(), Error> {
@@ -69,8 +80,51 @@ impl SecgroupCtx {
         let Some((group, project)) = snapshot::group(&mut tx, id, true).await? else {
             return Ok(());
         };
+        let attached: bool = sqlx::query_scalar(
+            "select exists (select 1 from vm_security_groups where security_group_id = $1)
+                 or exists (select 1 from resource_conditions c join virtual_machines vm on vm.id = c.resource_id
+                            where c.type = 'FirewallRuleCreatePending' and c.reason = 'vm-sg-' || $1::uuid::text)
+                 or exists (select 1 from resource_conditions c join virtual_machines vm on vm.id = c.resource_id
+                            where c.type = 'FirewallRuleDeletePending' and c.reason = 'vm-sg-' || $1::uuid::text)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if attached {
+            return Err(Error::Attached);
+        }
+        // A committed detach removes the DB association before the VM worker
+        // removes its rule. Wait for the live reference to disappear on any
+        // managed Virtual Machine as well: a reference on another project's VM
+        // must not be missed.
+        let vmids: Vec<i32> = sqlx::query_scalar("select vmid from virtual_machines")
+            .fetch_all(&mut *tx)
+            .await?;
+        for vmid in vmids {
+            let vmid = u32::try_from(vmid).map_err(|_| Error::Invalid("invalid VMID"))?;
+            let rules = match self.pve.vm_firewall_rules(vmid).await {
+                Ok(rules) => rules,
+                Err(pve_client::Error::Guard(pve_client::GuardViolation::NotInPool { .. })) => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if rules.iter().any(|rule| {
+                rule.fields.get("type").is_some_and(|kind| kind == "group")
+                    && rule.fields.get("action") == Some(&group)
+            }) {
+                return Err(Error::Attached);
+            }
+        }
         let owners = snapshot::project_groups(&mut tx, project, id).await?;
-        firewall::remove_group(&self.pve, id, &group, &owners).await
+        firewall::remove_group(
+            &self.pve,
+            id,
+            &group,
+            &owners,
+            OwnershipEvidence::new(id, &group),
+        )
+        .await
     }
 
     /// Refresh live, referenced peer sets even when no rule owner's spec changed.
@@ -90,6 +144,16 @@ fn outcome(result: Result<(), Error>) -> Outcome {
     match result {
         Ok(()) => Outcome::Done,
         Err(error @ Error::Invalid(_)) => Outcome::Failed(UserError::new(error.to_string(), None)),
+        // A group at the name that is not this resource's will never fix
+        // itself: surface the conflict instead of retrying.
+        Err(
+            error @ Error::Firewall(pve_client::Error::Guard(
+                pve_client::GuardViolation::NotOwned { .. },
+            )),
+        ) => Outcome::Failed(UserError::new(error.to_string(), None)),
+        Err(error @ Error::Attached) => {
+            Outcome::Wait(error.to_string().into(), Duration::from_secs(5))
+        }
         Err(error) => {
             tracing::warn!(%error, "security group reconciliation will retry");
             Outcome::Wait(

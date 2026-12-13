@@ -28,6 +28,7 @@ pub mod openapi;
 pub mod profile;
 pub mod projects;
 pub mod resources;
+pub mod secgroup_refs;
 pub mod sse;
 pub mod ssh_keys;
 mod stats;
@@ -109,6 +110,12 @@ pub struct AppState {
     /// connection, and answer `503` when there is none.
     vm_backups: Option<Arc<dyn nephos_prov_vm::VmBackups>>,
     image_import_origin: Option<reqwest::Url>,
+    /// Live security-group reference scanner (#725 delete contract): the
+    /// Proxmox client the stored connection builds, or a test fake. `None`
+    /// until a test installs one; with no connection the delete route fails
+    /// closed with the documented 409 instead of recording a deletion it
+    /// cannot verify.
+    secgroup_refs: Option<Arc<dyn secgroup_refs::SecGroupRefs>>,
 }
 
 impl AppState {
@@ -158,6 +165,7 @@ impl AppState {
             backup_job: None,
             vm_backups: None,
             image_import_origin: nephos_prov_image::import::configured_origin(),
+            secgroup_refs: None,
         }
     }
 

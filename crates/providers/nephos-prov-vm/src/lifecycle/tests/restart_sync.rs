@@ -292,6 +292,7 @@ async fn failed_power_op_on_a_ready_vm_keeps_its_address_and_vmid() {
         .expect("running, wanted stopped");
     let mac = crate::mac::MacAddress::from_uuid(id);
     pool_member(&f, vmid);
+    f.on("GET", "/nodes/node-1/qemu/10001/firewall/rules", json!([]));
     // A config that already matches the spec, so reconcile gets to the
     // power step.
     f.on(

@@ -17,6 +17,10 @@ type FormFields = BTreeMap<String, String>;
 #[derive(Default)]
 struct Firewall {
     groups: BTreeMap<String, Vec<FormFields>>,
+    comments: BTreeMap<String, String>,
+    /// Every comment write, as (group, comment, rule count at write time).
+    commented: Vec<(String, String, usize)>,
+    vm_reference: Option<String>,
     sets: BTreeMap<String, BTreeMap<String, FormFields>>,
     writes: Vec<(String, String)>,
 }
@@ -33,6 +37,21 @@ async fn mock_pve(State(state): State<Arc<Mutex<Firewall>>>, request: Request) -
         FormFields::new()
     };
     let mut state = state.lock().unwrap();
+    let guest = match path.as_str() {
+        "/api2/json/pools/nephos" => Some(json!({
+            "members": [{"type": "qemu", "vmid": 10001, "node": "node-1"}]
+        })),
+        "/api2/json/nodes/node-1/qemu/10001/config" => Some(json!({"tags": "nephos-managed"})),
+        "/api2/json/nodes/node-1/qemu/10001/firewall/rules" => Some(match &state.vm_reference {
+            Some(group) => json!([{"type": "group", "action": group, "pos": 0}]),
+            None => json!([]),
+        }),
+        _ => None,
+    };
+    if let Some(data) = guest {
+        assert_eq!(method, "GET");
+        return Json(json!({"data": data}));
+    }
     let suffix = path.strip_prefix("/api2/json/cluster/firewall/").unwrap();
     let parts: Vec<_> = suffix.split('/').collect();
     if method != "GET" {
@@ -43,16 +62,28 @@ async fn mock_pve(State(state): State<Arc<Mutex<Firewall>>>, request: Request) -
             state
                 .groups
                 .keys()
-                .map(|name| json!({"group": name}))
+                .map(|name| {
+                    let mut group = json!({"group": name, "digest": "group-digest"});
+                    if let Some(comment) = state.comments.get(name) {
+                        group["comment"] = json!(comment);
+                    }
+                    group
+                })
                 .collect::<Vec<_>>()
         ),
         ("POST", ["groups"]) => {
-            assert!(
-                state
-                    .groups
-                    .insert(form["group"].clone(), Vec::new())
-                    .is_none()
-            );
+            let group = &form["group"];
+            if let Some(rename) = form.get("rename") {
+                assert_eq!(rename, group);
+                assert_eq!(form["digest"], "group-digest");
+                assert!(state.groups.contains_key(group));
+            } else {
+                assert!(state.groups.insert(group.clone(), Vec::new()).is_none());
+            }
+            let comment = form.get("comment").cloned().unwrap_or_default();
+            state.comments.insert(group.clone(), comment.clone());
+            let count = state.groups[group].len();
+            state.commented.push((group.clone(), comment, count));
             Value::Null
         }
         ("DELETE", ["groups", group]) => {
@@ -199,11 +230,34 @@ async fn creates_once_then_converges_on_rule_edits_and_delete() {
     ctx.apply(id).await.unwrap();
     {
         let state = pve.lock().unwrap();
-        assert_eq!(state.writes.len(), 3);
+        assert_eq!(state.writes.len(), 4);
+        assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
+        // The group is created without the marker and the marker is published
+        // only after both rules are installed.
+        assert_eq!(
+            state.commented,
+            vec![
+                (name.clone(), String::new(), 0),
+                (name.clone(), format!("nephos-uid-{id}"), 2),
+            ]
+        );
         let rules = &state.groups[&name];
         assert_eq!(rules[0]["source"], "10.10.40.0/24");
         assert_eq!(rules[0]["dport"], "22:23");
         assert_eq!(rules[1]["action"], "DROP");
+    }
+    // Simulate a group published before ownership comments were introduced.
+    pve.lock().unwrap().comments.remove(&name);
+    ctx.apply(id).await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        assert_eq!(state.writes.len(), 5);
+        assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
+        assert_eq!(state.groups[&name].len(), 2);
+        assert_eq!(
+            state.commented.last().cloned(),
+            Some((name.clone(), format!("nephos-uid-{id}"), 2))
+        );
     }
     sqlx::query(
         "update security_group_rules set protocol = 'icmp', peer_cidr = null, port_range = null
@@ -317,6 +371,9 @@ async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
             ["10.10.40.11"]
         );
     }
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(ctx.remove(peer).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
     sqlx::query("delete from vm_security_groups where vm_id = $1")
         .bind(member)
         .execute(&ctx.pool)
@@ -342,6 +399,27 @@ async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
         .execute(&ctx.pool)
         .await
         .unwrap();
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         values ($1, 'FirewallRuleCreatePending', 'unknown', $2, 1)",
+    )
+    .bind(member)
+    .bind(format!("vm-sg-{peer}"))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(ctx.remove(peer).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    sqlx::query("delete from resource_conditions where resource_id = $1")
+        .bind(member)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    pve.lock().unwrap().vm_reference = Some(peer_name.clone());
+    assert!(matches!(ctx.remove(peer).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    pve.lock().unwrap().vm_reference = None;
     ctx.remove(peer).await.unwrap();
     sqlx::query("delete from resources where id = $1")
         .bind(peer)
@@ -359,4 +437,112 @@ async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
         assert_eq!(state.groups[&owner].len(), 1);
         assert!(!state.groups[&owner][0].contains_key("source"));
     }
+}
+
+#[tokio::test]
+async fn delete_waits_for_live_references_on_managed_vms_in_other_projects() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    let other = sqlx::query_scalar("insert into projects (name) values ('other') returning id")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    // A managed Virtual Machine in another project carries a live group
+    // reference; the association itself is already committed detached.
+    let member = member(&ctx.pool, other, id).await;
+    sqlx::query("delete from vm_security_groups where vm_id = $1")
+        .bind(member)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    pve.lock().unwrap().vm_reference = Some(name.clone());
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(ctx.remove(id).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    pve.lock().unwrap().vm_reference = None;
+    ctx.remove(id).await.unwrap();
+    assert!(pve.lock().unwrap().groups.is_empty());
+}
+
+#[tokio::test]
+async fn delete_refuses_a_same_name_group_with_a_foreign_marker() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    ctx.apply(id).await.unwrap();
+    // Another resource stamped the same Proxmox group name with its marker.
+    pve.lock()
+        .unwrap()
+        .comments
+        .insert(name.clone(), format!("nephos-uid-{}", Uuid::now_v7()));
+    let writes = pve.lock().unwrap().writes.len();
+    // The delete surfaces the conflict instead of destroying the foreign group.
+    assert!(matches!(outcome(ctx.remove(id).await), Outcome::Failed(_)));
+    let state = pve.lock().unwrap();
+    assert_eq!(state.writes.len(), writes);
+    assert!(state.groups.contains_key(&name));
+    assert_ne!(state.comments[&name], format!("nephos-uid-{id}"));
+}
+
+#[tokio::test]
+async fn a_legacy_empty_group_with_a_live_row_is_adopted_and_deleted() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    // An interrupted create (or a provider predating the ownership marker)
+    // left an empty, unmarked group at the allocated name. The live row is the
+    // durable allocation evidence: the group is ours to claim.
+    pve.lock().unwrap().groups.insert(name.clone(), Vec::new());
+    ctx.apply(id).await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        // The empty group is adopted: the marker is backfilled and there are
+        // no stored rules to install.
+        assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
+        assert!(state.groups[&name].is_empty());
+    }
+    // The adopted group is deletable as well.
+    ctx.remove(id).await.unwrap();
+    assert!(pve.lock().unwrap().groups.is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_group_at_the_allocated_name_without_a_live_row_is_refused() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, _project) = fixture(&db).await;
+    // No live row allocates this name: an operator's empty group at a name no
+    // security-group row derives. Without the row there is no allocation
+    // evidence, so the ownership gate behind both attach and delete refuses
+    // and nothing is written.
+    let id = Uuid::now_v7();
+    let name = format!("ng{:016x}", id.as_u128() as u64);
+    pve.lock().unwrap().groups.insert(name.clone(), Vec::new());
+    let writes = pve.lock().unwrap().writes.len();
+    let err = ctx
+        .pve
+        .owns_security_group(&name, id, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        pve_client::Error::Guard(pve_client::GuardViolation::NotOwned { .. })
+    ));
+    let err = ctx
+        .pve
+        .verify_security_group_owner(&name, id, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        pve_client::Error::Guard(pve_client::GuardViolation::NotOwned { .. })
+    ));
+    // The provider never reaches Proxmox for an id with no live row either:
+    // both jobs find nothing to do and leave the group untouched.
+    assert!(matches!(outcome(ctx.apply(id).await), Outcome::Done));
+    assert!(matches!(outcome(ctx.remove(id).await), Outcome::Done));
+    let state = pve.lock().unwrap();
+    assert_eq!(state.writes.len(), writes);
+    assert!(state.groups.contains_key(&name));
+    assert!(!state.comments.contains_key(&name));
 }

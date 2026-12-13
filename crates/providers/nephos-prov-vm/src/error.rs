@@ -8,6 +8,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// An error while moving a VM toward its spec.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// An attachment did not resolve to a live group in the VM's project.
+    #[error("a VM security group is unavailable in this project")]
+    SecurityGroupUnavailable,
+    /// The cluster group provider has not published the desired group yet.
+    #[error("waiting for a VM security group in Proxmox")]
+    SecurityGroupNotProvisioned,
+    /// The managed VM references changed while the firewall was being applied.
+    #[error("the VM security group references changed during reconciliation")]
+    SecurityGroupRulesChanged,
+    /// A create is awaiting confirmation from the VM's firewall rule list.
+    #[error("waiting for Proxmox to confirm a VM security group reference")]
+    SecurityGroupCreatePending,
     /// Install-only vendor data could not be attached safely.
     #[error("cannot configure Tailscale cloud-init: {0}")]
     TailscaleCloudInit(&'static str),

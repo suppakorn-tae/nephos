@@ -4,7 +4,9 @@
 
 use reqwest::Method;
 use serde::Deserialize;
+use uuid::Uuid;
 
+use super::ownership::OwnershipEvidence;
 use super::rule::{Rule, RuleScope, RuleSpec};
 use crate::client::PveClient;
 use crate::error::{Error, Result};
@@ -18,6 +20,8 @@ pub struct SecurityGroup {
     /// Its comment.
     #[serde(default)]
     pub comment: Option<String>,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// An IP set as Proxmox lists it.
@@ -57,7 +61,7 @@ pub struct IpSetEntry {
 impl PveClient {
     // ---- security groups ---------------------------------------------------
 
-    async fn all_groups(&self) -> Result<Vec<SecurityGroup>> {
+    pub(super) async fn all_groups(&self) -> Result<Vec<SecurityGroup>> {
         self.get(&["cluster", "firewall", "groups"], &[]).await
     }
 
@@ -92,8 +96,89 @@ impl PveClient {
         Ok(true)
     }
 
+    /// Verify an existing group's marker or backfill it on a legacy Nephos group.
+    /// Returns false when the group has not been published yet. `evidence` is
+    /// the caller's allocation evidence: an empty, unmarked group at the
+    /// allocated name is claimed only when it supplies it.
+    pub async fn verify_security_group_owner(
+        &self,
+        group: &str,
+        id: Uuid,
+        evidence: Option<OwnershipEvidence>,
+    ) -> Result<bool> {
+        let Some(current) = self.owned_group_entry(group, id, evidence).await? else {
+            return Ok(false);
+        };
+        let marker = format!("nephos-uid-{id}");
+        if current.comment.as_deref() != Some(marker.as_str()) {
+            self.publish_marker(&current, group, &marker).await?;
+        }
+        Ok(true)
+    }
+
+    /// Whether `group` belongs to this resource without publishing the marker.
+    /// False when the group is absent; refuses a foreign group at the name. A
+    /// legacy group counts as owned until the caller republishes it. An empty,
+    /// unmarked group counts as owned only with the caller's allocation
+    /// evidence for a live row.
+    pub async fn owns_security_group(
+        &self,
+        group: &str,
+        id: Uuid,
+        evidence: Option<OwnershipEvidence>,
+    ) -> Result<bool> {
+        Ok(self.owned_group_entry(group, id, evidence).await?.is_some())
+    }
+
+    /// Publish the ownership marker on a group whose rules are installed. A
+    /// no-op when the marker is already present.
+    pub async fn publish_security_group_owner(&self, group: &str, id: Uuid) -> Result<()> {
+        names::owned_group(group)?;
+        let Some(current) = self
+            .all_groups()
+            .await?
+            .into_iter()
+            .find(|g| g.group == group)
+        else {
+            return Err(Error::Config(format!(
+                "security group `{group}` disappeared before publication"
+            )));
+        };
+        let marker = format!("nephos-uid-{id}");
+        if current.comment.as_deref() == Some(marker.as_str()) {
+            return Ok(());
+        }
+        self.publish_marker(&current, group, &marker).await
+    }
+
+    /// Write the ownership marker through a digest-guarded update.
+    async fn publish_marker(
+        &self,
+        current: &SecurityGroup,
+        group: &str,
+        marker: &str,
+    ) -> Result<()> {
+        let digest = current
+            .digest
+            .as_deref()
+            .ok_or_else(|| Error::Decode("security group has no digest".into()))?;
+        self.send(
+            Method::POST,
+            &["cluster", "firewall", "groups"],
+            &[],
+            &[
+                ("group", group.into()),
+                ("rename", group.into()),
+                ("comment", marker.into()),
+                ("digest", digest.into()),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Delete a Nephos security group and its rules. `false` when it is gone.
-    /// Proxmox refuses while a VM rule still refers to it.
+    /// The caller must check for VM references before deleting the group.
     pub async fn delete_security_group(&self, group: &str) -> Result<bool> {
         names::owned_group(group)?;
         if !self.all_groups().await?.iter().any(|g| g.group == group) {

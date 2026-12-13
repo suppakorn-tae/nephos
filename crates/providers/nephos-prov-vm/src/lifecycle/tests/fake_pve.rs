@@ -16,6 +16,7 @@ pub(crate) struct FakePveInner {
     /// A guest that ignores ACPI: `status/shutdown` does not flip the power state.
     hold_shutdown: bool,
     volume_storage: Option<MockVolumeStorage>,
+    firewall: Option<super::firewall::MockFirewall>,
 }
 
 #[derive(Clone)]
@@ -34,6 +35,26 @@ pub(crate) struct Req {
 }
 
 impl FakePve {
+    pub(super) fn commit_delayed_firewall_rule(&self) {
+        self.inner
+            .lock()
+            .unwrap()
+            .firewall
+            .as_mut()
+            .unwrap()
+            .commit_delayed_rule();
+    }
+
+    pub(super) fn publish_group_rules(&self, rules: Vec<Value>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .firewall
+            .as_mut()
+            .unwrap()
+            .set_group_rules(rules);
+    }
+
     pub(super) async fn start() -> (Self, SocketAddr) {
         let inner = Arc::new(Mutex::new(FakePveInner::default()));
         let app = Router::new()
@@ -87,6 +108,11 @@ impl FakePve {
             body: body.clone(),
         });
         let mut guard = state.lock().unwrap();
+        if let Some(firewall) = &mut guard.firewall
+            && let Some(response) = firewall.request(&method, &path, &body, uri.query())
+        {
+            return response;
+        }
         // Model Proxmox: a power POST flips what `status/current` reports.
         if method == Method::POST
             && let Some(base) = path
@@ -181,6 +207,10 @@ impl FakePve {
             )
                 .into_response(),
         }
+    }
+
+    pub(super) fn firewall(&self, firewall: super::firewall::MockFirewall) {
+        self.inner.lock().unwrap().firewall = Some(firewall);
     }
 
     pub(super) fn volume_storage(&self, disks: Vec<Value>, lose_on_destroy: Option<u32>) {

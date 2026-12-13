@@ -12,6 +12,7 @@ mod regressions;
 mod resize;
 mod restore;
 mod route;
+mod security_groups;
 mod tsnode;
 mod volume_attachment;
 

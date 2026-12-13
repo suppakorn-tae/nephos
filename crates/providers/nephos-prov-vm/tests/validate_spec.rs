@@ -27,6 +27,7 @@ fn spec(memory_mib: u64, boot_disk_gib: u64) -> VmSpec {
         pinned_host_id: None,
         desired_power: DesiredPower::Running,
         backup_schedule: None,
+        security_group_ids: Vec::new(),
     }
 }
 

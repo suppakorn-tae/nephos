@@ -10,10 +10,30 @@ use super::{
     TestResponse, TestServer, delete_json, get_json, patch_json, post_json, project, signed_in,
     uuid_of,
 };
-use crate::resources::SecgroupSpecStore;
+use crate::resources::{KindSpecs, SecgroupSpecStore};
+
+/// A live-reference scan that finds nothing: the delete route fails closed
+/// without a scanner, so these tests install a clean one.
+struct FakeSecGroupRefs(Vec<u32>);
+
+#[async_trait::async_trait]
+impl crate::secgroup_refs::SecGroupRefs for FakeSecGroupRefs {
+    async fn live_references(&self, vmids: &[u32], _group: &str) -> pve_client::Result<Vec<u32>> {
+        Ok(vmids
+            .iter()
+            .copied()
+            .filter(|vmid| self.0.contains(vmid))
+            .collect())
+    }
+}
 
 async fn setup() -> Option<(TestServer, String, Uuid)> {
-    let server = TestServer::start_with(|_| Arc::new(SecgroupSpecStore)).await?;
+    let server = TestServer::start_with_state(|state| {
+        state
+            .with_kind_specs(KindSpecs::new().with(Arc::new(SecgroupSpecStore)))
+            .with_secgroup_refs(Arc::new(FakeSecGroupRefs(Vec::new())))
+    })
+    .await?;
     let (_, token) = signed_in(&server, "group-owner", false).await;
     let project = project(&server, &token).await;
     Some((server, token, project))

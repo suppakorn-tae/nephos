@@ -35,7 +35,10 @@ const SELECT: &str = "select v.id, r.name, r.project_id, v.vmid, v.subnet_id, v.
                       v.private_ip::text as private_ip, v.login_user, v.password_login, \
                       v.package_upgrade, v.serial_console, \
                       v.power_state::text as power_state, v.needs_restart, v.pve_task_upid, \
-                      v.desired_power, v.restore_snapshot_id, v.backup_schedule \
+                      v.desired_power, v.restore_snapshot_id, v.backup_schedule, \
+                      array(select g.security_group_id from vm_security_groups g \
+                            where g.vm_id = v.id order by g.position, g.security_group_id) \
+                          as security_group_ids \
                       from virtual_machines v \
                       join resources r on r.id = v.id \
                       where v.id = $1";
@@ -83,6 +86,7 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
             serial_console: r.get("serial_console"),
             pinned_host_id: r.get("pinned_host_id"),
             desired_power: DesiredPower::parse(&r.get::<String, _>("desired_power"))?,
+            security_group_ids: r.try_get("security_group_ids")?,
             backup_schedule: r
                 .try_get::<Option<sqlx::types::Json<_>>, _>("backup_schedule")?
                 .map(|json| json.0),

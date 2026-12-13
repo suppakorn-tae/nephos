@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 
 use common::{Fake, Req};
 use pve_client::{
-    Error, GuardViolation, IpSetEntrySpec, LogLevel, Policy, RuleAction, RuleKind, RuleSpec,
-    VmFirewallOptions, VnetFirewallOptions,
+    Error, GuardViolation, IpSetEntrySpec, LogLevel, OwnershipEvidence, Policy, RuleAction,
+    RuleKind, RuleSpec, VmFirewallOptions, VnetFirewallOptions,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const TAG: Option<&str> = Some("nephos-managed");
 
@@ -343,6 +344,29 @@ async fn vm_firewall_calls_go_through_the_vm_guard() {
 }
 
 #[tokio::test]
+async fn deferred_firewall_post_rechecks_vm_ownership() {
+    let f = vm_world().await;
+    f.on("GET", "/nodes/node-1/qemu/10001/firewall/rules", json!([]));
+    let c = f.client();
+    let create = c
+        .prepare_vm_firewall_rule(10001, &ssh())
+        .await
+        .unwrap()
+        .unwrap();
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/config",
+        json!({"tags": "operator"}),
+    );
+
+    assert!(matches!(
+        violation(create.await.unwrap_err()),
+        GuardViolation::MissingTag { vmid: 10001, .. }
+    ));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
 async fn vm_rules_reference_only_nephos_groups() {
     let f = vm_world().await;
     let c = f.client();
@@ -590,4 +614,146 @@ async fn an_unaddressable_ipset_entry_stops_the_delete_without_deleting_the_set(
     );
     assert!(f.client().delete_ipset("nx-office").await.is_err());
     assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_group_backfill_requires_independent_evidence() {
+    let id = Uuid::now_v7();
+    let name = format!("ng{:016x}", id.as_u128() as u64);
+    let marker = format!("nephos-uid-{id}");
+    let evidence = OwnershipEvidence::new(id, &name);
+    assert!(evidence.is_some(), "the allocated name carries evidence");
+    assert!(
+        OwnershipEvidence::new(id, "ng0000000000000000").is_none(),
+        "a name no row derives carries no evidence"
+    );
+    let listed_group = json!([{"group": name, "digest": "d1"}]);
+
+    // A group at the exact allocated name with foreign content is refused and
+    // left untouched: its rule carries no Nephos ID. Allocation evidence does
+    // not override the rule shape.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group.clone())
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([listed(0, "operator rule", json!({}))]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    let err = violation(
+        f.client()
+            .verify_security_group_owner(&name, id, evidence)
+            .await
+            .unwrap_err(),
+    );
+    assert!(matches!(err, GuardViolation::NotOwned { .. }));
+    assert!(f.mutations().is_empty());
+
+    // A rule carrying another resource's marker is refused too.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group.clone())
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([listed(
+                0,
+                &format!("nephos:sg-in-0 copied from nephos-uid-{}", Uuid::now_v7()),
+                json!({})
+            )]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    let err = violation(
+        f.client()
+            .verify_security_group_owner(&name, id, evidence)
+            .await
+            .unwrap_err(),
+    );
+    assert!(matches!(err, GuardViolation::NotOwned { .. }));
+    assert!(f.mutations().is_empty());
+
+    // An empty, unmarked group at the exact allocated name carries no rule
+    // evidence: without the caller's allocation evidence an operator's empty
+    // group looks identical, so claiming or stamping it is refused and nothing
+    // is written.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group.clone())
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    let err = violation(
+        f.client()
+            .verify_security_group_owner(&name, id, None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(matches!(err, GuardViolation::NotOwned { .. }));
+    let err = violation(
+        f.client()
+            .owns_security_group(&name, id, None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(matches!(err, GuardViolation::NotOwned { .. }));
+    assert!(f.mutations().is_empty());
+
+    // The same empty group is claimed when the caller supplies the allocation
+    // evidence of the live row that derives this name: the durable row proves
+    // the group is ours, so the marker is backfilled.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group.clone())
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    assert!(
+        f.client()
+            .owns_security_group(&name, id, evidence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.client()
+            .verify_security_group_owner(&name, id, evidence)
+            .await
+            .unwrap()
+    );
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    let stamped = form(&mutations[0]);
+    assert_eq!(stamped["group"], name);
+    assert_eq!(stamped["rename"], name);
+    assert_eq!(stamped["comment"], marker);
+    assert_eq!(stamped["digest"], "d1");
+
+    // A legacy group with provider-shaped rules receives the marker without
+    // any caller evidence: the rule shape is independent evidence.
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/firewall/groups", listed_group)
+        .on(
+            "GET",
+            &format!("/cluster/firewall/groups/{name}"),
+            json!([
+                listed(0, "nephos:sg-in-0", json!({})),
+                listed(1, "nephos:sg-out-1", json!({"type": "out"})),
+            ]),
+        )
+        .on("POST", "/cluster/firewall/groups", Value::Null);
+    assert!(
+        f.client()
+            .verify_security_group_owner(&name, id, None)
+            .await
+            .unwrap()
+    );
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    let published = form(&mutations[0]);
+    assert_eq!(published["group"], name);
+    assert_eq!(published["rename"], name);
+    assert_eq!(published["comment"], marker);
+    assert_eq!(published["digest"], "d1");
 }

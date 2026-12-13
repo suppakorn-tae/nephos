@@ -288,7 +288,7 @@ pub async fn update_resource(
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 403, description = "Viewers cannot delete", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
-        (status = 409, description = "The project is being deleted", body = ErrorView),
+        (status = 409, description = "The project is being deleted or the security group is attached", body = ErrorView),
     )
 )]
 pub async fn delete_resource(
@@ -316,6 +316,66 @@ pub async fn delete_resource(
     // The row lock makes concurrent deletes take turns: the second sees
     // `deleting_at` and returns the first one's operation.
     lock_resource(&mut tx, project, &kind, id).await?;
+    if kind == "secgroup"
+        && sqlx::query_scalar::<_, bool>(
+            "select exists (select 1 from vm_security_groups where security_group_id = $1)
+                 or exists (select 1 from resource_conditions c
+                            join virtual_machines vm on vm.id = c.resource_id
+                            where c.type = 'FirewallRuleDeletePending'
+                              and c.reason = 'vm-sg-' || $1::uuid::text)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(
+            Error::Conflict("detach the security group from all Virtual Machines first").into(),
+        );
+    }
+    // A recorded deletion must be completable: an operator-created live rule
+    // on any managed Virtual Machine, in any project, has no association and
+    // no removal checkpoint, so refuse the delete while anything still
+    // references the group live instead of recording a deletion the group
+    // worker could never finish. The route records the deletion only when the
+    // scan positively establishes that nothing references the group: an
+    // absent scanner source, a group without its Proxmox name, or a failed
+    // scan cannot establish that, so they refuse with the documented 409 too
+    // and leave `deleting_at` unset.
+    if kind == "secgroup" {
+        let group: Option<String> =
+            sqlx::query_scalar("select pve_group from security_groups where id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let refused = match (group, state.secgroup_refs_source().await) {
+            (Some(group), Some(scanner)) => {
+                let vmids: Vec<i32> = sqlx::query_scalar("select vmid from virtual_machines")
+                    .fetch_all(&mut *tx)
+                    .await?;
+                let vmids: Vec<u32> = vmids
+                    .iter()
+                    .filter_map(|vmid| u32::try_from(*vmid).ok())
+                    .collect();
+                match scanner.live_references(&vmids, &group).await {
+                    Ok(references) => !references.is_empty(),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "live security-group reference scan failed; refusing the delete"
+                        );
+                        true
+                    }
+                }
+            }
+            _ => true,
+        };
+        if refused {
+            return Err(Error::Conflict(
+                "detach the security group from all Virtual Machines first",
+            )
+            .into());
+        }
+    }
     let op = nephos_engine::reconcile::request_delete(&mut tx, id, Some(caller.id()))
         .await?
         .ok_or(Error::NotFound)?;
