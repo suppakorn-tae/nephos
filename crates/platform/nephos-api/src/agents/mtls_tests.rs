@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::release_tests::{BINARY, add_release, release_path};
 use super::{AgentCa, RcgenCa};
 use crate::AppState;
 use axum::http::StatusCode;
@@ -252,6 +253,69 @@ async fn client_without_a_cert_fails_the_handshake() {
     assert!(
         !error.is_status(),
         "expected a TLS handshake failure, got an HTTP status: {error}"
+    );
+}
+
+#[tokio::test]
+async fn release_download_requires_mtls_and_serves_only_intact_verified_bytes() {
+    let harness = Harness::start()
+        .await
+        .expect("test postgres and mTLS listener");
+    let cache = tempfile::tempdir().unwrap();
+    let release = add_release(&harness.pool, &cache, "1.10.0", true).await;
+    add_release(&harness.pool, &cache, "1.11.0", false).await;
+    let verified_url = format!("{}{}", harness.base_url, release_path(&release.version));
+    assert!(
+        !harness
+            .client_no_identity()
+            .get(&verified_url)
+            .send()
+            .await
+            .unwrap_err()
+            .is_status()
+    );
+
+    let host_id = harness.add_host("node-1").await;
+    let (csr_pem, key_pem) = csr_and_key("node-1");
+    let issued = harness.ca.sign(&csr_pem, "node-1").await.unwrap();
+    let client = harness.client(&issued.certificate_pem, &key_pem);
+    assert_eq!(
+        client.get(&verified_url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    harness.set_fingerprint(host_id, &issued.fingerprint).await;
+
+    for version in ["1.11.0", "1.12.0"] {
+        let url = format!("{}{}", harness.base_url, release_path(version));
+        assert_eq!(
+            client.get(url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "{version}"
+        );
+    }
+
+    let response = client.get(&verified_url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-agent-sha256"], release.agent_sha256);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), BINARY);
+
+    let mut altered = BINARY.to_vec();
+    altered[0] ^= 1;
+    tokio::fs::write(&release.agent_path, altered)
+        .await
+        .unwrap();
+    let response = client.get(&verified_url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!response.headers().contains_key("x-agent-sha256"));
+    tokio::fs::remove_file(&release.agent_path).await.unwrap();
+    assert_eq!(
+        client.get(&verified_url).send().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
     );
 }
 
