@@ -34,7 +34,11 @@ impl VmOps for PveOps {
         // destroy are indexed by the target. Check before looking for the
         // guest, which can be absent while those tasks are still active.
         for id in [template, vmid] {
-            if self.client.node_has_active_tasks(&source.node, id).await? {
+            if self
+                .client
+                .node_has_active_vm_mutations(&source.node, id)
+                .await?
+            {
                 return Err(PveError::Locked {
                     vmid: id,
                     lock: "active task".into(),
@@ -56,7 +60,10 @@ impl VmOps for PveOps {
                         || source_token.is_some() && clone_name == format!("nephos-test-boot-{vmid}")) =>
             {
                 if vm.node != source.node
-                    && self.client.node_has_active_tasks(&vm.node, vmid).await?
+                    && self
+                        .client
+                        .node_has_active_vm_mutations(&vm.node, vmid)
+                        .await?
                 {
                     return Err(PveError::Locked {
                         vmid,

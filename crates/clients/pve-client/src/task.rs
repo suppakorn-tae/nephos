@@ -63,17 +63,28 @@ impl crate::PveClient {
     /// Check whether Proxmox reports active tasks for a managed-range VMID
     /// on the given node.
     pub async fn node_has_active_tasks(&self, node: &str, vmid: u32) -> Result<bool> {
+        Ok(!self.node_active_tasks(node, vmid).await?.is_empty())
+    }
+
+    /// Whether tasks other than read-only console proxies are active on a VM.
+    pub async fn node_has_active_vm_mutations(&self, node: &str, vmid: u32) -> Result<bool> {
+        Ok(self
+            .node_active_tasks(node, vmid)
+            .await?
+            .iter()
+            .any(|task| task.get("type").and_then(serde_json::Value::as_str) != Some("vncproxy")))
+    }
+
+    async fn node_active_tasks(&self, node: &str, vmid: u32) -> Result<Vec<serde_json::Value>> {
         self.guard().check_vmid(vmid)?;
         if !valid_name(node) || matches!(node, "." | "..") {
             return Err(Error::Config("invalid task node".into()));
         }
-        let tasks: Vec<serde_json::Value> = self
-            .get(
-                &["nodes", node, "tasks"],
-                &[("vmid", vmid.to_string()), ("source", "active".into())],
-            )
-            .await?;
-        Ok(!tasks.is_empty())
+        self.get(
+            &["nodes", node, "tasks"],
+            &[("vmid", vmid.to_string()), ("source", "active".into())],
+        )
+        .await
     }
 }
 
