@@ -271,11 +271,12 @@ realm `4000`.
    the ingress interface and public `/32`. Drop that destination on a different
    interface or when the address is absent from the pool interface. On the VPC
    side, match the owning VNet (`labv`) or EVPN bridge (`vrfbr_labz`) on the
-   first IP prerouting pass, the guest `/32`, and a route lookup that selects the
-   public interface. Set the same zone on both sides before conntrack runs at
-   `-200`. Linux has already attached conntrack by the time the later prerouting
-   pass sees `vrf_labz`, so assigning the zone there would leave the entry in its
-   original zone. The route check keeps flows using other egress paths in their
+   first IP prerouting pass and the guest `/32`. Set the reserved return-policy
+   bit (`0x80000000`) in the packet mark, preserving the other bits. Use
+   `fib daddr . mark oifname` to select the pool interface with the marked
+   return policy below. Set the same zone on both sides before conntrack runs
+   at `-200`. Linux has already attached conntrack by the time the later
+   prerouting pass sees `vrf_labz`. Flows routed within the VPC keep their
    existing zone.
 2. **`pre`, prerouting NAT at priority `-100`.** Match the public interface,
    public `/32`, and zone, then `dnat ip to` the guest `/32`. This runs before
@@ -295,16 +296,24 @@ realm `4000`.
    pair's zone, an output interface in the owning VRF, and the routing policy's
    destination realm in the low 16 bits of `rt classid`. Drop the remaining
    pool-side traffic to the guest `/32`. Even a fallback route to the correct
-   output interface lacks the managed realm and drops. Allow replies to inbound
-   DNAT on the return leg in that zone, including replies to a client in a guarded
-   range. Drop traffic from the mapped guest headed out the public interface
-   without valid tracking in the pair's zone. The existing private-range guard
-   still applies to new outbound flows.
+   output interface lacks the managed realm and drops. On the return leg to the
+   pool, require the return policy's destination realm and valid tracking in the
+   pair's zone. Allow DNAT replies that pass these checks, including replies to
+   a client in a guarded range. Drop tracked DNAT replies routed elsewhere and
+   drop the mapped guest's traffic from the owning VRF if it would leave through
+   another uplink. The owning VRF's VNet and EVPN paths remain available. The
+   existing private-range guard still applies to new outbound flows.
 5. **`post`, postrouting NAT at priority `100`.** Match the pair's zone, guest
    `/32`, and public output interface. Emit this `snat ip to` before **all**
    subnet `snat` rules. The first matching NAT rule establishes the binding for
    a new flow. On a shared interface the guest gets `10.10.40.101`, and another
    guest in the `/24` still gets `10.10.40.10`. Replies use the conntrack binding.
+6. **`vip_guard`, postrouting filter at priority `101`.** Check the translated
+   public source in the pair's zone using `fib saddr . oif type`. The VIP must
+   be local on the pool output interface. This runs after source translation
+   exposes the VIP in the packet and before conntrack confirms a new binding.
+   If keepalived withdraws the VIP while the routing policy is still installed,
+   the packet drops before transmission and no new SNAT binding is confirmed.
 
 ### Routing and renderer boundaries
 
@@ -325,16 +334,22 @@ realm `4000`.
   binding, an out-of-range VNI, a duplicate public address, or multiple public
   addresses for the same `(vrf_id, private_address)` before applying the batch.
   Resolution works for VPCs without a subnet SNAT entry.
-- The node agent's keepalived policy lifecycle owns the pair-specific IPv4
-  routing rules. It installs them on MASTER, reconciles additions and removals
-  while still MASTER, and removes them on demotion (BACKUP or FAULT). The
+- [#894](https://github.com/suppakorn-tae/nephos/issues/894) is the runtime
+  implementation dependency for pair routing. The node agent's keepalived
+  plane owns installation on MASTER, reconciliation while MASTER, and teardown
+  on BACKUP, FAULT, or instance removal. The
   [current policy](../crates/bin/nephos-node/src/keepalived/policy.rs) supplies
-  the gateway exemption and source-subnet egress lookup. The pair rules below
-  are required for activation. Install the `prohibit` before the lookup, and
-  remove the lookup before the `prohibit`. Reconcile by exact rule identity so
-  repeated events and changes to one pair preserve the others.
+  the gateway exemption and source-subnet egress lookup. Install the return
+  routes and lookup before the ingress rules. Install the ingress `prohibit`
+  before the ingress lookup. On teardown remove the ingress lookup first,
+  then the scoped `prohibit` and return policy. Reconcile by exact rule identity
+  so repeated events and changes to one pair preserve the others.
 
   ```sh
+  ip -4 route replace throw 172.16.4.0/24 table 10400
+  ip -4 route replace 10.10.40.0/24 dev vmbr0.40 scope link table 10400
+  ip -4 route replace default via 10.10.40.1 dev vmbr0.40 table 10400
+  ip -4 rule add pref 860 from 172.16.4.10/32 fwmark 0x80000000/0x80000000 lookup 10400 realms 4000
   ip -4 rule add pref 801 iif vmbr0.40 to 172.16.4.10/32 prohibit
   ip -4 rule add pref 800 iif vmbr0.40 to 172.16.4.10/32 lookup 1001 suppress_prefixlength 0 realms 4000
   ```
@@ -344,17 +359,22 @@ realm `4000`.
   scoped `prohibit` to stop a lookup without a guest route. Reserve the pair's
   destination realm for these lookups and require IPv4 route realm support
   (`CONFIG_IP_ROUTE_CLASSID`).
-  The VPC-side `fib daddr . mark oifname` lookup must see a route back to the
-  public peer via `vmbr0.40` on the same exit node. It uses the guest source
-  and packet mark when consulting routing policy.
+  Return preference `860` runs after the gateway exemption and before the
+  subnet lookup at `900`. The early FIB lookup and the subsequent forwarding
+  lookup both use the guest source and packet mark, so both select the pool
+  interface even if the subnet egress uses `vmbr1.98`. The forward guard
+  checks the return realm on that route. The return table (`10400` in this
+  example) is agent-owned and uses the configured pool prefix and gateway.
+  Install a throw route for each subnet in the owning VPC so internal traffic
+  falls through to the existing VPC routes.
 - Render pair rules in `(vrf_id, public_address, private_address, public_interface)`
   order. Emit `zone`, `pre`, and `local_guard` only when a pair exists, before
-  `guard`. Keep the subnet rules byte-for-byte and in their existing order.
-  Removing the last pair removes all three chains and the pair's guard and
-  SNAT rules on table replace.
+  `guard`, and emit `vip_guard` after `post`. Keep the subnet rules byte-for-byte
+  and in their existing order. Removing the last pair removes all four chains
+  and the pair's guard and SNAT rules on table replace.
 - [#729](https://github.com/suppakorn-tae/nephos/issues/729) owns the renderer and
   golden tests for the mixed fixture, pair removal, and unchanged subnet-only
   output. [#732](https://github.com/suppakorn-tae/nephos/issues/732) owns the
-  nested-lab proof of the routed packet path and failover, using the pair policy
-  above. Hairpin traffic from another VPC is covered by
+  nested-lab proof of the routed packet path and failover once the pair policy
+  is implemented. Hairpin traffic from another VPC is covered by
   [#730](https://github.com/suppakorn-tae/nephos/issues/730).
