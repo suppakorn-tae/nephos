@@ -74,7 +74,7 @@ pub use mapping::{ResourceKind, ResourceMapping};
 pub use occupancy::VmidOccupancy;
 pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
-    Vnet, VnetSpec, Zone, ZoneSpec,
+    Vnet, VnetSpec, Zone, ZoneSettings, ZoneSpec,
 };
 pub use snapshot::{CreateSnapshotRequest, Snapshot};
 pub use storage::{Checksum, ChecksumAlgorithm, DownloadUrlRequest, StorageContent, StorageVolume};

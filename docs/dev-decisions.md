@@ -437,3 +437,7 @@ renderer takes the pool prefix and gateway, all owning VPC subnets, and an
 agent-owned return table as explicit inputs from the policy owner (#894).
 The nft rules require local VIP ownership and the managed route realm at
 packet time. The pair policy's installation and lifecycle belong to #894.
+
+## SDN zone drift (#880)
+
+Compare the ownership-filtered running Proxmox zone configuration against the VPC allocation and the provider's zone specification. Compare node membership as sets and check optional EVPN settings against the provider's defaults. Proxmox generates the anycast MAC and Nephos has no stored baseline for it. Compare VPC state before and after the Proxmox reads to suppress findings during lifecycle transitions. A ready zone becomes eligible again when a delete operation fails. Missing findings require visibility at the exact zone ACL path, and partial rows establish presence only. A failed listing yields no zone findings, and zone findings never enter repair. #811 already checks Virtual Machine membership in the Nephos pool through its ownership filter.

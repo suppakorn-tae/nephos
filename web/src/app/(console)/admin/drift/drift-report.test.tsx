@@ -40,12 +40,26 @@ function stubReport(body: unknown, status = 200) {
 }
 
 it('renders the findings and repairs an administrator sees', async () => {
-  stubReport({ findings: [FINDING], repairs: [REPAIR] });
+  stubReport({
+    findings: [
+      FINDING,
+      {
+        id: 13,
+        at: FINDING.at,
+        kind: 'changed',
+        zone_id: 'nxvpc1',
+        differing_fields: ['controller', 'exitnodes-primary'],
+      },
+    ],
+    repairs: [REPAIR],
+  });
   render(<DriftReport />);
 
   // The finding shows in the findings table, the repair in the repairs one.
   expect((await screen.findAllByText('web-1')).length).toBe(2);
   expect(screen.getByText('missing')).toBeTruthy();
+  expect(screen.getByText('nxvpc1')).toBeTruthy();
+  expect(screen.getByText('controller, exitnodes-primary')).toBeTruthy();
   expect(screen.getByText('re-apply')).toBeTruthy();
   expect(screen.getByText('web-1-renamed')).toBeTruthy();
   expect(screen.getByText(PROJECT)).toBeTruthy();

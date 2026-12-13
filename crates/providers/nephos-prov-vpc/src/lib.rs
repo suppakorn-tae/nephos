@@ -23,8 +23,8 @@ mod sdn;
 mod tunnel;
 
 use gateway_child::finish_ready;
-pub use sdn::SdnClient;
 use sdn::take_sdn_ticket;
+pub use sdn::{SdnClient, zone_spec};
 
 use alloc::{allocate_vrf_vni, generate_sdn_zone_id, stored_vpcs_row, zones_taken};
 use async_trait::async_trait;
@@ -33,19 +33,11 @@ use nephos_core::error::{Error, Result};
 use nephos_core::operation::StepOutcome;
 use nephos_core::provider::{Outcome, Provider, Step, UserError, ValidationFailure, WaitReason};
 use nephos_core::resource::{Resource, is_valid_name};
-use pve_client::ZoneSpec;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::warn;
 use utoipa::ToSchema;
 use uuid::Uuid;
-
-/// The EVPN controller that every zone references. It is cluster-wide and
-/// pre-created; Nephos never creates or changes it.
-const EVPN_CONTROLLER: &str = "evpn-controller-1";
-
-/// Exit nodes for every VPC zone (NET-04, NET-12).
-const EXIT_NODES: &[&str] = &["node-1", "node-2"];
 
 /// Context handed to the provider on every reconcile call.
 pub struct VpcCtx {
@@ -233,14 +225,7 @@ impl Provider for VpcProvider {
         };
 
         // Step 3: create the EVPN zone with its own VRF (NET-01).
-        let spec = ZoneSpec {
-            id: sdn_zone.clone(),
-            controller: EVPN_CONTROLLER.to_owned(),
-            vrf_vxlan: vrf_vni as u32,
-            exit_nodes: EXIT_NODES.iter().map(|s| s.to_string()).collect(),
-            exit_node_primary: Some(EXIT_NODES[0].to_owned()),
-            nodes: vec![],
-        };
+        let spec = zone_spec(sdn_zone.clone(), vrf_vni as u32);
         match ctx.sdn.ensure_zone(&spec).await {
             Ok(created) => {
                 if created {

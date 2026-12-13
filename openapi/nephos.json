@@ -9561,6 +9561,16 @@
             "format": "date-time",
             "description": "When the detector recorded the finding (UTC, AD-11)."
           },
+          "differing_fields": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Proxmox configuration keys that differ for an SDN zone."
+          },
           "id": {
             "type": "integer",
             "format": "int64",
@@ -9606,6 +9616,13 @@
             ],
             "format": "int64",
             "description": "The Virtual Machine's Proxmox id, when known."
+          },
+          "zone_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Proxmox SDN zone ID, for zone findings."
           }
         }
       },

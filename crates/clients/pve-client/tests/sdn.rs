@@ -245,6 +245,44 @@ async fn listings_drop_foreign_objects() {
 }
 
 #[tokio::test]
+async fn running_zone_listing_is_owned_and_omissions_use_exact_path_privileges() {
+    let f = Fake::start().await;
+    f.on(
+        "GET",
+        "/cluster/sdn/zones?running=1",
+        json!([
+            zone_json("nxvpc1", "evpn", 4001),
+            zone_json("foreign", "evpn", 4002),
+        ]),
+    )
+    .on(
+        "GET",
+        "/access/permissions?path=%2Fsdn%2Fzones%2Fnxabsent",
+        json!({"/sdn/zones/nxabsent": {"SDN.Audit": 0}}),
+    )
+    .on(
+        "GET",
+        "/access/permissions?path=%2Fsdn%2Fzones%2Fnxhidden",
+        json!({"/sdn/zones/nxhidden": {"SDN.Use": 1}, "/sdn/zones": {"SDN.Audit": 1}}),
+    )
+    .on(
+        "GET",
+        "/access/permissions?path=%2Fsdn%2Fzones%2Fnxalloc",
+        json!({"/sdn/zones/nxalloc": {"SDN.Allocate": true}}),
+    );
+    let c = f.client();
+    let zones = c.list_running_zones().await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].id, "nxvpc1");
+    assert!(c.can_list_zone("nxabsent").await.unwrap());
+    assert!(!c.can_list_zone("nxhidden").await.unwrap());
+    assert!(c.can_list_zone("nxalloc").await.unwrap());
+    not_owned(c.can_list_zone("foreign").await.unwrap_err());
+    assert_eq!(f.requests().len(), 4);
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
 async fn vnet_is_created_once_in_an_owned_zone() {
     let f = Fake::start().await;
     f.on(

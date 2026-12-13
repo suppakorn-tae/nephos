@@ -11,6 +11,25 @@ use tracing::warn;
 
 use crate::VpcCtx;
 
+/// The EVPN controller that every zone references. It is cluster-wide and
+/// pre-created; Nephos never creates or changes it.
+const EVPN_CONTROLLER: &str = "evpn-controller-1";
+
+/// Exit nodes for every VPC zone (NET-04, NET-12).
+const EXIT_NODES: &[&str] = &["node-1", "node-2"];
+
+/// The desired Proxmox zone for a VPC's allocated zone ID and VRF VNI.
+pub fn zone_spec(id: String, vrf_vxlan: u32) -> ZoneSpec {
+    ZoneSpec {
+        id,
+        controller: EVPN_CONTROLLER.to_owned(),
+        vrf_vxlan,
+        exit_nodes: EXIT_NODES.iter().map(|s| s.to_string()).collect(),
+        exit_node_primary: Some(EXIT_NODES[0].to_owned()),
+        nodes: vec![],
+    }
+}
+
 /// Abstraction over Proxmox SDN operations so the provider can be unit-tested
 /// with a fake instead of a real cluster.
 #[async_trait]
