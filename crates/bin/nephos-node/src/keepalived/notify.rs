@@ -7,11 +7,11 @@
 //! file). Each (instance, event) pair therefore gets a root:root 0755 regular
 //! file with a `#!/bin/sh` shebang under [`SCRIPT_DIR`], and the conf's
 //! `notify` lines reference it by full path with the per-line `root` user.
-//! The bodies are #489's rendered bodies unchanged: the state-file write
-//! followed by the event's policy commands ([`policy`](super::policy)
-//! renders those; #490 adds to them and composes with this carrier).
+//! Each hook records the election state and reconciles the policies owned by
+//! that instance.
 
 use nephos_proto::KeepalivedInstance;
+use std::path::Path;
 
 use super::policy::EgressPolicy;
 use super::render::{MANAGED, STATE_DIR, sh_single_quoted};
@@ -27,8 +27,8 @@ pub const SCRIPT_DIR: &str = "/usr/local/sbin";
 
 /// The notify events in the order the conf and the scripts render them: the
 /// keepalived keyword and the state word the event's script writes to
-/// [`STATE_DIR`]. The FAULT script carries no policy commands: a faulted
-/// instance neither installs nor tears anything down.
+/// [`STATE_DIR`]. FAULT withdraws pair policy while retaining the existing
+/// subnet policy behavior.
 pub(crate) const EVENTS: [(&str, &str); 3] = [
     ("notify_master", "MASTER"),
     ("notify_backup", "BACKUP"),
@@ -56,32 +56,52 @@ pub fn file_name(instance_name: &str, state: &str) -> String {
     format!("{}-{}.sh", slug(instance_name), state.to_ascii_lowercase())
 }
 
-/// Every notify script for `instances`, in [`EVENTS`] order per instance. The
-/// body writes the state first so the report sees the state even when a later
-/// policy command fails; the MASTER body then carries the policy install
-/// commands, the BACKUP body the teardown (#486), and the FAULT body only the
-/// state write. The bodies are exactly the strings #489 rendered into the
-/// inline `sh -c` commands, unchanged — this issue changes the carrier, not
-/// the content.
-pub fn render_scripts(
+pub(super) struct PairNotify<'a> {
+    pub executable: &'a Path,
+    pub state_dir: &'a Path,
+    pub targets: &'a [super::pair_policy::Target],
+}
+
+/// Every notify script for `instances`, in [`EVENTS`] order per instance.
+pub fn scripts(
     instances: &[KeepalivedInstance],
     policy: &EgressPolicy,
+    pairs: Option<PairNotify<'_>>,
+    owns_egress: impl Fn(&KeepalivedInstance) -> bool,
 ) -> Vec<NotifyScript> {
     let mut scripts = Vec::new();
     for instance in instances {
         for &(keyword, state) in &EVENTS {
-            let commands = match keyword {
-                "notify_master" => policy.master_commands(),
-                "notify_backup" => policy.backup_commands(),
+            let commands = match (keyword, owns_egress(instance)) {
+                ("notify_master", true) => policy.master_commands(),
+                ("notify_backup", true) => policy.backup_commands(),
                 _ => Vec::new(),
             };
-            let mut body = format!(
-                "printf {state} > {STATE_DIR}/{}",
-                sh_single_quoted(&instance.name)
-            );
+            let pair = pairs.as_ref().filter(|pairs| {
+                pairs
+                    .targets
+                    .iter()
+                    .any(|target| target.instance == instance.name)
+            });
+            let mut body = if let Some(pair) = pair {
+                let bin = sh_single_quoted(&pair.executable.to_string_lossy());
+                let directory = sh_single_quoted(&pair.state_dir.to_string_lossy());
+                let instance = sh_single_quoted(&instance.name);
+                format!(
+                    "pair_status=0; '{bin}' keepalived-pairs '{directory}' '{instance}' {state} || pair_status=$?"
+                )
+            } else {
+                format!(
+                    "printf {state} > {STATE_DIR}/{}",
+                    sh_single_quoted(&instance.name)
+                )
+            };
             for command in commands {
                 body.push_str("; ");
                 body.push_str(&command);
+            }
+            if pair.is_some() {
+                body.push_str("; exit \"$pair_status\"");
             }
             scripts.push(NotifyScript {
                 file_name: file_name(&instance.name, state),
@@ -90,6 +110,14 @@ pub fn render_scripts(
         }
     }
     scripts
+}
+
+#[cfg(test)]
+pub fn render_scripts(
+    instances: &[KeepalivedInstance],
+    policy: &EgressPolicy,
+) -> Vec<NotifyScript> {
+    scripts(instances, policy, None, |_| true)
 }
 
 /// The file-name-safe form of an instance name: every byte outside

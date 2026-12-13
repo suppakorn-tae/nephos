@@ -34,6 +34,7 @@ fn pair() -> OneToOneNat {
         private_address: "172.16.4.10".parse().unwrap(),
         vrf_id: 4000,
         public_interface: "vmbr0.40".to_owned(),
+        routing: None,
     }
 }
 

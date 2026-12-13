@@ -44,6 +44,7 @@ fn config() -> DesiredHostConfig {
                 private_address: Ipv4Addr::new(172, 16, 7, 5),
                 vrf_id: 7,
                 public_interface: "vmbr0.40".to_owned(),
+                routing: None,
             }),
             NatRule::EgressSnat(EgressSnat {
                 vpc_id: id(4),

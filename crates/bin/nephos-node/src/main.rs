@@ -88,6 +88,12 @@ enum Command {
         /// The `DesiredHostConfig` JSON to apply.
         config: PathBuf,
     },
+    #[command(hide = true)]
+    KeepalivedPairs {
+        directory: PathBuf,
+        instance: String,
+        state: String,
+    },
 }
 
 /// The agent's data plane, composed as the egress issues specify: the gateway
@@ -114,6 +120,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    if let Command::KeepalivedPairs {
+        directory,
+        instance,
+        state,
+    } = &cli.command
+    {
+        return keepalived::pair_event(directory, instance, state);
+    }
     let state = StateDir::new(cli.state_dir);
     state.initialize().context("secure state directory")?;
     match cli.command {
@@ -174,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
         Command::ApplyFile { config } => {
             apply_file::command(&config, &data_plane(state.rendered_dir()))
         }
+        Command::KeepalivedPairs { .. } => unreachable!("handled before enrollment state"),
     }
 }
 

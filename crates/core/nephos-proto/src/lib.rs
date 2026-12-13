@@ -136,7 +136,7 @@ pub mod wire;
 pub use config::{
     AgentRelease, ArpProbeTarget, DesiredHostConfig, DhcpReservation, EgressSnat, FirewallAction,
     FirewallProtocol, GatewayConfig, KeepalivedInstance, MTU_MAX, MTU_MIN, NatRule, OneToOneNat,
-    VPC_MTU, VpcFirewall, VpcFirewallRule, VrfEgressRoute,
+    OneToOneRouting, VPC_MTU, VpcFirewall, VpcFirewallRule, VrfEgressRoute,
 };
 pub use enrolment::{EnrolmentRequest, EnrolmentResponse};
 pub use error::{ProtocolError, Result};

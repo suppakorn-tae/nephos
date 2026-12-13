@@ -4,6 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use ipnet::Ipv4Net;
 use nephos_core::ResourceId;
 use serde::{Deserialize, Serialize};
 
@@ -175,12 +176,27 @@ pub struct OneToOneNat {
     pub public_address: Ipv4Addr,
     /// The VM's address inside the VPC (`172.16.n.x`), reached through the VRF.
     pub private_address: Ipv4Addr,
-    /// Routing table id of the VPC's VRF (`vpcs.vrf_vni`, NET-01). The NAT
-    /// crosses that VRF boundary, so the per-VRF conntrack zone matters (R-01).
+    /// L3 VXLAN VNI (`vpcs.vrf_vni`, NET-01), also the conntrack zone and
+    /// routing realm. The node resolves the Linux VRF table independently.
     pub vrf_id: u32,
     /// The interface carrying the pool's VLAN, e.g. `vmbr0.40`. Per rule because
     /// more than one pool may exist on different VLANs (IP-05).
     pub public_interface: String,
+    /// Pool and VPC routing inputs. Older snapshots decode without them and
+    /// cannot activate the pair's routing policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<OneToOneRouting>,
+}
+
+/// Configured routing topology for a pseudo-public address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneToOneRouting {
+    /// The configured IPv4 pool subnet (IP-01).
+    pub pool_subnet: Ipv4Net,
+    /// The configured next hop on that subnet (IP-01).
+    pub pool_gateway: Ipv4Addr,
+    /// Every owning VPC subnet, including private subnets, as /24 network addresses.
+    pub vpc_subnets: Vec<Ipv4Addr>,
 }
 
 impl OneToOneNat {

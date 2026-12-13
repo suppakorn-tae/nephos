@@ -527,3 +527,21 @@ nothing newer appeared in the feed was unsound in both directions: an index
 truncated to 22.9.0 deleted the cached 22.10.0 and 23.0.0 rows and rolled the
 aliases back, while a genuinely complete index that withdrew 22.10.0 but still
 offered 23.0.0 failed every refresh with AliasRollback.
+## 1:1 NAT runtime routing (#894)
+
+Each `OneToOneNat` snapshot supplies `routing.pool_subnet` and
+`routing.pool_gateway` from the configured IP pool and `routing.vpc_subnets`
+from the owning VPC, including its private subnets. The addresses in
+`vpc_subnets` are /24 network addresses. A legacy entry still decodes with
+`routing` absent and its pair stays closed. The panel currently emits empty
+NAT and keepalived sections. This contract is available to desired config
+producers and to `nephos-node apply-file`.
+
+Keepalived hooks and normal apply share a locked runtime journal. The journal
+records exact route and rule identities before installation and survives an
+agent restart. Identical pool routes share a return table while a pair still
+references it. Allocation starts at table 10400 and skips live VRF tables
+and tables with foreign routes or policy lookups. Protocol 242 identifies
+Nephos pair entries. The MASTER hook and normal reconciliation require the
+VIP on its configured interface and a unique VNI binding before enabling
+ingress.

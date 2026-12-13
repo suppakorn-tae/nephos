@@ -43,7 +43,7 @@ const ADVERT_INT: u8 = 1;
 /// nor run `ip rule`/`ip route`.
 ///
 /// The conf text depends only on the instances: the egress policy route
-/// (#486) rides in the script bodies [`notify::render_scripts`] renders from
+/// (#486) rides in the script bodies [`notify::scripts`] renders from
 /// the derived [`EgressPolicy`](super::policy::EgressPolicy), so a config
 /// that changes only the egress sections rewrites the scripts, not the conf.
 ///
@@ -105,7 +105,7 @@ fn render_instance(out: &mut String, instance: &KeepalivedInstance) {
     out.push_str("    }\n");
     // The notify lines reference the script files the plane writes (#496), by
     // full path and with the per-line `root` user; their bodies are rendered
-    // by `notify::render_scripts`. The conf never inlines a command: the
+    // by `notify::scripts`. The conf never inlines a command: the
     // inline `/bin/sh -c '…'` form is what keepalived 2.3.3 inhibited under
     // `enable_script_security` in lab run 48477563441.
     for (keyword, state) in notify::EVENTS {

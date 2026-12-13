@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::host::{Host, HostError, run_ok};
 
-pub(super) const RETURN_MARK: &str = "0x80000000";
+pub(crate) const RETURN_MARK: &str = "0x80000000";
 
 #[derive(Debug, Error)]
 pub enum PairError {
@@ -25,7 +25,7 @@ pub enum PairError {
     Host(#[from] HostError),
 }
 
-pub(super) fn invalid(rule: &OneToOneNat, reason: &'static str) -> PairError {
+pub(crate) fn invalid(rule: &OneToOneNat, reason: &'static str) -> PairError {
     PairError::Invalid {
         ip_id: rule.ip_id,
         reason,
@@ -36,7 +36,7 @@ pub(crate) struct Pair<'a> {
     pub rule: &'a OneToOneNat,
     pub vrf: String,
     pub bridges: BTreeSet<String>,
-    table: u32,
+    pub table: u32,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +65,7 @@ impl Link {
 
 // Names are rendered into both nft and ip-batch syntax. Exclude wildcards,
 // option-like names and any characters that would require escaping.
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     (1..=15).contains(&name.len())
         && !name.starts_with('-')
         && !matches!(name, "." | "..")
@@ -83,6 +83,13 @@ pub(crate) fn resolve<'a>(
     rules: &'a [NatRule],
     host: &impl Host,
 ) -> Result<Vec<Pair<'a>>, PairError> {
+    resolve_each(rules, host)?.into_iter().collect()
+}
+
+pub(crate) fn resolve_each<'a>(
+    rules: &'a [NatRule],
+    host: &impl Host,
+) -> Result<Vec<Result<Pair<'a>, PairError>>, PairError> {
     let mut pairs: Vec<_> = rules
         .iter()
         .filter_map(|rule| match rule {
@@ -131,10 +138,10 @@ pub(crate) fn resolve<'a>(
     let output = run_ok(host, "ip", &["-j", "-d", "link", "show"], None)?;
     let links: Vec<Link> = serde_json::from_str(&output.stdout)?;
     let mut tables = BTreeMap::new();
-    pairs
+    Ok(pairs
         .into_iter()
         .map(|rule| bind(rule, &links, host, &mut tables))
-        .collect()
+        .collect())
 }
 
 fn bind<'a>(
@@ -208,10 +215,6 @@ fn bind<'a>(
 }
 
 /// Pool routing inputs supplied by the policy owner (#894).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#894 supplies pool routing inputs")
-)]
 pub(crate) struct PoolRouting<'a> {
     pub network: Ipv4Addr,
     pub prefix: u8,
@@ -221,18 +224,13 @@ pub(crate) struct PoolRouting<'a> {
 }
 
 impl Pair<'_> {
-    /// Ordered install text for the pair's routing policy. The caller supplies
-    /// an agent-owned return table, the pool network and every VPC subnet.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#894 consumes the pair routing renderer")
-    )]
-    pub(crate) fn render_policy(&self, pool: &PoolRouting<'_>) -> Result<String, PairError> {
+    pub(crate) fn pool_subnets(
+        &self,
+        pool: &PoolRouting<'_>,
+    ) -> Result<BTreeSet<Ipv4Addr>, PairError> {
         let OneToOneNat {
             public_address,
             private_address,
-            public_interface,
-            vrf_id,
             ..
         } = self.rule;
         let PoolRouting {
@@ -259,14 +257,38 @@ impl Pair<'_> {
             return Err(bad_pool());
         }
         let subnets: BTreeSet<_> = vpc_subnets.iter().copied().collect();
-        let [a, b, c, _] = private_address.octets();
+        let [a, b, c, host] = private_address.octets();
         if !subnets.contains(&Ipv4Addr::new(a, b, c, 0))
-            || subnets
-                .iter()
-                .any(|subnet| subnet.octets()[3] != 0 || u32::from(*subnet) & mask == network_id)
+            || matches!(host, 0 | 255)
+            || subnets.iter().any(|subnet| {
+                let subnet = u32::from(*subnet);
+                subnet & 255 != 0
+                    || subnet & mask == network_id
+                    || network_id & 0xffffff00 == subnet
+            })
         {
             return Err(bad_pool());
         }
+        Ok(subnets)
+    }
+
+    /// Ordered install text for the renderer fixture.
+    #[cfg(test)]
+    pub(crate) fn render_policy(&self, pool: &PoolRouting<'_>) -> Result<String, PairError> {
+        let subnets = self.pool_subnets(pool)?;
+        let OneToOneNat {
+            private_address,
+            public_interface,
+            vrf_id,
+            ..
+        } = self.rule;
+        let PoolRouting {
+            network,
+            prefix,
+            gateway,
+            return_table,
+            ..
+        } = *pool;
         let mut out = String::new();
         for subnet in subnets {
             out.push_str(&format!(
