@@ -86,10 +86,9 @@ pub(super) async fn apply_rules(
     group: &str,
     desired: &[RuleSpec],
 ) -> Result<(), Error> {
-    if !pve
-        .ensure_security_group(group, Some(&format!("nephos-uid-{id}")))
-        .await?
-        && !pve.verify_security_group_owner(group, id).await?
+    // Create the group without the ownership marker: a first attachment must
+    // not observe a marker on an empty, half-built group.
+    if !pve.ensure_security_group(group, None).await? && !pve.owns_security_group(group, id).await?
     {
         return Err(Error::Firewall(pve_client::Error::Config(
             "security group disappeared during publication".into(),
@@ -138,6 +137,8 @@ pub(super) async fn apply_rules(
     for rule in desired.iter().rev() {
         pve.ensure_group_rule(group, rule).await?;
     }
+    // Publish the marker only once the group and its rules are installed.
+    pve.publish_security_group_owner(group, id).await?;
     Ok(())
 }
 
@@ -178,6 +179,9 @@ pub(super) async fn remove_group(
     group: &str,
     owners: &[String],
 ) -> Result<(), Error> {
+    // Verify ownership before any destructive cleanup: a same-name group whose
+    // marker belongs to another resource is left untouched.
+    pve.owns_security_group(group, id).await?;
     let name = set_name(id);
     let qualified = format!("+dc/{name}");
     let unqualified = format!("+{name}");

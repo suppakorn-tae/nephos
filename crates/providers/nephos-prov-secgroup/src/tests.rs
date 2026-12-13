@@ -18,6 +18,8 @@ type FormFields = BTreeMap<String, String>;
 struct Firewall {
     groups: BTreeMap<String, Vec<FormFields>>,
     comments: BTreeMap<String, String>,
+    /// Every comment write, as (group, comment, rule count at write time).
+    commented: Vec<(String, String, usize)>,
     vm_reference: Option<String>,
     sets: BTreeMap<String, BTreeMap<String, FormFields>>,
     writes: Vec<(String, String)>,
@@ -78,9 +80,10 @@ async fn mock_pve(State(state): State<Arc<Mutex<Firewall>>>, request: Request) -
             } else {
                 assert!(state.groups.insert(group.clone(), Vec::new()).is_none());
             }
-            state
-                .comments
-                .insert(group.clone(), form["comment"].clone());
+            let comment = form.get("comment").cloned().unwrap_or_default();
+            state.comments.insert(group.clone(), comment.clone());
+            let count = state.groups[group].len();
+            state.commented.push((group.clone(), comment, count));
             Value::Null
         }
         ("DELETE", ["groups", group]) => {
@@ -227,8 +230,17 @@ async fn creates_once_then_converges_on_rule_edits_and_delete() {
     ctx.apply(id).await.unwrap();
     {
         let state = pve.lock().unwrap();
-        assert_eq!(state.writes.len(), 3);
+        assert_eq!(state.writes.len(), 4);
         assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
+        // The group is created without the marker and the marker is published
+        // only after both rules are installed.
+        assert_eq!(
+            state.commented,
+            vec![
+                (name.clone(), String::new(), 0),
+                (name.clone(), format!("nephos-uid-{id}"), 2),
+            ]
+        );
         let rules = &state.groups[&name];
         assert_eq!(rules[0]["source"], "10.10.40.0/24");
         assert_eq!(rules[0]["dport"], "22:23");
@@ -239,9 +251,13 @@ async fn creates_once_then_converges_on_rule_edits_and_delete() {
     ctx.apply(id).await.unwrap();
     {
         let state = pve.lock().unwrap();
-        assert_eq!(state.writes.len(), 4);
+        assert_eq!(state.writes.len(), 5);
         assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
         assert_eq!(state.groups[&name].len(), 2);
+        assert_eq!(
+            state.commented.last().cloned(),
+            Some((name.clone(), format!("nephos-uid-{id}"), 2))
+        );
     }
     sqlx::query(
         "update security_group_rules set protocol = 'icmp', peer_cidr = null, port_range = null
@@ -421,4 +437,50 @@ async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
         assert_eq!(state.groups[&owner].len(), 1);
         assert!(!state.groups[&owner][0].contains_key("source"));
     }
+}
+
+#[tokio::test]
+async fn delete_waits_for_live_references_on_managed_vms_in_other_projects() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    let other = sqlx::query_scalar("insert into projects (name) values ('other') returning id")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    // A managed Virtual Machine in another project carries a live group
+    // reference; the association itself is already committed detached.
+    let member = member(&ctx.pool, other, id).await;
+    sqlx::query("delete from vm_security_groups where vm_id = $1")
+        .bind(member)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    pve.lock().unwrap().vm_reference = Some(name.clone());
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(ctx.remove(id).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    pve.lock().unwrap().vm_reference = None;
+    ctx.remove(id).await.unwrap();
+    assert!(pve.lock().unwrap().groups.is_empty());
+}
+
+#[tokio::test]
+async fn delete_refuses_a_same_name_group_with_a_foreign_marker() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    ctx.apply(id).await.unwrap();
+    // Another resource stamped the same Proxmox group name with its marker.
+    pve.lock()
+        .unwrap()
+        .comments
+        .insert(name.clone(), format!("nephos-uid-{}", Uuid::now_v7()));
+    let writes = pve.lock().unwrap().writes.len();
+    // The delete surfaces the conflict instead of destroying the foreign group.
+    assert!(matches!(outcome(ctx.remove(id).await), Outcome::Failed(_)));
+    let state = pve.lock().unwrap();
+    assert_eq!(state.writes.len(), writes);
+    assert!(state.groups.contains_key(&name));
+    assert_ne!(state.comments[&name], format!("nephos-uid-{id}"));
 }

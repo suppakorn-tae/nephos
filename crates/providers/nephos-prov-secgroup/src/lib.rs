@@ -74,7 +74,9 @@ impl SecgroupCtx {
         let attached: bool = sqlx::query_scalar(
             "select exists (select 1 from vm_security_groups where security_group_id = $1)
                  or exists (select 1 from resource_conditions c join virtual_machines vm on vm.id = c.resource_id
-                            where c.type = 'FirewallRuleCreatePending' and c.reason = 'vm-sg-' || $1::uuid::text)",
+                            where c.type = 'FirewallRuleCreatePending' and c.reason = 'vm-sg-' || $1::uuid::text)
+                 or exists (select 1 from resource_conditions c join virtual_machines vm on vm.id = c.resource_id
+                            where c.type = 'FirewallRuleDeletePending' and c.reason = 'vm-sg-' || $1::uuid::text)",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -83,14 +85,12 @@ impl SecgroupCtx {
             return Err(Error::Attached);
         }
         // A committed detach removes the DB association before the VM worker
-        // removes its rule. Wait for the live reference to disappear as well.
-        let vmids: Vec<i32> = sqlx::query_scalar(
-            "select vm.vmid from virtual_machines vm join resources r on r.id = vm.id
-             where r.project_id = $1",
-        )
-        .bind(project)
-        .fetch_all(&mut *tx)
-        .await?;
+        // removes its rule. Wait for the live reference to disappear on any
+        // managed Virtual Machine as well: a reference on another project's VM
+        // must not be missed.
+        let vmids: Vec<i32> = sqlx::query_scalar("select vmid from virtual_machines")
+            .fetch_all(&mut *tx)
+            .await?;
         for vmid in vmids {
             let vmid = u32::try_from(vmid).map_err(|_| Error::Invalid("invalid VMID"))?;
             let rules = match self.pve.vm_firewall_rules(vmid).await {
@@ -128,6 +128,13 @@ fn outcome(result: Result<(), Error>) -> Outcome {
     match result {
         Ok(()) => Outcome::Done,
         Err(error @ Error::Invalid(_)) => Outcome::Failed(UserError::new(error.to_string(), None)),
+        // A group at the name that is not this resource's will never fix
+        // itself: surface the conflict instead of retrying.
+        Err(
+            error @ Error::Firewall(pve_client::Error::Guard(
+                pve_client::GuardViolation::NotOwned { .. },
+            )),
+        ) => Outcome::Failed(UserError::new(error.to_string(), None)),
         Err(error @ Error::Attached) => {
             Outcome::Wait(error.to_string().into(), Duration::from_secs(5))
         }
