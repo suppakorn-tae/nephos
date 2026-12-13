@@ -8,6 +8,7 @@ use pve_client::{
     StorageContent, StorageVolume,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn sha256() -> Checksum {
     Checksum::new(ChecksumAlgorithm::Sha256, &"ab".repeat(32)).unwrap()
@@ -103,7 +104,6 @@ async fn project_image_upload_sends_validated_bytes_without_a_source_url() {
         .upload_project_image(
             &image,
             "verified-image".into(),
-            14,
             std::time::Duration::from_secs(1),
         )
         .await
@@ -130,6 +130,7 @@ async fn project_image_upload_sends_validated_bytes_without_a_source_url() {
 async fn project_transfer_checks_active_tasks_before_using_a_volume() {
     let f = Fake::start().await;
     let image = project_image();
+    let directory = tempfile::tempdir().unwrap();
     let legacy = format!(
         "UPID:node-1:1:2:3:download:{}:nephos@pve!panel:",
         image.filename
@@ -138,7 +139,7 @@ async fn project_transfer_checks_active_tasks_before_using_a_volume() {
     f.on("GET", task_list, json!([{"upid": legacy}]));
     let client = f.client();
     assert!(matches!(
-        client.project_image_transfer(&image).await.unwrap(),
+        client.project_image_transfer(&image, directory.path()).await.unwrap(),
         ProjectImageTransfer::Downloading(task) if task.as_str() == legacy
     ));
 
@@ -155,7 +156,10 @@ async fn project_transfer_checks_active_tasks_before_using_a_volume() {
         json!([{"upid": "UPID:node-2:1:2:3:imgcopy::nephos@pve!panel:"}]),
     );
     assert_eq!(
-        client.project_image_transfer(&image).await.unwrap(),
+        client
+            .project_image_transfer(&image, directory.path())
+            .await
+            .unwrap(),
         ProjectImageTransfer::Copying
     );
     f.on("GET", upload_list, json!([]));
@@ -164,8 +168,23 @@ async fn project_transfer_checks_active_tasks_before_using_a_volume() {
         "/nodes/node-1/storage/backup-nfs/content",
         json!([{"volid": image.volume_id()}]),
     );
+    let file = directory.path().join(&image.filename);
+    for invalid in [b"verified".as_slice(), b"corrupted-data"] {
+        tokio::fs::write(&file, invalid).await.unwrap();
+        assert_eq!(
+            client
+                .project_image_transfer(&image, directory.path())
+                .await
+                .unwrap(),
+            ProjectImageTransfer::Missing
+        );
+    }
+    tokio::fs::write(file, b"verified-image").await.unwrap();
     assert_eq!(
-        client.project_image_transfer(&image).await.unwrap(),
+        client
+            .project_image_transfer(&image, directory.path())
+            .await
+            .unwrap(),
         ProjectImageTransfer::Ready
     );
     assert!(f.mutations().is_empty());
@@ -176,7 +195,12 @@ fn project_image() -> ProjectImage {
         node: "node-1".into(),
         storage: "backup-nfs".into(),
         filename: "nephos-019399d4-311c-743e-88ef-e2b18a14be9f.qcow2".into(),
-        checksum: sha256(),
+        checksum: Checksum::new(
+            ChecksumAlgorithm::Sha256,
+            &hex::encode(Sha256::digest(b"verified-image")),
+        )
+        .unwrap(),
+        size: 14,
     }
 }
 

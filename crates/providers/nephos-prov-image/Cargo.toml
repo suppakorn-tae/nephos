@@ -27,6 +27,7 @@ tracing = { workspace = true }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+des = "0.9"
 hex = "0.4"
 roxmltree = "0.21"
 sha1 = "0.11"

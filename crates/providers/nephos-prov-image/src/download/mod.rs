@@ -10,7 +10,7 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use pve_client::{
     CloneRequest, DownloadUrlRequest, Error as PveError, GuardViolation, PveClient, StorageContent,
@@ -71,13 +71,13 @@ pub trait ImageOps: Send + Sync {
     async fn project_image_transfer(
         &self,
         image: &pve_client::ProjectImage,
+        directory: &Path,
     ) -> OpsResult<pve_client::ProjectImageTransfer>;
     /// Upload validated project image bytes.
     async fn upload_project_image(
         &self,
         image: &pve_client::ProjectImage,
         file: tokio::fs::File,
-        size: u64,
         timeout: Duration,
     ) -> OpsResult<Upid>;
     /// Delete a Nephos-written volume; `None` when it is already gone.
@@ -150,19 +150,19 @@ impl ImageOps for PveImageOps {
     async fn project_image_transfer(
         &self,
         image: &pve_client::ProjectImage,
+        directory: &Path,
     ) -> OpsResult<pve_client::ProjectImageTransfer> {
-        self.client.project_image_transfer(image).await
+        self.client.project_image_transfer(image, directory).await
     }
 
     async fn upload_project_image(
         &self,
         image: &pve_client::ProjectImage,
         file: tokio::fs::File,
-        size: u64,
         timeout: Duration,
     ) -> OpsResult<Upid> {
         self.client
-            .upload_project_image(image, file.into(), size, timeout)
+            .upload_project_image(image, file.into(), timeout)
             .await
     }
 

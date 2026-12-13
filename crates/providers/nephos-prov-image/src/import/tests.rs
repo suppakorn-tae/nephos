@@ -244,6 +244,14 @@ fn ova(descriptor: &str) -> Vec<u8> {
     ])
 }
 
+fn qcow2_ova(disk: &[u8]) -> Vec<u8> {
+    let descriptor = DESCRIPTOR
+        .replace("root.raw", "root.qcow2")
+        .replace("size=\"1024\"", &format!("size=\"{}\"", disk.len()))
+        .replace("/formats/raw", "/formats/qcow2");
+    tar_fixture(&[("image.ovf", descriptor.as_bytes()), ("root.qcow2", disk)])
+}
+
 fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     let html = b"<!DOCTYPE\nhtml><html><body>Error</body></html>";
     let valid = ova(DESCRIPTOR);
@@ -251,6 +259,12 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     invalid_tar_checksum[40] ^= 1;
     let mut short_l1 = qcow2_fixture();
     short_l1[24..32].copy_from_slice(&65536_u64.to_be_bytes());
+    let mut missing_refcount_block = qcow2_fixture();
+    missing_refcount_block[512..520].fill(0);
+    let mut aliased_refcount_block = qcow2_fixture();
+    aliased_refcount_block[520..528].copy_from_slice(&1024_u64.to_be_bytes());
+    let mut missing_l1_refcount = qcow2_fixture();
+    missing_l1_refcount[1030..1032].fill(0);
     let vmdk_archive = |disk: &[u8]| {
         tar_fixture(&[
             ("image.ovf", vmdk_descriptor().as_bytes()),
@@ -263,6 +277,10 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     bad_table[27 * 512..27 * 512 + 4].copy_from_slice(&128_u32.to_le_bytes());
     vec![
         ("QCOW2 L1 cannot cover capacity", "qcow2", short_l1.to_vec()),
+        ("QCOW2 missing refcount block", "qcow2", missing_refcount_block.to_vec()),
+        ("QCOW2 refcount blocks alias", "qcow2", aliased_refcount_block.to_vec()),
+        ("QCOW2 missing L1 refcount", "qcow2", missing_l1_refcount.to_vec()),
+        ("OVA disk missing L1 refcount", "ova", qcow2_ova(&missing_l1_refcount)),
         ("VMDK grain table lies outside metadata", "ova", vmdk_archive(&bad_directory)),
         ("VMDK grain lies outside extent", "ova", vmdk_archive(&bad_table)),
         ("HTML as raw", "raw", html.to_vec()),
@@ -484,6 +502,11 @@ async fn image_formats_require_their_declared_structure() {
     );
     let qcow2 = qcow2_fixture();
     assert!(format::validate("qcow2", Cursor::new(qcow2)).await.is_ok());
+    assert!(
+        format::validate("ova", Cursor::new(qcow2_ova(&qcow2)))
+            .await
+            .is_ok()
+    );
     for (case, extension, bytes) in invalid_formats() {
         let format = if extension == "img" { "raw" } else { extension };
         assert!(
@@ -505,6 +528,9 @@ fn qcow2_fixture() -> [u8; 2048] {
     qcow2[40..48].copy_from_slice(&1536_u64.to_be_bytes());
     qcow2[48..56].copy_from_slice(&512_u64.to_be_bytes());
     qcow2[59] = 1; // One refcount table cluster.
+    qcow2[512..520].copy_from_slice(&1024_u64.to_be_bytes());
+    // The header, refcount table, refcount block and L1 each own one cluster.
+    qcow2[1024..1032].copy_from_slice(&[0, 1, 0, 1, 0, 1, 0, 1]);
     qcow2
 }
 
@@ -524,6 +550,9 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
     .await
     .unwrap();
     let images = Fake::default();
+    let directory = tempfile::tempdir().unwrap();
+    let mount = Some(directory.path());
+    images.state(|state| state.project_image_directory = Some(directory.path().to_owned()));
     for (case, extension, bytes) in
         invalid_formats()
             .into_iter()
@@ -535,7 +564,7 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
             sha256(&bytes)
         };
         let (source, server) = served_source(extension, bytes, &checksum).await;
-        let result = download_source(pool, &images, build, &source, "nas").await;
+        let result = download_source(pool, &images, build, &source, "nas", mount).await;
         server.await.unwrap();
         assert!(
             matches!(result, Err(Error::InvalidSource)),
@@ -559,7 +588,7 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
     let expected = ("node-1".to_owned(), "nas".to_owned());
     images.state(|state| state.hold_project_copy = true);
     assert!(matches!(
-        download_source(pool, &images, build, &source, "nas").await,
+        download_source(pool, &images, build, &source, "nas", mount).await,
         Err(Error::TransferPending(PveError::TaskTimeout { .. }))
     ));
     server.await.unwrap();
@@ -579,16 +608,22 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
     assert!(pending);
 
     assert!(matches!(
-        download_source(pool, &images, build, &source, "alternate").await,
+        download_source(pool, &images, build, &source, "alternate", mount).await,
         Err(Error::CopyPending)
     ));
+    // The copy worker vanished before finishing. Its reserved filename remains.
     images.state(|state| state.hold_project_copy = false);
+    tokio::fs::write(directory.path().join(source.filename(build)), b"partial")
+        .await
+        .unwrap();
+    let (source, repair_server) = served_source("ova", ova(DESCRIPTOR), &checksum).await;
     assert_eq!(
-        download_source(pool, &images, build, &source, "alternate")
+        download_source(pool, &images, build, &source, "alternate", mount)
             .await
             .unwrap(),
         expected
     );
+    repair_server.await.unwrap();
     let volume: String = sqlx::query_scalar("select nas_volid from image_builds where id = $1")
         .bind(build)
         .fetch_one(pool)
@@ -599,12 +634,12 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
     // Simulate a replacement lease after the original worker pinned the
     // verified target. The origin is now offline and the configured storage changed.
     assert_eq!(
-        download_source(pool, &images, build, &source, "alternate")
+        download_source(pool, &images, build, &source, "alternate", mount)
             .await
             .unwrap(),
         expected
     );
-    assert_eq!(images.state(|state| state.downloads), 1);
+    assert_eq!(images.state(|state| state.downloads), 2);
     let shared = SharedStorage {
         node: expected.0,
         storage: expected.1,

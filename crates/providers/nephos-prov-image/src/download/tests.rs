@@ -1,6 +1,7 @@
 //! Tests for the download (IMG-06): a scripted Proxmox, plus a real database.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ pub(crate) struct State {
     pub clones: Vec<(u32, u32, Option<String>)>,
     pub fail_download_with: Option<String>,
     pub hold_project_copy: bool,
+    pub project_image_directory: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -52,31 +54,39 @@ impl ImageOps for Fake {
     async fn project_image_transfer(
         &self,
         image: &ProjectImage,
+        directory: &Path,
     ) -> OpsResult<ProjectImageTransfer> {
-        Ok(self.state(|s| {
-            if s.hold_project_copy {
-                ProjectImageTransfer::Copying
-            } else if s.volumes.contains(&image.volume_id()) {
-                ProjectImageTransfer::Ready
-            } else {
-                ProjectImageTransfer::Missing
-            }
-        }))
+        let (copying, present) =
+            self.state(|s| (s.hold_project_copy, s.volumes.contains(&image.volume_id())));
+        Ok(if copying {
+            ProjectImageTransfer::Copying
+        } else if present && image.verify_file(directory).await? {
+            ProjectImageTransfer::Ready
+        } else {
+            ProjectImageTransfer::Missing
+        })
     }
 
     async fn upload_project_image(
         &self,
         image: &ProjectImage,
         file: tokio::fs::File,
-        size: u64,
         _timeout: Duration,
     ) -> OpsResult<Upid> {
         use sha2::{Digest, Sha256};
         use tokio::io::AsyncReadExt;
         let mut uploaded = Vec::new();
-        file.take(size).read_to_end(&mut uploaded).await.unwrap();
-        assert_eq!(uploaded.len() as u64, size);
+        file.take(image.size)
+            .read_to_end(&mut uploaded)
+            .await
+            .unwrap();
+        assert_eq!(uploaded.len() as u64, image.size);
         assert_eq!(hex::encode(Sha256::digest(&uploaded)), image.checksum.hex());
+        if let Some(directory) = self.state(|s| s.project_image_directory.clone()) {
+            tokio::fs::write(directory.join(&image.filename), uploaded)
+                .await
+                .unwrap();
+        }
         self.state(|s| {
             s.downloads += 1;
             s.volumes.insert(image.volume_id());

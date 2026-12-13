@@ -7,7 +7,7 @@ mod test_boot;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use pve_client::{Error as PveError, ProjectImage, ProjectImageTransfer, PveClient};
 use reqwest::Url;
@@ -194,11 +194,16 @@ impl ImportWorker {
             .ok_or(Error::InvalidSource)?;
         let source = Source::parse(url, sha256, &self.origin).map_err(|_| Error::InvalidSource)?;
         let images = PveImageOps::new(self.pve.clone());
-        let (node, storage) = if let Some((storage, _)) = volume.and_then(|vol| vol.split_once(':'))
-        {
-            (eligible_node(pool, storage).await?, storage.to_owned())
+        let storage = volume
+            .and_then(|vol| vol.split_once(':'))
+            .map_or(self.storage.as_str(), |(storage, _)| storage);
+        let directory = std::env::var_os("NEPHOS_IMAGE_IMPORT_DIR").map(std::path::PathBuf::from);
+        let (node, storage) =
+            download_source(pool, &images, build, &source, storage, directory.as_deref()).await?;
+        let node = if volume.is_some() {
+            eligible_node(pool, &storage).await?
         } else {
-            download_source(pool, &images, build, &source, &self.storage).await?
+            node
         };
         let shared = SharedStorage {
             node,
@@ -229,65 +234,83 @@ async fn download_source(
     build: Uuid,
     source: &Source,
     configured_storage: &str,
+    directory: Option<&Path>,
 ) -> Result<(String, String), Error> {
-    let target: Option<(String, String)> = sqlx::query_as(
-        "select import_download_node, import_download_storage from image_builds
+    let target: Option<(String, String, Option<i64>)> = sqlx::query_as(
+        "select import_download_node, import_download_storage, size_bytes from image_builds
          where id = $1 and import_download_node is not null",
     )
     .bind(build)
     .fetch_optional(pool)
     .await?;
-    let (node, storage, staged) = if let Some((node, storage)) = target {
-        (node, storage, None)
+    let fresh = target.is_none();
+    let mut staged = None;
+    let (node, storage, size) = if let Some(target) = target {
+        target
     } else {
-        let staged = source.stage().await?;
+        staged = Some(source.stage().await?);
         let node = eligible_node(pool, configured_storage).await?;
+        (node, configured_storage.to_owned(), None)
+    };
+    let default_directory = Path::new("/mnt/pve").join(&storage).join("import");
+    let directory = directory.unwrap_or(&default_directory);
+    let (size, mut staged) = if let Some(size) = size {
+        (u64::try_from(size).map_err(|_| Error::InvalidSource)?, None)
+    } else {
+        let (file, size) = match staged {
+            Some(staged) => staged,
+            None => source.stage().await?,
+        };
         // The target records successful validation and survives a worker crash
         // before Proxmox returns the task ID.
         let pinned = sqlx::query(
-            "update image_builds set import_download_node = $2, import_download_storage = $3
+            "update image_builds set import_download_node = $2, import_download_storage = $3,
+                                     size_bytes = $4
              where id = $1 and test_result = 'pending'",
         )
         .bind(build)
         .bind(&node)
-        .bind(configured_storage)
+        .bind(&storage)
+        .bind(i64::try_from(size).map_err(|_| Error::InvalidSource)?)
         .execute(pool)
         .await?;
         if pinned.rows_affected() == 0 {
             return Err(Error::BuildSettled);
         }
-        (node, configured_storage.to_owned(), Some(staged))
+        (size, Some(file))
     };
     let image = ProjectImage {
         node: node.clone(),
         storage: storage.clone(),
         filename: source.filename(build),
         checksum: source.checksum.clone(),
+        size,
     };
-    let transfer = match staged {
-        Some(staged) => Some(upload(images, &image, staged).await?),
-        None => match images
-            .project_image_transfer(&image)
-            .await
-            .map_err(Error::TransferPending)?
-        {
-            ProjectImageTransfer::Ready => None,
-            ProjectImageTransfer::Downloading(task) => Some(task),
-            ProjectImageTransfer::Copying => return Err(Error::CopyPending),
-            ProjectImageTransfer::Missing => {
-                let staged = source.stage().await?;
-                // The earlier request can publish a task while restaging.
-                if images
-                    .project_image_transfer(&image)
-                    .await
-                    .map_err(Error::TransferPending)?
-                    != ProjectImageTransfer::Missing
-                {
-                    return Err(Error::CopyPending);
+    let transfer = if fresh && let Some(file) = staged.take() {
+        Some(upload(images, &image, file).await?)
+    } else {
+        loop {
+            match images
+                .project_image_transfer(&image, directory)
+                .await
+                .map_err(Error::TransferPending)?
+            {
+                ProjectImageTransfer::Ready => break None,
+                ProjectImageTransfer::Downloading(task) => break Some(task),
+                ProjectImageTransfer::Copying => return Err(Error::CopyPending),
+                ProjectImageTransfer::Missing => {
+                    if let Some(file) = staged.take() {
+                        break Some(upload(images, &image, file).await?);
+                    }
+                    let (file, size) = source.stage().await?;
+                    if size != image.size {
+                        return Err(Error::InvalidSource);
+                    }
+                    staged = Some(file);
+                    // The earlier request can publish a task while restaging.
                 }
-                Some(upload(images, &image, staged).await?)
             }
-        },
+        }
     };
     if let Some(task) = transfer {
         images
@@ -297,6 +320,15 @@ async fn download_source(
                 PveError::TaskFailed { .. } => Error::TransferFailed(error),
                 _ => Error::TransferPending(error),
             })?;
+        if !image
+            .verify_file(directory)
+            .await
+            .map_err(Error::TransferPending)?
+        {
+            return Err(Error::TransferPending(PveError::Decode(
+                "stored project image size or SHA-256 does not match the staged file".into(),
+            )));
+        }
     }
     record_download(pool, build, &image.volume_id(), &image.checksum).await?;
     Ok((node, storage))
@@ -305,10 +337,10 @@ async fn download_source(
 async fn upload(
     images: &dyn ImageOps,
     image: &ProjectImage,
-    (file, size): (tokio::fs::File, u64),
+    file: tokio::fs::File,
 ) -> Result<pve_client::Upid, Error> {
     images
-        .upload_project_image(image, file, size, TASK_TIMEOUT)
+        .upload_project_image(image, file, TASK_TIMEOUT)
         .await
         .map_err(|error| match error {
             PveError::Config(_)

@@ -3,6 +3,7 @@
 use std::io;
 
 mod manifest;
+mod qcow2;
 mod vmdk;
 
 use futures::TryStreamExt;
@@ -26,7 +27,10 @@ pub(super) async fn validate(
     let valid = match extension {
         "ova" => validate_ova(&mut reader).await,
         "raw" => validate_raw(&mut reader, None).await,
-        "qcow2" => validate_qcow2(&mut reader, None).await,
+        "qcow2" => match reader.seek(SeekFrom::End(0)).await {
+            Ok(size) => qcow2::validate(&mut reader, 0, size, None).await,
+            Err(error) => Err(error),
+        },
         _ => Ok(false),
     };
     match valid {
@@ -87,21 +91,22 @@ async fn validate_ova(reader: &mut (impl AsyncRead + AsyncSeek + Unpin)) -> io::
     }));
     let valid = match disk.format {
         DiskFormat::Raw => validate_raw(&mut payload, Some(disk.capacity)).await?,
-        DiskFormat::Qcow2 => validate_qcow2(&mut payload, Some(disk.capacity)).await?,
-        DiskFormat::StreamOptimized => {
+        DiskFormat::Qcow2 | DiskFormat::StreamOptimized => {
             tokio::io::copy(&mut payload, &mut tokio::io::sink()).await? == size
         }
     };
     if !valid || member.limit() != 0 {
         return Ok(false);
     }
-    if matches!(disk.format, DiskFormat::StreamOptimized) {
-        let disk_end = reader.stream_position().await?;
-        if !vmdk::validate(reader, &disk, disk_start, size).await? {
-            return Ok(false);
-        }
-        reader.seek(SeekFrom::Start(disk_end)).await?;
+    let verified = match disk.format {
+        DiskFormat::Raw => true,
+        DiskFormat::Qcow2 => qcow2::validate(reader, disk_start, size, Some(disk.capacity)).await?,
+        DiskFormat::StreamOptimized => vmdk::validate(reader, &disk, disk_start, size).await?,
+    };
+    if !verified {
+        return Ok(false);
     }
+    reader.seek(SeekFrom::Start(disk_start + size)).await?;
     if !zeroes(reader, tar_padding(size)).await? {
         return Ok(false);
     }
@@ -235,74 +240,4 @@ async fn validate_raw(
                 && u64::from(start) + u64::from(count) <= end_sector
                 && (entry[4] != 0xee || start == 1 && sectors[512..520] == *b"EFI PART")
         }))
-}
-
-async fn validate_qcow2(
-    reader: &mut (impl AsyncRead + Unpin),
-    capacity: Option<u64>,
-) -> io::Result<bool> {
-    let mut prefix = [0; 72];
-    reader.read_exact(&mut prefix).await?;
-    let Some((cluster_size, minimum_size)) = qcow2_header(&prefix, capacity) else {
-        return Ok(false);
-    };
-    let mut header_size = prefix.len() as u64;
-    let mut l2_entry_bytes = 8;
-    if prefix[7] == 3 {
-        let mut v3 = [0; 32];
-        reader.read_exact(&mut v3).await?;
-        header_size += v3.len() as u64;
-        let length = u64::from(u32::from_be_bytes([v3[28], v3[29], v3[30], v3[31]]));
-        // The external data file flag would make the image depend on a second file.
-        if v3[7] & 4 != 0 || !(header_size..=cluster_size).contains(&length) {
-            return Ok(false);
-        }
-        if v3[7] & 16 != 0 {
-            l2_entry_bytes = 16;
-        }
-    }
-    let l1_entries = u64::from(u32::from_be_bytes([
-        prefix[36], prefix[37], prefix[38], prefix[39],
-    ]));
-    let virtual_size = u64::from_be_bytes([
-        prefix[24], prefix[25], prefix[26], prefix[27], prefix[28], prefix[29], prefix[30],
-        prefix[31],
-    ]);
-    let l1_coverage = cluster_size * (cluster_size / l2_entry_bytes);
-    if l1_entries < virtual_size.div_ceil(l1_coverage) {
-        return Ok(false);
-    }
-    let len = header_size + tokio::io::copy(reader, &mut tokio::io::sink()).await?;
-    Ok(len >= minimum_size)
-}
-
-fn qcow2_header(prefix: &[u8; 72], capacity: Option<u64>) -> Option<(u64, u64)> {
-    let cluster_bits = u32::from_be_bytes(prefix[20..24].try_into().ok()?);
-    let virtual_size = u64::from_be_bytes(prefix[24..32].try_into().ok()?);
-    if prefix[..4] != *b"QFI\xfb"
-        || !matches!(prefix[4..8], [0, 0, 0, 2 | 3])
-        || prefix[8..16] != [0; 8] // No external backing file.
-        || !(9..=21).contains(&cluster_bits)
-        || virtual_size == 0
-        || capacity.is_some_and(|capacity| capacity != virtual_size)
-    {
-        return None;
-    }
-    let cluster = 1_u64 << cluster_bits;
-    let l1_size = u64::from(u32::from_be_bytes(prefix[36..40].try_into().ok()?)) * 8;
-    let l1_offset = u64::from_be_bytes(prefix[40..48].try_into().ok()?);
-    let refcount_offset = u64::from_be_bytes(prefix[48..56].try_into().ok()?);
-    let refcount_size = u64::from(u32::from_be_bytes(prefix[56..60].try_into().ok()?)) * cluster;
-    if [l1_offset, refcount_offset]
-        .iter()
-        .any(|offset| *offset < cluster || !offset.is_multiple_of(cluster))
-        || l1_size == 0
-        || refcount_size == 0
-    {
-        return None;
-    }
-    let minimum_size = l1_offset
-        .checked_add(l1_size)?
-        .max(refcount_offset.checked_add(refcount_size)?);
-    Some((cluster, minimum_size))
 }

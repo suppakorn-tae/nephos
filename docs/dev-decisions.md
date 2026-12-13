@@ -454,6 +454,10 @@ Set `NEPHOS_IMAGE_IMPORT_ORIGIN` to a trusted HTTPS image origin on the API and
 worker. Leave it unset to disable URL imports. The worker fetches the file
 directly over HTTPS with redirects disabled. Use `NEPHOS_IMAGE_IMPORT_STORAGE` to select shared
 file storage with `import` and `images` content, defaulting to `backup-nfs`.
+Mount the same storage's `import` directory read-only on the worker to verify
+the final size and SHA-256 after Proxmox copies the upload. The worker reads
+`/mnt/pve/<storage>/import` by default. Set `NEPHOS_IMAGE_IMPORT_DIR` when the
+worker's mount uses a different path.
 When enabled in `NEPHOS_ROLE=all`, the process starts the worker alongside the
 API. A split deployment runs the API and worker roles separately.
 
@@ -478,8 +482,8 @@ chunked or tar-level compressed members fail validation. [DMTF OVF specification
 The worker pins the transfer node and storage after validation. A replacement
 lease waits for active copy tasks from its API token before using the reserved
 volume. An ambiguous transfer keeps the build pending. A guest agent reply,
-a serial login prompt, or a responsive graphical console with substantial
-boot-disk reads provides boot evidence. A booting guest with a working console
+a serial login prompt, or a graphical console that visibly responds to keyboard
+input after boot-disk activity provides boot evidence. A booting guest with a working console
 earns Basic when the agent or cloud-init is unavailable. The project image
 name identifies a submission.
 An identical retry returns the existing build, and a different source or

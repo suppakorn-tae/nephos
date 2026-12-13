@@ -1,5 +1,7 @@
 //! Collects guest boot evidence from the guarded serial and graphical consoles.
 
+mod graphical;
+
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -10,7 +12,7 @@ use super::OpsResult;
 pub(super) async fn observe(client: &PveClient, vmid: u32, deadline: Duration) -> OpsResult<bool> {
     let observe = async {
         let serial = console_result(login_prompt(client, vmid));
-        let graphical = console_result(graphical_boot(client, vmid));
+        let graphical = console_result(graphical::observe(client, vmid));
         tokio::pin!(serial, graphical);
         tokio::select! {
             found = &mut serial => if found? { Ok(true) } else { graphical.await },
@@ -29,26 +31,6 @@ async fn console_result(probe: impl Future<Output = OpsResult<bool>>) -> OpsResu
         Err(_) => Ok(false),
         Ok(found) => Ok(found),
     }
-}
-
-async fn graphical_boot(client: &PveClient, vmid: u32) -> OpsResult<bool> {
-    // A VNC proxy can answer even at the firmware's no-boot-device screen.
-    // Require disk reads consistent with loading a guest from the boot disk.
-    const GUEST_BOOT_READ_BYTES: u64 = 1024 * 1024;
-    while client.console_disk_reads(vmid).await? < GUEST_BOOT_READ_BYTES {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    let ticket = client.vnc_ticket(vmid).await?;
-    let mut console = client.open_console(vmid, &ticket).await?;
-    let mut greeting = Vec::new();
-    while greeting.len() < 12 {
-        let Some(bytes) = console.next().await.transpose().map_err(console_error)? else {
-            return Ok(false);
-        };
-        let needed = 12 - greeting.len();
-        greeting.extend_from_slice(&bytes[..needed.min(bytes.len())]);
-    }
-    Ok(greeting.starts_with(b"RFB 003.") && greeting[11] == b'\n')
 }
 
 async fn login_prompt(client: &PveClient, vmid: u32) -> OpsResult<bool> {

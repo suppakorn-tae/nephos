@@ -1,12 +1,14 @@
 //! Transfers checksummed files into Proxmox storage.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use reqwest::{
     Body, Method,
     multipart::{Form, Part},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use super::{Checksum, DownloadUrlRequest, StorageContent, valid_filename, valid_storage};
 use crate::client::upid_from;
@@ -22,6 +24,8 @@ pub struct ProjectImage {
     pub filename: String,
     /// SHA-256 of the already validated bytes.
     pub checksum: Checksum,
+    /// Length of the already validated bytes.
+    pub size: u64,
 }
 
 impl ProjectImage {
@@ -39,6 +43,7 @@ impl ProjectImage {
                     .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             })
             || self.checksum.algorithm() != super::ChecksumAlgorithm::Sha256
+            || self.size == 0
         {
             return Err(Error::Config(
                 "invalid project image destination or checksum".into(),
@@ -46,14 +51,45 @@ impl ProjectImage {
         }
         Ok(())
     }
+
+    /// Verify the final file through the worker's read-only shared storage mount.
+    pub async fn verify_file(&self, directory: &Path) -> Result<bool> {
+        self.validate()?;
+        let file = tokio::fs::File::open(directory.join(&self.filename))
+            .await
+            .map_err(image_read_error)?;
+        let metadata = file.metadata().await.map_err(image_read_error)?;
+        if !metadata.is_file() || metadata.len() != self.size {
+            return Ok(false);
+        }
+        let mut reader = file.take(self.size.saturating_add(1));
+        let mut digest = Sha256::new();
+        let mut size = 0;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let count = reader.read(&mut buffer).await.map_err(image_read_error)?;
+            if count == 0 {
+                break;
+            }
+            size += count as u64;
+            digest.update(&buffer[..count]);
+        }
+        Ok(size == self.size && hex::encode(digest.finalize()) == self.checksum.hex())
+    }
+}
+
+fn image_read_error(error: std::io::Error) -> Error {
+    Error::Config(format!(
+        "could not read project image from shared storage: {error}"
+    ))
 }
 
 /// The state of a reserved project image transfer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProjectImageTransfer {
-    /// No transfer is active and the volume is absent.
+    /// No transfer is active and the volume is absent or has invalid bytes.
     Missing,
-    /// The volume exists and no worker is still writing it.
+    /// The volume matches the expected size and SHA-256 and has no active writer.
     Ready,
     /// This build's legacy URL download is still active.
     Downloading(Upid),
@@ -73,6 +109,7 @@ impl PveClient {
     pub async fn project_image_transfer(
         &self,
         image: &ProjectImage,
+        directory: &Path,
     ) -> Result<ProjectImageTransfer> {
         image.validate()?;
         for task in self.active_storage_tasks(&image.node, "download").await? {
@@ -104,7 +141,7 @@ impl PveClient {
             .await?
             .iter()
             .any(|entry| entry.volid == volume);
-        Ok(if exists {
+        Ok(if exists && image.verify_file(directory).await? {
             ProjectImageTransfer::Ready
         } else {
             ProjectImageTransfer::Missing
@@ -129,7 +166,6 @@ impl PveClient {
         &self,
         image: &ProjectImage,
         body: Body,
-        size: u64,
         timeout: Duration,
     ) -> Result<Upid> {
         image.validate()?;
@@ -139,7 +175,7 @@ impl PveClient {
             .text("checksum", image.checksum.hex().to_owned())
             .part(
                 "filename",
-                Part::stream_with_length(body, size).file_name(image.filename.clone()),
+                Part::stream_with_length(body, image.size).file_name(image.filename.clone()),
             );
         let request = self
             .request(
