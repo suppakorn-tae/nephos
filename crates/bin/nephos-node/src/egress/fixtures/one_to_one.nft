@@ -1,0 +1,42 @@
+destroy table inet nephos
+table inet nephos {
+    chain zone {
+        type filter hook prerouting priority -300;
+        ip daddr 10.10.40.101 iifname != "vmbr0.40" counter drop
+        iifname "vmbr0.40" ip daddr 10.10.40.101 fib daddr . iif type != local counter drop
+        iifname "vmbr0.40" ip daddr 10.10.40.101 ct zone set 4000
+        iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 meta mark set meta mark | 0x80000000
+        iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 fib daddr . mark oifname "vmbr0.40" ct zone set 4000
+    }
+    chain pre {
+        type nat hook prerouting priority -100;
+        iifname "vmbr0.40" ip daddr 10.10.40.101 ct zone 4000 counter dnat ip to 172.16.4.10
+    }
+    chain local_guard {
+        type filter hook input priority 0;
+        iifname "vmbr0.40" ip daddr { 10.10.40.101, 172.16.4.10 } counter drop
+    }
+    chain guard {
+        type filter hook forward priority 0;
+        iifname "vmbr0.40" ip daddr 172.16.4.10 ct zone 4000 oifname { "labv", "vrfbr_labz" } rt classid & 0x0000ffff == 4000 counter accept
+        iifname "vmbr0.40" ip daddr 172.16.4.10 counter drop
+        oifname "vmbr0.40" ip saddr 172.16.4.10 rt classid & 0x0000ffff != 4000 counter drop
+        oifname "vmbr0.40" ip saddr 172.16.4.10 ct state invalid,untracked counter drop
+        oifname "vmbr0.40" ip saddr 172.16.4.10 ct zone != 4000 counter drop
+        iifname "vrf_labz" oifname "vmbr0.40" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat counter accept
+        iifname "vrf_labz" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat counter drop
+        iifname "vrf_labz" ip saddr 172.16.4.10 oifname != { "labv", "vmbr0.40", "vrf_labz", "vrfbr_labz" } counter drop
+        ip daddr 172.16.4.0/24 accept
+        iifname "vrf_labz" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
+        ip saddr 172.16.4.0/24 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
+    }
+    chain post {
+        type nat hook postrouting priority 100;
+        ip saddr 172.16.4.10 oifname "vmbr0.40" ct zone 4000 counter snat ip to 10.10.40.101
+        ip saddr 172.16.4.0/24 oifname "vmbr0.40" counter snat to 10.10.40.10
+    }
+    chain vip_guard {
+        type filter hook postrouting priority 101;
+        oifname "vmbr0.40" ip saddr 10.10.40.101 ct zone 4000 fib saddr . oif type != local counter drop
+    }
+}
