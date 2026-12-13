@@ -19,6 +19,7 @@ struct DbZone {
     ready: bool,
     lifecycle_operation_id: Option<Uuid>,
     lifecycle_active: bool,
+    delete_failed: bool,
     updated_at: OffsetDateTime,
 }
 
@@ -59,7 +60,9 @@ pub(super) async fn detect(
         }
         let (kind, fields) = match actual_by_id.get(id.as_str()) {
             None if missing.contains(id.as_str()) => (DriftKind::Missing, vec![]),
-            Some(zone) if zone.has_required_fields() => {
+            Some(zone)
+                if (db_zone.ready || db_zone.delete_failed) && zone.has_required_fields() =>
+            {
                 let spec = zone_spec(id.clone(), db_zone.vrf_vni as u32);
                 let fields = differing_fields(&spec, zone);
                 if fields.is_empty() {
@@ -116,10 +119,11 @@ async fn db_zones(pool: &PgPool) -> Result<HashMap<String, DbZone>> {
         "select r.id, r.project_id, v.sdn_zone, v.vrf_vni, r.updated_at,
                 r.status @> '{\"ready\": true}' as ready,
                 lifecycle.id as lifecycle_operation_id,
-                coalesce(lifecycle.status in ('queued', 'running', 'waiting'), false) as lifecycle_active
+                coalesce(lifecycle.status in ('queued', 'running', 'waiting'), false) as lifecycle_active,
+                coalesce(lifecycle.action = 'delete' and lifecycle.status = 'failed', false) as delete_failed
          from vpcs v join resources r on r.id = v.id
          left join lateral (
-             select o.id, o.status from operations o
+             select o.id, o.action, o.status from operations o
              where o.resource_id = r.id and o.action in ('create', 'update', 'reconcile', 'delete')
              order by (o.action = 'delete') desc, o.created_at desc, o.id desc limit 1
          ) lifecycle on true",

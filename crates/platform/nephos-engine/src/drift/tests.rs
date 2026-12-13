@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 use super::*;
 
+mod zones_tests;
+
 /// A fresh migrated test database and a pool to it. The `TestDatabase`
 /// handle must stay alive (bound to `_test`) for the whole test, otherwise
 /// the database is dropped out from under the pool.
