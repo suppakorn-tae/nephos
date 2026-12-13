@@ -1,9 +1,10 @@
 //! Reconciles the ordered Proxmox security group references for a VM.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use nephos_core::resource::Resource;
-use pve_client::{GuardViolation, Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions};
+use pve_client::{Rule, RuleAction, RuleKind, RuleSpec, VmFirewallOptions};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::VmCtx;
@@ -13,6 +14,7 @@ use crate::row::VmRow;
 use crate::spec::{VmSpec, VmStatus};
 
 const ATTACHMENT_PREFIX: &str = "vm-sg-";
+const BASELINE_ID: &str = "vm-sg-same-vpc";
 const PENDING_CREATE: &str = "FirewallRuleCreatePending";
 
 pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
@@ -47,17 +49,6 @@ pub(super) async fn reconcile(
     resource
         .conditions
         .retain(|c| c.kind.as_str() != PENDING_CREATE);
-    let pending: Option<String> = sqlx::query_scalar(
-        "select reason from resource_conditions where resource_id = $1 and type = $2",
-    )
-    .bind(row.id)
-    .bind(PENDING_CREATE)
-    .fetch_optional(&ctx.pool)
-    .await?;
-    if let Some(id) = pending {
-        confirm_create(ctx, row, &id).await?;
-    }
-
     let ids = &row.spec.security_group_ids;
     let groups = if ids.is_empty() {
         Vec::new()
@@ -84,28 +75,99 @@ pub(super) async fn reconcile(
 async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<()> {
     let pve = &ctx.pve;
     let vmid = row.status.vmid;
-    if !groups.is_empty() {
-        let available: HashMap<_, _> = pve
-            .list_security_groups()
-            .await?
-            .into_iter()
-            .map(|group| (group.group, group.comment))
-            .collect();
-        for (id, name) in &groups {
-            let Some(comment) = available.get(name) else {
-                return Err(Error::SecurityGroupNotProvisioned);
-            };
-            if comment.as_deref() != Some(&format!("nephos-uid-{id}")) {
-                return Err(Error::Pve(
-                    GuardViolation::NotOwned {
-                        kind: "security group",
-                        id: name.clone(),
-                        why: "missing the matching Nephos resource marker".into(),
-                    }
-                    .into(),
-                ));
-            }
+    let pending = sqlx::query_as::<_, (String, OffsetDateTime, bool)>(
+        "select reason, last_transition_at, last_transition_at <= now() - interval '2 minutes'
+         from resource_conditions where resource_id = $1 and type = $2",
+    )
+    .bind(row.id)
+    .bind(PENDING_CREATE)
+    .fetch_optional(&ctx.pool)
+    .await?;
+    let current = pve.vm_firewall_rules(vmid).await?;
+    if let Some((id, started, expired)) = pending {
+        settle_create(ctx, row, &id, started, &current, expired).await?;
+    }
+
+    let mut desired = Vec::new();
+    for (id, group) in groups {
+        if !pve.verify_security_group_owner(&group, id).await? {
+            return Err(Error::SecurityGroupNotProvisioned);
         }
+        desired.push((
+            RuleSpec::new(
+                format!("{ATTACHMENT_PREFIX}{id}"),
+                RuleKind::Group,
+                RuleAction::Group(group),
+            ),
+            Some(id),
+        ));
+    }
+
+    let enable = !desired.is_empty();
+    if enable || current.iter().any(|rule| managed_id(rule).is_some()) {
+        let subnets: Vec<String> = sqlx::query_scalar(
+            "select sibling.cidr::text from subnets own
+             join subnets sibling on sibling.vpc_id = own.vpc_id
+             where own.id = $1 order by sibling.cidr",
+        )
+        .bind(row.spec.subnet_id)
+        .fetch_all(&ctx.pool)
+        .await?;
+        if subnets.is_empty() {
+            return Err(Error::SubnetGone {
+                subnet: row.spec.subnet_id,
+            });
+        }
+        let mut baseline = RuleSpec::new(BASELINE_ID, RuleKind::In, RuleAction::Accept);
+        baseline.source = Some(subnets.join(","));
+        desired.push((baseline, None));
+    }
+
+    let wanted: HashSet<_> = desired.iter().map(|(rule, _)| rule.id.as_str()).collect();
+    let mut seen = HashSet::new();
+    let mut remove = HashSet::new();
+    for id in current.iter().filter_map(managed_id) {
+        if !wanted.contains(id) || !seen.insert(id) {
+            remove.insert(id);
+        }
+    }
+    for id in &remove {
+        pve.delete_vm_firewall_rule(vmid, id).await?;
+    }
+    for (rule, group) in &desired {
+        if !seen.contains(rule.id.as_str()) || remove.contains(rule.id.as_str()) {
+            create_disabled(ctx, row, rule, *group).await?;
+        }
+    }
+    if desired.is_empty() {
+        return Ok(());
+    }
+
+    let rules = pve.vm_firewall_rules(vmid).await?;
+    let expected = || desired.iter().map(|(rule, _)| rule.id.as_str());
+    let Some(start) = rules.len().checked_sub(desired.len()) else {
+        return Err(Error::SecurityGroupRulesChanged);
+    };
+    if !ordered_suffix(&rules, start, expected()) {
+        for (pos, (rule, _)) in (start..rules.len()).zip(&desired).rev() {
+            pve.move_vm_firewall_rule(vmid, &rule.id, pos as u32)
+                .await?;
+        }
+        let rules = pve.vm_firewall_rules(vmid).await?;
+        if !ordered_suffix(&rules, start, expected()) {
+            return Err(Error::SecurityGroupRulesChanged);
+        }
+    }
+    for (pos, (rule, _)) in (start..).zip(&desired) {
+        // A late, disabled create may have shifted the verified positions.
+        if !pve
+            .update_vm_firewall_rule_at(vmid, rule, pos as u32)
+            .await?
+        {
+            return Err(Error::SecurityGroupRulesChanged);
+        }
+    }
+    if enable {
         pve.set_vm_firewall_options(
             vmid,
             &VmFirewallOptions {
@@ -115,91 +177,76 @@ async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<
         )
         .await?;
     }
-
-    let desired: Vec<_> = groups
-        .into_iter()
-        .map(|(id, group)| {
-            RuleSpec::new(
-                format!("{ATTACHMENT_PREFIX}{id}"),
-                RuleKind::Group,
-                RuleAction::Group(group),
-            )
-        })
-        .collect();
-    // Proxmox prepends each create.
-    for rule in desired.iter().rev() {
-        ensure_attachment(ctx, row, rule).await?;
-    }
-
-    let wanted: HashMap<_, _> = desired
-        .iter()
-        .map(|rule| (rule.id.as_str(), rule))
-        .collect();
-    let current = pve.vm_firewall_rules(vmid).await?;
-    let mut seen = HashSet::new();
-    let mut remove = HashSet::new();
-    for id in current.iter().filter_map(attachment_id) {
-        if !wanted.contains_key(id) || !seen.insert(id) {
-            remove.insert(id);
-        }
-    }
-    if desired.is_empty() && remove.is_empty() {
-        return Ok(());
-    }
-    for id in remove {
-        pve.delete_vm_firewall_rule(vmid, id).await?;
-        if let Some(rule) = wanted.get(id) {
-            ensure_attachment(ctx, row, rule).await?;
-        }
-    }
-
-    // Move retained rules in place to preserve them when only order changes.
-    for (pos, rule) in (0..).zip(&desired) {
-        pve.move_vm_firewall_rule_up(vmid, &rule.id, pos).await?;
-    }
-    let rules = pve.vm_firewall_rules(vmid).await?;
-    if !rules
-        .iter()
-        .filter_map(attachment_id)
-        .eq(desired.iter().map(|r| r.id.as_str()))
-    {
-        return Err(Error::SecurityGroupRulesChanged);
-    }
     Ok(())
 }
 
-async fn ensure_attachment(ctx: &VmCtx, row: &VmRow, rule: &RuleSpec) -> Result<()> {
+fn ordered_suffix<'a>(
+    rules: &'a [Rule],
+    start: usize,
+    expected: impl Iterator<Item = &'a str>,
+) -> bool {
+    !rules
+        .iter()
+        .take(start)
+        .any(|rule| managed_id(rule).is_some())
+        && rules
+            .iter()
+            .skip(start)
+            .map(managed_id)
+            .eq(expected.map(Some))
+}
+
+async fn create_disabled(
+    ctx: &VmCtx,
+    row: &VmRow,
+    rule: &RuleSpec,
+    group: Option<Uuid>,
+) -> Result<()> {
+    // A prepended rule must have no effect until it is behind operator rules.
+    let mut disabled = rule.clone();
+    disabled.enable = false;
     let Some(create) = ctx
         .pve
-        .prepare_vm_firewall_rule(row.status.vmid, rule)
+        .prepare_vm_firewall_rule(row.status.vmid, &disabled)
         .await?
     else {
         return Ok(());
     };
-    // Persist before sending so a different worker can recover after a crash
-    // or lost response. Only one create may be outstanding for this VM.
-    let inserted = sqlx::query(
-        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
-         select id, $2, 'unknown', $3, generation from resources where id = $1 and deleting_at is null
-         on conflict (resource_id, type) do nothing",
+    // Lock the live group through checkpoint commit, so group deletion sees
+    // either this pending create or a group that is no longer attachable.
+    let checkpoint = sqlx::query_scalar::<_, OffsetDateTime>(
+        "with target as (
+             select g.id from resources g join vm_security_groups m on m.security_group_id = g.id
+             where g.id = $4 and m.vm_id = $1 and g.deleting_at is null for share of g
+         )
+         insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         select id, $2, 'unknown', $3, generation from resources
+         where id = $1 and deleting_at is null and ($4::uuid is null or exists (select 1 from target))
+         on conflict (resource_id, type) do nothing returning last_transition_at",
     )
     .bind(row.id)
     .bind(PENDING_CREATE)
     .bind(&rule.id)
-    .execute(&ctx.pool)
+    .bind(group)
+    .fetch_optional(&ctx.pool)
     .await?;
-    if inserted.rows_affected() == 0 {
+    let Some(started) = checkpoint else {
         return Err(Error::SecurityGroupCreatePending);
-    }
+    };
 
     let result = create.await;
     if let Err(error) = &result
         && create_may_have_committed(error)
     {
         tracing::debug!(%error, rule = %rule.id, "checking ambiguous firewall rule create");
-        return confirm_create(ctx, row, &rule.id).await;
+        let rules = ctx
+            .pve
+            .vm_firewall_rules(row.status.vmid)
+            .await
+            .map_err(|_| Error::SecurityGroupCreatePending)?;
+        return settle_create(ctx, row, &rule.id, started, &rules, false).await;
     }
-    clear_create(ctx, row, &rule.id).await?;
+    clear_create(ctx, row, &rule.id, started).await?;
     result.map_err(Error::from)
 }
 
@@ -212,38 +259,42 @@ fn create_may_have_committed(error: &pve_client::Error) -> bool {
     }
 }
 
-async fn confirm_create(ctx: &VmCtx, row: &VmRow, id: &str) -> Result<()> {
-    let rules = ctx
-        .pve
-        .vm_firewall_rules(row.status.vmid)
-        .await
-        .map_err(|error| {
-            tracing::debug!(%error, rule = id, "could not verify pending firewall rule create");
-            Error::SecurityGroupCreatePending
-        })?;
-    // An absent rule proves only that the create has not been observed yet.
-    // Proxmox has no task ID or idempotency key for this synchronous POST.
-    if !rules.iter().any(|rule| attachment_id(rule) == Some(id)) {
+async fn settle_create(
+    ctx: &VmCtx,
+    row: &VmRow,
+    id: &str,
+    started: OffsetDateTime,
+    rules: &[Rule],
+    expired: bool,
+) -> Result<()> {
+    // Give a request with an ambiguous result time to finish. If it never
+    // reached Proxmox, a fresh rules read after the grace period frees the
+    // checkpoint and lets the latest desired list drive reconciliation.
+    if !expired && !rules.iter().any(|rule| managed_id(rule) == Some(id)) {
         return Err(Error::SecurityGroupCreatePending);
     }
-    clear_create(ctx, row, id).await
+    clear_create(ctx, row, id, started).await
 }
 
-async fn clear_create(ctx: &VmCtx, row: &VmRow, id: &str) -> Result<()> {
+async fn clear_create(ctx: &VmCtx, row: &VmRow, id: &str, started: OffsetDateTime) -> Result<()> {
     sqlx::query(
-        "delete from resource_conditions where resource_id = $1 and type = $2 and reason = $3",
+        "delete from resource_conditions where resource_id = $1 and type = $2 and reason = $3
+         and last_transition_at = $4",
     )
     .bind(row.id)
     .bind(PENDING_CREATE)
     .bind(id)
+    .bind(started)
     .execute(&ctx.pool)
     .await?;
     Ok(())
 }
 
-fn attachment_id(rule: &Rule) -> Option<&str> {
+fn managed_id(rule: &Rule) -> Option<&str> {
     rule.id.as_deref().filter(|id| {
-        id.strip_prefix(ATTACHMENT_PREFIX)
-            .is_some_and(|uuid| uuid.parse::<Uuid>().is_ok())
+        *id == BASELINE_ID
+            || id
+                .strip_prefix(ATTACHMENT_PREFIX)
+                .is_some_and(|uuid| uuid.parse::<Uuid>().is_ok())
     })
 }

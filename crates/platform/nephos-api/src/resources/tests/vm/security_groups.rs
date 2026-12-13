@@ -1,6 +1,7 @@
 //! Covers VM attachment validation and transactional association updates.
 
 use super::*;
+use crate::resources::tests::delete_json;
 
 async fn setup() -> Option<(TestServer, String, Uuid)> {
     let server = TestServer::start_with_specs(|pool| {
@@ -44,6 +45,9 @@ async fn group_attachments_round_trip_and_sync_positions() {
     assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
     let vm = uuid_of(&response.json(), "resource_id");
     let path = format!("{base}/{vm}");
+    let group_path = format!("/api/projects/{project}/secgroup/{a}");
+    let refused = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
 
     for (patch, expected) in [
         (None, vec![a, b]),
@@ -66,6 +70,9 @@ async fn group_attachments_round_trip_and_sync_positions() {
         .unwrap();
         assert_eq!(pairs, expected.into_iter().zip(0..).collect::<Vec<_>>());
     }
+
+    let accepted = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text);
 }
 
 #[tokio::test]

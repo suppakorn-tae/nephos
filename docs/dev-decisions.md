@@ -568,30 +568,29 @@ Only existing, non-deleting security groups in the VM's project can be attached.
 The write transaction locks the target groups and stores the array order in
 `vm_security_groups.position`.
 
-The VM provider uses each group's stored `pve_group` name and waits for it to
-appear in Proxmox before changing firewall rules or proceeding to boot. Rules
-inside a cluster group take effect through its references. The guest firewall
-and QEMU NIC firewall stay enabled after detach. The attachment step preserves
-guest policies and rules outside its own markers. Proxmox prepends new rules,
-so the provider uses digest-guarded rule moves to reconcile their order.
+The VM provider waits for each stored `pve_group` to appear in Proxmox before
+attaching it. The security group provider publishes the exact `nephos-uid-<group UUID>`
+comment. On reconcile or first attachment, a legacy group with its allocated name
+and no comment receives the marker through a digest-guarded update. A different
+comment fails the ownership check.
+
+Proxmox prepends creates. The VM provider creates rules disabled, moves them
+behind operator rules with the ruleset digest, then enables them in place.
+Security group references follow the requested order and precede an inbound
+accept rule scoped to the VPC's subnet CIDRs. The step installs the baseline
+before enabling the guest firewall. Detaching the last group retains the
+baseline and keeps the guest and NIC firewalls enabled.
 [Proxmox firewall rule API](https://github.com/proxmox/pve-firewall/blob/master/src/PVE/API2/Firewall/Rules.pm)
-[Proxmox QEMU NIC configuration](https://github.com/proxmox/pve-docs/blob/master/generated/qm.1-synopsis.adoc)
 
-The attachment API returns 403 for unavailable IDs so
-callers receive the same answer for foreign and missing groups. The provider
-requires both the same-project database row and an exact
-`nephos-uid-<group UUID>` comment on the matching Proxmox group. The cluster
-group provider (#724) must write this comment at creation. A same-name group
-with a different comment fails reconciliation. An absent group is retried.
+Before a rule POST, the provider checkpoints the marker in
+`resource_conditions`. The guarded client checks VM ownership again when
+it sends the POST. A retry re-reads the rules and gives an unobserved write
+two minutes from its checkpoint to appear. After that, a fresh read allows
+the current attachment list to drive recovery. A late create starts disabled,
+and reconciliation removes duplicates before enabling rules.
 
-The `pve-client` extension outside #725's Touches provides two guarded calls
-for the attachment step. One prepares a rule POST so the provider can record
-the pending create in `resource_conditions` before sending it. The other
-moves retained rules using the ruleset digest.
-
-After an ambiguous POST, the VM step re-reads the rules and waits for the
-submitted marker to appear. Proxmox provides no task ID or idempotency key for
-this POST, so an absent marker leaves the operation waiting for confirmation.
-The step removes stale duplicates and verifies order and count before
-finishing. The lifecycle test delays the first POST's commit until after the
-read that previously let the retry report success.
+The attachment API returns 403 for unavailable IDs. The delete route returns
+409 while any VM still requests the group. The security group provider also
+waits for pending creates and live references in project VMs to clear before
+deleting the Proxmox group. This covers the interval between committing a
+detach in the database and applying it to a VM's firewall.

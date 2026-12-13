@@ -31,7 +31,9 @@ impl MockFirewall {
             }),
             options: json!({"enable": 0, "digest": "options-digest"}),
             groups,
-            rules: vec![json!({"type": "in", "action": "ACCEPT", "comment": "operator"})],
+            rules: vec![
+                json!({"type": "in", "action": "DROP", "comment": "operator", "source": "10.10.40.1"}),
+            ],
             interrupt_create: false,
             delayed_rule: None,
         }
@@ -86,10 +88,8 @@ impl MockFirewall {
             }
             (&Method::POST, RULES) => {
                 let form = form();
-                let rule = json!({
-                    "type": form["type"], "action": form["action"],
-                    "comment": form["comment"], "enable": 1,
-                });
+                assert_eq!(form["enable"], "0");
+                let rule = json!(form);
                 if std::mem::take(&mut self.interrupt_create) {
                     self.delayed_rule = Some(rule);
                     return Some(StatusCode::GATEWAY_TIMEOUT.into_response());
@@ -107,8 +107,17 @@ impl MockFirewall {
                     Method::PUT => {
                         let form = form();
                         assert_eq!(form["digest"], "rules-digest");
-                        let rule = self.rules.remove(pos);
-                        self.rules.insert(form["moveto"].parse().unwrap(), rule);
+                        if let Some(moveto) = form.get("moveto") {
+                            let dest: usize = moveto.parse().unwrap();
+                            let rule = self.rules.remove(pos);
+                            self.rules.insert(dest - usize::from(dest > pos), rule);
+                        } else {
+                            assert_ne!(pos, 0, "operator rule must precede active managed rules");
+                            for (key, value) in form.into_iter().filter(|(key, _)| key != "digest")
+                            {
+                                self.rules[pos][&key] = json!(value);
+                            }
+                        }
                     }
                     Method::DELETE => {
                         assert_eq!(query, Some("digest=rules-digest"));
@@ -236,16 +245,20 @@ async fn reconcile_attaches_retries_reorders_and_detaches_without_touching_forei
     let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
     assert!(matches!(outcome, Outcome::Progress(step) if step.name == "configure"));
     for (ids, expected) in [
-        (vec![a, b], vec!["ngfirst", "ngsecond", "ACCEPT"]),
-        (vec![b, a], vec!["ngsecond", "ngfirst", "ACCEPT"]),
-        (vec![a], vec!["ngfirst", "ACCEPT"]),
-        (vec![], vec!["ACCEPT"]),
+        (vec![a, b], vec!["DROP", "ngfirst", "ngsecond", "ACCEPT"]),
+        (vec![b, a], vec!["DROP", "ngsecond", "ngfirst", "ACCEPT"]),
+        (vec![a], vec!["DROP", "ngfirst", "ACCEPT"]),
+        (vec![], vec!["DROP", "ACCEPT"]),
     ] {
         attach_ids(pool, row.id, &ids).await;
         let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
         assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
         assert_eq!(actions(&ctx, vmid).await, expected);
         assert!(ctx.pve.vm_firewall_options(vmid).await.unwrap().enable);
+        let rules = ctx.pve.vm_firewall_rules(vmid).await.unwrap();
+        let baseline = rules.last().unwrap();
+        assert_eq!(baseline.fields["source"], "172.16.5.0/24");
+        assert_eq!(baseline.fields["enable"], "1");
         let vm = ctx.pve.find_vm(vmid).await.unwrap().unwrap();
         assert!(vm.config_str("net0").unwrap().ends_with(",firewall=1"));
 
@@ -303,15 +316,18 @@ async fn reconcile_waits_for_a_create_that_commits_after_the_retry_snapshot() {
     // Keep the first POST uncommitted until the retry has sent all its reads.
     // A retry that submitted another POST would now leave two references.
     f.commit_delayed_firewall_rule();
-    assert_eq!(actions(&ctx, row.status.vmid).await, ["nglate", "ACCEPT"]);
+    assert_eq!(actions(&ctx, row.status.vmid).await, ["nglate", "DROP"]);
     assert!(matches!(retry, Outcome::Wait(..)), "{retry:?}");
     // The failed POST is followed by a read in the same reconcile call.
-    assert_eq!(reads_after_timeout - reads_before, 2);
+    assert_eq!(reads_after_timeout - reads_before, 3);
 
     let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
     assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
-    assert_eq!(actions(&ctx, row.status.vmid).await, ["nglate", "ACCEPT"]);
-    assert_eq!(count_requests(Method::POST), 1);
+    assert_eq!(
+        actions(&ctx, row.status.vmid).await,
+        ["DROP", "nglate", "ACCEPT"]
+    );
+    assert_eq!(count_requests(Method::POST), 2); // Group and baseline.
 }
 
 #[tokio::test]
@@ -367,4 +383,48 @@ async fn reconcile_refuses_foreign_and_unmarked_groups_and_waits_for_missing_gro
     ));
 
     assert_eq!(f.mutation_count(), 0);
+}
+
+#[tokio::test]
+async fn stale_checkpoint_recovers_when_no_post_was_sent() {
+    let Some((_test, db)) = test_db().await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = db.pool();
+    let (row, mut resource) = ready_vm(pool).await;
+    let group = seed_group(pool, row.spec.project_id.as_uuid(), "nginterrupted").await;
+    let (f, addr) = FakePve::start().await;
+    serve_ready_vm(
+        &f,
+        &row,
+        MockFirewall::new(
+            &row,
+            json!([{"group": "nginterrupted", "comment": format!("nephos-uid-{group}")}]),
+        ),
+    );
+    let ctx = VmCtx::new(pool.clone(), client_for(addr));
+    for ids in [vec![], vec![group]] {
+        attach_ids(pool, row.id, &ids).await;
+        sqlx::query(
+            "insert into resource_conditions (resource_id, type, status, reason, observed_generation, last_transition_at)
+             values ($1, 'FirewallRuleCreatePending', 'unknown', $2, 1, now() - interval '3 minutes')",
+        )
+        .bind(row.id)
+        .bind(format!("vm-sg-{group}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+        if matches!(&outcome, Outcome::Progress(step) if step.name == "configure") {
+            outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+        }
+        assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+        let expected = if ids.is_empty() {
+            vec!["DROP"]
+        } else {
+            vec!["DROP", "nginterrupted", "ACCEPT"]
+        };
+        assert_eq!(actions(&ctx, row.status.vmid).await, expected);
+    }
 }

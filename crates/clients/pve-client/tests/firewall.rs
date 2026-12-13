@@ -343,6 +343,29 @@ async fn vm_firewall_calls_go_through_the_vm_guard() {
 }
 
 #[tokio::test]
+async fn deferred_firewall_post_rechecks_vm_ownership() {
+    let f = vm_world().await;
+    f.on("GET", "/nodes/node-1/qemu/10001/firewall/rules", json!([]));
+    let c = f.client();
+    let create = c
+        .prepare_vm_firewall_rule(10001, &ssh())
+        .await
+        .unwrap()
+        .unwrap();
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/config",
+        json!({"tags": "operator"}),
+    );
+
+    assert!(matches!(
+        violation(create.await.unwrap_err()),
+        GuardViolation::MissingTag { vmid: 10001, .. }
+    ));
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
 async fn vm_rules_reference_only_nephos_groups() {
     let f = vm_world().await;
     let c = f.client();

@@ -61,19 +61,23 @@ impl PveClient {
     ) -> Result<Option<impl Future<Output = Result<()>> + use<'a>>> {
         rule.validate(RuleScope::Vm)?;
         let vm = self.require_vm(vmid).await?;
-        let vmid = vmid.to_string();
-        match self.prepare_rule_at(&base(&vm.node, &vmid), rule).await? {
+        let vmid_path = vmid.to_string();
+        match self
+            .prepare_rule_at(&base(&vm.node, &vmid_path), rule)
+            .await?
+        {
             RuleChange::Existing(_) => Ok(None),
             RuleChange::Create(form) => Ok(Some(async move {
-                self.send(Method::POST, &base(&vm.node, &vmid), &[], &form)
+                let vm = self.require_vm(vmid).await?;
+                self.send(Method::POST, &base(&vm.node, &vmid_path), &[], &form)
                     .await?;
                 Ok(())
             })),
         }
     }
 
-    /// Place a marked VM rule at an earlier position, retaining its contents.
-    pub async fn move_vm_firewall_rule_up(&self, vmid: u32, id: &str, pos: u32) -> Result<()> {
+    /// Place a marked VM rule at its final zero-based position.
+    pub async fn move_vm_firewall_rule(&self, vmid: u32, id: &str, pos: u32) -> Result<()> {
         check_rule_id(id)?;
         let vm = self.require_vm(vmid).await?;
         let vmid = vmid.to_string();
@@ -86,9 +90,13 @@ impl PveClient {
         if rule.pos == pos {
             return Ok(());
         }
-        if rule.pos < pos {
-            return Err(Error::Decode("cannot move the VM firewall rule up".into()));
+        if pos as usize >= rules.len() {
+            return Err(Error::Config(
+                "VM firewall destination is out of range".into(),
+            ));
         }
+        // Proxmox inserts before this index in the original list, or appends.
+        let moveto = pos + u32::from(rule.pos < pos);
         let digest = rule
             .digest
             .as_ref()
@@ -100,10 +108,36 @@ impl PveClient {
             Method::PUT,
             &path,
             &[],
-            &[("moveto", pos.to_string()), ("digest", digest.clone())],
+            &[("moveto", moveto.to_string()), ("digest", digest.clone())],
         )
         .await?;
         Ok(())
+    }
+
+    /// Update a marked rule in place if it still occupies the expected position.
+    /// Returns false if the list changed before the update could be prepared.
+    pub async fn update_vm_firewall_rule_at(
+        &self,
+        vmid: u32,
+        spec: &RuleSpec,
+        pos: u32,
+    ) -> Result<bool> {
+        spec.validate(RuleScope::Vm)?;
+        let vm = self.require_vm(vmid).await?;
+        let vmid = vmid.to_string();
+        let path = base(&vm.node, &vmid);
+        let rules = self.rules_at(&path).await?;
+        let Some(rule) = rules
+            .iter()
+            .find(|r| r.pos == pos && r.id.as_deref() == Some(&spec.id))
+        else {
+            return Ok(false);
+        };
+        if rule.digest.is_none() {
+            return Err(Error::Decode("the VM firewall rule has no digest".into()));
+        }
+        self.update_rule_at(&path, rule, &spec.render()).await?;
+        Ok(true)
     }
 
     /// Delete a rule of a Nephos VM's firewall by its Nephos ID. `false` when it
@@ -172,8 +206,19 @@ impl PveClient {
             }
             return Ok(RuleChange::Create(form));
         };
-        let Some((mut set, delete)) = diff(&found.fields, &desired)? else {
-            return Ok(RuleChange::Existing(false));
+        Ok(RuleChange::Existing(
+            self.update_rule_at(base, found, &desired).await?,
+        ))
+    }
+
+    async fn update_rule_at(
+        &self,
+        base: &[&str],
+        found: &Rule,
+        desired: &[(&'static str, String)],
+    ) -> Result<bool> {
+        let Some((mut set, delete)) = diff(&found.fields, desired)? else {
+            return Ok(false);
         };
         if !delete.is_empty() {
             set.push(("delete", delete.join(",")));
@@ -185,7 +230,7 @@ impl PveClient {
         let mut path = base.to_vec();
         path.push(&pos);
         self.send(Method::PUT, &path, &[], &set).await?;
-        Ok(RuleChange::Existing(true))
+        Ok(true)
     }
 }
 

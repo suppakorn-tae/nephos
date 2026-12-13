@@ -17,6 +17,8 @@ type FormFields = BTreeMap<String, String>;
 #[derive(Default)]
 struct Firewall {
     groups: BTreeMap<String, Vec<FormFields>>,
+    comments: BTreeMap<String, String>,
+    vm_reference: Option<String>,
     sets: BTreeMap<String, BTreeMap<String, FormFields>>,
     writes: Vec<(String, String)>,
 }
@@ -33,6 +35,21 @@ async fn mock_pve(State(state): State<Arc<Mutex<Firewall>>>, request: Request) -
         FormFields::new()
     };
     let mut state = state.lock().unwrap();
+    let guest = match path.as_str() {
+        "/api2/json/pools/nephos" => Some(json!({
+            "members": [{"type": "qemu", "vmid": 10001, "node": "node-1"}]
+        })),
+        "/api2/json/nodes/node-1/qemu/10001/config" => Some(json!({"tags": "nephos-managed"})),
+        "/api2/json/nodes/node-1/qemu/10001/firewall/rules" => Some(match &state.vm_reference {
+            Some(group) => json!([{"type": "group", "action": group, "pos": 0}]),
+            None => json!([]),
+        }),
+        _ => None,
+    };
+    if let Some(data) = guest {
+        assert_eq!(method, "GET");
+        return Json(json!({"data": data}));
+    }
     let suffix = path.strip_prefix("/api2/json/cluster/firewall/").unwrap();
     let parts: Vec<_> = suffix.split('/').collect();
     if method != "GET" {
@@ -43,16 +60,27 @@ async fn mock_pve(State(state): State<Arc<Mutex<Firewall>>>, request: Request) -
             state
                 .groups
                 .keys()
-                .map(|name| json!({"group": name}))
+                .map(|name| {
+                    let mut group = json!({"group": name, "digest": "group-digest"});
+                    if let Some(comment) = state.comments.get(name) {
+                        group["comment"] = json!(comment);
+                    }
+                    group
+                })
                 .collect::<Vec<_>>()
         ),
         ("POST", ["groups"]) => {
-            assert!(
-                state
-                    .groups
-                    .insert(form["group"].clone(), Vec::new())
-                    .is_none()
-            );
+            let group = &form["group"];
+            if let Some(rename) = form.get("rename") {
+                assert_eq!(rename, group);
+                assert_eq!(form["digest"], "group-digest");
+                assert!(state.groups.contains_key(group));
+            } else {
+                assert!(state.groups.insert(group.clone(), Vec::new()).is_none());
+            }
+            state
+                .comments
+                .insert(group.clone(), form["comment"].clone());
             Value::Null
         }
         ("DELETE", ["groups", group]) => {
@@ -200,10 +228,20 @@ async fn creates_once_then_converges_on_rule_edits_and_delete() {
     {
         let state = pve.lock().unwrap();
         assert_eq!(state.writes.len(), 3);
+        assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
         let rules = &state.groups[&name];
         assert_eq!(rules[0]["source"], "10.10.40.0/24");
         assert_eq!(rules[0]["dport"], "22:23");
         assert_eq!(rules[1]["action"], "DROP");
+    }
+    // Simulate a group published before ownership comments were introduced.
+    pve.lock().unwrap().comments.remove(&name);
+    ctx.apply(id).await.unwrap();
+    {
+        let state = pve.lock().unwrap();
+        assert_eq!(state.writes.len(), 4);
+        assert_eq!(state.comments[&name], format!("nephos-uid-{id}"));
+        assert_eq!(state.groups[&name].len(), 2);
     }
     sqlx::query(
         "update security_group_rules set protocol = 'icmp', peer_cidr = null, port_range = null
@@ -317,6 +355,9 @@ async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
             ["10.10.40.11"]
         );
     }
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(ctx.remove(peer).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
     sqlx::query("delete from vm_security_groups where vm_id = $1")
         .bind(member)
         .execute(&ctx.pool)
@@ -342,6 +383,27 @@ async fn peer_sets_follow_membership_and_outlive_rules_until_removed() {
         .execute(&ctx.pool)
         .await
         .unwrap();
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         values ($1, 'FirewallRuleCreatePending', 'unknown', $2, 1)",
+    )
+    .bind(member)
+    .bind(format!("vm-sg-{peer}"))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let writes = pve.lock().unwrap().writes.len();
+    assert!(matches!(ctx.remove(peer).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    sqlx::query("delete from resource_conditions where resource_id = $1")
+        .bind(member)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    pve.lock().unwrap().vm_reference = Some(peer_name.clone());
+    assert!(matches!(ctx.remove(peer).await, Err(Error::Attached)));
+    assert_eq!(pve.lock().unwrap().writes.len(), writes);
+    pve.lock().unwrap().vm_reference = None;
     ctx.remove(peer).await.unwrap();
     sqlx::query("delete from resources where id = $1")
         .bind(peer)

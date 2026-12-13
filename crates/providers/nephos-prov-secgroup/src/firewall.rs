@@ -82,10 +82,19 @@ pub(super) fn plan(
 
 pub(super) async fn apply_rules(
     pve: &PveClient,
+    id: Uuid,
     group: &str,
     desired: &[RuleSpec],
 ) -> Result<(), Error> {
-    pve.ensure_security_group(group, None).await?;
+    if !pve
+        .ensure_security_group(group, Some(&format!("nephos-uid-{id}")))
+        .await?
+        && !pve.verify_security_group_owner(group, id).await?
+    {
+        return Err(Error::Firewall(pve_client::Error::Config(
+            "security group disappeared during publication".into(),
+        )));
+    }
     let mut current = pve.group_rules(group).await?;
     current.sort_by_key(|rule| rule.pos);
     let ids = current

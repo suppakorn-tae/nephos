@@ -10643,7 +10643,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The project is being deleted */
+            /** @description The project is being deleted or the security group is attached */
             409: {
                 headers: {
                     [name: string]: unknown;

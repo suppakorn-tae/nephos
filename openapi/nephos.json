@@ -8014,7 +8014,7 @@
             }
           },
           "409": {
-            "description": "The project is being deleted",
+            "description": "The project is being deleted or the security group is attached",
             "content": {
               "application/json": {
                 "schema": {

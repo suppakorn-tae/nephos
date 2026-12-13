@@ -288,7 +288,7 @@ pub async fn update_resource(
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 403, description = "Viewers cannot delete", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
-        (status = 409, description = "The project is being deleted", body = ErrorView),
+        (status = 409, description = "The project is being deleted or the security group is attached", body = ErrorView),
     )
 )]
 pub async fn delete_resource(
@@ -316,6 +316,18 @@ pub async fn delete_resource(
     // The row lock makes concurrent deletes take turns: the second sees
     // `deleting_at` and returns the first one's operation.
     lock_resource(&mut tx, project, &kind, id).await?;
+    if kind == "secgroup"
+        && sqlx::query_scalar::<_, bool>(
+            "select exists (select 1 from vm_security_groups where security_group_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(
+            Error::Conflict("detach the security group from all Virtual Machines first").into(),
+        );
+    }
     let op = nephos_engine::reconcile::request_delete(&mut tx, id, Some(caller.id()))
         .await?
         .ok_or(Error::NotFound)?;
