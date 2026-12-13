@@ -112,8 +112,9 @@ pub struct AppState {
     image_import_origin: Option<reqwest::Url>,
     /// Live security-group reference scanner (#725 delete contract): the
     /// Proxmox client the stored connection builds, or a test fake. `None`
-    /// until a test installs one; with no connection the delete route falls
-    /// back to the stored references only.
+    /// until a test installs one; with no connection the delete route fails
+    /// closed with the documented 409 instead of recording a deletion it
+    /// cannot verify.
     secgroup_refs: Option<Arc<dyn secgroup_refs::SecGroupRefs>>,
 }
 

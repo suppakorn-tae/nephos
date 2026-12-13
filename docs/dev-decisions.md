@@ -603,7 +603,10 @@ while its VM rule is still being removed.
 
 The attachment API returns 403 for unavailable IDs. The delete route returns
 409 while any VM still requests the group or a Virtual Machine is still
-removing a live reference. The security group provider also waits for pending
+removing a live reference, and it fails closed with the same 409 when the live
+reference scan cannot run (no Proxmox connection or a failed scan): a deletion
+is recorded only when the scan positively establishes that nothing references
+the group. The security group provider also waits for pending
 creates and tracked reference removals, and for live references on managed
 Virtual Machines in every project, to clear before deleting the Proxmox group,
 and it refuses a same-name group whose marker belongs to another resource.

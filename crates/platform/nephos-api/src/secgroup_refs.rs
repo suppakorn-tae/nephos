@@ -57,7 +57,9 @@ impl AppState {
 
     /// The live reference scanner: the installed one, or the Proxmox client
     /// the stored connection builds. `None` when no Proxmox connection is
-    /// configured; the delete route then checks stored references only.
+    /// configured or the client cannot be built; the delete route then refuses
+    /// with the documented 409 instead of recording a deletion it cannot
+    /// verify.
     pub(crate) async fn secgroup_refs_source(&self) -> Option<Arc<dyn SecGroupRefs>> {
         if let Some(scanner) = &self.secgroup_refs {
             return Some(scanner.clone());

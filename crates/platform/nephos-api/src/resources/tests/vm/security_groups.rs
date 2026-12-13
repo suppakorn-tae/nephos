@@ -4,10 +4,17 @@ use super::*;
 use crate::resources::tests::delete_json;
 
 async fn setup() -> Option<(TestServer, String, Uuid)> {
-    let server = TestServer::start_with_specs(|pool| {
-        KindSpecs::new()
-            .with(Arc::new(VmSpecStore::new(pool.clone())))
-            .with(Arc::new(crate::resources::SecgroupSpecStore))
+    let server = TestServer::start_with_state(|state| {
+        let pool = state.db().pool().clone();
+        state
+            .with_kind_specs(
+                KindSpecs::new()
+                    .with(Arc::new(VmSpecStore::new(pool)))
+                    .with(Arc::new(crate::resources::SecgroupSpecStore)),
+            )
+            // A clean live-reference scan: the delete route fails closed
+            // without a scanner, so these tests install one.
+            .with_secgroup_refs(Arc::new(FakeSecGroupRefs(Vec::new())))
     })
     .await;
     assert!(server.is_some() || std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
@@ -190,6 +197,18 @@ impl crate::secgroup_refs::SecGroupRefs for FakeSecGroupRefs {
     }
 }
 
+/// The live-reference scan cannot run (the Proxmox read fails).
+struct FailingSecGroupRefs;
+
+#[async_trait::async_trait]
+impl crate::secgroup_refs::SecGroupRefs for FailingSecGroupRefs {
+    async fn live_references(&self, _vmids: &[u32], _group: &str) -> pve_client::Result<Vec<u32>> {
+        Err(pve_client::Error::Decode(
+            "the reference scan cannot run".into(),
+        ))
+    }
+}
+
 #[tokio::test]
 async fn group_delete_conflicts_while_another_project_holds_a_live_reference() {
     let server = TestServer::start_with_state(|state| {
@@ -263,4 +282,68 @@ async fn group_delete_conflicts_while_another_project_holds_a_live_reference() {
         .unwrap();
     let accepted = delete_json(&server, &group_path, Some(&token)).await;
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text);
+}
+
+#[tokio::test]
+async fn group_delete_fails_closed_when_the_reference_scan_cannot_run() {
+    // No scanner installed: with no Proxmox connection the route cannot
+    // positively establish that nothing references the group, so it refuses
+    // with the documented 409 and records no deletion.
+    let server = TestServer::start_with_state(|state| {
+        let pool = state.db().pool().clone();
+        state.with_kind_specs(
+            KindSpecs::new()
+                .with(Arc::new(VmSpecStore::new(pool)))
+                .with(Arc::new(crate::resources::SecgroupSpecStore)),
+        )
+    })
+    .await;
+    assert!(server.is_some() || std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+    let Some(server) = server else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "group-owner", false).await;
+    let own = project(&server, &token).await;
+    let a = group(&server, &token, own, "a").await;
+    let group_path = format!("/api/projects/{own}/secgroup/{a}");
+    let refused = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    // The deletion is not recorded.
+    let recorded: bool =
+        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
+            .bind(a)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert!(!recorded);
+
+    // A scan that errors refuses the same way: an unrunnable scan cannot
+    // establish that nothing references the group.
+    let server = TestServer::start_with_state(|state| {
+        let pool = state.db().pool().clone();
+        state
+            .with_kind_specs(
+                KindSpecs::new()
+                    .with(Arc::new(VmSpecStore::new(pool)))
+                    .with(Arc::new(crate::resources::SecgroupSpecStore)),
+            )
+            .with_secgroup_refs(Arc::new(FailingSecGroupRefs))
+    })
+    .await;
+    let Some(server) = server else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "group-owner", false).await;
+    let own = project(&server, &token).await;
+    let a = group(&server, &token, own, "a").await;
+    let group_path = format!("/api/projects/{own}/secgroup/{a}");
+    let refused = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    let recorded: bool =
+        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
+            .bind(a)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert!(!recorded);
 }
