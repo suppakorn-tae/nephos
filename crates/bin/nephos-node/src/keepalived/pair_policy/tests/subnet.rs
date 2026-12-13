@@ -499,3 +499,90 @@ fn missing_gateway_address_skips_exemption_and_invalid_vrf_blocks_lookup() {
     );
     assert_eq!(managed_lookups(&lab), 0);
 }
+
+#[test]
+fn master_hook_after_journal_loss_reinstalls_rules_without_an_apply() {
+    for corrupt in [false, true] {
+        let lab = Lab::new();
+        let config = subnet_egress_config();
+        // The VIPs are away: the apply records the topology but installs
+        // nothing, and the journal is then lost or truncated.
+        lab.apply(&config);
+        lab.operations();
+        let journal = lab.dir.path().join("vrrp.nat-pairs.json");
+        if corrupt {
+            fs::write(&journal, br#"{"installed":["#).unwrap();
+        } else {
+            fs::remove_file(&journal).unwrap();
+        }
+        // The VIPs move here and keepalived announces MASTER with no journal.
+        lab.hold_vips(&["10.10.40.101"]);
+        hold_subnet_vip(&lab, true);
+        lab.operations();
+        lab.event("pool-a", "MASTER").unwrap();
+        assert!(
+            lab.host.0.lock().unwrap().rules.iter().any(|row| {
+                row["priority"] == 800 && row["protocol"] == "242" && row["dst"] == "172.16.4.11"
+            }),
+            "the pref-800 ingress is re-established without an apply"
+        );
+        assert_eq!(
+            managed_lookups(&lab),
+            1,
+            "the pref-900 subnet lookup is re-established without an apply"
+        );
+        assert_eq!(
+            fs::read_to_string(lab.dir.path().join("vrrp").join("pool-a")).unwrap(),
+            "MASTER"
+        );
+        assert!(journal.exists(), "the journal is rebuilt and recorded");
+        // The rebuilt journal serves the next hooks; each instance only needs
+        // its own MASTER report to converge, with no new apply.
+        lab.event("subnet-egress", "MASTER").unwrap();
+        assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
+        lab.operations();
+        lab.event("pool-a", "MASTER").unwrap();
+        assert!(lab.operations().is_empty(), "a repeated hook is a no-op");
+    }
+}
+
+#[test]
+fn foreign_onlink_default_route_survives_the_legacy_migration() {
+    let config = subnet_egress_config();
+    let clean_default = json!({"type":"1","dst":"default","gateway":"198.51.100.1",
+        "dev":"vmbr1.98","scope":"0","table":"98","protocol":"3","flags":[]});
+    let foreign_default = json!({"type":"1","dst":"default","gateway":"198.51.100.1",
+        "dev":"vmbr1.98","scope":"0","table":"98","protocol":"3","flags":["onlink"]});
+    // `ip route del` selects by destination, gateway, device, table and
+    // protocol, so a foreign onlink default sharing the configured gateway
+    // and device qualifies for the legacy migration's delete. The deletion
+    // identity is ambiguous: the foreign route — and any clean legacy
+    // default — must survive and the ambiguity must be reported.
+    for (seeded, extra) in [
+        (false, vec![foreign_default.clone()]),
+        (true, vec![clean_default.clone(), foreign_default.clone()]),
+    ] {
+        let lab = Lab::new();
+        hold_subnet_vip(&lab, true);
+        lab.host.0.lock().unwrap().routes.extend(extra);
+        let error = lab
+            .plane()
+            .apply(SECTION, &render(&config, SECTION).unwrap(), &config)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("legacy routing route overlaps a foreign route")
+        );
+        let kernel = lab.host.0.lock().unwrap();
+        assert!(
+            kernel.routes.contains(&foreign_default),
+            "a foreign onlink default survives migration"
+        );
+        assert_eq!(
+            kernel.routes.contains(&clean_default),
+            seeded,
+            "the ambiguous delete preserves the clean legacy default"
+        );
+    }
+}

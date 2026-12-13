@@ -183,6 +183,7 @@ impl Runtime<'_> {
         // Recover identities, including shared tables, without retiring unknown policy.
         journal.installed = live.known_policies(&journal.targets);
         let mut errors = Vec::new();
+        let mut torn = Vec::new();
         for policy in &journal.installed {
             if policy.instance == event.0 && !live.holds(&policy.pool.dev, policy.vip) {
                 let table = policy.return_table.to_string();
@@ -191,9 +192,15 @@ impl Runtime<'_> {
                     .rules
                     .iter()
                     .any(|row| row["table"] == table && !reply.matches(row));
-                errors.extend(policy.teardown(host, &mut live, shared).err());
+                match policy.teardown(host, &mut live, shared) {
+                    Ok(()) => torn.push(policy.clone()),
+                    Err(error) => errors.push(error),
+                }
             }
         }
+        // Drop the withdrawn identities so reconciliation does not tear a
+        // shared table down a second time with different sharing rules.
+        journal.installed.retain(|policy| !torn.contains(policy));
         errors.extend(self.withdraw_lost(
             host,
             &journal,
@@ -201,7 +208,12 @@ impl Runtime<'_> {
             &journal.targets,
             Some(event),
         ));
-        policy_result(errors)
+        policy_result(errors)?;
+        // The journal is lost, but the accepted topology still authorizes the
+        // instance: rebuild it from live VIP ownership and run the
+        // instance-scoped reconciliation, so this hook reinstalls and records
+        // the pair and subnet rules instead of only reporting the new state.
+        self.reconcile(host, &mut journal, Some(event))
     }
 }
 

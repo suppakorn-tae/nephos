@@ -204,7 +204,25 @@ impl Host for FixtureHost {
                     }
                     rows.push(entry);
                 } else {
-                    if let Some(index) = rows.iter().position(|row| row == &entry) {
+                    // `ip route del` selects by the attributes the command
+                    // names — destination, table, gateway, device and
+                    // protocol. Flags such as onlink are not part of the
+                    // selection, so a route carrying them also qualifies for
+                    // the delete.
+                    let index = if *object == "route" {
+                        rows.iter().position(|row| {
+                            ["dst", "table", "gateway", "dev", "protocol"]
+                                .into_iter()
+                                .all(|field| {
+                                    entry
+                                        .get(field)
+                                        .is_none_or(|value| row.get(field) == Some(value))
+                                })
+                        })
+                    } else {
+                        rows.iter().position(|row| row == &entry)
+                    };
+                    if let Some(index) = index {
                         rows.remove(index);
                     } else {
                         return Err(failed_command(

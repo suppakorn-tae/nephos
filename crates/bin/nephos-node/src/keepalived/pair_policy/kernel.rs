@@ -80,21 +80,48 @@ impl Entry {
     }
 
     fn can_delete(&self, rows: &[Value]) -> bool {
-        if self.kind != Kind::Rule || self.protocol != "0" {
+        if self.kind == Kind::Rule && self.protocol == "0" {
+            // Linux treats protocol 0 as a wildcard and can match extra selectors.
+            return rows
+                .iter()
+                .find(|row| {
+                    row["priority"] == self.key["priority"]
+                        && row["table"] == self.key["table"]
+                        && ["src", "srclen", "dst", "dstlen"].into_iter().all(|field| {
+                            self.key
+                                .get(field)
+                                .is_none_or(|value| value == "all" || &row[field] == value)
+                        })
+                })
+                .is_some_and(|row| self.matches(row));
+        }
+        if self.kind != Kind::Route || self.protocol != "3" {
             return true;
         }
-        // Linux treats protocol 0 as a wildcard and can match extra selectors.
+        // `ip route del` selects by destination, table, gateway, device and
+        // protocol; flags such as onlink and a metric are not part of the
+        // selection. A row sharing those selectors but carrying other
+        // identity is not verified ours, so the deletion stays ambiguous.
         rows.iter()
-            .find(|row| {
-                row["priority"] == self.key["priority"]
-                    && row["table"] == self.key["table"]
-                    && ["src", "srclen", "dst", "dstlen"].into_iter().all(|field| {
+            .filter(|row| {
+                ["dst", "table", "gateway", "dev", "protocol"]
+                    .into_iter()
+                    .all(|field| {
                         self.key
                             .get(field)
-                            .is_none_or(|value| value == "all" || &row[field] == value)
+                            .is_none_or(|value| row.get(field) == Some(value))
                     })
             })
-            .is_some_and(|row| self.matches(row))
+            .all(|row| self.matches(row) && self.verified_route(row))
+    }
+
+    /// A legacy route row this code can claim: it carries only the identity
+    /// the migration configures — no onlink or other flags, no metric.
+    fn verified_route(&self, row: &Value) -> bool {
+        row.get("flags")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+            && row.get("metric").is_none_or(Value::is_null)
     }
 
     pub(super) fn change(&self, host: &impl Host, verb: &str) -> Result<(), PairError> {
@@ -258,9 +285,14 @@ impl Inventory {
         let mut count = rows.iter().filter(|row| entry.matches(row)).count();
         while count > 0 {
             if !entry.can_delete(rows) {
-                return Err(PairError::Policy(
-                    "legacy routing rule overlaps a foreign rule".into(),
-                ));
+                let kind = if entry.kind == Kind::Rule {
+                    "rule"
+                } else {
+                    "route"
+                };
+                return Err(PairError::Policy(format!(
+                    "legacy routing {kind} overlaps a foreign {kind}"
+                )));
             }
             let deleted = entry.change(host, "del");
             let actual = entry.snapshot(host)?;
