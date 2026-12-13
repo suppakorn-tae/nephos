@@ -305,6 +305,170 @@ async fn quorum_loss_after_clone_resumes_the_test_on_the_reserved_clone() {
 }
 
 #[tokio::test]
+async fn quorum_refusing_the_start_boot_keeps_the_clone_and_reaches_full() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let build = seed_project_build(pool, Some("nas:import/disk.raw")).await;
+    let images = Fake::default();
+    let vms = crate::testboot::tests::start_refused_test_boot();
+    let config = fast_config();
+    let shared = SharedStorage {
+        node: "example-online".into(),
+        storage: "nas".into(),
+        vmid_min: config.vmid_min,
+        task_timeout: config.task_timeout,
+    };
+    // The clone lands, then Proxmox itself refuses the start request:
+    // quorum was lost after the client's precheck had passed.
+    let error = test_template(pool, &images, &vms, &shared, config.clone(), build)
+        .await
+        .unwrap_err();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        settle_error(&mut tx, build, error).await,
+        Err(Error::TestBoot(_))
+    ));
+    tx.commit().await.unwrap();
+    let vmid: i32 = sqlx::query_scalar(
+        "select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    // The build is not failed and the verified clone survives the refusal.
+    assert_eq!(build_label(pool, build).await, "pending");
+    assert!(vms.clone_started() && !vms.clone_deleted());
+
+    // Quorum returns; the next run boots the clone that is still there.
+    vms.restore_quorum();
+    // Age the checkpoint: had the clone been deleted, this run would have
+    // settled the build as failed without a boot ever completing.
+    sqlx::query(
+        "update image_builds set import_test_started_at = now() - interval '5 minutes'
+         where id = $1",
+    )
+    .bind(build)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(resume_test_boot(pool, &vms, &config, build).await.unwrap());
+    assert_eq!(build_label(pool, build).await, "full");
+    assert!(vms.clone_deleted());
+    let calls = vms.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("clone ")).count(),
+        1,
+        "the surviving clone is booted, not cloned again"
+    );
+    assert!(calls.contains(&format!("start {vmid}")));
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists (select 1 from vmids where vmid = $1)")
+            .bind(vmid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn non_quorum_refusals_of_the_start_boot_clean_up_and_settle_failed() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let build = seed_project_build(pool, Some("nas:import/disk.raw")).await;
+    let images = Fake::default();
+    let vms = crate::testboot::tests::plain_api_refusal_test_boot();
+    let config = fast_config();
+    let shared = SharedStorage {
+        node: "example-online".into(),
+        storage: "nas".into(),
+        vmid_min: config.vmid_min,
+        task_timeout: config.task_timeout,
+    };
+    // Proxmox refuses the start for a plain API error: a permanent failure,
+    // not a quorum pause, so nothing keeps the clone for a retry.
+    let error = test_template(pool, &images, &vms, &shared, config.clone(), build)
+        .await
+        .unwrap_err();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        settle_error(&mut tx, build, error).await,
+        Err(Error::TestBoot(_))
+    ));
+    tx.commit().await.unwrap();
+    let vmid: i32 = sqlx::query_scalar(
+        "select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let calls = vms.calls();
+    assert!(calls.contains(&format!("start {vmid}")));
+    assert!(vms.clone_deleted());
+    assert_eq!(build_label(pool, build).await, "pending");
+
+    // The next run finds no clone and a settled submission: the build fails
+    // instead of being retried for ever.
+    sqlx::query(
+        "update image_builds set import_test_started_at = now() - interval '5 minutes'
+         where id = $1",
+    )
+    .bind(build)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        resume_test_boot(pool, &vms, &config, build).await,
+        Err(Error::InterruptedTestBoot)
+    ));
+    assert_eq!(build_label(pool, build).await, "failed");
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists (select 1 from vmids where vmid = $1)")
+            .bind(vmid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+
+    // A 500 that is not a quorum refusal still cleans up: the message
+    // signature, not the status, decides what is kept. The project is
+    // already seeded, so this build goes under the same release.
+    let other: Uuid = sqlx::query_scalar(
+        "insert into image_builds (release_id, serial, reason, nas_volid, import_url)
+         select release_id, '2', 'manual', $1, 'https://example.com/image.qcow2'
+         from image_builds where id = $2 returning id",
+    )
+    .bind(Some("nas:import/disk-2.raw"))
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let server_error = crate::testboot::tests::server_error_test_boot();
+    let error = test_template(pool, &images, &server_error, &shared, config.clone(), other)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TestBoot(_)));
+    let other_vmid: i32 = sqlx::query_scalar(
+        "select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
+    )
+    .bind(other)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        server_error
+            .calls()
+            .contains(&format!("start {other_vmid}"))
+    );
+    assert!(server_error.clone_deleted());
+}
+
+#[tokio::test]
 async fn offline_and_maintenance_hosts_are_skipped_for_project_imports() {
     let Some((_test, db)) = fresh_db().await else {
         return;

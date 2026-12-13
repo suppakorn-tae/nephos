@@ -335,6 +335,15 @@ impl<'a> TestBoot<'a> {
                 // Leave the verified clone available for the next writable run.
                 return Err(error);
             }
+            // Proxmox can lose quorum between the client's precheck and the
+            // request, then refuse it with an API error that says so. Keep
+            // the verified clone; deleting it fails the build without a boot.
+            Err(Error::Pve(PveError::Api { status, message }))
+                if message.to_ascii_lowercase().contains("quorum")
+                    || message.to_ascii_lowercase().contains("quorate") =>
+            {
+                return Err(Error::Pve(PveError::Api { status, message }));
+            }
             outcome => outcome,
         };
         let cleaned = Self::cleanup(ops, config, req).await;

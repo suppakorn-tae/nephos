@@ -68,6 +68,14 @@ impl Plan {
     }
 }
 
+/// An API refusal, as Proxmox answers when it refuses a request itself.
+pub(super) fn api_refusal(status: u16, message: &str) -> PveError {
+    PveError::Api {
+        status,
+        message: message.to_owned(),
+    }
+}
+
 pub(crate) fn read_only_test_boot() -> impl VmOps {
     Fake::scripted(Plan {
         clone_read_only: true,
@@ -92,6 +100,29 @@ pub(crate) fn paused_after_clone() -> Fake {
     fake
 }
 
+/// The clone lands, then Proxmox itself refuses the start request: quorum
+/// was lost after the client's precheck had passed. The refusal is the real
+/// PVE cluster wording, answered with HTTP 500.
+pub(crate) fn start_refused_test_boot() -> Fake {
+    refusal_test_boot(500, "cluster not ready - no quorum?")
+}
+
+/// Proxmox refuses the start request for a plain API error, not quorum.
+pub(crate) fn plain_api_refusal_test_boot() -> Fake {
+    refusal_test_boot(400, "fake: parameter verification failed")
+}
+
+/// Proxmox answers the start with a 500 that is not a quorum refusal.
+pub(crate) fn server_error_test_boot() -> Fake {
+    refusal_test_boot(500, "fake: internal error")
+}
+
+fn refusal_test_boot(status: u16, message: &str) -> Fake {
+    let fake = Fake::scripted(Plan::default());
+    fake.observed.lock().expect("no poisoning").start_refusal = Some((status, message.to_owned()));
+    fake
+}
+
 impl Fake {
     pub(super) fn record(&self, call: impl Into<String>) {
         self.observed
@@ -110,7 +141,9 @@ impl Fake {
     }
 
     pub(crate) fn restore_quorum(&self) {
-        self.observed.lock().expect("no poisoning").read_only = false;
+        let mut o = self.observed.lock().expect("no poisoning");
+        o.read_only = false;
+        o.start_refusal = None;
     }
 
     pub(crate) fn clone_started(&self) -> bool {

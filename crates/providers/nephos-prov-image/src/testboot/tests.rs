@@ -125,6 +125,8 @@ struct Observed {
     vm_running: bool,
     clone_in_flight: bool,
     read_only: bool,
+    /// The start request is refused by Proxmox itself: status and message.
+    start_refusal: Option<(u16, String)>,
     deleted: bool,
     boot_polls: usize,
     last_command: Vec<String>,
@@ -235,6 +237,9 @@ impl VmOps for Fake {
         let mut o = self.observed.lock().expect("no poisoning");
         if !o.vm_exists {
             return Err(PveError::Config(format!("fake: no such vm {vmid}")));
+        }
+        if let Some((status, message)) = &o.start_refusal {
+            return Err(import::api_refusal(*status, message));
         }
         if !self.plan.never_runs {
             o.vm_running = true;
@@ -789,5 +794,6 @@ async fn run_keeps_the_build_pending_when_the_cleanup_fails() {
 
 mod import;
 pub(crate) use import::{
-    interrupted_test_boot, passing_test_boot, paused_after_clone, read_only_test_boot,
+    interrupted_test_boot, passing_test_boot, paused_after_clone, plain_api_refusal_test_boot,
+    read_only_test_boot, server_error_test_boot, start_refused_test_boot,
 };
