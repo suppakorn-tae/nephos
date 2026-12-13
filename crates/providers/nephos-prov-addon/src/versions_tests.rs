@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use super::*;
 use crate::{seed_builtins, tests::fresh_database};
 
-const NODE: &[u8] = br#"[
+pub(super) const NODE: &[u8] = br#"[
     {"version":"v22.10.0","lts":"Jod","files":["linux-x64"]},
     {"version":"v22.9.0","lts":"Jod","files":["linux-x64"]},
     {"version":"v23.0.0","lts":false,"files":["linux-x64"]},
@@ -29,7 +29,7 @@ const RUST: &[u8] = br#"[
     {"tag_name":"1.92.0","draft":false,"prerelease":false,"assets":[]},
     {"tag_name":"1.93.0","draft":false,"prerelease":true,"assets":[]}
 ]"#;
-const PYTHON: &[u8] = br#"[
+pub(super) const PYTHON: &[u8] = br#"[
     {"tag_name":"20251209","draft":false,"prerelease":false,"assets":[
         {"name":"cpython-3.14.2+20251209-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"},
         {"name":"cpython-3.13.11+20251209-x86_64-unknown-linux-gnu-install_only.tar.gz"},
@@ -47,21 +47,37 @@ const DOCKER_NEWEST: &[u8] = b"Package: docker-ce-cli\nVersion: 5:29.2.0-1~ubunt
 const DOCKER_OLD: &[u8] = b"Package: docker-ce\nVersion: 5:29.0.0-1~ubuntu.24.04~noble\n\n\
 Package: docker-ce-cli\nVersion: 5:29.0.0-1~ubuntu.24.04~noble\n";
 
-fn uv_catalog() -> Vec<u8> {
-    let download = |minor, patch, os| {
-        serde_json::json!({"name":"cpython", "os":os, "arch":{"family":"x86_64"},
-            "libc":"gnu", "prerelease":"", "major":3, "minor":minor, "patch":patch})
-    };
+/// One uv catalog entry in the shape uv publishes: the URL and build ID
+/// identify the exact artifact uv downloads.
+pub(super) fn uv_entry(minor: u64, patch: u64, os: &str, build: &str) -> serde_json::Value {
+    let version = format!("3.{minor}.{patch}");
     serde_json::json!({
-        "cpython-3.14.2-linux-x86_64-gnu": download(14, 2, "linux"),
-        "cpython-3.13.11-linux-x86_64-gnu": download(13, 11, "linux"),
-        "cpython-3.15.3-windows-x86_64-none": download(15, 3, "windows"),
+        "name": "cpython", "os": os,
+        "arch": {"family": "x86_64"},
+        "libc": if os == "linux" { "gnu" } else { "none" },
+        "prerelease": "", "major": 3, "minor": minor, "patch": patch,
+        "url": format!(
+            "https://github.com/astral-sh/python-build-standalone/releases/download/\
+             {build}/cpython-{version}%2B{build}-x86_64-unknown-linux-gnu-install_only.tar.gz"
+        ),
+        "sha256": "a".repeat(64),
+        "variant": null,
+        "build": build,
+    })
+}
+
+/// A catalog covering the builds of the PYTHON fixture (build 20251209).
+pub(super) fn uv_catalog() -> Vec<u8> {
+    serde_json::json!({
+        "cpython-3.14.2-linux-x86_64-gnu": uv_entry(14, 2, "linux", "20251209"),
+        "cpython-3.13.11-linux-x86_64-gnu": uv_entry(13, 11, "linux", "20251209"),
+        "cpython-3.15.3-windows-x86_64-none": uv_entry(15, 3, "windows", "20251209"),
     })
     .to_string()
     .into_bytes()
 }
 
-fn parse(
+pub(super) fn parse(
     addon: &str,
     default: &'static str,
     body: &[u8],
@@ -166,7 +182,7 @@ fn package_revisions_distinguish_other_builds_from_malformed_entries() {
     }
 }
 
-async fn snapshot(pool: &PgPool) -> Vec<(String, String, String, OffsetDateTime)> {
+pub(super) async fn snapshot(pool: &PgPool) -> Vec<(String, String, String, OffsetDateTime)> {
     sqlx::query_as(
         "SELECT a.name, v.tag, v.version, v.resolved_at FROM addon_versions v
          JOIN addons a ON a.id = v.addon_id ORDER BY a.name, v.tag COLLATE \"C\"",
@@ -176,7 +192,7 @@ async fn snapshot(pool: &PgPool) -> Vec<(String, String, String, OffsetDateTime)
     .unwrap()
 }
 
-async fn age_cache(pool: &PgPool, name: &str) {
+pub(super) async fn age_cache(pool: &PgPool, name: &str) {
     sqlx::query(
         "UPDATE addon_versions SET resolved_at = now() - interval '25 hours'
          WHERE addon_id = (SELECT id FROM addons WHERE name = $1)",
@@ -234,14 +250,14 @@ async fn populate_docker_cache(pool: &PgPool) -> Vec<u8> {
     complete
 }
 
-fn node() -> &'static Builtin {
+pub(super) fn node() -> &'static Builtin {
     BUILTINS
         .iter()
         .find(|entry| entry.default_tag == "LTS")
         .unwrap()
 }
 
-async fn node_fixture(url: String) -> Result<Vec<u8>, RefreshError> {
+pub(super) async fn node_fixture(url: String) -> Result<Vec<u8>, RefreshError> {
     assert_eq!(url, "https://nodejs.org/dist/index.json");
     Ok(NODE.to_vec())
 }
@@ -276,6 +292,8 @@ async fn due_refresh_replaces_only_the_target_and_skips_fresh_entries() {
         .unwrap();
     let current = snapshot(pool).await;
     assert_eq!(current[0], initial[0]);
+    // NODE_UPDATED is a subset that still offers newer versions, so it cannot
+    // prove the cached exact versions withdrawn: they stay installable.
     assert_eq!(
         current[1..]
             .iter()
@@ -283,6 +301,8 @@ async fn due_refresh_replaces_only_the_target_and_skips_fresh_entries() {
             .collect::<Vec<_>>(),
         [
             ("22.10.0", "22.10.0"),
+            ("22.9.0", "22.9.0"),
+            ("23.0.0", "23.0.0"),
             ("23.1.0", "23.1.0"),
             ("LTS", "22.10.0"),
             ("latest", "23.1.0")
@@ -533,7 +553,7 @@ async fn malformed_containerd_preserves_exact_versions_and_freshness() {
 }
 
 #[tokio::test]
-async fn python_refresh_bounds_release_page_and_requires_the_bundled_uv_catalog() {
+async fn python_refresh_bounds_release_page_and_resolves_the_uv_catalog() {
     let Some((_test, db)) = fresh_database().await else {
         return;
     };
@@ -543,24 +563,31 @@ async fn python_refresh_bounds_release_page_and_requires_the_bundled_uv_catalog(
         .iter()
         .find(|addon| addon.display_name == "Python (uv)")
         .unwrap();
-    let uv_tag = UV_CATALOG.split('/').nth(5).unwrap();
+    // The installer is unpinned: it installs the same latest uv that the
+    // refresh resolves the catalog from, so both can advance together.
     let manifest = Manifest::from_json(python.json).unwrap();
-    assert!(
-        manifest.scripts["ubuntu"]
-            .install
-            .contains(&format!("https://astral.sh/uv/{uv_tag}/install.sh"))
+    let install = &manifest.scripts["ubuntu"].install;
+    assert!(install.contains("https://astral.sh/uv/install.sh"));
+    assert!(!install.contains("astral.sh/uv/0."));
+    let uv_tag = "0.16.0";
+    let catalog_url = format!(
+        "https://raw.githubusercontent.com/astral-sh/uv/{uv_tag}/crates/uv-python-managed/download-metadata.json"
     );
     let feed = String::from_utf8(PYTHON.to_vec())
         .unwrap()
         .replace("3.15.0a2+", "3.15.3+");
     let requested = std::cell::RefCell::new(Vec::new());
     let fetch = |url: String| {
-        let body = match url.as_str() {
-            "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=10" => {
-                feed.as_bytes().to_vec()
-            }
-            UV_CATALOG => uv_catalog(),
-            _ => panic!("unexpected Python request {url}"),
+        let body = if url
+            == "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=10"
+        {
+            feed.as_bytes().to_vec()
+        } else if url == UV_LATEST_RELEASE {
+            format!(r#"{{"tag_name":"{uv_tag}"}}"#).into_bytes()
+        } else if url == catalog_url {
+            uv_catalog()
+        } else {
+            panic!("unexpected Python request {url}");
         };
         requested.borrow_mut().push(url);
         std::future::ready(Ok(body))
@@ -568,7 +595,7 @@ async fn python_refresh_bounds_release_page_and_requires_the_bundled_uv_catalog(
     // Seed a fresh install and check that an older refresh's unsupported
     // alias can also be repaired when the cache next becomes due.
     refresh(pool, python, fetch).await.unwrap();
-    assert_eq!(requested.borrow().len(), 2);
+    assert_eq!(requested.borrow().len(), 3);
     let seeded = snapshot(pool).await;
     assert_eq!(seeded.len(), 3);
     assert!(

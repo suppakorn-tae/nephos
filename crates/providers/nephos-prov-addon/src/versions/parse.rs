@@ -13,9 +13,25 @@ const DOCKER_SUFFIX: &str = "~ubuntu.24.04~noble";
 
 pub(super) struct Snapshot {
     pub rows: BTreeMap<String, Version>,
-    // For a verified package index or a pinned installer catalog, absence is
-    // evidence that an old alias target is no longer offered.
+    // For a verified package index or the uv catalog, absence is evidence
+    // that an old alias target is no longer offered.
     pub offered: Option<BTreeSet<Version>>,
+    // Whether the feed is an exhaustive release list (Node.js and Go publish
+    // one). Absence from it only proves withdrawal when nothing newer is
+    // offered, so a truncated response that still holds newer releases cannot
+    // remove cached rows.
+    pub exhaustive: bool,
+}
+
+impl Snapshot {
+    /// Whether source-specific completeness evidence shows upstream no longer
+    /// offers `version`.
+    pub(super) fn withdrawn(&self, rows: &BTreeMap<String, Version>, version: &Version) -> bool {
+        match &self.offered {
+            Some(offered) => !offered.contains(version),
+            None => self.exhaustive && rows.values().all(|value| value <= version),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -64,6 +80,8 @@ struct UvDownload {
     major: u64,
     minor: u64,
     patch: u64,
+    url: Option<String>,
+    build: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +108,9 @@ pub(super) fn parse(
     let mut lts = None;
     let mut versions = BTreeSet::new();
     let mut offered = None;
+    // The Go and Node.js feeds list every release; the paginated Rust feed
+    // does not.
+    let exhaustive = matches!(addon, "go" | "nodejs");
     match addon {
         "go" => json_releases(body, |release: GoRelease| {
             let filename = format!("{}.linux-amd64.tar.gz", release.version);
@@ -127,17 +148,28 @@ pub(super) fn parse(
             Ok(())
         })?,
         "python" => {
+            let mut builds: BTreeSet<(Version, String)> = BTreeSet::new();
             json_releases(body, |release: GitHubRelease| {
                 if !release.draft && !release.prerelease {
                     for asset in release.assets {
-                        versions.extend(python_version(&asset.name, &release.tag_name)?);
+                        if let Some(build) = python_version(&asset.name, &release.tag_name)? {
+                            builds.insert(build);
+                        }
                     }
                 }
                 Ok(())
             })?;
             let catalog = python_downloads(uv_catalog.ok_or(RefreshError::Unsupported)?)?;
-            versions.retain(|version| catalog.contains(version));
-            offered = Some(catalog);
+            // A release asset stands for what uv actually downloads only when
+            // the catalog offers that exact build of the version; another
+            // build of the same patch may not.
+            versions.extend(
+                builds
+                    .into_iter()
+                    .filter(|(version, build)| catalog.get(version).is_some_and(|b| b == build))
+                    .map(|(version, _)| version),
+            );
+            offered = Some(catalog.keys().cloned().collect());
         }
         "docker" | "nvidia-cuda" => {
             package_versions(addon, body, &mut versions)?;
@@ -163,7 +195,11 @@ pub(super) fn parse(
     if !rows.contains_key(default_tag) {
         return Err(RefreshError::Empty(default_tag));
     }
-    Ok(Snapshot { rows, offered })
+    Ok(Snapshot {
+        rows,
+        offered,
+        exhaustive,
+    })
 }
 
 fn strip_prefix<'a>(value: &'a str, prefix: &str) -> Result<&'a str, RefreshError> {
@@ -177,7 +213,9 @@ fn stable_version(value: &str) -> Result<Option<Version>, RefreshError> {
     Ok((version.pre.is_empty() && version.build.is_empty()).then_some(version))
 }
 
-fn python_version(name: &str, tag: &str) -> Result<Option<Version>, RefreshError> {
+/// The stable version of a Linux install asset, with the upstream build ID
+/// that identifies the exact artifact.
+fn python_version(name: &str, tag: &str) -> Result<Option<(Version, String)>, RefreshError> {
     let name = name.strip_prefix("cpython-").unwrap_or_default();
     let Some((build, flavor)) = name.rsplit_once("-x86_64-unknown-linux-gnu-install_only") else {
         return Ok(None);
@@ -185,7 +223,7 @@ fn python_version(name: &str, tag: &str) -> Result<Option<Version>, RefreshError
     if !matches!(flavor, ".tar.gz" | "_stripped.tar.gz") {
         return Ok(None);
     }
-    let (version, _) = build
+    let (version, id) = build
         .split_once('+')
         .filter(|(_, id)| *id == tag && id.len() == 8 && id.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| RefreshError::Version(build.into()))?;
@@ -197,24 +235,40 @@ fn python_version(name: &str, tag: &str) -> Result<Option<Version>, RefreshError
     if prefix.len() < version.len() && base.is_some_and(|base| Version::parse(base).is_ok()) {
         return Ok(None);
     }
-    stable_version(version)
+    stable_version(version).map(|version| version.map(|version| (version, id.to_string())))
 }
 
-fn python_downloads(body: &[u8]) -> Result<BTreeSet<Version>, RefreshError> {
+/// The versions uv can install on this platform, mapped to the build of each
+/// that uv actually downloads. An entry without a download URL or build cannot
+/// stand for an artifact and is rejected.
+fn python_downloads(body: &[u8]) -> Result<BTreeMap<Version, String>, RefreshError> {
     let downloads: BTreeMap<String, UvDownload> = serde_json::from_slice(body)?;
-    Ok(downloads
-        .into_values()
-        .filter(|d| {
-            d.name == "cpython"
-                && d.os == "linux"
-                && d.arch.family == "x86_64"
-                && d.arch.variant.is_none()
-                && d.libc == "gnu"
-                && d.prerelease.is_empty()
-                && d.variant.is_none()
-        })
-        .map(|d| Version::new(d.major, d.minor, d.patch))
-        .collect())
+    let mut catalog = BTreeMap::new();
+    for (key, download) in &downloads {
+        if !(download.name == "cpython"
+            && download.os == "linux"
+            && download.arch.family == "x86_64"
+            && download.arch.variant.is_none()
+            && download.libc == "gnu"
+            && download.prerelease.is_empty()
+            && download.variant.is_none())
+        {
+            continue;
+        }
+        if download.url.as_deref().is_none_or(str::is_empty) {
+            return Err(RefreshError::UvEntry(key.clone()));
+        }
+        let Some(build) = download.build.as_deref().filter(|build| {
+            !build.is_empty() && build.len() == 8 && build.bytes().all(|b| b.is_ascii_digit())
+        }) else {
+            return Err(RefreshError::UvEntry(key.clone()));
+        };
+        catalog.insert(
+            Version::new(download.major, download.minor, download.patch),
+            build.to_string(),
+        );
+    }
+    Ok(catalog)
 }
 
 fn apt_release(value: &str, epoch: &str, suffix: &str) -> Result<Option<Version>, RefreshError> {

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use nephos_core::addon::{Manifest, ManifestError, VersionSource};
 use semver::Version;
+use serde::Deserialize;
 use sqlx::{Connection, Either, PgConnection, PgPool, postgres::PgAdvisoryLock};
 use uuid::Uuid;
 
@@ -17,8 +18,11 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 const DOCKER_RELEASE: &str = "https://download.docker.com/linux/ubuntu/dists/noble/Release";
 const CUDA_RELEASE: &str =
     "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/Release";
-// Keep the tag in sync with the installer in manifests/python.json.
-const UV_CATALOG: &str = "https://raw.githubusercontent.com/astral-sh/uv/0.13.15/crates/uv-python-managed/download-metadata.json";
+// The Python catalog follows the latest uv release, resolved at refresh time
+// so the cached versions and the installer in manifests/python.json advance
+// together.
+const UV_LATEST_RELEASE: &str = "https://api.github.com/repos/astral-sh/uv/releases/latest";
+const UV_CATALOG_PATH: &str = "crates/uv-python-managed/download-metadata.json";
 
 #[derive(Debug, thiserror::Error)]
 enum RefreshError {
@@ -50,6 +54,10 @@ enum RefreshError {
     Lts(String),
     #[error("upstream index would roll back tag {0} from {1}")]
     AliasRollback(String, Version),
+    #[error("invalid uv release tag {0}")]
+    UvTag(String),
+    #[error("uv catalog entry {0} has no download url or build")]
+    UvEntry(String),
     #[error("package index does not match the upstream Release checksum and size")]
     PackageChecksum,
     #[error("could not parse the upstream version index: {0}")]
@@ -159,10 +167,11 @@ async fn refresh_claimed<F>(
 where
     F: Future<Output = Result<Vec<u8>, RefreshError>>,
 {
+    // Every cached row: the aliases drive the rollback guard, the exact
+    // versions tell a partial feed what it must not delete.
     let cached: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT tag, version, resolved_at > now() - interval '24 hours' AS fresh
-         FROM addon_versions WHERE addon_id = $1
-         AND (tag IN ('latest', 'stable', 'LTS') OR resolved_at > now() - interval '24 hours')",
+         FROM addon_versions WHERE addon_id = $1",
     )
     .bind(id)
     .fetch_all(&mut *connection)
@@ -174,7 +183,7 @@ where
 
     let body = fetch(url).await?;
     let uv_catalog = if name == "python" {
-        Some(fetch(UV_CATALOG.into()).await?)
+        Some(fetch(resolve_uv_catalog(&fetch).await?).await?)
     } else {
         None
     };
@@ -189,20 +198,42 @@ where
         verify_package_index(connection, &release, path, &body).await?;
     }
 
-    for (tag, value, _) in cached {
-        if let Ok(cached) = Version::parse(&value)
-            && snapshot.rows.get(&tag) < Some(&cached)
-            && snapshot
-                .offered
-                .as_ref()
-                .is_none_or(|offered| offered.contains(&cached))
+    const ALIASES: [&str; 3] = ["latest", "stable", "LTS"];
+    // An alias may only move backward when the source's completeness evidence
+    // shows the cached target is withdrawn.
+    for (tag, value, _) in &cached {
+        if !ALIASES.contains(&tag.as_str()) {
+            continue;
+        }
+        let Ok(target) = Version::parse(value) else {
+            continue;
+        };
+        if let Some(next) = snapshot.rows.get(tag)
+            && next < &target
+            && !snapshot.withdrawn(&snapshot.rows, &target)
         {
-            return Err(RefreshError::AliasRollback(tag, cached));
+            return Err(RefreshError::AliasRollback(tag.clone(), target));
         }
     }
+    // A feed without withdrawal evidence for a cached exact version cannot
+    // delete it: a partial or truncated response may still leave it
+    // installable upstream.
+    let kept: Vec<(String, Version)> = cached
+        .iter()
+        .filter(|(tag, _, _)| !ALIASES.contains(&tag.as_str()))
+        .filter_map(|(tag, value, _)| {
+            Version::parse(value)
+                .ok()
+                .map(|version| (tag.clone(), version))
+        })
+        .filter(|(tag, version)| {
+            !snapshot.rows.contains_key(tag) && !snapshot.withdrawn(&snapshot.rows, version)
+        })
+        .collect();
 
-    let (tags, values): (Vec<_>, Vec<_>) = snapshot
-        .rows
+    let mut rows = snapshot.rows;
+    rows.extend(kept);
+    let (tags, values): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .map(|(tag, version)| (tag, version.to_string()))
         .unzip();
@@ -236,6 +267,34 @@ where
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct UvLatestRelease {
+    tag_name: String,
+}
+
+/// The catalog URL of the latest stable uv release, validated as a plain
+/// three-part version so a malformed tag can never shape a request.
+async fn resolve_uv_catalog<F, Fut>(fetch: &F) -> Result<String, RefreshError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, RefreshError>>,
+{
+    let body = fetch(UV_LATEST_RELEASE.into()).await?;
+    let release: UvLatestRelease = serde_json::from_slice(&body)?;
+    let tag = release.tag_name;
+    let parts: Vec<_> = tag.split('.').collect();
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(RefreshError::UvTag(tag));
+    }
+    Ok(format!(
+        "https://raw.githubusercontent.com/astral-sh/uv/{tag}/{UV_CATALOG_PATH}"
+    ))
 }
 
 async fn parse_feed(
@@ -284,6 +343,9 @@ async fn verify_package_index(
     matches.then_some(()).ok_or(RefreshError::PackageChecksum)
 }
 
+#[cfg(test)]
+#[path = "versions/refresh_tests.rs"]
+mod refresh_tests;
 #[cfg(test)]
 #[path = "versions_tests.rs"]
 mod tests;
