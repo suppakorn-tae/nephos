@@ -2269,11 +2269,19 @@ dependencies = [
 name = "nephos-prov-addon"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "nephos-core",
  "nephos-store",
+ "reqwest 0.13.5",
+ "semver",
+ "serde",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
