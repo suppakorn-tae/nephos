@@ -499,7 +499,7 @@ releasing the VMID.
 
 The upload route takes the project image name and format in the query and streams
 the binary body into an anonymous temporary file. It shares the URL import's
-32 GiB limit, disk reserve, format checks and test-boot job. The project and image
+32 GiB ceiling, format checks and test-boot job. The project and image
 name identify the submission. A retry with the same format and digest returns
 the existing build. The API rechecks the credential and effective project role
 in the build transaction after streaming and before admitting the build.
@@ -516,11 +516,15 @@ image lives on the configured shared image storage.
 Set `NEPHOS_IMAGE_UPLOAD_STAGING_BYTES` to the logical byte budget reserved for
 pending upload objects. Allow separate PostgreSQL disk space for large-object
 overhead and WAL. Use the same budget on every API instance. An absent or
-invalid budget disables uploads. The API waits outside the connection pool
-before taking the local upload slot. A database transaction lock serializes
-budget reservations across instances. A full budget or a concurrent reservation
-returns `409` and can be retried. Project locks are acquired after copying bytes
-so membership changes and deletion can proceed during the copy.
+invalid budget disables uploads. Each API instance stages one request at a time
+and rejects competing requests before reading their bodies. Receipt and
+database admission each have a ten-minute deadline. Upload staging preserves
+temporary space for one image at the configured ceiling in addition to the
+worker's normal 512 MiB reserve.
+A database transaction lock serializes budget reservations across instances.
+A full budget or a concurrent reservation returns `409` and can be retried.
+Project locks are acquired after copying bytes so membership changes and
+deletion can proceed during the copy.
 
 The API state loads the upload budget alongside the existing URL origin.
 Project authorization accepts a transaction executor so admission can recheck

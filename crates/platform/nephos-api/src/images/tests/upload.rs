@@ -1,5 +1,6 @@
 //! Exercises accepted image uploads, mid-stream refusal and partial-file cleanup.
 
+use std::time::Duration;
 use std::{convert::Infallible, io};
 
 use axum::body::Bytes;
@@ -43,10 +44,19 @@ async fn completed_upload_is_stored_in_the_project_build_and_queued_once() {
         server.send(post(&token, &disk)),
         server.send(post(&token, &disk))
     );
+    let (response, retry) = if response.status == StatusCode::ACCEPTED {
+        (response, retry)
+    } else {
+        (retry, response)
+    };
     assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
-    assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.text);
     let image = response.json();
-    assert_eq!(retry.json(), image);
+    if retry.status == StatusCode::ACCEPTED {
+        assert_eq!(retry.json(), image);
+    } else {
+        assert_eq!(retry.status, StatusCode::CONFLICT, "{}", retry.text);
+    }
+    assert_eq!(server.send(post(&token, &disk)).await.json(), image);
     assert_eq!(image["test_result"], "pending");
     let build: Uuid = image["build_id"].as_str().unwrap().parse().unwrap();
     let (reason, format, size, bytes, oid): (_, _, _, _, sqlx::postgres::types::Oid) = sqlx::query_as::<_, (String, String, i64, Vec<u8>, _)>(
@@ -142,7 +152,7 @@ async fn upload_rechecks_write_access_after_the_body_starts_streaming() {
     let Some(server) = upload_server(Some(1024)).await else {
         return;
     };
-    let (owner, _) = signed_in(&server, "image-owner", false).await;
+    let (owner, owner_token) = signed_in(&server, "image-owner", false).await;
     let (member, token) = signed_in(&server, "image-member", false).await;
     let project =
         nephos_store::projects::create_project(server.pool(), "images", None, owner.id, None)
@@ -175,6 +185,11 @@ async fn upload_rechecks_write_access_after_the_body_starts_streaming() {
             .await
             .unwrap()
             .unwrap();
+        let busy = Body::from_stream(stream::poll_fn::<Result<Bytes, Infallible>, _>(|_| {
+            panic!("polled a competing upload while the staging slot was held")
+        }));
+        let busy = server.send(upload_request(&url, &owner_token, busy)).await;
+        assert_eq!(busy.status, StatusCode::CONFLICT, "{}", busy.text);
         nephos_store::projects::change_member_role(server.pool(), project.id, member.id, "viewer")
             .await
             .unwrap();
@@ -244,10 +259,16 @@ async fn over_limit_stops_reading_mid_stream_and_removes_partial_file() {
         Ok(Bytes::from_static(b"5")),
     ])
     .chain(stream::poll_fn(|_| panic!("polled past the size ceiling")));
-    let response = receive_upload("raw", Body::from_stream(stream), 4, directory.path())
-        .await
-        .err()
-        .expect("413 response");
+    let response = receive_upload(
+        "raw",
+        Body::from_stream(stream),
+        4,
+        directory.path(),
+        Duration::from_secs(5),
+    )
+    .await
+    .err()
+    .expect("413 response");
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(directory.path().read_dir().unwrap().next().is_none());
 }
@@ -259,10 +280,35 @@ async fn failed_body_removes_partial_file() {
         Ok(Bytes::from_static(b"partial image")),
         Err(io::Error::from(io::ErrorKind::ConnectionReset)),
     ]);
-    let response = receive_upload("raw", Body::from_stream(stream), 32, directory.path())
-        .await
-        .err()
-        .expect("400 response");
+    let response = receive_upload(
+        "raw",
+        Body::from_stream(stream),
+        32,
+        directory.path(),
+        Duration::from_secs(5),
+    )
+    .await
+    .err()
+    .expect("400 response");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(directory.path().read_dir().unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn stalled_body_times_out_and_removes_partial_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let stream = stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"partial image")) })
+        .chain(stream::pending());
+    let response = receive_upload(
+        "raw",
+        Body::from_stream(stream),
+        32,
+        directory.path(),
+        Duration::from_millis(100),
+    )
+    .await
+    .err()
+    .expect("408 response");
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     assert!(directory.path().read_dir().unwrap().next().is_none());
 }

@@ -24,7 +24,7 @@ async fn stored_upload_resumes_transfer_and_is_unlinked_with_its_build() {
     let upload = StagedUpload::receive(
         "raw",
         stream::iter([Ok(bytes)]),
-        MAX_SOURCE_BYTES,
+        bytes.len() as u64,
         directory.path(),
     )
     .await

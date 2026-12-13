@@ -1,6 +1,7 @@
 //! Accepts a streamed disk image for the project image build queue.
 
 use std::path::Path as FsPath;
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -12,7 +13,6 @@ use axum::{
 use futures::TryStreamExt;
 use nephos_prov_image::import::{Error as ImportError, MAX_SOURCE_BYTES, StagedUpload};
 use serde::Deserialize;
-use tokio::sync::Semaphore;
 use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type};
 use uuid::Uuid;
 
@@ -24,7 +24,8 @@ use crate::{
 use super::project::{ProjectImage, Submission, authorize_submission, submit};
 
 pub(super) const PROJECT_IMAGE_UPLOAD: &str = "/api/projects/{project_id}/images/upload";
-static ADMISSION: Semaphore = Semaphore::const_new(1);
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(600);
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Project image metadata supplied alongside the raw image body.
 #[derive(Deserialize)]
@@ -61,6 +62,7 @@ impl utoipa::PartialSchema for UploadBody {
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Project write access required", body = ErrorView),
         (status = 404, description = "Project not found", body = ErrorView),
+        (status = 408, description = "Image receipt or admission timed out", body = ErrorView),
         (status = 409, description = "Name already in use, project is deleting, or upload staging is busy or full", body = ErrorView),
         (status = 413, description = "Image exceeds the upload limit", body = ErrorView),
         (status = 415, description = "Expected application/octet-stream", body = ErrorView),
@@ -96,21 +98,32 @@ pub async fn upload_project_image(
         )
     })?;
     let limit = MAX_SOURCE_BYTES.min(budget as u64);
-    let upload = receive_upload(&query.format, body, limit, &std::env::temp_dir()).await?;
-    // Wait outside the pool so each API process can use only one database
-    // connection at a time to copy uploads.
-    let _permit = ADMISSION
-        .acquire()
-        .await
-        .map_err(|error| Error::Internal(error.to_string()).into_response())?;
-    let image = submit(
-        pool,
-        &caller,
-        project,
-        &query.name,
-        Submission::Upload { upload, budget },
+    // Limit staged files and database copies without waiting for a slot while
+    // holding either a file or a connection.
+    let _permit =
+        state.image_import.upload_slot.try_acquire().map_err(|_| {
+            Error::Conflict("image upload staging is busy, try again").into_response()
+        })?;
+    let upload = receive_upload(
+        &query.format,
+        body,
+        limit,
+        &std::env::temp_dir(),
+        RECEIVE_TIMEOUT,
+    )
+    .await?;
+    let image = tokio::time::timeout(
+        ADMISSION_TIMEOUT,
+        submit(
+            pool,
+            &caller,
+            project,
+            &query.name,
+            Submission::Upload { upload, budget },
+        ),
     )
     .await
+    .map_err(|_| upload_response(StatusCode::REQUEST_TIMEOUT, "image admission timed out"))?
     .map_err(IntoResponse::into_response)?;
     Ok((StatusCode::ACCEPTED, Json(image)))
 }
@@ -120,23 +133,28 @@ pub(super) async fn receive_upload(
     body: Body,
     limit: u64,
     directory: &FsPath,
+    deadline: Duration,
 ) -> Result<StagedUpload, Response> {
     let stream = body.into_data_stream().map_err(|_| ImportError::UploadBody);
-    StagedUpload::receive(format, stream, limit, directory)
-        .await
-        .map_err(|error| match error {
-            ImportError::SizeLimit => upload_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "the project image exceeds the upload limit",
-            ),
-            ImportError::InvalidSource => {
-                Error::BadRequest("send a valid qcow2, raw, img or ova image").into_response()
-            }
-            ImportError::UploadBody => {
-                Error::BadRequest("the upload body could not be read").into_response()
-            }
-            other => Error::Internal(other.to_string()).into_response(),
-        })
+    tokio::time::timeout(
+        deadline,
+        StagedUpload::receive(format, stream, limit, directory),
+    )
+    .await
+    .map_err(|_| upload_response(StatusCode::REQUEST_TIMEOUT, "image receipt timed out"))?
+    .map_err(|error| match error {
+        ImportError::SizeLimit => upload_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the project image exceeds the upload limit",
+        ),
+        ImportError::InvalidSource => {
+            Error::BadRequest("send a valid qcow2, raw, img or ova image").into_response()
+        }
+        ImportError::UploadBody => {
+            Error::BadRequest("the upload body could not be read").into_response()
+        }
+        other => Error::Internal(other.to_string()).into_response(),
+    })
 }
 
 fn upload_response(status: StatusCode, message: &str) -> Response {

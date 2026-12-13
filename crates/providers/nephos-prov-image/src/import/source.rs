@@ -16,7 +16,7 @@ use super::{Error, TASK_TIMEOUT, format};
 
 /// Maximum size of a project image source, in bytes.
 pub const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
-const TEMP_SPACE_RESERVE: u64 = 512 * 1024 * 1024;
+pub(super) const TEMP_SPACE_RESERVE: u64 = 512 * 1024 * 1024;
 
 /// A validated import source and its required SHA-256 digest.
 pub struct Source {
@@ -134,6 +134,7 @@ impl Source {
             response.bytes_stream().map_err(Error::from),
             file,
             self.max_bytes,
+            TEMP_SPACE_RESERVE,
             &std::env::temp_dir(),
         )
         .await
@@ -161,6 +162,7 @@ pub(super) async fn stage_stream(
     stream: impl TryStream<Ok = impl AsRef<[u8]>, Error = Error>,
     file: &mut File,
     max_bytes: u64,
+    reserve_bytes: u64,
     directory: &std::path::Path,
 ) -> Result<(u64, String), Error> {
     let mut digest = Sha256::new();
@@ -173,9 +175,7 @@ pub(super) async fn stage_stream(
         if size > max_bytes {
             return Err(Error::SizeLimit);
         }
-        reservation
-            .reserve(size, TEMP_SPACE_RESERVE, directory)
-            .await?;
+        reservation.reserve(size, reserve_bytes, directory).await?;
         digest.update(bytes);
         file.write_all(bytes).await?;
     }

@@ -23,6 +23,7 @@ mod tests;
 pub(crate) struct ImportSettings {
     origin: Option<reqwest::Url>,
     upload_budget: Option<i64>,
+    upload_slot: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl ImportSettings {
@@ -33,6 +34,7 @@ impl ImportSettings {
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .filter(|bytes| *bytes > 0),
+            upload_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }

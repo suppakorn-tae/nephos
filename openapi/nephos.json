@@ -8404,6 +8404,16 @@
               }
             }
           },
+          "408": {
+            "description": "Image receipt or admission timed out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Name already in use, project is deleting, or upload staging is busy or full",
             "content": {

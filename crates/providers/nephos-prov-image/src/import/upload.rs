@@ -14,7 +14,7 @@ use crate::download::{Checksum, ChecksumAlgorithm};
 
 use super::{
     Error, format,
-    source::{MAX_SOURCE_BYTES, image_format, stage_stream},
+    source::{MAX_SOURCE_BYTES, TEMP_SPACE_RESERVE, image_format, stage_stream},
     transfer::{TransferSource, filename},
 };
 
@@ -38,10 +38,15 @@ impl StagedUpload {
     ) -> Result<Self, Error> {
         let format = image_format(image_type).ok_or(Error::InvalidSource)?;
         let mut file = File::from_std(tempfile::tempfile_in(directory)?);
+        let max_bytes = max_bytes.min(MAX_SOURCE_BYTES);
+        // The worker may use the same filesystem to stage a pending upload.
+        // Keep room for an image at the configured ceiling in addition to
+        // the normal filesystem reserve for processes using this directory.
         let (size, digest) = stage_stream(
             stream,
             &mut file,
-            max_bytes.min(MAX_SOURCE_BYTES),
+            max_bytes,
+            TEMP_SPACE_RESERVE + max_bytes,
             directory,
         )
         .await?;
@@ -131,8 +136,14 @@ impl TransferSource for StoredUpload {
         });
         let directory = std::env::temp_dir();
         let mut file = File::from_std(tempfile::tempfile_in(&directory)?);
-        let (actual, digest) =
-            stage_stream(stream, &mut file, MAX_SOURCE_BYTES, &directory).await?;
+        let (actual, digest) = stage_stream(
+            stream,
+            &mut file,
+            MAX_SOURCE_BYTES,
+            TEMP_SPACE_RESERVE,
+            &directory,
+        )
+        .await?;
         if actual != size || digest != self.checksum.hex() {
             return Err(Error::InvalidSource);
         }
