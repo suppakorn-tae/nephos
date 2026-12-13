@@ -162,7 +162,8 @@ pub async fn reset_host(
     // `id` is the primary key, so 0 rows affected means no such host: 404. An
     // already-reset host still matches (1 row), so a second reset is 204.
     let updated = sqlx::query(
-        "update hosts set agent_cert_fingerprint = null, agent_seen_at = null where id = $1",
+        "update hosts set agent_cert_fingerprint = null, agent_seen_at = null, \
+         agent_vpc_firewall = false where id = $1",
     )
     .bind(id)
     .execute(&mut *tx)

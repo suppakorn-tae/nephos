@@ -1,7 +1,16 @@
 //! End-to-end tests of the VPC firewall routes (issue #372), through the real
 //! router and a real database with the network spec stores wired.
 
-use axum::http::StatusCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::http::{Method, StatusCode, Uri};
+use axum::{Json, Router};
+use nephos_engine::operations::{Registry, adapter::TypedProvider};
+use nephos_engine::queue::Queue;
+use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
+use nephos_prov_vpc::{VpcCtx, VpcProvider, VpcStatus};
+use pve_client::{Config, PveClient};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -140,6 +149,105 @@ async fn put_replaces_both_and_bumps_generation() {
     .await
     .expect("reconcile job");
     assert_eq!(job_op, op_id);
+}
+
+#[tokio::test]
+async fn identical_put_does_not_reconcile_a_ready_vpc() {
+    let Some(server) = TestServer::start_net().await else {
+        return;
+    };
+    let (_o, owner) = signed_in(&server, "owner", false).await;
+    let p = project(&server, &owner).await;
+    let vpc = create_vpc(&server, &owner, p, "net").await;
+    let pool = server.pool();
+    let (zone, vni): (String, i32) =
+        sqlx::query_as("select sdn_zone, vrf_vni from vpcs where id = $1")
+            .bind(vpc)
+            .fetch_one(pool)
+            .await
+            .expect("VPC allocation");
+
+    // Simulate completed provisioning and drain the setup jobs in this test database.
+    let status = VpcStatus {
+        sdn_zone: Some(zone.clone()),
+        vrf_vni: Some(vni),
+        ready: true,
+        gateway_id: Some(Uuid::now_v7()),
+        ..VpcStatus::default()
+    };
+    sqlx::query(
+        "update resources set phase = 'ready', observed_generation = generation, \
+         spec = jsonb_build_object('name', name), status = $2 where id = $1",
+    )
+    .bind(vpc)
+    .bind(serde_json::to_value(status).expect("VPC status"))
+    .execute(pool)
+    .await
+    .expect("mark VPC ready");
+    sqlx::query("delete from jobs")
+        .execute(pool)
+        .await
+        .expect("clear setup jobs");
+
+    let (pve, requests) = mock_proxmox(&zone, vni).await;
+    let mut registry = Registry::new();
+    registry.register(Box::new(TypedProvider::new(
+        VpcProvider,
+        VpcCtx {
+            sdn: Box::new(pve),
+            pool: Some(pool.clone()),
+            secrets: None,
+        },
+    )));
+    let worker = Reconciler::new(pool.clone(), Queue::new(pool), registry);
+    let path = firewall_path(p, vpc);
+    let rules = json!({"inbound": [
+        {"action": "accept", "protocol": "tcp", "peer": "10.10.40.1/24", "ports": "22"}
+    ]});
+    let first = put_json(&server, &path, rules.clone(), Some(&owner)).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(
+        worker.run_once().await.unwrap(),
+        Some(ReconcileOutcome::Current)
+    );
+    let before = requests.load(Ordering::Relaxed);
+    assert!(
+        before > 0,
+        "the changed PUT should reach the mock Proxmox server"
+    );
+
+    let second = put_json(&server, &path, rules, Some(&owner)).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_eq!(second.json(), first.json());
+    let outcome = worker.run_once().await.unwrap();
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        before,
+        "unchanged PUT sent Proxmox requests"
+    );
+    assert_eq!(outcome, None, "unchanged PUT queued a reconcile");
+}
+
+async fn mock_proxmox(zone: &str, vni: i32) -> (PveClient, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let zones = json!({"data": [{"zone": zone, "type": "evpn", "vrf-vxlan": vni}]});
+    let app = Router::new().fallback(move |method: Method, uri: Uri| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        let zones = zones.clone();
+        async move {
+            if method == Method::GET && uri.path() == "/api2/json/cluster/sdn/zones" {
+                (StatusCode::OK, Json(zones))
+            } else {
+                (StatusCode::NOT_IMPLEMENTED, Json(json!(null)))
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = Config::new(&url, "nephos@pve!panel", "test-secret").unwrap();
+    (PveClient::new(config).unwrap(), requests)
 }
 
 #[tokio::test]

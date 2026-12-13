@@ -2,10 +2,8 @@
 //!
 //! `GET` and `PUT /api/projects/{id}/vpcs/{vpc_id}/firewall`. Any project
 //! member (viewer and above) reads the ordered rules of both directions; a
-//! member with write permission replaces both in one transaction that also
-//! bumps the VPC's generation and queues a reconcile job, so the provider
-//! converges within ten seconds (FW-03). Applying the rules in Proxmox is out
-//! of scope; this stores the intent.
+//! member with write permission replaces both in one transaction. A changed
+//! rule list bumps the VPC's generation and queues a reconcile job (FW-03).
 
 use axum::Json;
 use axum::Router;
@@ -362,30 +360,31 @@ pub async fn put_firewall(
         .await
         .map_err(Error::from)?;
     let name = lock_vpc_in_project(&mut tx, project, vpc_id).await?;
-    store::replace_both(&mut tx, vpc_id, &inbound, &outbound).await?;
-    let generation = sqlx::query_scalar::<_, i64>(
-        "update resources set generation = generation + 1, \
-         phase = case when phase = 'pending' then phase else 'updating' end \
-         where id = $1 returning generation",
-    )
-    .bind(vpc_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let operation_id = sqlx::query_scalar::<_, Uuid>(
-        "insert into operations (project_id, resource_id, resource_kind, resource_name, \
-         action, actor_id, target_generation) values ($1, $2, $3, $4, $5, $6, $7) \
-         returning id",
-    )
-    .bind(project)
-    .bind(vpc_id)
-    .bind("vpc")
-    .bind(&name)
-    .bind("update")
-    .bind(caller.id())
-    .bind(generation)
-    .fetch_one(&mut *tx)
-    .await?;
-    nephos_engine::reconcile::request_reconcile(&mut tx, vpc_id, operation_id).await?;
+    if store::replace_both(&mut tx, vpc_id, &inbound, &outbound).await? {
+        let generation = sqlx::query_scalar::<_, i64>(
+            "update resources set generation = generation + 1, \
+             phase = case when phase = 'pending' then phase else 'updating' end \
+             where id = $1 returning generation",
+        )
+        .bind(vpc_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let operation_id = sqlx::query_scalar::<_, Uuid>(
+            "insert into operations (project_id, resource_id, resource_kind, resource_name, \
+             action, actor_id, target_generation) values ($1, $2, $3, $4, $5, $6, $7) \
+             returning id",
+        )
+        .bind(project)
+        .bind(vpc_id)
+        .bind("vpc")
+        .bind(&name)
+        .bind("update")
+        .bind(caller.id())
+        .bind(generation)
+        .fetch_one(&mut *tx)
+        .await?;
+        nephos_engine::reconcile::request_reconcile(&mut tx, vpc_id, operation_id).await?;
+    }
     tx.commit().await?;
     let firewall = store::get(pool, vpc_id).await?;
     Ok(Json(to_view(&firewall)))

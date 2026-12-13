@@ -25,7 +25,7 @@ use axum::routing::{get, post};
 use nephos_core::ResourceId;
 use nephos_proto::{
     AgentReport, DesiredHostConfig, EnrolmentRequest, EnrolmentResponse, PROTOCOL_VERSION,
-    VrrpState,
+    VPC_FIREWALL_VERSION, VrrpState,
 };
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -119,7 +119,7 @@ impl From<sqlx::Error> for AgentError {
 }
 
 /// The host a verified client certificate belongs to.
-struct AgentHost(Uuid);
+struct AgentHost(Uuid, String);
 
 impl FromRequestParts<AppState> for AgentHost {
     type Rejection = AgentError;
@@ -140,13 +140,15 @@ impl FromRequestParts<AppState> for AgentHost {
                 .bind(&fingerprint.0)
                 .fetch_optional(state.db().pool())
                 .await?;
-        id.map(Self).ok_or(AgentError::Unauthenticated)
+        id.map(|id| Self(id, fingerprint.0.clone()))
+            .ok_or(AgentError::Unauthenticated)
     }
 }
 
 mod admin;
 mod ca;
 mod ca_store;
+mod firewalls;
 pub(crate) mod gateways;
 pub mod mtls;
 
@@ -256,21 +258,22 @@ fn already_enrolled(error: sqlx::Error) -> AgentError {
 
 async fn config(
     State(state): State<AppState>,
-    AgentHost(host_id): AgentHost,
+    AgentHost(host_id, fingerprint): AgentHost,
 ) -> Result<Json<DesiredHostConfig>, AgentError> {
-    let version: i64 = sqlx::query_scalar("select config_version from hosts where id = $1")
-        .bind(host_id)
-        .fetch_one(state.db().pool())
-        .await?;
+    let pool = state.db().pool();
     sqlx::query("update hosts set agent_seen_at = now() where id = $1")
         .bind(host_id)
-        .execute(state.db().pool())
+        .execute(pool)
         .await?;
+    let (version, vpc_firewalls) = firewalls::desired(pool, host_id, &fingerprint).await?;
     // The per-host sections are filled in by the network providers as they land; a host
     // with nothing assigned gets the complete, empty config (empty means "none of these").
     let config = DesiredHostConfig {
-        // Keep serving 1.0 until #722 rolls out firewall snapshots to upgraded nodes.
-        protocol_version: nephos_proto::ProtocolVersion::new(1, 0),
+        protocol_version: if vpc_firewalls.is_some() {
+            VPC_FIREWALL_VERSION
+        } else {
+            nephos_proto::ProtocolVersion::new(1, 0)
+        },
         host_id: ResourceId::from_uuid(host_id),
         version: u64::try_from(version).unwrap_or_default(),
         nat_rules: Vec::new(),
@@ -278,7 +281,7 @@ async fn config(
         keepalived_instances: Vec::new(),
         gateways: gateways::gateways_for_host(&state, host_id).await?,
         arp_probes: Vec::new(),
-        vpc_firewalls: None,
+        vpc_firewalls,
         agent_release: None,
     };
     // A config that does not validate must not reach an agent: it keeps its last
@@ -291,7 +294,7 @@ async fn config(
 
 async fn report(
     State(state): State<AppState>,
-    AgentHost(host_id): AgentHost,
+    AgentHost(host_id, fingerprint): AgentHost,
     body: Bytes,
 ) -> Result<StatusCode, AgentError> {
     let report: AgentReport = nephos_proto::decode(&body, PROTOCOL_VERSION)
@@ -320,18 +323,27 @@ async fn report(
     let applied = i64::try_from(report.applied_version)
         .map_err(|_| AgentError::BadRequest("applied_version is out of range".into()))?;
     let vrrp = summarise_vrrp(&report);
-    // The applied version can never exceed the version the panel wrote (schema check).
-    sqlx::query(
+    // The first 1.1 configuration needs its own revision so the report for
+    // the preceding 1.0 configuration cannot acknowledge it.
+    let supports_firewall = !VPC_FIREWALL_VERSION.is_newer_than(report.protocol_version);
+    let updated = sqlx::query(
         "update hosts set applied_version = least($2, config_version), \
-         vrrp_state = coalesce($3, vrrp_state), agent_version = $4, agent_seen_at = now() \
-         where id = $1",
+         vrrp_state = coalesce($3, vrrp_state), agent_version = $4, agent_seen_at = now(),
+         config_version = config_version + (not agent_vpc_firewall and $5)::int,
+         agent_vpc_firewall = $5
+         where id = $1 and agent_cert_fingerprint = $6",
     )
     .bind(host_id)
     .bind(applied)
     .bind(vrrp)
     .bind(agent_version)
+    .bind(supports_firewall)
+    .bind(fingerprint)
     .execute(state.db().pool())
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AgentError::Unauthenticated);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
