@@ -1,8 +1,14 @@
 //! Checks QCOW2 metadata tables and their on-disk reference counts.
 
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    io,
+};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const COPIED: u64 = 1 << 63;
@@ -10,6 +16,9 @@ const COMPRESSED: u64 = 1 << 62;
 const COMPRESSION_TYPE: u64 = 1 << 3;
 const MAX_L1_ENTRIES: u64 = 32 * 1024 * 1024 / 8;
 const MAX_REFCOUNT_BYTES: u64 = 8 * 1024 * 1024;
+// Bound each reference map independently of the source length or virtual size.
+// A 32 GiB image with 64 KiB clusters needs at most half this many host clusters.
+const MAX_CLUSTER_ENTRIES: usize = 1 << 20;
 
 pub(super) async fn validate(
     reader: &mut (impl AsyncRead + AsyncSeek + Unpin),
@@ -114,6 +123,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                 self.reserve(&mut metadata, offset, self.cluster)?;
             }
         }
+        valid(metadata.len() + l2.len() <= MAX_CLUSTER_ENTRIES)?;
         for (&offset, &(references, copied)) in &l2 {
             valid(copied.is_none_or(|copied| copied == (references == 1)))?;
             valid(metadata.insert(offset / self.cluster, references).is_none())?;
@@ -123,6 +133,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
             self.l2(offset, l2_entry_size, version, &metadata, &mut data, table)
                 .await?;
         }
+        valid(metadata.len() + data.len() <= MAX_CLUSTER_ENTRIES)?;
         for (cluster, (references, copied)) in data {
             valid(copied.is_none_or(|copied| copied == (references == 1)))?;
             metadata.insert(cluster, references);
@@ -152,7 +163,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                 }
                 let offset = entry & OFFSET_MASK;
                 valid(entry & !(OFFSET_MASK | COPIED) == 0 && self.fits_cluster(offset))?;
-                let (count, copied) = l2.entry(offset).or_default();
+                let (count, copied) = track(l2, offset)?;
                 *count += 1;
                 if active {
                     *copied = Some(entry & COPIED != 0);
@@ -267,7 +278,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                         && metadata.range(clusters.clone()).next().is_none(),
                 )?;
                 for cluster in clusters {
-                    data.entry(cluster).or_default().0 += references;
+                    track(data, cluster)?.0 += references;
                 }
             } else {
                 let data_offset = value & OFFSET_MASK;
@@ -276,7 +287,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                 if data_offset != 0 {
                     let cluster = data_offset / self.cluster;
                     valid(self.fits_cluster(data_offset) && !metadata.contains_key(&cluster))?;
-                    let (count, copied) = data.entry(cluster).or_default();
+                    let (count, copied) = track(data, cluster)?;
                     *count += references;
                     if active.is_some() {
                         let flag = value & COPIED != 0;
@@ -339,7 +350,9 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                 && size <= self.len.saturating_sub(offset),
         )?;
         let first = offset / self.cluster;
-        for cluster in first..first + size.div_ceil(self.cluster) {
+        let count = size.div_ceil(self.cluster);
+        valid(count <= (MAX_CLUSTER_ENTRIES - metadata.len()) as u64)?;
+        for cluster in first..first + count {
             valid(metadata.insert(cluster, 1).is_none())?;
         }
         Ok(())
@@ -361,6 +374,13 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
         self.reader.read_exact(bytes).await?;
         Ok(())
     }
+}
+
+fn track<V: Default>(map: &mut BTreeMap<u64, V>, key: u64) -> io::Result<&mut V> {
+    let has_room = map.len() < MAX_CLUSTER_ENTRIES;
+    let entry = map.entry(key);
+    valid(has_room || matches!(entry, Entry::Occupied(_)))?;
+    Ok(entry.or_default())
 }
 
 fn be(bytes: &[u8]) -> u64 {

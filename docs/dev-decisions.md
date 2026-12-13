@@ -501,7 +501,9 @@ The upload route takes the project image name and format in the query and stream
 the binary body into an anonymous temporary file. It shares the URL import's
 32 GiB ceiling, format checks and test-boot job. The project and image
 name identify the submission. A retry with the same format and digest returns
-the existing build. The API rechecks the credential and effective project role
+the existing build. QCOW2 validation caps its cluster-reference maps, including
+for QCOW2 disks inside OVAs. Images that exceed the budget fail format validation.
+The API rechecks the credential and effective project role
 in the build transaction after streaming and before admitting the build.
 
 The build stores the format and a private PostgreSQL large object reference while

@@ -6,7 +6,10 @@ use std::time::Duration;
 use axum::{
     Json,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -72,11 +75,16 @@ impl utoipa::PartialSchema for UploadBody {
 pub async fn upload_project_image(
     State(state): State<AppState>,
     caller: Caller,
-    Path(project): Path<Uuid>,
-    Query(query): Query<UploadQuery>,
+    project: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<ProjectImage>), Response> {
+    let Path(project) =
+        project.map_err(|_| Error::BadRequest("project_id must be a UUID").into_response())?;
+    let Query(query) = query.map_err(|_| {
+        Error::BadRequest("provide the image name and format as query parameters").into_response()
+    })?;
     let pool = state.db().pool();
     authorize_submission(pool, &caller, project, &query.name)
         .await

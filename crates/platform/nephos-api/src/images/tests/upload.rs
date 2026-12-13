@@ -148,6 +148,35 @@ fn upload_request(path: &str, token: &str, body: Body) -> Request<Body> {
 }
 
 #[tokio::test]
+async fn invalid_upload_parameters_return_json_error_views() {
+    let Some(server) = upload_server(Some(1024)).await else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "image-owner", false).await;
+    for (path, message) in [
+        (
+            format!("/api/projects/{}/images/upload?format=raw", Uuid::now_v7()),
+            "provide the image name and format as query parameters",
+        ),
+        (
+            "/api/projects/not-a-uuid/images/upload?name=image&format=raw".to_owned(),
+            "project_id must be a UUID",
+        ),
+    ] {
+        let response = server
+            .send(upload_request(&path, &token, Body::empty()))
+            .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            response.headers[header::CONTENT_TYPE],
+            "application/json",
+            "{path}"
+        );
+        assert_eq!(response.json(), json!({"error": message}), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn upload_rechecks_write_access_after_the_body_starts_streaming() {
     let Some(server) = upload_server(Some(1024)).await else {
         return;
@@ -254,11 +283,13 @@ async fn upload_budget_accounts_for_pending_builds_and_recovers_after_settlement
 #[tokio::test]
 async fn over_limit_stops_reading_mid_stream_and_removes_partial_file() {
     let directory = tempfile::tempdir().unwrap();
-    let stream = stream::iter([
-        Ok::<_, Infallible>(Bytes::from_static(b"1234")),
-        Ok(Bytes::from_static(b"5")),
-    ])
-    .chain(stream::poll_fn(|_| panic!("polled past the size ceiling")));
+    let path = directory.path().to_owned();
+    let stream = stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"1234"))])
+        .chain(stream::once(async move {
+            assert!(staged_descriptors(&path) > 0);
+            Ok(Bytes::from_static(b"5"))
+        }))
+        .chain(stream::poll_fn(|_| panic!("polled past the size ceiling")));
     let response = receive_upload(
         "raw",
         Body::from_stream(stream),
@@ -270,16 +301,18 @@ async fn over_limit_stops_reading_mid_stream_and_removes_partial_file() {
     .err()
     .expect("413 response");
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(directory.path().read_dir().unwrap().next().is_none());
+    assert_staged_file_released(directory.path()).await;
 }
 
 #[tokio::test]
 async fn failed_body_removes_partial_file() {
     let directory = tempfile::tempdir().unwrap();
-    let stream = stream::iter([
-        Ok(Bytes::from_static(b"partial image")),
-        Err(io::Error::from(io::ErrorKind::ConnectionReset)),
-    ]);
+    let path = directory.path().to_owned();
+    let stream =
+        stream::iter([Ok(Bytes::from_static(b"partial image"))]).chain(stream::once(async move {
+            assert!(staged_descriptors(&path) > 0);
+            Err(io::Error::from(io::ErrorKind::ConnectionReset))
+        }));
     let response = receive_upload(
         "raw",
         Body::from_stream(stream),
@@ -291,24 +324,56 @@ async fn failed_body_removes_partial_file() {
     .err()
     .expect("400 response");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(directory.path().read_dir().unwrap().next().is_none());
+    assert_staged_file_released(directory.path()).await;
 }
 
 #[tokio::test]
 async fn stalled_body_times_out_and_removes_partial_file() {
     let directory = tempfile::tempdir().unwrap();
-    let stream = stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"partial image")) })
-        .chain(stream::pending());
+    let path = directory.path().to_owned();
+    let (stalled, mut observed_stall) = tokio::sync::oneshot::channel();
+    let stream = stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"partial image"))]).chain(
+        stream::once(async move {
+            assert!(staged_descriptors(&path) > 0);
+            stalled.send(()).unwrap();
+            std::future::pending().await
+        }),
+    );
     let response = receive_upload(
         "raw",
         Body::from_stream(stream),
         32,
         directory.path(),
-        Duration::from_millis(100),
+        Duration::from_secs(1),
     )
     .await
     .err()
     .expect("408 response");
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-    assert!(directory.path().read_dir().unwrap().next().is_none());
+    observed_stall.try_recv().unwrap();
+    assert_staged_file_released(directory.path()).await;
+}
+
+async fn assert_staged_file_released(directory: &std::path::Path) {
+    // A background Tokio file write may finish after the response is returned.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while staged_descriptors(directory) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the staged image still has an open descriptor");
+    assert!(directory.read_dir().unwrap().next().is_none());
+}
+
+fn staged_descriptors(directory: &std::path::Path) -> usize {
+    // The kernel still reports the unlinked file under this test's private
+    // directory. Ignore concurrent tests and descriptors closed during the walk.
+    let directory = directory.canonicalize().unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter_map(|path| path.read_link().ok())
+        .filter(|target| target.parent() == Some(directory.as_path()))
+        .count()
 }
