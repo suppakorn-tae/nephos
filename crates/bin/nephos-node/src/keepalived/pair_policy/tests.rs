@@ -3,7 +3,9 @@
 use std::fs;
 use std::sync::{Arc, Mutex};
 
-use nephos_proto::{ConfigSection, DesiredHostConfig, KeepalivedInstance, NatRule};
+use nephos_proto::{
+    ConfigSection, DesiredHostConfig, KeepalivedInstance, NatRule, PAIR_ROUTING_VERSION,
+};
 use serde_json::{Value, json};
 
 use super::super::KeepalivedPlane;
@@ -193,6 +195,8 @@ fn route(args: &[&str]) -> Value {
 
 fn config() -> DesiredHostConfig {
     let mut config = empty_config();
+    config.protocol_version = PAIR_ROUTING_VERSION;
+    config.vpc_firewalls = Some(Vec::new());
     for (n, name) in [(1, "pool-a"), (2, "pool-b")] {
         let vip = format!("10.10.40.10{n}");
         config.nat_rules.push(
@@ -235,8 +239,6 @@ impl Lab {
     fn new() -> Self {
         let host = FixtureHost::default();
         let mut kernel = host.0.lock().unwrap();
-        kernel.addresses = vec![json!({"ifname":"vmbr0.40",
-            "addr_info":[{"local":"10.10.40.101"},{"local":"10.10.40.102"}]})];
         kernel
             .routes
             .push(json!({"type":"1","dst":"default","table":"98","protocol":"3"}));
@@ -273,6 +275,12 @@ impl Lab {
         Runtime::new(&self.dir.path().join("vrrp")).event(&self.host, instance, state)
     }
 
+    fn hold_vips(&self, vips: &[&str]) {
+        let addresses: Vec<_> = vips.iter().map(|vip| json!({"local": vip})).collect();
+        self.host.0.lock().unwrap().addresses =
+            vec![json!({"ifname":"vmbr0.40", "addr_info": addresses})];
+    }
+
     fn operations(&self) -> Vec<String> {
         std::mem::take(&mut self.host.0.lock().unwrap().operations)
     }
@@ -283,6 +291,7 @@ fn master_installs_ordered_policy_and_repeated_events_are_noops() {
     let lab = Lab::new();
     lab.apply(&config());
     assert!(lab.operations().is_empty());
+    lab.hold_vips(&["10.10.40.101"]);
     lab.event("pool-a", "MASTER").unwrap();
     assert_eq!(
         lab.operations(),
@@ -303,8 +312,47 @@ fn master_installs_ordered_policy_and_repeated_events_are_noops() {
             fs::read_to_string(lab.dir.path().join(format!("sbin/pool-a-{state}.sh"))).unwrap();
         assert!(script.contains("keepalived-pairs"));
         assert!(script.contains(&format!("'pool-a' {}", state.to_ascii_uppercase())));
-        assert!(!script.contains("flush table 98"));
     }
+}
+
+#[test]
+fn pair_hooks_use_the_installed_agent_path() {
+    let lab = Lab::new();
+    lab.apply(&config());
+    let running_binary = std::env::current_exe().unwrap();
+    for state in ["master", "backup", "fault"] {
+        let script =
+            fs::read_to_string(lab.dir.path().join(format!("sbin/pool-a-{state}.sh"))).unwrap();
+        assert!(script.contains("'/usr/local/bin/nephos-node' keepalived-pairs"));
+        assert!(!script.contains(running_binary.to_str().unwrap()));
+    }
+}
+
+#[test]
+fn delayed_backup_leaves_master_state_and_pair_policy_in_place() {
+    let lab = Lab::new();
+    let config = config();
+    lab.apply(&config);
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.event("pool-a", "MASTER").unwrap();
+    assert!(
+        lab.operations()
+            .iter()
+            .any(|op| op.starts_with("rule add pref 800"))
+    );
+
+    lab.event("pool-a", "BACKUP").unwrap();
+    let state = lab.dir.path().join("vrrp/pool-a");
+    assert_eq!(fs::read_to_string(&state).unwrap(), "MASTER");
+    assert!(lab.operations().is_empty());
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
+
+    lab.hold_vips(&[]);
+    lab.event("pool-a", "BACKUP").unwrap();
+    assert!(lab.operations()[0].starts_with("rule del pref 800"));
+    lab.event("pool-a", "MASTER").unwrap();
+    assert_eq!(fs::read_to_string(state).unwrap(), "BACKUP");
+    assert!(lab.operations().is_empty());
 }
 
 #[test]
@@ -312,6 +360,7 @@ fn changes_and_removal_while_master_keep_the_other_pair_and_shared_routes() {
     let lab = Lab::new();
     let mut config = config();
     lab.apply(&config);
+    lab.hold_vips(&["10.10.40.101", "10.10.40.102"]);
     lab.event("pool-a", "MASTER").unwrap();
     lab.event("pool-b", "MASTER").unwrap();
     assert_eq!(
@@ -359,10 +408,15 @@ fn changes_and_removal_while_master_keep_the_other_pair_and_shared_routes() {
 fn backup_and_fault_withdraw_only_the_affected_instance() {
     let lab = Lab::new();
     lab.apply(&config());
+    lab.hold_vips(&["10.10.40.101", "10.10.40.102"]);
     lab.event("pool-a", "MASTER").unwrap();
     lab.event("pool-b", "MASTER").unwrap();
     lab.operations();
-    for (instance, state) in [("pool-a", "BACKUP"), ("pool-b", "FAULT")] {
+    for (instance, state, vips) in [
+        ("pool-a", "BACKUP", &["10.10.40.102"][..]),
+        ("pool-b", "FAULT", &[][..]),
+    ] {
+        lab.hold_vips(vips);
         lab.event(instance, state).unwrap();
         let ops = lab.operations();
         assert!(ops[0].starts_with("rule del pref 800"));
@@ -386,9 +440,11 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
     let lab = Lab::new();
     let config = config();
     lab.apply(&config);
+    lab.hold_vips(&["10.10.40.101"]);
     lab.event("pool-a", "MASTER").unwrap();
     lab.operations();
 
+    fs::write(lab.dir.path().join("vrrp/pool-a"), "BACKUP").unwrap();
     lab.host
         .0
         .lock()
@@ -424,6 +480,7 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
 fn a_failed_return_lookup_never_enables_ingress() {
     let lab = Lab::new();
     lab.apply(&config());
+    lab.hold_vips(&["10.10.40.101"]);
     lab.host.0.lock().unwrap().fail_return = true;
     assert!(lab.event("pool-a", "MASTER").is_err());
     assert!(
@@ -448,6 +505,7 @@ fn missing_and_ambiguous_topology_closes_an_existing_pair() {
     let lab = Lab::new();
     let mut config = config();
     lab.apply(&config);
+    lab.hold_vips(&["10.10.40.101"]);
     lab.event("pool-a", "MASTER").unwrap();
     lab.operations();
 
@@ -476,9 +534,7 @@ fn missing_and_ambiguous_topology_closes_an_existing_pair() {
     assert!(ops[0].starts_with("rule del pref 800"));
 }
 
-#[test]
-fn pair_hooks_leave_subnet_egress_and_gateway_exemption_with_their_vip() {
-    let lab = Lab::new();
+fn subnet_egress_config() -> DesiredHostConfig {
     let mut config = config();
     config.nat_rules.push(
         serde_json::from_value(json!({
@@ -511,6 +567,13 @@ fn pair_hooks_leave_subnet_egress_and_gateway_exemption_with_their_vip() {
         priority: 150,
         virtual_addresses: vec!["198.51.100.10".parse().unwrap()],
     });
+    config
+}
+
+#[test]
+fn pair_hooks_leave_subnet_egress_and_gateway_exemption_with_their_vip() {
+    let lab = Lab::new();
+    let config = subnet_egress_config();
     lab.apply(&config);
     let script_dir = lab.dir.path().join("sbin");
     let master = fs::read_to_string(script_dir.join("subnet-egress-master.sh")).unwrap();
@@ -522,4 +585,21 @@ fn pair_hooks_leave_subnet_egress_and_gateway_exemption_with_their_vip() {
     assert!(pair_backup.contains("keepalived-pairs"));
     assert!(!pair_backup.contains("rule del pref 900"));
     assert!(!pair_backup.contains("rule del pref 850"));
+}
+
+#[test]
+fn backup_retains_subnet_policy_cleanup_after_the_last_snat_is_removed() {
+    let lab = Lab::new();
+    let mut config = subnet_egress_config();
+    lab.apply(&config);
+    config
+        .nat_rules
+        .retain(|rule| matches!(rule, NatRule::OneToOne(_)));
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
+    lab.apply(&config);
+
+    let backup = fs::read_to_string(lab.dir.path().join("sbin/subnet-egress-backup.sh")).unwrap();
+    assert!(backup.contains("ip rule del pref 900 2>/dev/null || true; ip route flush table 98"));
+    assert!(!backup.contains("rule add pref 850"));
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
 }

@@ -9,7 +9,7 @@ use nephos_core::ResourceId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
-use crate::version::{Compatibility, ProtocolVersion};
+use crate::version::{Compatibility, PAIR_ROUTING_VERSION, ProtocolVersion};
 
 mod firewall;
 pub use firewall::{FirewallAction, FirewallProtocol, VpcFirewall, VpcFirewallRule};
@@ -70,14 +70,17 @@ pub struct AgentRelease {
 }
 
 impl DesiredHostConfig {
-    /// Checks the invariants the docs state — non-empty identifiers and
-    /// interfaces, VRRP numbers in range, `/24` subnets, unique reservations and
-    /// VRRP ids — so a bad config fails at the sender, before an agent writes
-    /// half of it with nftables. It is not a policy engine: it never decides
-    /// what *should* be in the config.
+    /// Checks protocol and section invariants before a config is sent or applied.
     pub fn validate(&self) -> Result<()> {
         self.validate_vpc_firewalls()?;
         for rule in &self.nat_rules {
+            if PAIR_ROUTING_VERSION.is_newer_than(self.protocol_version)
+                && matches!(rule, NatRule::OneToOne(pair) if pair.routing.is_some())
+            {
+                return Err(ProtocolError::Inconsistent(
+                    "1:1 NAT routing requires protocol 1.2 or later",
+                ));
+            }
             rule.validate()?;
         }
         for route in &self.vrf_routes {
@@ -182,8 +185,8 @@ pub struct OneToOneNat {
     /// The interface carrying the pool's VLAN, e.g. `vmbr0.40`. Per rule because
     /// more than one pool may exist on different VLANs (IP-05).
     pub public_interface: String,
-    /// Pool and VPC routing inputs. Older snapshots decode without them and
-    /// cannot activate the pair's routing policy.
+    /// Pool and VPC routing inputs, available since protocol 1.2.
+    /// The pair's routing policy requires these inputs to activate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<OneToOneRouting>,
 }

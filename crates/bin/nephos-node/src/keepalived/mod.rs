@@ -125,7 +125,7 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
         let runtime = pair_policy::Runtime::new(&self.state_dir);
         let (targets, invalid) = pair_policy::targets(config, &instances);
         let runtime_needed = runtime.exists() || has_pairs(config);
-        let scripts = self.scripts(&instances, config, &targets, runtime_needed)?;
+        let scripts = self.scripts(&instances, config, &targets, runtime_needed);
         let scripts_in_place = self.scripts_in_place(&scripts);
         let in_place = conf_in_place
             && scripts_in_place
@@ -153,7 +153,7 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
             let runtime = pair_policy::Runtime::new(&self.state_dir);
             let (targets, invalid) = pair_policy::targets(config, &instances);
             let runtime_needed = runtime.exists() || has_pairs(config);
-            let scripts = self.scripts(&instances, config, &targets, runtime_needed)?;
+            let scripts = self.scripts(&instances, config, &targets, runtime_needed);
             let conf = render_conf(&instances);
             let configure = || {
                 let scripts_changed = !self.scripts_in_place(&scripts);
@@ -194,29 +194,34 @@ impl<D: DataPlane, H: Host> KeepalivedPlane<D, H> {
         config: &DesiredHostConfig,
         targets: &[pair_policy::Target],
         runtime_needed: bool,
-    ) -> Result<Vec<notify::NotifyScript>, DataPlaneError> {
-        let executable = (!targets.is_empty())
-            .then(std::env::current_exe)
-            .transpose()
-            .map_err(crate::state::io(&self.script_dir))?;
-        let pairs = executable.as_deref().map(|executable| notify::PairNotify {
-            executable,
+    ) -> Vec<notify::NotifyScript> {
+        let pairs = (!targets.is_empty()).then_some(notify::PairNotify {
             state_dir: &self.state_dir,
             targets,
         });
-        Ok(notify::scripts(
+        let snats: Vec<_> = config
+            .nat_rules
+            .iter()
+            .filter_map(|rule| match rule {
+                NatRule::EgressSnat(snat) => Some(snat),
+                NatRule::OneToOne(_) => None,
+            })
+            .collect();
+        notify::scripts(
             instances,
             &policy::derive(config),
             pairs,
-            |instance| {
+            |instance, state| {
                 !runtime_needed
-                    || config.nat_rules.iter().any(|rule| {
-                        matches!(rule,
-                NatRule::EgressSnat(snat) if snat.egress_interface == instance.interface
-                    && instance.virtual_addresses.iter().any(|ip| *ip == snat.source_address))
-                    })
+                // With no subnet SNAT left, BACKUP still withdraws the reserved
+                // subnet policy table and lookup from the previous config.
+                || (state == "BACKUP" && snats.is_empty())
+                || snats.iter().any(|snat| {
+                    snat.egress_interface == instance.interface
+                        && instance.virtual_addresses.iter().any(|ip| *ip == snat.source_address)
+                })
             },
-        ))
+        )
     }
 
     /// Writes `conf` to a temp file next to the conf path, checks it with

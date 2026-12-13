@@ -153,7 +153,7 @@ impl<'a> Runtime<'a> {
             return Ok(true);
         }
         let live = Inventory::read(host)?;
-        let (wanted, error) = self.wanted(host, &live, &journal, None)?;
+        let (wanted, error) = Self::wanted(host, &live, &journal, None)?;
         Ok(error.is_none()
             && wanted.len() == journal.installed.len()
             && wanted
@@ -200,7 +200,6 @@ impl<'a> Runtime<'a> {
     }
 
     fn wanted(
-        &self,
         host: &impl Host,
         live: &Inventory,
         journal: &Journal,
@@ -209,13 +208,8 @@ impl<'a> Runtime<'a> {
         let mut rules = Vec::new();
         let mut owners = BTreeMap::new();
         for target in &journal.targets {
-            let is_master = || {
-                fs::read_to_string(self.state_dir.join(&target.instance))
-                    .is_ok_and(|state| state.trim() == "MASTER")
-            };
             let rule = &target.rule;
             if instance.is_none_or(|name| name == target.instance)
-                && is_master()
                 && live.holds(&rule.public_interface, rule.public_address)
             {
                 owners.insert(rule.ip_id, target.instance.clone());
@@ -286,14 +280,17 @@ impl<'a> Runtime<'a> {
         &self,
         host: &impl Host,
         journal: &mut Journal,
-        instance: Option<&str>,
+        event: Option<(&str, &str)>,
     ) -> Result<(), DataPlaneError> {
         if journal.targets.is_empty() && journal.installed.is_empty() {
             return Ok(());
         }
+        let instance = event.map(|(name, _)| name);
         let mut live = Self::read_live(host, journal, instance)?;
-        let (wanted, mut error) = self
-            .wanted(host, &live, journal, instance)
+        if let Some((name, state)) = event {
+            self.record_state(journal, &live, name, state)?;
+        }
+        let (wanted, mut error) = Self::wanted(host, &live, journal, instance)
             .unwrap_or_else(|error| (Vec::new(), Some(error)));
         for old in journal.installed.clone() {
             if instance.is_none_or(|name| name == old.instance) && !wanted.contains(&old) {
@@ -358,9 +355,27 @@ impl<'a> Runtime<'a> {
 
     fn event(&self, host: &impl Host, instance: &str, state: &str) -> Result<(), DataPlaneError> {
         let _lock = self.lock()?;
+        self.reconcile(host, &mut self.load()?, Some((instance, state)))
+    }
+
+    fn record_state(
+        &self,
+        journal: &Journal,
+        live: &Inventory,
+        instance: &str,
+        state: &str,
+    ) -> Result<(), DataPlaneError> {
+        // Keepalived can deliver hooks out of order. Ownership follows the VIP
+        // while BACKUP and FAULT remain distinguishable after it is gone.
+        let holds_vip = journal.targets.iter().any(|target| {
+            target.instance == instance
+                && live.holds(&target.rule.public_interface, target.rule.public_address)
+        });
         let path = self.state_dir.join(instance);
-        fs::write(&path, state).map_err(io(&path))?;
-        self.reconcile(host, &mut self.load()?, Some(instance))
+        if holds_vip || state != "MASTER" {
+            fs::write(&path, if holds_vip { "MASTER" } else { state }).map_err(io(&path))?;
+        }
+        Ok(())
     }
 }
 

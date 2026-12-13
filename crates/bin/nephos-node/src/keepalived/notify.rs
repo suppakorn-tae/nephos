@@ -24,6 +24,8 @@ use super::render::{MANAGED, STATE_DIR, sh_single_quoted};
 /// script, and the slug encoding can never let an instance name steer the
 /// write outside this directory.
 pub const SCRIPT_DIR: &str = "/usr/local/sbin";
+// The root-owned installation used by deploy/nephos-node.service and agent updates.
+const INSTALLED_AGENT: &str = "/usr/local/bin/nephos-node";
 
 /// The notify events in the order the conf and the scripts render them: the
 /// keepalived keyword and the state word the event's script writes to
@@ -57,7 +59,6 @@ pub fn file_name(instance_name: &str, state: &str) -> String {
 }
 
 pub(super) struct PairNotify<'a> {
-    pub executable: &'a Path,
     pub state_dir: &'a Path,
     pub targets: &'a [super::pair_policy::Target],
 }
@@ -67,12 +68,12 @@ pub fn scripts(
     instances: &[KeepalivedInstance],
     policy: &EgressPolicy,
     pairs: Option<PairNotify<'_>>,
-    owns_egress: impl Fn(&KeepalivedInstance) -> bool,
+    runs_egress_policy: impl Fn(&KeepalivedInstance, &str) -> bool,
 ) -> Vec<NotifyScript> {
     let mut scripts = Vec::new();
     for instance in instances {
         for &(keyword, state) in &EVENTS {
-            let commands = match (keyword, owns_egress(instance)) {
+            let commands = match (keyword, runs_egress_policy(instance, state)) {
                 ("notify_master", true) => policy.master_commands(),
                 ("notify_backup", true) => policy.backup_commands(),
                 _ => Vec::new(),
@@ -84,11 +85,10 @@ pub fn scripts(
                     .any(|target| target.instance == instance.name)
             });
             let mut body = if let Some(pair) = pair {
-                let bin = sh_single_quoted(&pair.executable.to_string_lossy());
                 let directory = sh_single_quoted(&pair.state_dir.to_string_lossy());
                 let instance = sh_single_quoted(&instance.name);
                 format!(
-                    "pair_status=0; '{bin}' keepalived-pairs '{directory}' '{instance}' {state} || pair_status=$?"
+                    "pair_status=0; '{INSTALLED_AGENT}' keepalived-pairs '{directory}' '{instance}' {state} || pair_status=$?"
                 )
             } else {
                 format!(
@@ -117,7 +117,7 @@ pub fn render_scripts(
     instances: &[KeepalivedInstance],
     policy: &EgressPolicy,
 ) -> Vec<NotifyScript> {
-    scripts(instances, policy, None, |_| true)
+    scripts(instances, policy, None, |_, _| true)
 }
 
 /// The file-name-safe form of an instance name: every byte outside

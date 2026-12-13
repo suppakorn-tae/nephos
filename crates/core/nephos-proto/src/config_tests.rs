@@ -1,7 +1,7 @@
 //! Tests for desired host configuration validation.
 
 use super::*;
-use crate::version::PROTOCOL_VERSION;
+use crate::version::{PROTOCOL_VERSION, VPC_FIREWALL_VERSION};
 
 /// A deterministic UUID for fixtures; the version bits do not matter to the
 /// wire format (it is only ever a string).
@@ -190,9 +190,47 @@ fn mac_and_mtu_and_interval_are_checked() {
 }
 
 #[test]
+fn pair_routing_requires_protocol_1_2() {
+    let mut config = config_with_keepalived(Vec::new());
+    config.protocol_version = VPC_FIREWALL_VERSION;
+    let mut pair = one_to_one();
+    config.nat_rules = vec![NatRule::OneToOne(pair.clone())];
+    config
+        .validate()
+        .expect("legacy config can omit pair routing");
+
+    pair.routing = Some(OneToOneRouting {
+        pool_subnet: "10.10.40.0/24".parse().expect("pool subnet"),
+        pool_gateway: Ipv4Addr::new(10, 10, 40, 1),
+        vpc_subnets: vec![Ipv4Addr::new(172, 16, 7, 0)],
+    });
+    config.nat_rules = vec![NatRule::OneToOne(pair)];
+    assert_eq!(
+        config.validate(),
+        Err(ProtocolError::Inconsistent(
+            "1:1 NAT routing requires protocol 1.2 or later"
+        ))
+    );
+
+    config.protocol_version = PAIR_ROUTING_VERSION;
+    config.validate().expect("1.2 supports pair routing");
+    let bytes = serde_json::to_vec(&config).expect("serialize config");
+    let decoded: DesiredHostConfig =
+        crate::decode(&bytes, PROTOCOL_VERSION).expect("decode config");
+    assert_eq!(decoded, config);
+    assert_eq!(
+        decoded.check_supported_by(VPC_FIREWALL_VERSION),
+        Err(ProtocolError::UnsupportedVersion {
+            needed: PAIR_ROUTING_VERSION,
+            supported: VPC_FIREWALL_VERSION,
+        })
+    );
+}
+
+#[test]
 fn the_agent_refuses_a_config_that_asks_for_a_newer_minor() {
     let mut config = config_with_keepalived(Vec::new());
-    config.protocol_version = ProtocolVersion::new(1, 2);
+    config.protocol_version = ProtocolVersion::new(1, 3);
 
     assert!(matches!(
         config.check_supported_by(PROTOCOL_VERSION),
@@ -200,16 +238,16 @@ fn the_agent_refuses_a_config_that_asks_for_a_newer_minor() {
     ));
     // Same version, or a newer agent, is fine, and says how compatible it is.
     assert_eq!(
-        config.check_supported_by(ProtocolVersion::new(1, 2)),
+        config.check_supported_by(ProtocolVersion::new(1, 3)),
         Ok(Compatibility::Exact)
     );
     assert_eq!(
-        config.check_supported_by(ProtocolVersion::new(1, 3)),
+        config.check_supported_by(ProtocolVersion::new(1, 4)),
         Ok(Compatibility::PeerOlder)
     );
     // An agent older than the config refuses it.
     assert!(matches!(
-        config.check_supported_by(ProtocolVersion::new(1, 1)),
+        config.check_supported_by(ProtocolVersion::new(1, 2)),
         Err(ProtocolError::UnsupportedVersion { .. })
     ));
     // A different major is never interpreted.
