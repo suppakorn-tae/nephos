@@ -15,6 +15,7 @@
 
 mod groups;
 mod options;
+mod ownership;
 mod rule;
 
 pub use groups::{IpSet, IpSetEntry, IpSetEntrySpec, SecurityGroup};

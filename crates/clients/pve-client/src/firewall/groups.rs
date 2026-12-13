@@ -60,7 +60,7 @@ pub struct IpSetEntry {
 impl PveClient {
     // ---- security groups ---------------------------------------------------
 
-    async fn all_groups(&self) -> Result<Vec<SecurityGroup>> {
+    pub(super) async fn all_groups(&self) -> Result<Vec<SecurityGroup>> {
         self.get(&["cluster", "firewall", "groups"], &[]).await
     }
 
@@ -98,6 +98,26 @@ impl PveClient {
     /// Verify an existing group's marker or backfill it on a legacy Nephos group.
     /// Returns false when the group has not been published yet.
     pub async fn verify_security_group_owner(&self, group: &str, id: Uuid) -> Result<bool> {
+        let Some(current) = self.owned_group_entry(group, id).await? else {
+            return Ok(false);
+        };
+        let marker = format!("nephos-uid-{id}");
+        if current.comment.as_deref() != Some(marker.as_str()) {
+            self.publish_marker(&current, group, &marker).await?;
+        }
+        Ok(true)
+    }
+
+    /// Whether `group` belongs to this resource without publishing the marker.
+    /// False when the group is absent; refuses a foreign group at the name. A
+    /// legacy group counts as owned until the caller republishes it.
+    pub async fn owns_security_group(&self, group: &str, id: Uuid) -> Result<bool> {
+        Ok(self.owned_group_entry(group, id).await?.is_some())
+    }
+
+    /// Publish the ownership marker on a group whose rules are installed. A
+    /// no-op when the marker is already present.
+    pub async fn publish_security_group_owner(&self, group: &str, id: Uuid) -> Result<()> {
         names::owned_group(group)?;
         let Some(current) = self
             .all_groups()
@@ -105,24 +125,27 @@ impl PveClient {
             .into_iter()
             .find(|g| g.group == group)
         else {
-            return Ok(false);
+            return Err(Error::Config(format!(
+                "security group `{group}` disappeared before publication"
+            )));
         };
         let marker = format!("nephos-uid-{id}");
-        if current.comment.as_deref() == Some(&marker) {
-            return Ok(true);
+        if current.comment.as_deref() == Some(marker.as_str()) {
+            return Ok(());
         }
-        // Older providers wrote no comment. Only the exact name allocated from
-        // this ID is eligible for backfill, and existing comments are preserved.
-        if current.comment.is_some() || group != format!("ng{:016x}", id.as_u128() as u64) {
-            return Err(crate::GuardViolation::NotOwned {
-                kind: "security group",
-                id: group.into(),
-                why: "missing the matching Nephos resource marker".into(),
-            }
-            .into());
-        }
+        self.publish_marker(&current, group, &marker).await
+    }
+
+    /// Write the ownership marker through a digest-guarded update.
+    async fn publish_marker(
+        &self,
+        current: &SecurityGroup,
+        group: &str,
+        marker: &str,
+    ) -> Result<()> {
         let digest = current
             .digest
+            .as_deref()
             .ok_or_else(|| Error::Decode("security group has no digest".into()))?;
         self.send(
             Method::POST,
@@ -131,12 +154,12 @@ impl PveClient {
             &[
                 ("group", group.into()),
                 ("rename", group.into()),
-                ("comment", marker),
-                ("digest", digest),
+                ("comment", marker.into()),
+                ("digest", digest.into()),
             ],
         )
         .await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Delete a Nephos security group and its rules. `false` when it is gone.
