@@ -33,6 +33,8 @@ pub enum DataPlaneError {
     /// A 1:1 NAT pair could not be bound to the host's routing topology.
     #[error(transparent)]
     NatPair(#[from] crate::egress::PairError),
+    #[error("invalid keepalived instance or interface name")]
+    KeepalivedName,
     /// Invalid VPC firewall input.
     #[error(transparent)]
     FirewallConfig(#[from] nephos_proto::ProtocolError),

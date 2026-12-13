@@ -120,6 +120,9 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
             return Ok(None);
         };
         let instances = parse(&text)?;
+        if !valid_names(&instances) {
+            return Ok(None);
+        }
         let conf_in_place =
             fs::read_to_string(&self.conf_path).is_ok_and(|live| live == render_conf(&instances));
         let runtime = pair_policy::Runtime::new(&self.state_dir);
@@ -145,6 +148,9 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
     ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::Keepalived {
             let instances = parse(rendered)?;
+            if !valid_names(&instances) {
+                return Err(DataPlaneError::KeepalivedName);
+            }
             // The scripts land before the conf: a conf never references a
             // script that is not on disk yet (#496). A conf `--config-test`
             // then rejects leaves them behind, but they match the config that
@@ -156,6 +162,7 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
             let scripts = self.scripts(&instances, config, &targets, runtime_needed);
             let conf = render_conf(&instances);
             let configure = || {
+                policy::derive(config).withdraw_retired(&self.host)?;
                 let scripts_changed = !self.scripts_in_place(&scripts);
                 self.write_scripts(&scripts)?;
                 if !runtime_needed
@@ -357,6 +364,13 @@ fn has_pairs(config: &DesiredHostConfig) -> bool {
         .nat_rules
         .iter()
         .any(|rule| matches!(rule, NatRule::OneToOne(_)))
+}
+
+fn valid_names(instances: &[KeepalivedInstance]) -> bool {
+    instances.iter().all(|instance| {
+        notify::valid_instance_name(&instance.name)
+            && crate::egress::pairs::safe_name(&instance.interface)
+    })
 }
 
 /// Parses a stored or rendered `keepalived` section.

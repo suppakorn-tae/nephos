@@ -1,0 +1,171 @@
+//! Recovers journal identities from the tagged IPv4 rules and routes.
+
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+use serde_json::Value;
+
+use crate::egress::pairs::{PairError, safe_name};
+use crate::host::Host;
+
+use super::super::{FIRST_TABLE, PairPolicy, Pool, Target};
+use super::{Entry, Inventory, Kind, PROTOCOL, RETURN_MARK};
+
+impl Inventory {
+    pub(in crate::keepalived::pair_policy) fn recover(
+        &mut self,
+        host: &impl Host,
+        targets: &[Target],
+    ) -> Result<Vec<PairPolicy>, PairError> {
+        let mut rules: Vec<_> = self.rules.iter().filter_map(rule).collect();
+        let routes: Vec<_> = self.routes.iter().filter_map(route).collect();
+        let installed: Vec<_> = targets
+            .iter()
+            .filter_map(|target| recover_policy(target, &rules, &routes))
+            .collect();
+        let owned: Vec<_> = installed
+            .iter()
+            .flat_map(|policy| policy.rules().into_iter().chain(policy.routes()))
+            .collect();
+        // Retire unclaimed ingress first, before removing any return paths.
+        rules.sort_by_key(|entry| entry.key["priority"].as_u64());
+        for entry in rules
+            .iter()
+            .chain(&routes)
+            .filter(|entry| !owned.contains(entry))
+        {
+            self.remove(host, entry)?;
+        }
+        Ok(installed)
+    }
+}
+
+fn recover_policy(target: &Target, rules: &[Entry], routes: &[Entry]) -> Option<PairPolicy> {
+    let pair = &target.rule;
+    let realm = pair.vrf_id.to_string();
+    let guest = pair.private_address.to_string();
+    let ingress = rules.iter().find(|entry| {
+        let row = &entry.key;
+        row["priority"] == 800
+            && row["dst"] == guest
+            && row["flow_to"] == realm
+            && row["iif"] == pair.public_interface
+    })?;
+    let mut tables = rules
+        .iter()
+        .filter(|entry| {
+            let row = &entry.key;
+            row["priority"] == 860 && row["src"] == guest && row["flow_to"] == realm
+        })
+        .filter_map(|entry| table(&entry.key))
+        .collect::<BTreeSet<_>>()
+        .into_iter();
+    let return_table = tables.next()?;
+    if tables.next().is_some() {
+        return None;
+    }
+    let policy = PairPolicy {
+        instance: target.instance.clone(),
+        vip: pair.public_address,
+        guest: pair.private_address,
+        realm: pair.vrf_id,
+        vrf_table: table(&ingress.key)?,
+        return_table,
+        pool: Pool::new(&pair.public_interface, pair.routing.as_ref()?),
+    };
+    let expected = policy.routes();
+    // Adopt a compatible table in place. An older pool or a partial install
+    // with different route identities is retired before normal allocation.
+    (expected.iter().all(|entry| routes.contains(entry))
+        && routes
+            .iter()
+            .filter(|entry| table(&entry.key) == Some(return_table))
+            .all(|entry| expected.contains(entry)))
+    .then_some(policy)
+}
+
+fn table(row: &Value) -> Option<u32> {
+    row["table"].as_str()?.parse().ok()
+}
+
+fn address(row: &Value, field: &str) -> Option<Ipv4Addr> {
+    row[field].as_str()?.parse().ok()
+}
+
+fn device<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
+    row[field].as_str().filter(|name| safe_name(name))
+}
+
+fn rule(row: &Value) -> Option<Entry> {
+    if row["protocol"] != PROTOCOL {
+        return None;
+    }
+    let priority = row["priority"].as_u64()?;
+    let args = match priority {
+        800 if row["suppress_prefixlen"] == 0 => {
+            let (dev, guest) = (device(row, "iif")?, address(row, "dst")?);
+            let realm: u32 = row["flow_to"].as_str()?.parse().ok()?;
+            let table = table(row)?;
+            format!(
+                "pref 800 iif {dev} to {guest}/32 lookup {table} suppress_prefixlength 0 realms {realm}"
+            )
+        }
+        801 if row["action"] == "8" => {
+            let (dev, guest) = (device(row, "iif")?, address(row, "dst")?);
+            format!("pref 801 iif {dev} to {guest}/32 prohibit")
+        }
+        860 if row["fwmark"] == RETURN_MARK && row["fwmask"] == RETURN_MARK => {
+            let guest = address(row, "src")?;
+            let realm: u32 = row["flow_to"].as_str()?.parse().ok()?;
+            let table = table(row).filter(|table| *table >= FIRST_TABLE)?;
+            format!(
+                "pref 860 from {guest}/32 fwmark {RETURN_MARK}/{RETURN_MARK} lookup {table} realms {realm}"
+            )
+        }
+        _ => return None,
+    };
+    // A rule with extra selectors isn't one this policy installed.
+    let mut key = row.as_object()?.clone();
+    key.remove("iif_detached");
+    let fields = match priority {
+        800 => 8,
+        801 => 6,
+        _ => 7,
+    };
+    if key.len() != fields
+        || (priority != 860 && row["src"] != "all")
+        || row.get("srclen").is_some()
+        || row.get("dstlen").is_some()
+    {
+        return None;
+    }
+    Some(Entry::new(Kind::Rule, args, Value::Object(key)))
+}
+
+fn route(row: &Value) -> Option<Entry> {
+    if row["protocol"] != PROTOCOL {
+        return None;
+    }
+    let table = table(row).filter(|table| *table >= FIRST_TABLE)?;
+    let dst = row["dst"].as_str()?;
+    let (args, fields) = match (row["type"].as_str()?, row["scope"].as_str()?, dst) {
+        ("9", "0", prefix) if prefix.strip_suffix("/24")?.parse::<Ipv4Addr>().is_ok() => {
+            (format!("throw {prefix} table {table}"), 5)
+        }
+        ("1", "253", prefix) => {
+            let (addr, len) = prefix.split_once('/')?;
+            addr.parse::<Ipv4Addr>().ok()?;
+            len.parse::<u8>().ok().filter(|len| *len <= 32)?;
+            let dev = device(row, "dev")?;
+            (format!("{prefix} dev {dev} scope link table {table}"), 6)
+        }
+        ("1", "0", "default") => {
+            let (via, dev) = (address(row, "gateway")?, device(row, "dev")?);
+            (format!("default via {via} dev {dev} table {table}"), 7)
+        }
+        _ => return None,
+    };
+    let mut key = row.as_object()?.clone();
+    key.remove("flags");
+    (key.len() == fields).then(|| Entry::new(Kind::Route, args, Value::Object(key)))
+}

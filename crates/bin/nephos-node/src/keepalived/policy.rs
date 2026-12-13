@@ -19,6 +19,10 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use nephos_proto::{DesiredHostConfig, NatRule};
+use serde_json::Value;
+
+use crate::dataplane::DataPlaneError;
+use crate::host::{Host, run_ok};
 
 use super::render::sh_single_quoted;
 
@@ -138,6 +142,53 @@ pub fn derive(config: &DesiredHostConfig) -> EgressPolicy {
 }
 
 impl EgressPolicy {
+    /// Remove live subnet lookups that the new configuration no longer owns.
+    /// A reload need not trigger a VRRP event if the VIP is still held.
+    pub(super) fn withdraw_retired(&self, host: &impl Host) -> Result<(), DataPlaneError> {
+        let pref = EGRESS_RULE_PREF.to_string();
+        let table = EGRESS_TABLE.to_string();
+        let rules = run_ok(host, "ip", &["-4", "-j", "-d", "-N", "rule", "show"], None)?;
+        let mut table_in_use = false;
+        for row in inventory(&rules.stdout)?
+            .iter()
+            .filter(|row| row["table"] == table)
+        {
+            let subnet = subnet_lookup(row)
+                .filter(|subnet| !self.vpc_routes.iter().any(|(wanted, _)| wanted == subnet));
+            if let Some(subnet) = subnet {
+                let source = format!("{subnet}/{VPC_PREFIX}");
+                run_ok(
+                    host,
+                    "ip",
+                    &[
+                        "-4", "rule", "del", "pref", &pref, "from", &source, "lookup", &table,
+                        "protocol", "0",
+                    ],
+                    None,
+                )?;
+            } else {
+                table_in_use = true;
+            }
+        }
+        if self.vpc_routes.is_empty() && !table_in_use {
+            // Read back the table even if the lookups are already gone. A
+            // previous apply may have stopped between deletion and flush.
+            let routes = run_ok(
+                host,
+                "ip",
+                &["-4", "-j", "-N", "route", "show", "table", "all"],
+                None,
+            )?;
+            if inventory(&routes.stdout)?
+                .iter()
+                .any(|row| row["table"] == table)
+            {
+                run_ok(host, "ip", &["-4", "route", "flush", "table", &table], None)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The commands the MASTER notify script runs after writing its state file:
     /// tear any previous policy down, then rebuild it. Safe on every election
     /// flip: the teardown runs first, the subnet routes are `replace`, the
@@ -184,8 +235,8 @@ impl EgressPolicy {
     /// gateway is independent of which node owns the egress VIP, and the
     /// reference keeps pref 850 alive on backup too (#490) — then tear the
     /// policy down and leave egress to the SDN's BGP steering in the VRF table.
-    /// The teardown is best-effort (`|| true`) — there is nothing to fail on a
-    /// node that was never MASTER.
+    /// Withdraw all subnet lookups before flushing routing table 98. A node
+    /// that was never MASTER might have no routes to flush.
     pub fn backup_commands(&self) -> Vec<String> {
         let mut commands = self.exemption_commands();
         commands.extend(self.teardown_commands());
@@ -246,9 +297,31 @@ impl EgressPolicy {
 
     fn teardown_commands(&self) -> Vec<String> {
         vec![
-            format!("ip rule del pref {EGRESS_RULE_PREF} 2>/dev/null || true"),
+            format!(
+                "ip -4 rule flush pref {EGRESS_RULE_PREF} lookup {EGRESS_TABLE} protocol 0 || exit 1"
+            ),
             format!("ip route flush table {EGRESS_TABLE} 2>/dev/null || true"),
         ]
+    }
+}
+
+fn inventory(text: &str) -> Result<Vec<Value>, DataPlaneError> {
+    serde_json::from_str(text).map_err(|source| DataPlaneError::Render {
+        section: "keepalived egress inventory",
+        source,
+    })
+}
+
+fn subnet_lookup(row: &Value) -> Option<Ipv4Addr> {
+    let fields = row.as_object()?;
+    if fields.len() == 5
+        && row["priority"] == EGRESS_RULE_PREF
+        && row["srclen"] == VPC_PREFIX
+        && row["protocol"] == "0"
+    {
+        row["src"].as_str()?.parse().ok()
+    } else {
+        None
     }
 }
 

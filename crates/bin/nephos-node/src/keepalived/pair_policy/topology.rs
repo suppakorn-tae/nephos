@@ -70,12 +70,7 @@ fn target(
                     .filter(|other| other.name == owner.name)
                     .count()
                     == 1
-                && !owner.name.is_empty()
-                && !owner.name.starts_with(['-', '.'])
-                && owner
-                    .name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                && super::super::notify::valid_instance_name(&owner.name)
         })
         .ok_or_else(|| {
             invalid(

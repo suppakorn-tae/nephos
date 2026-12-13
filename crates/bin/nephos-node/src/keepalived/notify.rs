@@ -58,6 +58,14 @@ pub fn file_name(instance_name: &str, state: &str) -> String {
     format!("{}-{}.sh", slug(instance_name), state.to_ascii_lowercase())
 }
 
+pub(super) fn valid_instance_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
 pub(super) struct PairNotify<'a> {
     pub state_dir: &'a Path,
     pub targets: &'a [super::pair_policy::Target],
@@ -122,12 +130,8 @@ pub fn render_scripts(
 
 /// The file-name-safe form of an instance name: every byte outside
 /// `[A-Za-z0-9._-]` becomes `%XX` (uppercase hex; the percent sign itself is
-/// encoded, so the form is injective). An instance name reaches here
-/// unvalidated — the proto only requires it non-empty — and the same name is
-/// embedded verbatim in the conf, so without this a name could steer the
-/// write outside [`SCRIPT_DIR`] (`../`) or put two instances on one file;
-/// the encoding keeps every name recoverable and two different names on
-/// different files. The lab's `nephos_egress` is unchanged.
+/// encoded, so the form is injective). The encoding keeps this path helper
+/// safe even when called independently of the plane's name validation.
 fn slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.bytes() {

@@ -199,10 +199,10 @@ mod tests {
         let recorder = Arc::new(Recording::new(rendered.clone()));
         // The commands the chain runs for CONFIG on a fresh state dir, in
         // order: the IPv4 forwarding prerequisite (the config has nat_rules),
-        // nft check + load, the keepalived script-user check + conf test +
-        // reload (#484). The route plane installs nothing (#486), so no `ip`
-        // command runs in the first pass. No gateways, so no `pct` command
-        // runs at all. The last two responses are the second run's read-only
+        // nft check + load, the keepalived policy inventory, script-user
+        // check, conf test and reload (#484). The route plane installs
+        // nothing (#486), and the config has no gateways. The last two
+        // responses are the second run's read-only
         // checks: the nephos table still exists, and the VRF table holds only
         // the SDN's BGP steering default — which the route plane must not
         // delete or even plan a change over.
@@ -210,6 +210,11 @@ mod tests {
             forwarding_on(),
             ok(),
             ok(),
+            Ok(Output {
+                success: true,
+                stdout: "[]".to_owned(),
+                stderr: String::new(),
+            }),
             // `getent passwd keepalived_script` finds no user on a fresh
             // host, so the plane creates it before `--config-test`.
             Err(HostError::Failed {
@@ -266,6 +271,7 @@ mod tests {
                 "sysctl",
                 "nft",
                 "nft",
+                "ip",
                 "getent",
                 "useradd",
                 "keepalived",
@@ -279,8 +285,9 @@ mod tests {
             calls[1].stdin, calls[2].stdin,
             "nft check and load read the same ruleset"
         );
+        assert_eq!(calls[3].args, ["-4", "-j", "-d", "-N", "rule", "show"]);
         assert_eq!(
-            calls[3..5]
+            calls[4..6]
                 .iter()
                 .map(|c| (c.program.as_str(), c.args.clone()))
                 .collect::<Vec<_>>(),

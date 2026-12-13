@@ -1,6 +1,7 @@
 //! Keeps 1:1 NAT routing policy synchronized with desired topology and VRRP ownership.
 
 mod kernel;
+mod ownership;
 #[cfg(test)]
 mod tests;
 mod topology;
@@ -10,7 +11,7 @@ use std::fs::{self, File};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use nephos_proto::NatRule;
+use nephos_proto::{NatRule, OneToOneRouting};
 use serde::{Deserialize, Serialize};
 
 use crate::dataplane::DataPlaneError;
@@ -29,6 +30,17 @@ struct Pool {
     prefix: String,
     gateway: Ipv4Addr,
     subnets: BTreeSet<Ipv4Addr>,
+}
+
+impl Pool {
+    fn new(dev: &str, routing: &OneToOneRouting) -> Self {
+        Self {
+            dev: dev.to_owned(),
+            prefix: routing.pool_subnet.to_string(),
+            gateway: routing.pool_gateway,
+            subnets: routing.vpc_subnets.iter().copied().collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,16 +120,16 @@ impl<'a> Runtime<'a> {
         self.path.exists()
     }
 
-    fn load(&self) -> Result<Journal, DataPlaneError> {
+    fn load(&self) -> Result<Option<Journal>, DataPlaneError> {
         match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|source| {
                 StateError::Corrupt {
                     path: self.path.clone(),
                     source,
                 }
                 .into()
             }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(io(&self.path)(error).into()),
         }
     }
@@ -145,7 +157,7 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn current(&self, host: &impl Host, targets: &[Target]) -> Result<bool, DataPlaneError> {
-        let journal = self.load()?;
+        let journal = self.load()?.unwrap_or_default();
         if journal.targets != targets {
             return Ok(false);
         }
@@ -155,6 +167,7 @@ impl<'a> Runtime<'a> {
         let live = Inventory::read(host)?;
         let (wanted, error) = Self::wanted(host, &live, &journal, None)?;
         Ok(error.is_none()
+            && self.states_current(&live, targets)
             && wanted.len() == journal.installed.len()
             && wanted
                 .iter()
@@ -168,8 +181,10 @@ impl<'a> Runtime<'a> {
         configure: impl FnOnce() -> Result<(), DataPlaneError>,
     ) -> Result<(), DataPlaneError> {
         let _lock = self.lock()?;
-        let mut journal = self.load()?;
-        if journal.targets != targets {
+        let previous = self.load()?;
+        let recovering = previous.is_none();
+        let mut journal = previous.unwrap_or_default();
+        if !recovering && journal.targets != targets {
             journal.targets.retain(|old| targets.contains(old));
             self.save(&journal)?;
             let retired: Vec<_> = journal
@@ -192,7 +207,10 @@ impl<'a> Runtime<'a> {
             }
         }
         configure()?;
-        if journal.targets != targets {
+        if recovering {
+            journal.installed = Inventory::read(host)?.recover(host, &targets)?;
+        }
+        if recovering || journal.targets != targets {
             journal.targets = targets;
             self.save(&journal)?;
         }
@@ -234,12 +252,7 @@ impl<'a> Runtime<'a> {
                     .routing
                     .as_ref()
                     .ok_or_else(|| invalid(rule, "missing pool routing"))?;
-                let pool = Pool {
-                    dev: rule.public_interface.clone(),
-                    prefix: routing.pool_subnet.to_string(),
-                    gateway: routing.pool_gateway,
-                    subnets: routing.vpc_subnets.iter().copied().collect(),
-                };
+                let pool = Pool::new(&rule.public_interface, routing);
                 let return_table = pools
                     .get(&pool)
                     .copied()
@@ -287,9 +300,6 @@ impl<'a> Runtime<'a> {
         }
         let instance = event.map(|(name, _)| name);
         let mut live = Self::read_live(host, journal, instance)?;
-        if let Some((name, state)) = event {
-            self.record_state(journal, &live, name, state)?;
-        }
         let (wanted, mut error) = Self::wanted(host, &live, journal, instance)
             .unwrap_or_else(|error| (Vec::new(), Some(error)));
         for old in journal.installed.clone() {
@@ -320,6 +330,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        self.reconcile_states(&live, &journal.targets, event)?;
         error.map_or(Ok(()), |error| Err(error.into()))
     }
 
@@ -355,27 +366,11 @@ impl<'a> Runtime<'a> {
 
     fn event(&self, host: &impl Host, instance: &str, state: &str) -> Result<(), DataPlaneError> {
         let _lock = self.lock()?;
-        self.reconcile(host, &mut self.load()?, Some((instance, state)))
-    }
-
-    fn record_state(
-        &self,
-        journal: &Journal,
-        live: &Inventory,
-        instance: &str,
-        state: &str,
-    ) -> Result<(), DataPlaneError> {
-        // Keepalived can deliver hooks out of order. Ownership follows the VIP
-        // while BACKUP and FAULT remain distinguishable after it is gone.
-        let holds_vip = journal.targets.iter().any(|target| {
-            target.instance == instance
-                && live.holds(&target.rule.public_interface, target.rule.public_address)
-        });
-        let path = self.state_dir.join(instance);
-        if holds_vip || state != "MASTER" {
-            fs::write(&path, if holds_vip { "MASTER" } else { state }).map_err(io(&path))?;
-        }
-        Ok(())
+        self.reconcile(
+            host,
+            &mut self.load()?.unwrap_or_default(),
+            Some((instance, state)),
+        )
     }
 }
 
@@ -385,11 +380,7 @@ pub(crate) fn event(state_dir: &Path, instance: &str, state: &str) -> anyhow::Re
         "invalid VRRP state"
     );
     anyhow::ensure!(
-        !instance.is_empty()
-            && !instance.starts_with(['-', '.'])
-            && instance
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        super::notify::valid_instance_name(instance),
         "invalid VRRP instance name"
     );
     Ok(Runtime::new(state_dir).event(&RealHost, instance, state)?)

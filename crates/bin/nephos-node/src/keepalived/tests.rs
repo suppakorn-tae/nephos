@@ -12,7 +12,28 @@ use nephos_proto::{
 
 use super::{KeepalivedPlane, notify, policy, render_conf};
 use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, testutil::empty_config};
-use crate::host::{FakeHost, HostCall, HostError, Output};
+use crate::host::{FakeHost, Host, HostCall, HostError, Output};
+
+struct EmptyRouting(FakeHost);
+
+impl Host for EmptyRouting {
+    fn run(&self, program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, HostError> {
+        match (program, args) {
+            (
+                "ip",
+                ["-4", "-j", "-d", "-N", "rule", "show"]
+                | ["-4", "-j", "-N", "route", "show", "table", "all"],
+            ) => Ok(ok("[]")),
+            _ => self.0.run(program, args, stdin),
+        }
+    }
+}
+
+impl EmptyRouting {
+    fn calls(&self) -> Vec<HostCall> {
+        self.0.calls()
+    }
+}
 
 /// The reference's proven values (docs/egress-reference.md): the egress VLAN
 /// device, VRID 98, the shared egress address, node-1's higher priority. All
@@ -54,7 +75,10 @@ fn call(program: &str, args: &[&str]) -> HostCall {
 fn ka_plane(
     stored: &str,
     responses: impl IntoIterator<Item = Result<Output, HostError>>,
-) -> (KeepalivedPlane<FileDataPlane, FakeHost>, tempfile::TempDir) {
+) -> (
+    KeepalivedPlane<FileDataPlane, EmptyRouting>,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
     let inner = FileDataPlane::new(dir.path().to_owned());
     inner
@@ -62,7 +86,7 @@ fn ka_plane(
         .unwrap();
     let plane = KeepalivedPlane::with_host(
         inner,
-        FakeHost::new(responses),
+        EmptyRouting(FakeHost::new(responses)),
         dir.path().join("keepalived.conf"),
         dir.path().join("run/vrrp"),
         dir.path().join("sbin"),
@@ -508,7 +532,7 @@ fn the_master_script_installs_the_policy_route_idempotently() {
         .expect("the master script");
     assert_eq!(
         master.content,
-        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf MASTER > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true; ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1; ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1; ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1\n"
+        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf MASTER > /run/nephos-node/vrrp/nephos-egress; ip -4 rule flush pref 900 lookup 98 protocol 0 || exit 1; ip route flush table 98 2>/dev/null || true; ip route replace 172.16.4.0/24 dev vrf_labz table 98 || exit 1; ip route add 198.51.100.0/24 dev vmbr1.98 scope link table 98 || exit 1; ip route add default via 198.51.100.1 dev vmbr1.98 table 98 || exit 1; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip rule add pref 900 from 172.16.4.0/24 lookup 98 || exit 1\n"
     );
 }
 
@@ -534,7 +558,7 @@ fn the_backup_script_reasserts_the_exemption_and_tears_the_policy_down() {
         .expect("the backup script");
     assert_eq!(
         backup.content,
-        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip rule del pref 900 2>/dev/null || true; ip route flush table 98 2>/dev/null || true\n"
+        "#!/bin/sh\n# Managed by nephos-node. Do not edit: rebuilt from the stored config.\nprintf BACKUP > /run/nephos-node/vrrp/nephos-egress; ip rule del pref 850 2>/dev/null || true; gw=$(ip -4 -o addr show to 172.16.4.0/24 | awk 'NR==1 { print $4 }' | cut -d/ -f1); if [ -n \"$gw\" ]; then t=$(ip vrf show vrf_labz | awk '{ print $2 }'); case \"$t\" in ''|*[!0-9]*) echo \"ERROR: no routing table for vrf_labz\" >&2; exit 1;; esac; ip rule add pref 850 to \"$gw\" lookup \"$t\" || exit 1; else echo \"gateway ARP exemption skipped: no local address in 172.16.4.0/24\" >&2; fi; ip -4 rule flush pref 900 lookup 98 protocol 0 || exit 1; ip route flush table 98 2>/dev/null || true\n"
     );
     assert!(
         !backup.content.contains("ip route replace")

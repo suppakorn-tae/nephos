@@ -1,5 +1,7 @@
 //! Reads and changes exact IPv4 policy entries owned by the NAT pair journal.
 
+mod recovery;
+
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 

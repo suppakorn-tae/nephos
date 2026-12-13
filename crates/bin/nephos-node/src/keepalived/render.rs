@@ -54,12 +54,8 @@ const ADVERT_INT: u8 = 1;
 /// constant above.
 ///
 /// Instances (and the addresses inside one) are sorted, so the same set always
-/// renders the same text and a re-run never flaps the VIP. Instance names and
-/// device names are embedded verbatim: the proto only requires non-empty
-/// values, and a value keepalived's parser rejects fails `--config-test`
-/// before the conf moves into place. The same name becomes a script file name
-/// through [`notify`](super::notify)'s escaping, which can never let it steer
-/// the plane's write outside the script directory.
+/// renders the same text and a re-run never flaps the VIP. The plane validates
+/// instance and interface names before rendering or writing either artifact.
 pub fn render_conf(instances: &[KeepalivedInstance]) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {MANAGED}\n"));

@@ -95,7 +95,7 @@ fn the_exemption_is_installed_before_the_policy_rule_and_reasserted_on_backup() 
         .expect("the backup script must re-assert the exemption");
     let backup_del = backup
         .content
-        .find("ip rule del pref 900")
+        .find("ip -4 rule flush pref 900 lookup 98 protocol 0")
         .expect("the backup script must tear the policy rule down");
     let backup_flush = backup
         .content
