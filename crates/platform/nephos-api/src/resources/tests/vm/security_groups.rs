@@ -76,6 +76,54 @@ async fn group_attachments_round_trip_and_sync_positions() {
 }
 
 #[tokio::test]
+async fn group_delete_conflicts_while_a_live_reference_is_being_removed() {
+    let Some((server, token, project)) = setup().await else {
+        return;
+    };
+    let a = group(&server, &token, project, "a").await;
+    let world = seed_vm_world(server.pool(), project).await;
+    let base = format!("/api/projects/{project}/vm");
+    let mut body = vm_body(&world);
+    body["spec"]["security_group_ids"] = json!([a]);
+    let response = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
+    let vm = uuid_of(&response.json(), "resource_id");
+    let path = format!("{base}/{vm}");
+    let group_path = format!("/api/projects/{project}/secgroup/{a}");
+    // Detach the association; the worker still has to remove its live rule.
+    let response = patch_json(
+        &server,
+        &path,
+        json!({"spec": {"security_group_ids": []}}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
+    // The tracked removal keeps the documented 409 until the live rule is gone.
+    sqlx::query(
+        "insert into resource_conditions (resource_id, type, status, reason, observed_generation)
+         values ($1, 'FirewallRuleDeletePending', 'unknown', $2, 1)",
+    )
+    .bind(vm)
+    .bind(format!("vm-sg-{a}"))
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let refused = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    // Once the live reference is removed, the delete proceeds.
+    sqlx::query(
+        "delete from resource_conditions where resource_id = $1 and type = 'FirewallRuleDeletePending'",
+    )
+    .bind(vm)
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let accepted = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text);
+}
+
+#[tokio::test]
 async fn group_attachments_reject_foreign_missing_and_duplicate_ids() {
     let Some((server, token, own)) = setup().await else {
         return;

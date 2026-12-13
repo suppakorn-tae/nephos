@@ -318,7 +318,11 @@ pub async fn delete_resource(
     lock_resource(&mut tx, project, &kind, id).await?;
     if kind == "secgroup"
         && sqlx::query_scalar::<_, bool>(
-            "select exists (select 1 from vm_security_groups where security_group_id = $1)",
+            "select exists (select 1 from vm_security_groups where security_group_id = $1)
+                 or exists (select 1 from resource_conditions c
+                            join virtual_machines vm on vm.id = c.resource_id
+                            where c.type = 'FirewallRuleDeletePending'
+                              and c.reason = 'vm-sg-' || $1::uuid::text)",
         )
         .bind(id)
         .fetch_one(&mut *tx)
