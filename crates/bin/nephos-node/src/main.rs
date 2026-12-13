@@ -98,13 +98,13 @@ enum Command {
 
 /// The agent's data plane, composed as the egress issues specify: the gateway
 /// plane outermost (it holds the PCT host), with egress, routes and keepalived
-/// wrapping the rendered files — each of those three runs its host commands on
-/// the real machine by construction. A plane acts on its own section before the
-/// file underneath is written; the cycle applies the sections in
+/// wrapping the rendered files. Keepalived holds the hook lock across NAT
+/// replacement so retired lookups are withdrawn before nftables changes.
+/// The cycle applies the sections in
 /// [`SECTIONS`](crate::dataplane::SECTIONS) order.
 fn data_plane(rendered: PathBuf) -> impl DataPlane {
     vpc_firewall::VpcFirewallPlane::new(GatewayPlane::new(
-        EgressPlane::new(RoutePlane::new(KeepalivedPlane::new(FileDataPlane::new(
+        KeepalivedPlane::new(EgressPlane::new(RoutePlane::new(FileDataPlane::new(
             rendered,
         )))),
         RealPct,

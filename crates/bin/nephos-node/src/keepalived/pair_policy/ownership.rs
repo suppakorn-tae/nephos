@@ -34,8 +34,10 @@ impl Runtime<'_> {
         event: Option<(&str, &str)>,
     ) -> Result<(), DataPlaneError> {
         let owners = owners(live, instances, targets);
-        for path in self.retired_states(&owners)? {
-            fs::remove_file(&path).map_err(io(&path))?;
+        if event.is_none() {
+            for path in self.retired_states(&owners)? {
+                fs::remove_file(&path).map_err(io(&path))?;
+            }
         }
         for (name, held) in owners {
             let hook = match event {

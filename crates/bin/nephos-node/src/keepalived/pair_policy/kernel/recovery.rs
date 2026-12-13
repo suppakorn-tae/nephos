@@ -20,10 +20,7 @@ impl Inventory {
     ) -> (Vec<PairPolicy>, Vec<DataPlaneError>) {
         let rules: Vec<_> = self.rules.iter().filter_map(rule).collect();
         let routes: Vec<_> = self.routes.iter().filter_map(route).collect();
-        let installed: Vec<_> = targets
-            .iter()
-            .filter_map(|target| recover_policy(target, &rules, &routes))
-            .collect();
+        let installed = known_policies(targets, &rules, &routes);
         let owned: Vec<_> = installed
             .iter()
             .flat_map(|policy| policy.rules().into_iter().chain(policy.routes()))
@@ -48,27 +45,50 @@ impl Inventory {
         (installed, errors)
     }
 
-    pub(in crate::keepalived) fn withdraw_ingress(
+    pub(in crate::keepalived::pair_policy) fn known_policies(
+        &self,
+        targets: &[Target],
+    ) -> Vec<PairPolicy> {
+        let rules: Vec<_> = self.rules.iter().filter_map(rule).collect();
+        let routes: Vec<_> = self.routes.iter().filter_map(route).collect();
+        known_policies(targets, &rules, &routes)
+    }
+
+    pub(in crate::keepalived::pair_policy) fn withdraw_ingress(
+        &mut self,
         host: &impl Host,
-        rules: Vec<Value>,
-        selected: Option<&[Entry]>,
+        selected: impl Fn(&Entry) -> bool,
     ) -> Vec<DataPlaneError> {
-        let ingress: Vec<_> = rules
+        let ingress: Vec<_> = self
+            .rules
             .iter()
             .filter_map(rule)
-            .filter(|entry| {
-                entry.key["priority"] == 800
-                    && selected.is_none_or(|entries| entries.contains(entry))
-            })
+            .filter(|entry| entry.key["priority"] == 800 && selected(entry))
             .collect();
-        let mut live = Self {
-            rules,
-            ..Self::default()
-        };
         ingress
             .iter()
-            .filter_map(|entry| live.remove(host, entry).err().map(DataPlaneError::from))
+            .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from))
             .collect()
+    }
+}
+
+fn known_policies(targets: &[Target], rules: &[Entry], routes: &[Entry]) -> Vec<PairPolicy> {
+    targets
+        .iter()
+        .filter_map(|target| recover_policy(target, rules, routes))
+        .collect()
+}
+
+impl Entry {
+    pub(in crate::keepalived::pair_policy) fn ingress_for(&self, target: &Target) -> bool {
+        let pair = &target.rule;
+        self.key["priority"] == 800
+            && address(&self.key, "dst") == Some(pair.private_address)
+            && self.key["flow_to"]
+                .as_str()
+                .and_then(|realm| realm.parse().ok())
+                == Some(pair.vrf_id)
+            && self.key["iif"] == pair.public_interface
     }
 }
 
@@ -76,13 +96,7 @@ fn recover_policy(target: &Target, rules: &[Entry], routes: &[Entry]) -> Option<
     let pair = &target.rule;
     let realm = pair.vrf_id.to_string();
     let guest = pair.private_address.to_string();
-    let ingress = rules.iter().find(|entry| {
-        let row = &entry.key;
-        row["priority"] == 800
-            && row["dst"] == guest
-            && row["flow_to"] == realm
-            && row["iif"] == pair.public_interface
-    })?;
+    let ingress = rules.iter().find(|entry| entry.ingress_for(target))?;
     let mut tables = rules
         .iter()
         .filter(|entry| {

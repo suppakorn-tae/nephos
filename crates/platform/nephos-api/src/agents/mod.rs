@@ -24,8 +24,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nephos_core::ResourceId;
 use nephos_proto::{
-    AgentReport, DesiredHostConfig, EnrolmentRequest, EnrolmentResponse, PROTOCOL_VERSION,
-    VPC_FIREWALL_VERSION, VrrpState,
+    AgentReport, ApplyOutcome, DesiredHostConfig, EnrolmentRequest, EnrolmentResponse,
+    PROTOCOL_VERSION, VPC_FIREWALL_VERSION, VrrpState,
 };
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -329,12 +329,13 @@ async fn report(
     let applied = i64::try_from(report.applied_version)
         .map_err(|_| AgentError::BadRequest("applied_version is out of range".into()))?;
     let vrrp = summarise_vrrp(&report);
+    let observed_vrrp = report.outcome != ApplyOutcome::Rejected || vrrp.is_some();
     // The first 1.1 configuration needs its own revision so the report for
     // the preceding 1.0 configuration cannot acknowledge it.
     let supports_firewall = !VPC_FIREWALL_VERSION.is_newer_than(report.protocol_version);
     let updated = sqlx::query(
         "update hosts set applied_version = least($2, config_version), \
-         vrrp_state = $3, agent_version = $4, agent_seen_at = now(),
+         vrrp_state = case when $7 then $3 else vrrp_state end, agent_version = $4, agent_seen_at = now(),
          config_version = config_version + (not agent_vpc_firewall and $5)::int,
          agent_vpc_firewall = $5
          where id = $1 and agent_cert_fingerprint = $6",
@@ -345,6 +346,7 @@ async fn report(
     .bind(agent_version)
     .bind(supports_firewall)
     .bind(fingerprint)
+    .bind(observed_vrrp)
     .execute(state.db().pool())
     .await?;
     if updated.rows_affected() == 0 {
@@ -353,17 +355,15 @@ async fn report(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// One `hosts.vrrp_state` value from the instances: any master wins, then fault, then backup.
+/// A master wins, then fault, then backup.
 fn summarise_vrrp(report: &AgentReport) -> Option<&'static str> {
     let has = |wanted: VrrpState| report.keepalived.iter().any(|k| k.state == wanted);
     if has(VrrpState::Master) {
         Some("MASTER")
     } else if has(VrrpState::Fault) {
         Some("FAULT")
-    } else if has(VrrpState::Backup) {
-        Some("BACKUP")
     } else {
-        None
+        has(VrrpState::Backup).then_some("BACKUP")
     }
 }
 

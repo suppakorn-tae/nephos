@@ -71,6 +71,32 @@ impl Entry {
             })
     }
 
+    pub(in crate::keepalived) fn legacy(&self) -> Self {
+        let protocol = match self.kind {
+            Kind::Rule => "0",
+            Kind::Route => "3",
+        };
+        Self::tagged(self.kind, self.args.clone(), self.key.clone(), protocol)
+    }
+
+    fn can_delete(&self, rows: &[Value]) -> bool {
+        if self.kind != Kind::Rule || self.protocol != "0" {
+            return true;
+        }
+        // Linux treats protocol 0 as a wildcard and can match extra selectors.
+        rows.iter()
+            .find(|row| {
+                row["priority"] == self.key["priority"]
+                    && row["table"] == self.key["table"]
+                    && ["src", "srclen", "dst", "dstlen"].into_iter().all(|field| {
+                        self.key
+                            .get(field)
+                            .is_none_or(|value| value == "all" || &row[field] == value)
+                    })
+            })
+            .is_some_and(|row| self.matches(row))
+    }
+
     pub(super) fn change(&self, host: &impl Host, verb: &str) -> Result<(), PairError> {
         let object = match self.kind {
             Kind::Rule => "rule",
@@ -204,12 +230,23 @@ impl Inventory {
         }
     }
 
-    pub(in crate::keepalived) fn has(&self, entry: &Entry) -> bool {
-        let rows = match entry.kind {
+    fn rows(&self, entry: &Entry) -> &[Value] {
+        match entry.kind {
             Kind::Rule => &self.rules,
             Kind::Route => &self.routes,
-        };
-        rows.iter().filter(|row| entry.matches(row)).count() == 1
+        }
+    }
+
+    pub(in crate::keepalived) fn has(&self, entry: &Entry) -> bool {
+        self.rows(entry)
+            .iter()
+            .filter(|row| entry.matches(row))
+            .count()
+            == 1
+    }
+
+    pub(in crate::keepalived) fn contains(&self, entry: &Entry) -> bool {
+        self.rows(entry).iter().any(|row| entry.matches(row))
     }
 
     pub(in crate::keepalived) fn remove(
@@ -220,6 +257,11 @@ impl Inventory {
         let rows = self.entries(entry);
         let mut count = rows.iter().filter(|row| entry.matches(row)).count();
         while count > 0 {
+            if !entry.can_delete(rows) {
+                return Err(PairError::Policy(
+                    "legacy routing rule overlaps a foreign rule".into(),
+                ));
+            }
             let deleted = entry.change(host, "del");
             let actual = entry.snapshot(host)?;
             let remaining = actual.iter().filter(|row| entry.matches(row)).count();

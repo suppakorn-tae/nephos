@@ -37,8 +37,10 @@ struct Kernel {
     ambiguous_vrf: bool,
     fail_config_test: bool,
     fail_nft: bool,
+    lose_vips_on_nft_failure: bool,
     nft: String,
     fail_delete_guest: Option<&'static str>,
+    fail_ingress_delete: bool,
     exemption_eexist_once: bool,
     fail_exemption: bool,
     ignore_subnet_delete_once: bool,
@@ -82,9 +84,13 @@ impl Host for FixtureHost {
             return match args {
                 ["-c", "-f", "-"] => Ok(output(String::new())),
                 ["-f", "-"] if kernel.fail_nft => {
+                    if kernel.lose_vips_on_nft_failure {
+                        kernel.addresses.clear();
+                    }
                     Err(failed_command(program, "transaction rejected"))
                 }
                 ["-f", "-"] => {
+                    kernel.operations.push("nft replace".to_owned());
                     kernel.nft = String::from_utf8(stdin.unwrap().to_vec()).unwrap();
                     Ok(output(String::new()))
                 }
@@ -151,6 +157,12 @@ impl Host for FixtureHost {
                     });
                 }
                 if *op == "del"
+                    && fields.starts_with(&["pref", "800"])
+                    && kernel.fail_ingress_delete
+                {
+                    return Err(failed_command(program, "ingress delete failed"));
+                }
+                if *op == "del"
                     && fields.starts_with(&["pref", "801"])
                     && kernel
                         .fail_delete_guest
@@ -180,7 +192,14 @@ impl Host for FixtureHost {
                     (&mut kernel.routes, route(fields))
                 };
                 if *op == "add" {
-                    if rows.contains(&entry) {
+                    if rows.contains(&entry)
+                        || (*object == "route"
+                            && rows.iter().any(|row| {
+                                row["table"] == entry["table"]
+                                    && row["dst"] == entry["dst"]
+                                    && row["metric"] == entry["metric"]
+                            }))
+                    {
                         return Err(failed_command(program, "RTNETLINK answers: File exists"));
                     }
                     rows.push(entry);
@@ -380,9 +399,13 @@ impl Lab {
     }
 
     fn plane(&self) -> KeepalivedPlane<FileDataPlane, FixtureHost> {
+        self.wrap(FileDataPlane::new(self.dir.path().to_owned()))
+    }
+
+    fn wrap<D: DataPlane>(&self, inner: D) -> KeepalivedPlane<D, FixtureHost> {
         let dir = self.dir.path();
         KeepalivedPlane::with_host(
-            FileDataPlane::new(dir.to_owned()),
+            inner,
             self.host.clone(),
             dir.join("keepalived.conf"),
             dir.join("vrrp"),

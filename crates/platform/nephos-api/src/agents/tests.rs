@@ -456,6 +456,50 @@ async fn pull_then_report_records_the_applied_version() {
 }
 
 #[tokio::test]
+async fn rejected_snapshot_preserves_master_until_vrrp_is_observed() {
+    let Some(server) = Server::start(false, None).await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let host = server.add_host("example-node").await;
+    sqlx::query("update hosts set agent_cert_fingerprint = 'fixture-fp' where id = $1")
+        .bind(host)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    for (state, rejected, expected) in [
+        (Some("MASTER"), false, Some("MASTER")),
+        (None, true, Some("MASTER")),
+        (Some("future-state"), true, Some("MASTER")),
+        (Some("BACKUP"), true, Some("BACKUP")),
+        (None, false, None),
+    ] {
+        let mut report = report_body(host, 3, state);
+        if rejected {
+            report["outcome"] = json!("rejected");
+            report["refused_version"] = json!(4);
+        }
+        let (status, body) = server
+            .call(
+                Method::POST,
+                super::REPORT_PATH,
+                Some("fixture-fp"),
+                Some(report),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let actual: Option<String> =
+            sqlx::query_scalar("select vrrp_state from hosts where id = $1")
+                .bind(host)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert_eq!(actual.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
 async fn enrol_uses_agent_url_override() {
     let Some(server) = Server::start(true, Some("https://agents.internal:9443")).await else {
         return;

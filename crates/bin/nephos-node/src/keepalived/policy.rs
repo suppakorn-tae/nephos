@@ -90,6 +90,56 @@ impl Plan {
 }
 
 impl EgressPolicy {
+    fn live_lookup(&self, live: &Inventory, network: Ipv4Addr) -> bool {
+        self.0
+            .iter()
+            .any(|subnet| subnet.network == network && live.holds(&subnet.interface, subnet.vip))
+    }
+
+    pub(super) fn withdraw_lost(
+        &self,
+        host: &impl Host,
+        live: &mut Inventory,
+        instance: Option<&KeepalivedInstance>,
+    ) -> Vec<DataPlaneError> {
+        let mut entries = Vec::new();
+        for subnet in &self.0 {
+            if instance.is_none_or(|owner| {
+                owner.interface == subnet.interface && owner.virtual_addresses.contains(&subnet.vip)
+            }) && !self.live_lookup(live, subnet.network)
+            {
+                let lookup = lookup(subnet.network);
+                push_unique(&mut entries, lookup.legacy());
+                push_unique(&mut entries, lookup);
+            }
+        }
+        entries
+            .iter()
+            .filter_map(|entry| live.remove(host, entry).err().map(Into::into))
+            .collect()
+    }
+
+    fn legacy(&self, plan: &Plan) -> Vec<(bool, Entry)> {
+        let mut entries = Vec::new();
+        for subnet in &self.0 {
+            push_unique(&mut entries, lookup(subnet.network).legacy());
+        }
+        let mut legacy: Vec<_> = entries.into_iter().map(|entry| (true, entry)).collect();
+        legacy.extend(plan.exemptions.iter().map(|entry| (false, entry.legacy())));
+        let mut routes = Vec::new();
+        for subnet in &self.0 {
+            for route in [
+                connected(subnet.network, &subnet.vrf),
+                connected(subnet.egress_network, &subnet.egress_device),
+                default_route(subnet.gateway, &subnet.egress_device),
+            ] {
+                push_unique(&mut routes, route.legacy());
+            }
+        }
+        legacy.extend(routes.into_iter().map(|entry| (false, entry)));
+        legacy
+    }
+
     fn plan(&self, host: &impl Host, live: &Inventory) -> (Plan, Vec<DataPlaneError>) {
         let mut plan = Plan::default();
         let mut errors = Vec::new();
@@ -129,6 +179,10 @@ impl EgressPolicy {
         let (plan, errors) = self.plan(host, live);
         errors.is_empty()
             && plan.entries().all(|entry| live.has(entry))
+            && self
+                .legacy(&plan)
+                .iter()
+                .all(|(_, entry)| !live.contains(entry))
             && managed(live)
                 .iter()
                 .all(|entry| plan.entries().any(|wanted| wanted == entry))
@@ -147,12 +201,17 @@ impl EgressPolicy {
             .chain(&plan.exemptions)
             .all(|entry| live.has(entry));
         let mut lookup_failed = false;
-        for entry in managed(live) {
-            let keep = plan.entries().any(|wanted| *wanted == entry);
+        let mut entries = self.legacy(&plan);
+        entries.extend(managed(live).into_iter().map(|entry| {
             let lookup = live
                 .rules
                 .iter()
                 .any(|row| row["priority"] == 900 && entry.matches(row));
+            (lookup, entry)
+        }));
+        entries.sort_by_key(|(lookup, _)| !lookup);
+        for (lookup, entry) in entries {
+            let keep = plan.entries().any(|wanted| *wanted == entry);
             if lookup_failed && !lookup {
                 // A surviving lookup can still use the shared routes and exemptions.
                 continue;
@@ -163,6 +222,9 @@ impl EgressPolicy {
                 lookup_failed |= lookup;
                 errors.push(error.into());
             }
+        }
+        if lookup_failed {
+            return policy_result(errors);
         }
         for entry in plan.routes.iter().chain(&plan.exemptions) {
             if let Err(error) = live.add(host, entry) {

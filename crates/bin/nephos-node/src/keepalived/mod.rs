@@ -139,6 +139,13 @@ impl<D: DataPlane, H: Host> DataPlane for KeepalivedPlane<D, H> {
         rendered: &str,
         config: &DesiredHostConfig,
     ) -> Result<(), DataPlaneError> {
+        if section == ConfigSection::NatRules {
+            let runtime = pair_policy::Runtime::new(&self.state_dir);
+            let (targets, _) = pair_policy::targets(config, &config.keepalived_instances);
+            return runtime.apply_nat(&self.host, &targets, || {
+                self.inner.apply(section, rendered, config)
+            });
+        }
         if section == ConfigSection::Keepalived {
             let instances = parse(rendered)?;
             if !valid_names(&instances) {

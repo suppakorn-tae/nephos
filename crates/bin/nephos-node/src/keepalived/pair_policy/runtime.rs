@@ -1,5 +1,7 @@
 //! Serializes VRRP hooks and normal apply around the policy journal and kernel state.
 
+mod safety;
+
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -41,25 +43,33 @@ impl<'a> Runtime<'a> {
     }
 
     fn load(&self) -> Result<Option<Journal>, DataPlaneError> {
-        match fs::read(&self.path) {
+        Self::load_from(&self.path)
+    }
+
+    fn load_from(path: &Path) -> Result<Option<Journal>, DataPlaneError> {
+        match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(journal) => Ok(Some(journal)),
                 Err(error) => {
-                    warn!(path = %self.path.display(), %error, "recovering unreadable policy journal from kernel inventory");
+                    warn!(path = %path.display(), %error, "unreadable keepalived policy state");
                     Ok(None)
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(io(&self.path)(error).into()),
+            Err(error) => Err(io(path)(error).into()),
         }
     }
 
     fn save(&self, journal: &Journal) -> Result<(), DataPlaneError> {
+        Self::save_to(&self.path, journal)
+    }
+
+    fn save_to(path: &Path, journal: &Journal) -> Result<(), DataPlaneError> {
         let bytes = serde_json::to_vec(journal).map_err(|source| DataPlaneError::Render {
             section: "keepalived",
             source,
         })?;
-        write_atomic(&self.path, &bytes, 0o600)?;
+        write_atomic(path, &bytes, 0o600)?;
         Ok(())
     }
 
@@ -90,6 +100,13 @@ impl<'a> Runtime<'a> {
         let Some(journal) = self.load()? else {
             return Ok(false);
         };
+        if self.load_topology()?.is_none_or(|accepted| {
+            accepted.targets != targets
+                || accepted.instances != instances
+                || accepted.egress != *egress
+        }) {
+            return Ok(false);
+        }
         if journal.targets != targets || journal.instances != instances || journal.egress != *egress
         {
             return Ok(false);
@@ -172,6 +189,7 @@ impl<'a> Runtime<'a> {
         journal.targets = targets;
         journal.instances = instances;
         journal.egress = egress;
+        Self::save_to(&self.topology_path(), &journal)?;
         self.save(&journal)?;
         self.reconcile(host, &mut journal, None)
     }
@@ -276,37 +294,7 @@ impl<'a> Runtime<'a> {
             Err(error) => error,
         };
         let mut errors = vec![failure.into()];
-        let selected: Vec<_> = journal
-            .installed
-            .iter()
-            .filter(|policy| event.is_none_or(|(name, _)| name == policy.instance))
-            .map(|policy| policy.rules()[2].clone())
-            .collect();
-        match kernel::rules(host) {
-            Ok(rules) => {
-                let selected = (event.is_some()
-                    && (!journal.instances.is_empty() || !journal.targets.is_empty()))
-                .then_some(selected.as_slice());
-                errors.extend(Inventory::withdraw_ingress(host, rules, selected));
-            }
-            Err(error) => {
-                errors.push(error.into());
-                for entry in selected {
-                    errors.extend(entry.change(host, "del").err().map(Into::into));
-                }
-            }
-        }
-        match kernel::addresses(host) {
-            Ok(addresses) => {
-                let mut live = Inventory::default();
-                live.addresses = addresses;
-                errors.extend(
-                    self.reconcile_states(&live, instances, targets, event)
-                        .err(),
-                );
-            }
-            Err(error) => errors.push(error.into()),
-        }
+        errors.extend(self.withdraw_lost(host, journal, instances, targets, event));
         policy_result(errors).map(|()| Inventory::default())
     }
 
@@ -317,20 +305,12 @@ impl<'a> Runtime<'a> {
         state: &str,
     ) -> Result<(), DataPlaneError> {
         let _lock = self.lock()?;
-        let mut journal = match self.load()? {
-            Some(journal) => journal,
-            None => {
-                // Rules do not encode the VIP-to-instance mapping. Without it,
-                // withdraw unclaimed tagged entries and let normal apply restore owners.
-                let event = Some((instance, state));
-                let mut live = self.read_live(host, &Journal::default(), &[], &[], event)?;
-                let (_, mut errors) = live.recover(host, &[]);
-                errors.extend(EgressPolicy::default().reconcile(host, &mut live).err());
-                errors.extend(self.reconcile_states(&live, &[], &[], None).err());
-                return policy_result(errors);
-            }
-        };
-        self.reconcile(host, &mut journal, Some((instance, state)))
+        let event = (instance, state);
+        if let Some(mut journal) = self.load()? {
+            self.reconcile(host, &mut journal, Some(event))
+        } else {
+            self.recover_event(host, event)
+        }
     }
 }
 
