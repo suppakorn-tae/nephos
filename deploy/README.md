@@ -75,6 +75,33 @@ These numbers are a starting point; they will be replaced by measured figures.
 
 5. Open `https://<NEPHOS_DOMAIN>` and sign in with the bootstrap admin.
 
+### Proxmox host agent
+
+On each Proxmox host that runs `nephos-node`, install `iputils-arping` and
+`strace` before starting or updating the agent. The agent uses `strace` to
+verify that an ARP probe completed without an interruption before reporting
+the address as free.
+
+```sh
+apt-get install iputils-arping strace
+```
+
+Follow the enrolment instructions in [`nephos-node.service`](nephos-node.service).
+The agent runs as root and the unit permits the packet sockets used by `arping`.
+
+On an existing host, after installing the packages above, run these commands
+from the updated release's `deploy/` directory to install the unit, reload
+systemd, and restart the agent.
+
+```sh
+install -m 0644 nephos-node.service /etc/systemd/system/nephos-node.service
+systemctl daemon-reload
+systemctl restart nephos-node
+```
+
+Restarting with the previously installed unit leaves the `AF_PACKET`
+permission unset, so `arping` cannot open its packet sockets.
+
 ## Update
 
 ```sh

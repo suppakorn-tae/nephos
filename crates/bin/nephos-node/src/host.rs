@@ -1,6 +1,7 @@
-//! Running host commands (nft, ip, keepalived, systemctl, sysctl): one trait so tests can fake them.
+//! Allowlisted host command execution and the trait used to fake it in tests.
 
 use std::io::{self, Read, Write as _};
+use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -10,12 +11,17 @@ use std::time::{Duration, Instant};
 
 pub use crate::gateway::Output;
 
+use crate::arp_probe::{ARPING_ARGS, valid_interface};
+
+mod arping;
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub trait Host: Send + Sync {
     /// Runs `program args...` directly, feeding `stdin` if given.
-    /// Implementations can report the exit code in [`HostError::Failed`].
+    /// Nonzero exits are [`HostError::Failed`], except arping's DAD status 1,
+    /// which returns the output with `success: false` for probe classification.
     fn run(&self, program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, HostError>;
 }
 
@@ -35,6 +41,18 @@ pub enum HostError {
 
 impl Host for RealHost {
     fn run(&self, program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, HostError> {
+        self.run_with_arping(program, args, stdin, arping::run)
+    }
+}
+
+impl RealHost {
+    fn run_with_arping(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        run_arping: impl FnOnce(&[&str]) -> io::Result<ProcessOutput>,
+    ) -> Result<Output, HostError> {
         let spawn = |source| HostError::Spawn {
             program: program.to_owned(),
             source,
@@ -51,18 +69,33 @@ impl Host for RealHost {
                 | "lxc-info"
                 | "getent"
                 | "useradd"
+                | "arping"
         ) {
             return Err(spawn(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "host command is not allowlisted",
             )));
         }
-        let mut command = Command::new(program);
-        command.args(args);
-        let (output, input_result) = run_command(command, stdin, COMMAND_TIMEOUT).map_err(spawn)?;
+        if program == "arping"
+            && (stdin.is_some()
+                || !matches!(args.strip_prefix(ARPING_ARGS), Some([interface, "--", address])
+                    if valid_interface(interface) && address.parse::<Ipv4Addr>().is_ok()))
+        {
+            return Err(spawn(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "arping requires the fixed DAD probe arguments and no stdin",
+            )));
+        }
+        let (output, input_result) = if program == "arping" {
+            (run_arping(args).map_err(spawn)?, Ok(()))
+        } else {
+            let mut command = Command::new(program);
+            command.args(args);
+            run_command(command, stdin, COMMAND_TIMEOUT).map_err(spawn)?
+        };
 
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
+        if !(output.status.success() || program == "arping" && output.status.code() == Some(1)) {
             // Use the conventional 128 + signal code if the child was killed by a signal.
             let code = output
                 .status
@@ -76,7 +109,7 @@ impl Host for RealHost {
         }
         input_result.map_err(spawn)?;
         Ok(Output {
-            success: true,
+            success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr,
         })
@@ -250,62 +283,14 @@ pub fn run_ok(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{FakeHost, HostCall};
+pub(crate) use test_host::{FakeHost, HostCall};
+
+#[cfg(test)]
+mod test_host;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-
     use super::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct HostCall {
-        pub program: String,
-        pub args: Vec<String>,
-        pub stdin: Option<Vec<u8>>,
-    }
-
-    struct Script {
-        calls: Vec<HostCall>,
-        responses: VecDeque<Result<Output, HostError>>,
-    }
-
-    pub(crate) struct FakeHost {
-        script: Mutex<Script>,
-    }
-
-    impl FakeHost {
-        pub(crate) fn new(responses: impl IntoIterator<Item = Result<Output, HostError>>) -> Self {
-            Self {
-                script: Mutex::new(Script {
-                    calls: Vec::new(),
-                    responses: responses.into_iter().collect(),
-                }),
-            }
-        }
-
-        pub(crate) fn calls(&self) -> Vec<HostCall> {
-            self.script.lock().unwrap().calls.clone()
-        }
-    }
-
-    impl Host for FakeHost {
-        fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            stdin: Option<&[u8]>,
-        ) -> Result<Output, HostError> {
-            let mut script = self.script.lock().unwrap();
-            script.calls.push(HostCall {
-                program: program.to_owned(),
-                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                stdin: stdin.map(<[u8]>::to_vec),
-            });
-            script.responses.pop_front().expect("unexpected host call")
-        }
-    }
 
     #[test]
     fn runs_a_program_with_stdin() {
@@ -358,9 +343,13 @@ mod tests {
 
     #[test]
     fn refuses_a_program_not_on_the_list() {
-        let error = RealHost.run("sh", &["-V"], None).unwrap_err();
-        assert!(matches!(error, HostError::Spawn { program, source }
-            if program == "sh" && source.kind() == io::ErrorKind::InvalidInput));
+        for program in ["sh", "strace"] {
+            let error = RealHost.run(program, &["-V"], None).unwrap_err();
+            assert!(
+                matches!(error, HostError::Spawn { program: rejected, source }
+                if rejected == program && source.kind() == io::ErrorKind::InvalidInput)
+            );
+        }
     }
 
     #[test]
