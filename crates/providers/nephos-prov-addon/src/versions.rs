@@ -199,8 +199,11 @@ where
     }
 
     const ALIASES: [&str; 3] = ["latest", "stable", "LTS"];
-    // An alias may only move backward when the source's completeness evidence
-    // shows the cached target is withdrawn.
+    // An alias may only move backward when the source's verified offered set
+    // shows the cached target is withdrawn. A feed without such evidence
+    // never proves withdrawal, so it keeps the newer of the cached and
+    // offered alias targets instead of rolling backward.
+    let mut kept_aliases: Vec<(String, Version)> = Vec::new();
     for (tag, value, _) in &cached {
         if !ALIASES.contains(&tag.as_str()) {
             continue;
@@ -208,11 +211,15 @@ where
         let Ok(target) = Version::parse(value) else {
             continue;
         };
-        if let Some(next) = snapshot.rows.get(tag)
-            && next < &target
-            && !snapshot.withdrawn(&snapshot.rows, &target)
-        {
-            return Err(RefreshError::AliasRollback(tag.clone(), target));
+        if snapshot.offered.is_some() {
+            if let Some(next) = snapshot.rows.get(tag)
+                && next < &target
+                && !snapshot.withdrawn(&target)
+            {
+                return Err(RefreshError::AliasRollback(tag.clone(), target));
+            }
+        } else if snapshot.rows.get(tag).is_none_or(|next| next < &target) {
+            kept_aliases.push((tag.clone(), target));
         }
     }
     // A feed without withdrawal evidence for a cached exact version cannot
@@ -226,13 +233,12 @@ where
                 .ok()
                 .map(|version| (tag.clone(), version))
         })
-        .filter(|(tag, version)| {
-            !snapshot.rows.contains_key(tag) && !snapshot.withdrawn(&snapshot.rows, version)
-        })
+        .filter(|(tag, version)| !snapshot.rows.contains_key(tag) && !snapshot.withdrawn(version))
         .collect();
 
     let mut rows = snapshot.rows;
     rows.extend(kept);
+    rows.extend(kept_aliases);
     let (tags, values): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .map(|(tag, version)| (tag, version.to_string()))

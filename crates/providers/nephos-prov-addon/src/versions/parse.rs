@@ -13,24 +13,22 @@ const DOCKER_SUFFIX: &str = "~ubuntu.24.04~noble";
 
 pub(super) struct Snapshot {
     pub rows: BTreeMap<String, Version>,
-    // For a verified package index or the uv catalog, absence is evidence
-    // that an old alias target is no longer offered.
+    // The authoritative offered set of a source that publishes a verifiable
+    // complete index: the checksum-verified Docker/CUDA package index and the
+    // uv catalog. Absence from it is independent withdrawal evidence.
+    // Feeds without such a set (Node.js, Go, the paginated Rust feed) can be
+    // truncated or partial, so absence from them never proves withdrawal.
     pub offered: Option<BTreeSet<Version>>,
-    // Whether the feed is an exhaustive release list (Node.js and Go publish
-    // one). Absence from it only proves withdrawal when nothing newer is
-    // offered, so a truncated response that still holds newer releases cannot
-    // remove cached rows.
-    pub exhaustive: bool,
 }
 
 impl Snapshot {
-    /// Whether source-specific completeness evidence shows upstream no longer
-    /// offers `version`.
-    pub(super) fn withdrawn(&self, rows: &BTreeMap<String, Version>, version: &Version) -> bool {
-        match &self.offered {
-            Some(offered) => !offered.contains(version),
-            None => self.exhaustive && rows.values().all(|value| value <= version),
-        }
+    /// Whether the source's verified offered set shows upstream no longer
+    /// offers `version`. A feed without an offered set never proves
+    /// withdrawal, so cached rows and aliases of such a feed are kept.
+    pub(super) fn withdrawn(&self, version: &Version) -> bool {
+        self.offered
+            .as_ref()
+            .is_some_and(|offered| !offered.contains(version))
     }
 }
 
@@ -108,9 +106,6 @@ pub(super) fn parse(
     let mut lts = None;
     let mut versions = BTreeSet::new();
     let mut offered = None;
-    // The Go and Node.js feeds list every release; the paginated Rust feed
-    // does not.
-    let exhaustive = matches!(addon, "go" | "nodejs");
     match addon {
         "go" => json_releases(body, |release: GoRelease| {
             let filename = format!("{}.linux-amd64.tar.gz", release.version);
@@ -195,11 +190,7 @@ pub(super) fn parse(
     if !rows.contains_key(default_tag) {
         return Err(RefreshError::Empty(default_tag));
     }
-    Ok(Snapshot {
-        rows,
-        offered,
-        exhaustive,
-    })
+    Ok(Snapshot { rows, offered })
 }
 
 fn strip_prefix<'a>(value: &'a str, prefix: &str) -> Result<&'a str, RefreshError> {

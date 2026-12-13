@@ -9,7 +9,9 @@ use super::{RefreshError, UV_LATEST_RELEASE, parse, refresh};
 use crate::{BUILTINS, seed_builtins, tests::fresh_database};
 
 /// The NODE fixture with v23.0.0 withdrawn: a complete index that no longer
-/// offers anything newer than the withdrawn version.
+/// offers anything newer than the withdrawn version. Node.js publishes no
+/// verifiable complete index, so the withdrawal has no evidence behind it:
+/// the row and the aliases must be kept.
 const NODE_WITHDRAWN: &[u8] = br#"[
     {"version":"v22.10.0","lts":"Jod","files":["linux-x64"]},
     {"version":"v22.9.0","lts":"Jod","files":["linux-x64"]},
@@ -17,16 +19,63 @@ const NODE_WITHDRAWN: &[u8] = br#"[
     {"version":"v25.0.0-rc.1","lts":false,"files":["linux-x64"]}
 ]"#;
 
+/// A truncated Node index holding only v22.9.0. It is indistinguishable from
+/// a complete feed that withdrew 22.10.0 and 23.0.0, so it must not delete
+/// the cached rows or roll the aliases backward.
+const NODE_TRUNCATED: &[u8] = br#"[
+    {"version":"v22.9.0","lts":"Jod","files":["linux-x64"]}
+]"#;
+
 #[tokio::test]
-async fn complete_node_withdrawal_commits() {
+async fn truncated_node_index_keeps_cached_rows_and_aliases() {
     let Some((_test, db)) = fresh_database().await else {
         return;
     };
     let pool = db.pool();
     seed_builtins(pool).await.unwrap();
     refresh(pool, node(), node_fixture).await.unwrap();
-    // The withdrawal must commit repeatedly instead of failing with
-    // AliasRollback and leaving the cache advertising the withdrawn 23.0.0.
+    age_cache(pool, "nodejs").await;
+    let initial = snapshot(pool).await;
+    // The truncated refresh must commit: the cached 22.10.0 and 23.0.0 rows
+    // survive and `latest`/`LTS` do not move backward.
+    refresh(pool, node(), async |_| Ok(NODE_TRUNCATED.to_vec()))
+        .await
+        .unwrap();
+    let rows: Vec<_> = snapshot(pool)
+        .await
+        .into_iter()
+        .filter(|(name, _, _, _)| name == "nodejs")
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|(_, tag, version, _)| (tag.as_str(), version.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("22.10.0", "22.10.0"),
+            ("22.9.0", "22.9.0"),
+            ("23.0.0", "23.0.0"),
+            ("LTS", "22.10.0"),
+            ("latest", "23.0.0"),
+        ]
+    );
+    // The commit replaced the rows, so the cache timestamp advanced.
+    assert!(
+        rows.iter()
+            .all(|(_, _, _, resolved)| *resolved > initial[0].3)
+    );
+}
+
+#[tokio::test]
+async fn complete_node_withdrawal_keeps_rows_and_aliases() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    refresh(pool, node(), node_fixture).await.unwrap();
+    // The refresh must commit repeatedly instead of failing with
+    // AliasRollback, but without withdrawal evidence the cached 23.0.0 row
+    // survives and `latest` never moves backward.
     for attempt in 0..2 {
         age_cache(pool, "nodejs").await;
         refresh(pool, node(), async |_| Ok(NODE_WITHDRAWN.to_vec()))
@@ -43,8 +92,9 @@ async fn complete_node_withdrawal_commits() {
             [
                 ("22.10.0".to_owned(), "22.10.0".to_owned()),
                 ("22.9.0".to_owned(), "22.9.0".to_owned()),
+                ("23.0.0".to_owned(), "23.0.0".to_owned()),
                 ("LTS".to_owned(), "22.10.0".to_owned()),
-                ("latest".to_owned(), "22.10.0".to_owned()),
+                ("latest".to_owned(), "23.0.0".to_owned()),
             ],
             "attempt {attempt}"
         );

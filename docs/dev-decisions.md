@@ -466,3 +466,17 @@ User-configured upstream URLs need a defined feed format and trust policy.
 Transport errors, invalid feeds, and feeds missing the default tag leave all
 existing rows and timestamps intact. A successful refresh replaces rows for
 one add-on in a transaction.
+
+Withdrawal — deleting a cached exact row or moving an alias backward because
+a version is missing from a feed — is only honoured where the source publishes
+a verifiable complete index: the checksum-verified Docker/CUDA package index
+and the uv catalog, which are read as an authoritative offered set. Node.js,
+Go, and the paginated Rust feed publish no such completeness evidence, so a
+truncated or partial response can omit releases upstream still offers;
+absence from those feeds never deletes a cached row or rolls `latest`,
+`stable`, or `LTS` backward. Their refreshes merge the offered rows with the
+cached ones and take the newer alias. Treating absence as withdrawal whenever
+nothing newer appeared in the feed was unsound in both directions: an index
+truncated to 22.9.0 deleted the cached 22.10.0 and 23.0.0 rows and rolled the
+aliases back, while a genuinely complete index that withdrew 22.10.0 but still
+offered 23.0.0 failed every refresh with AliasRollback.
