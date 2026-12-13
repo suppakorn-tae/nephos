@@ -1,6 +1,6 @@
 //! Upstream format fixtures and database refresh tests without HTTP.
 
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
 
 use flate2::{Compression, write::GzEncoder};
 use time::OffsetDateTime;
@@ -39,10 +39,35 @@ const PYTHON: &[u8] = br#"[
 ]"#;
 const PACKAGES: &[u8] = b"Package: docker-ce\nVersion: 5:29.1.3-1~ubuntu.24.04~noble\n\n\
 Package: docker-ce-cli\nVersion: 5:29.1.3-1~ubuntu.24.04~noble\n\n\
+Package: containerd.io\nVersion: 1.7.28-1~ubuntu.24.04~noble\n\n\
 Package: docker-ce\nVersion: 5:29.2.0-1~ubuntu.24.04~noble\n\n\
 Package: cuda-toolkit-13-1\nVersion: 13.1.0-1\n\n\
 Package: cuda-toolkit-13-1-config-common\nVersion: 13.1.1-1\n";
 const DOCKER_NEWEST: &[u8] = b"Package: docker-ce-cli\nVersion: 5:29.2.0-1~ubuntu.24.04~noble\n";
+const DOCKER_OLD: &[u8] = b"Package: docker-ce\nVersion: 5:29.0.0-1~ubuntu.24.04~noble\n\n\
+Package: docker-ce-cli\nVersion: 5:29.0.0-1~ubuntu.24.04~noble\n";
+
+fn uv_catalog() -> Vec<u8> {
+    let download = |minor, patch, os| {
+        serde_json::json!({"name":"cpython", "os":os, "arch":{"family":"x86_64"},
+            "libc":"gnu", "prerelease":"", "major":3, "minor":minor, "patch":patch})
+    };
+    serde_json::json!({
+        "cpython-3.14.2-linux-x86_64-gnu": download(14, 2, "linux"),
+        "cpython-3.13.11-linux-x86_64-gnu": download(13, 11, "linux"),
+        "cpython-3.15.3-windows-x86_64-none": download(15, 3, "windows"),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn parse(
+    addon: &str,
+    default: &'static str,
+    body: &[u8],
+) -> Result<BTreeMap<String, Version>, RefreshError> {
+    parse::parse(addon, default, body, Some(&uv_catalog())).map(|snapshot| snapshot.rows)
+}
 
 fn gzip(text: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -169,11 +194,42 @@ fn docker() -> &'static Builtin {
         .unwrap()
 }
 
-async fn populate_docker_cache(pool: &PgPool) -> Vec<u8> {
-    let complete = gzip(&[PACKAGES, b"\n", DOCKER_NEWEST].concat());
-    refresh(pool, docker(), async |_| Ok(complete.clone()))
+async fn docker_release(pool: &PgPool, compressed: &[u8]) -> Vec<u8> {
+    let digest: String = sqlx::query_scalar("SELECT encode(sha256($1::bytea), 'hex')")
+        .bind(compressed)
+        .fetch_one(pool)
         .await
         .unwrap();
+    format!(
+        "SHA256:\n {digest} {} stable/binary-amd64/Packages.gz\n",
+        compressed.len()
+    )
+    .into_bytes()
+}
+
+async fn refresh_docker(pool: &PgPool, compressed: &[u8]) -> Result<(), RefreshError> {
+    let release = docker_release(pool, compressed).await;
+    refresh_docker_index(pool, compressed, &release).await
+}
+
+async fn refresh_docker_index(
+    pool: &PgPool,
+    compressed: &[u8],
+    release: &[u8],
+) -> Result<(), RefreshError> {
+    refresh(pool, docker(), async |url| match url.as_str() {
+        DOCKER_RELEASE => Ok(release.to_vec()),
+        "https://download.docker.com/linux/ubuntu/dists/noble/stable/binary-amd64/Packages.gz" => {
+            Ok(compressed.to_vec())
+        }
+        _ => panic!("unexpected Docker request {url}"),
+    })
+    .await
+}
+
+async fn populate_docker_cache(pool: &PgPool) -> Vec<u8> {
+    let complete = gzip(&[PACKAGES, b"\n", DOCKER_NEWEST].concat());
+    refresh_docker(pool, &complete).await.unwrap();
     age_cache(pool, "docker").await;
     complete
 }
@@ -270,7 +326,7 @@ async fn failed_fetch_or_invalid_feed_preserves_cache_and_timestamp() {
     let bad_version = std::str::from_utf8(NODE)
         .unwrap()
         .replace("v22.9.0", "v22.9.o");
-    let result = refresh(pool, node(), async |_| Ok(bad_version.into_bytes())).await;
+    let result = refresh(pool, node(), async |_| Ok(bad_version.as_bytes().to_vec())).await;
     assert!(matches!(result, Err(RefreshError::Version(version)) if version == "22.9.o"));
     assert_eq!(snapshot(pool).await, initial);
 }
@@ -293,7 +349,7 @@ async fn malformed_docker_cli_stanza_preserves_newest_release_and_aliases() {
     }
 
     let malformed = gzip(&[PACKAGES, b"\nPackage: docker-ce-cli\n"].concat());
-    let result = refresh(pool, docker(), async |_| Ok(malformed)).await;
+    let result = refresh_docker(pool, &malformed).await;
     assert_eq!(snapshot(pool).await, initial);
     assert!(matches!(
         result,
@@ -337,7 +393,7 @@ async fn malformed_docker_versions_preserve_the_cache_and_timestamp() {
     ] {
         let packages = packages.replacen("5:29.1.3-1~ubuntu.24.04~noble", version, 1);
         let malformed = gzip(&[packages.as_bytes(), b"\n", DOCKER_NEWEST].concat());
-        let result = refresh(pool, docker(), async |_| Ok(malformed)).await;
+        let result = refresh_docker(pool, &malformed).await;
         assert_eq!(snapshot(pool).await, initial, "{version:?}");
         let error = result.unwrap_err();
         if version.is_empty() {
@@ -359,15 +415,22 @@ async fn partial_docker_indexes_preserve_the_cache() {
     let complete = populate_docker_cache(pool).await;
     let initial = snapshot(pool).await;
 
-    for partial in [complete[..complete.len() - 4].to_vec(), gzip(PACKAGES)] {
-        let result = refresh(pool, docker(), async |_| Ok(partial)).await;
-        assert_eq!(snapshot(pool).await, initial);
-        assert!(result.is_err());
-    }
+    assert!(
+        refresh_docker(pool, &complete[..complete.len() - 4])
+            .await
+            .is_err()
+    );
+    assert_eq!(snapshot(pool).await, initial);
+    let release = docker_release(pool, &complete).await;
+    assert!(matches!(
+        refresh_docker_index(pool, &gzip(PACKAGES), &release).await,
+        Err(RefreshError::PackageChecksum)
+    ));
+    assert_eq!(snapshot(pool).await, initial);
 }
 
 #[tokio::test]
-async fn explicitly_empty_indexes_clear_only_the_target_cache() {
+async fn empty_indexes_preserve_rows_and_timestamps() {
     let Some((_test, db)) = fresh_database().await else {
         return;
     };
@@ -378,18 +441,328 @@ async fn explicitly_empty_indexes_clear_only_the_target_cache() {
     age_cache(pool, "nodejs").await;
     let initial = snapshot(pool).await;
 
-    refresh(pool, docker(), async |_| Ok(gzip(b"")))
-        .await
-        .unwrap();
-    let node_rows: Vec<_> = initial
-        .into_iter()
-        .filter(|row| row.0 == "nodejs")
-        .collect();
-    assert!(!node_rows.is_empty());
-    assert_eq!(snapshot(pool).await, node_rows);
+    for body in [b"".as_slice(), b" \t\n\n  "] {
+        assert!(matches!(
+            refresh_docker(pool, &gzip(body)).await,
+            Err(RefreshError::Empty("latest"))
+        ));
+        assert_eq!(snapshot(pool).await, initial);
+    }
 
-    refresh(pool, node(), async |_| Ok(b"[]".to_vec()))
+    assert!(matches!(
+        refresh(pool, node(), async |_| Ok(b"[]".to_vec())).await,
+        Err(RefreshError::Empty("latest"))
+    ));
+    assert_eq!(snapshot(pool).await, initial);
+}
+
+#[tokio::test]
+async fn verified_docker_withdrawal_replaces_aliases_and_exact_versions() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    let original_index = populate_docker_cache(pool).await;
+    let initial = snapshot(pool).await;
+    let without_withdrawn = String::from_utf8(PACKAGES.to_vec()).unwrap().replace(
+        "Package: docker-ce\nVersion: 5:29.2.0-1~ubuntu.24.04~noble\n\n",
+        "",
+    );
+    let withdrawn = gzip(without_withdrawn.as_bytes());
+
+    // A valid gzip with the same size still needs to match the repository digest.
+    let old_release = docker_release(pool, &original_index).await;
+    let old_release = String::from_utf8(old_release).unwrap().replace(
+        &format!(" {} ", original_index.len()),
+        &format!(" {} ", withdrawn.len()),
+    );
+    let result = refresh_docker_index(pool, &withdrawn, old_release.as_bytes()).await;
+    assert!(matches!(result, Err(RefreshError::PackageChecksum)));
+    assert_eq!(snapshot(pool).await, initial);
+
+    refresh_docker(pool, &withdrawn).await.unwrap();
+    let current = snapshot(pool).await;
+    assert_eq!(
+        current
+            .iter()
+            .map(|(_, tag, _, _)| tag.as_str())
+            .collect::<Vec<_>>(),
+        ["29.1.3", "latest", "stable"]
+    );
+    assert!(
+        current
+            .iter()
+            .all(|(_, _, version, resolved)| { version == "29.1.3" && *resolved > initial[0].3 })
+    );
+}
+
+#[tokio::test]
+async fn malformed_containerd_preserves_exact_versions_and_freshness() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    let newest = [PACKAGES, b"\n", DOCKER_NEWEST].concat();
+    let complete = gzip(&[&newest[..], b"\n", DOCKER_OLD].concat());
+    refresh_docker(pool, &complete).await.unwrap();
+    age_cache(pool, "docker").await;
+    let initial = snapshot(pool).await;
+    assert!(initial.iter().any(|(_, tag, _, _)| tag == "29.0.0"));
+
+    let newest = String::from_utf8(newest).unwrap();
+    for malformed in [
+        "1.7.27-",
+        "x:1.7.27-1",
+        "2147483648:1.7.27-1",
+        "v1.7.27-1",
+        "1.7.27-1_",
+    ] {
+        let body = gzip(
+            newest
+                .replace("1.7.28-1~ubuntu.24.04~noble", malformed)
+                .as_bytes(),
+        );
+        assert!(matches!(
+            refresh_docker(pool, &body).await,
+            Err(RefreshError::Version(value)) if value == malformed
+        ));
+        assert_eq!(snapshot(pool).await, initial);
+    }
+}
+
+#[tokio::test]
+async fn python_refresh_bounds_release_page_and_requires_the_bundled_uv_catalog() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    let python = BUILTINS
+        .iter()
+        .find(|addon| addon.display_name == "Python (uv)")
+        .unwrap();
+    let uv_tag = UV_CATALOG.split('/').nth(5).unwrap();
+    let manifest = Manifest::from_json(python.json).unwrap();
+    assert!(
+        manifest.scripts["ubuntu"]
+            .install
+            .contains(&format!("https://astral.sh/uv/{uv_tag}/install.sh"))
+    );
+    let feed = String::from_utf8(PYTHON.to_vec())
+        .unwrap()
+        .replace("3.15.0a2+", "3.15.3+");
+    let requested = std::cell::RefCell::new(Vec::new());
+    let fetch = |url: String| {
+        let body = match url.as_str() {
+            "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=10" => {
+                feed.as_bytes().to_vec()
+            }
+            UV_CATALOG => uv_catalog(),
+            _ => panic!("unexpected Python request {url}"),
+        };
+        requested.borrow_mut().push(url);
+        std::future::ready(Ok(body))
+    };
+    // Seed a fresh install and check that an older refresh's unsupported
+    // alias can also be repaired when the cache next becomes due.
+    refresh(pool, python, fetch).await.unwrap();
+    assert_eq!(requested.borrow().len(), 2);
+    let seeded = snapshot(pool).await;
+    assert_eq!(seeded.len(), 3);
+    assert!(
+        seeded
+            .iter()
+            .any(|(_, tag, version, _)| tag == "latest" && version == "3.14.2")
+    );
+    assert!(seeded.iter().all(|(_, _, version, _)| version != "3.15.3"));
+    sqlx::query("UPDATE addon_versions SET version = '3.15.3' WHERE tag = 'latest'")
+        .execute(pool)
         .await
         .unwrap();
-    assert!(snapshot(pool).await.is_empty());
+    age_cache(pool, "python").await;
+    refresh(pool, python, fetch).await.unwrap();
+    assert_eq!(
+        snapshot(pool)
+            .await
+            .into_iter()
+            .map(|(_, tag, version, _)| (tag, version))
+            .collect::<Vec<_>>(),
+        seeded
+            .into_iter()
+            .map(|(_, tag, version, _)| (tag, version))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_due_refreshers_fetch_once_per_addon() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    refresh(pool, node(), node_fixture).await.unwrap();
+    age_cache(pool, "nodejs").await;
+
+    let started = tokio::sync::Notify::new();
+    let resume = tokio::sync::Notify::new();
+    let first = refresh(pool, node(), async |_| {
+        started.notify_one();
+        resume.notified().await;
+        Ok(NODE_UPDATED.to_vec())
+    });
+    let second = async {
+        started.notified().await;
+        refresh(pool, node(), async |_| {
+            panic!("concurrent refresher fetched Node.js")
+        })
+        .await
+        .unwrap();
+        resume.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(
+        snapshot(pool)
+            .await
+            .iter()
+            .any(|(_, tag, version, _)| tag == "latest" && version == "23.1.0")
+    );
+}
+
+#[tokio::test]
+async fn catalog_row_lock_timeout_allows_later_addons_to_refresh() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    refresh(pool, node(), node_fixture).await.unwrap();
+    age_cache(pool, "nodejs").await;
+    let node_before = snapshot(pool).await;
+    let mut locked = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM addons WHERE name = 'nodejs' FOR UPDATE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+
+    let node_fetches = std::cell::Cell::new(0);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        refresh_all(pool, async |url| {
+            if url == "https://nodejs.org/dist/index.json" {
+                node_fetches.set(node_fetches.get() + 1);
+                Ok(NODE_UPDATED.to_vec())
+            } else if url == "https://api.github.com/repos/rust-lang/rust/releases" {
+                Ok(RUST.to_vec())
+            } else {
+                Err(RefreshError::Status(
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                ))
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(node_fetches.get(), 1);
+    let current = snapshot(pool).await;
+    assert_eq!(
+        current
+            .iter()
+            .filter(|row| row.0 == "nodejs")
+            .cloned()
+            .collect::<Vec<_>>(),
+        node_before
+    );
+    assert!(
+        current
+            .iter()
+            .any(|(addon, tag, version, _)| addon == "rust"
+                && tag == "stable"
+                && version == "1.92.0")
+    );
+    locked.rollback().await.unwrap();
+    refresh(pool, node(), async |_| Ok(NODE_UPDATED.to_vec()))
+        .await
+        .unwrap();
+    assert!(
+        snapshot(pool)
+            .await
+            .iter()
+            .any(|(addon, tag, version, _)| addon == "nodejs"
+                && tag == "latest"
+                && version == "23.1.0")
+    );
+}
+
+#[test]
+fn malformed_lts_codenames_and_python_build_ids_are_rejected() {
+    let node = std::str::from_utf8(NODE).unwrap();
+    for codename in [" ", " Jod", "Jod ", "J0d", "Jod\t", "jod"] {
+        let feed = node.replace("\"Jod\"", &serde_json::to_string(codename).unwrap());
+        assert!(matches!(
+            parse("nodejs", "LTS", feed.as_bytes()),
+            Err(RefreshError::Lts(_))
+        ));
+    }
+    let python = std::str::from_utf8(PYTHON).unwrap();
+    for build_id in ["", "broken", "20251208"] {
+        let feed = python.replace("3.14.2+20251209", &format!("99.0.0+{build_id}"));
+        assert!(matches!(
+            parse("python", "latest", feed.as_bytes()),
+            Err(RefreshError::Version(_))
+        ));
+    }
+}
+
+#[test]
+fn cuda_lists_only_the_package_name_constructed_by_the_installer() {
+    let packages = gzip(
+        &[
+            PACKAGES,
+            b"\nPackage: cuda-toolkit-13-01\nVersion: 13.1.1-1\n",
+        ]
+        .concat(),
+    );
+    let rows = parse("nvidia-cuda", "latest", &packages).unwrap();
+    assert_eq!(rows["latest"], Version::new(13, 1, 0));
+    assert!(!rows.contains_key("13.1.1"));
+}
+
+#[test]
+fn parsing_and_decompression_use_the_blocking_executor() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Occupy the only blocking thread and poll the real parser once. A
+        // parser running inline on the async thread would already be ready.
+        let (release, occupied) = std::sync::mpsc::channel();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            occupied.recv().ok();
+        });
+        running.await.unwrap();
+        let mut parser =
+            std::pin::pin!(parse_feed("docker".into(), "stable", gzip(PACKAGES), None));
+        std::future::poll_fn(|cx| {
+            assert!(parser.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        assert_eq!(
+            parser.await.unwrap().0.rows["stable"],
+            Version::new(29, 1, 3)
+        );
+        blocker.await.unwrap();
+    });
 }

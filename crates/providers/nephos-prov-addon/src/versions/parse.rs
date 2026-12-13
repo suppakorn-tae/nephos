@@ -11,6 +11,13 @@ use super::{MAX_BODY, RefreshError};
 
 const DOCKER_SUFFIX: &str = "~ubuntu.24.04~noble";
 
+pub(super) struct Snapshot {
+    pub rows: BTreeMap<String, Version>,
+    // For a verified package index or a pinned installer catalog, absence is
+    // evidence that an old alias target is no longer offered.
+    pub offered: Option<BTreeSet<Version>>,
+}
+
 #[derive(Deserialize)]
 struct GoRelease {
     version: String,
@@ -46,24 +53,44 @@ struct GitHubRelease {
     assets: Vec<Asset>,
 }
 
+#[derive(Deserialize)]
+struct UvDownload {
+    name: String,
+    os: String,
+    arch: UvArch,
+    libc: String,
+    prerelease: String,
+    variant: Option<String>,
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+#[derive(Deserialize)]
+struct UvArch {
+    family: String,
+    variant: Option<String>,
+}
+
 fn json_releases<T: DeserializeOwned>(
     body: &[u8],
     visit: impl FnMut(T) -> Result<(), RefreshError>,
-) -> Result<bool, RefreshError> {
-    let releases: Vec<T> = serde_json::from_slice(body)?;
-    let empty = releases.is_empty();
-    releases.into_iter().try_for_each(visit)?;
-    Ok(empty)
+) -> Result<(), RefreshError> {
+    serde_json::from_slice::<Vec<T>>(body)?
+        .into_iter()
+        .try_for_each(visit)
 }
 
 pub(super) fn parse(
     addon: &str,
     default_tag: &'static str,
     body: &[u8],
-) -> Result<BTreeMap<String, Version>, RefreshError> {
+    uv_catalog: Option<&[u8]>,
+) -> Result<Snapshot, RefreshError> {
     let mut lts = None;
     let mut versions = BTreeSet::new();
-    let empty = match addon {
+    let mut offered = None;
+    match addon {
         "go" => json_releases(body, |release: GoRelease| {
             let filename = format!("{}.linux-amd64.tar.gz", release.version);
             if release.stable && release.files.iter().any(|asset| asset.name == filename) {
@@ -80,7 +107,10 @@ pub(super) fn parse(
                 && let Some(version) = stable_version(strip_prefix(&release.version, "v")?)?
             {
                 match release.lts {
-                    NodeLts::Codename(name) if !name.is_empty() => {
+                    NodeLts::Codename(name)
+                        if matches!(name.as_bytes(), [b'A'..=b'Z', rest @ ..]
+                            if !rest.is_empty() && rest.iter().all(u8::is_ascii_lowercase)) =>
+                    {
                         lts = lts.take().max(Some(version.clone()));
                     }
                     NodeLts::Flag(false) => {}
@@ -90,24 +120,30 @@ pub(super) fn parse(
             }
             Ok(())
         })?,
-        "rust" | "python" => json_releases(body, |release: GitHubRelease| {
+        "rust" => json_releases(body, |release: GitHubRelease| {
             if !release.draft && !release.prerelease {
-                if addon == "rust" {
-                    versions.extend(stable_version(&release.tag_name)?);
-                } else {
-                    for asset in release.assets {
-                        versions.extend(python_version(&asset.name)?);
-                    }
-                }
+                versions.extend(stable_version(&release.tag_name)?);
             }
             Ok(())
         })?,
-        "docker" | "nvidia-cuda" => package_versions(addon, body, &mut versions)?,
+        "python" => {
+            json_releases(body, |release: GitHubRelease| {
+                if !release.draft && !release.prerelease {
+                    for asset in release.assets {
+                        versions.extend(python_version(&asset.name, &release.tag_name)?);
+                    }
+                }
+                Ok(())
+            })?;
+            let catalog = python_downloads(uv_catalog.ok_or(RefreshError::Unsupported)?)?;
+            versions.retain(|version| catalog.contains(version));
+            offered = Some(catalog);
+        }
+        "docker" | "nvidia-cuda" => {
+            package_versions(addon, body, &mut versions)?;
+            offered = Some(versions.clone());
+        }
         _ => return Err(RefreshError::Unsupported),
-    };
-    // Only an empty upstream index can clear a cache.
-    if empty {
-        return Ok(BTreeMap::new());
     }
     let latest = versions
         .last()
@@ -127,7 +163,7 @@ pub(super) fn parse(
     if !rows.contains_key(default_tag) {
         return Err(RefreshError::Empty(default_tag));
     }
-    Ok(rows)
+    Ok(Snapshot { rows, offered })
 }
 
 fn strip_prefix<'a>(value: &'a str, prefix: &str) -> Result<&'a str, RefreshError> {
@@ -141,7 +177,7 @@ fn stable_version(value: &str) -> Result<Option<Version>, RefreshError> {
     Ok((version.pre.is_empty() && version.build.is_empty()).then_some(version))
 }
 
-fn python_version(name: &str) -> Result<Option<Version>, RefreshError> {
+fn python_version(name: &str, tag: &str) -> Result<Option<Version>, RefreshError> {
     let name = name.strip_prefix("cpython-").unwrap_or_default();
     let Some((build, flavor)) = name.rsplit_once("-x86_64-unknown-linux-gnu-install_only") else {
         return Ok(None);
@@ -151,6 +187,7 @@ fn python_version(name: &str) -> Result<Option<Version>, RefreshError> {
     }
     let (version, _) = build
         .split_once('+')
+        .filter(|(_, id)| *id == tag && id.len() == 8 && id.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| RefreshError::Version(build.into()))?;
     // Python prereleases use suffixes such as 3.15.0a2 instead of SemVer.
     let prefix = version.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -161,6 +198,23 @@ fn python_version(name: &str) -> Result<Option<Version>, RefreshError> {
         return Ok(None);
     }
     stable_version(version)
+}
+
+fn python_downloads(body: &[u8]) -> Result<BTreeSet<Version>, RefreshError> {
+    let downloads: BTreeMap<String, UvDownload> = serde_json::from_slice(body)?;
+    Ok(downloads
+        .into_values()
+        .filter(|d| {
+            d.name == "cpython"
+                && d.os == "linux"
+                && d.arch.family == "x86_64"
+                && d.arch.variant.is_none()
+                && d.libc == "gnu"
+                && d.prerelease.is_empty()
+                && d.variant.is_none()
+        })
+        .map(|d| Version::new(d.major, d.minor, d.patch))
+        .collect())
 }
 
 fn apt_release(value: &str, epoch: &str, suffix: &str) -> Result<Option<Version>, RefreshError> {
@@ -180,7 +234,7 @@ fn package_versions(
     addon: &str,
     body: &[u8],
     versions: &mut BTreeSet<Version>,
-) -> Result<bool, RefreshError> {
+) -> Result<(), RefreshError> {
     let mut decoded = Vec::new();
     MultiGzDecoder::new(body)
         .take(MAX_BODY as u64 + 1)
@@ -190,6 +244,7 @@ fn package_versions(
     }
 
     let (mut engine, mut cli) = (BTreeSet::new(), BTreeSet::new());
+    let mut containerd = false;
     let index = std::str::from_utf8(&decoded).map_err(|_| RefreshError::Encoding)?;
     for (position, stanza) in index.split("\n\n").enumerate() {
         if stanza.trim().is_empty() {
@@ -212,12 +267,20 @@ fn package_versions(
         match (addon, package) {
             ("docker", "docker-ce") => engine.extend(apt_release(version, "5:", DOCKER_SUFFIX)?),
             ("docker", "docker-ce-cli") => cli.extend(apt_release(version, "5:", DOCKER_SUFFIX)?),
+            ("docker", "containerd.io") => {
+                if !valid_debian_version(version) {
+                    return Err(RefreshError::Version(version.into()));
+                }
+                containerd = true;
+            }
             ("nvidia-cuda", name) if name.starts_with("cuda-toolkit-") => {
-                let series = name.trim_start_matches("cuda-toolkit-");
+                let series = &name["cuda-toolkit-".len()..];
                 if let Some((major, minor)) = series.split_once('-')
-                    && let (Ok(major), Ok(minor)) = (major.parse::<u64>(), minor.parse::<u64>())
+                    && [major, minor]
+                        .into_iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
                     && let Some(candidate) = apt_release(version, "", "")?
-                    && (major, minor) == (candidate.major, candidate.minor)
+                    && name == format!("cuda-toolkit-{}-{}", candidate.major, candidate.minor)
                 {
                     versions.insert(candidate);
                 }
@@ -226,5 +289,35 @@ fn package_versions(
         }
     }
     versions.extend(engine.intersection(&cli).cloned());
-    Ok(index.trim().is_empty())
+    if addon == "docker" && !containerd && !versions.is_empty() {
+        return Err(RefreshError::Empty("containerd.io"));
+    }
+    Ok(())
+}
+
+fn valid_debian_version(version: &str) -> bool {
+    let (epoch, remainder) = version.split_once(':').unzip();
+    if epoch.is_some_and(|epoch| {
+        !epoch.bytes().all(|b| b.is_ascii_digit()) || epoch.parse::<i32>().is_err()
+    }) {
+        return false;
+    }
+    let remainder = remainder.unwrap_or(version);
+    let (upstream, revision) = match remainder.rsplit_once('-') {
+        Some((upstream, revision)) => (upstream, Some(revision)),
+        None => (remainder, None),
+    };
+    upstream.starts_with(|c: char| c.is_ascii_digit())
+        && upstream.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'+' | b'~')
+                || (b == b':' && epoch.is_some())
+                || (b == b'-' && revision.is_some())
+        })
+        && revision.is_none_or(|revision| {
+            !revision.is_empty()
+                && revision
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'~'))
+        })
 }
