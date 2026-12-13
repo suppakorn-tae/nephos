@@ -136,7 +136,13 @@ pub async fn list_settings(
             .into_iter()
             .map(|(key, default, description)| SettingView {
                 key,
-                value: stored.remove(key).unwrap_or(Value::Null),
+                value: stored
+                    .remove(key)
+                    .filter(|value| {
+                        key != SECURITY_EVIDENCE_URL_KEY
+                            || validate_admin_setting(key, value).is_ok()
+                    })
+                    .unwrap_or(Value::Null),
                 default,
                 description,
             })

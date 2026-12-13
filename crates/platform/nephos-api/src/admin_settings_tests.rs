@@ -391,6 +391,11 @@ async fn invalid_value_is_400() {
             json!("https://user@example.com/feed"),
             "without credentials",
         ),
+        (
+            "image.security_evidence_url",
+            json!("https://example.com/feed?token=example-secret"),
+            "without credentials",
+        ),
     ] {
         let (status, body) = server.put(&cookie, key, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {body}");
@@ -400,6 +405,24 @@ async fn invalid_value_is_400() {
         );
         assert!(server.stored(key).await.is_none());
     }
+}
+
+#[tokio::test]
+async fn admin_settings_hide_a_legacy_url_with_query_credentials() {
+    let Some(server) = Server::start().await else {
+        return;
+    };
+    let (cookie, _) = server.sign_in("admin", true).await;
+    let key = "image.security_evidence_url";
+    sqlx::query("insert into settings (key, value) values ($1, $2)")
+        .bind(key)
+        .bind(json!("https://example.com/feed?token=example-secret"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let listed = server.list(&cookie).await;
+    assert_eq!(entry(&listed, key)["value"], Value::Null);
+    assert!(!listed.to_string().contains("example-secret"));
 }
 
 #[tokio::test]

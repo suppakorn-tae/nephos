@@ -3,16 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use nephos_store::parse_security_https_url;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
 use time::{Date, macros::format_description};
+use uuid::Uuid;
 
 use super::{CandidateBuild, CandidateImage, store::Target};
 use crate::download::{Checksum, ChecksumAlgorithm};
 use crate::security::{
-    BuildManifest, SecurityIssue, parse_debian_feed, parse_rocky_feed, parse_ubuntu_feed,
-    read_build_manifest,
+    BuildManifest, SecurityIssue, parse_debian_feed, parse_ubuntu_feed, read_build_manifest,
 };
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -25,10 +26,21 @@ pub(super) enum Error {
     Http(#[source] reqwest::Error),
     #[error("security build evidence returned HTTP {0}")]
     Status(reqwest::StatusCode),
-    #[error("security build evidence JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    #[error("malformed security build evidence JSON at line {line}, column {column}")]
+    Json { line: usize, column: usize },
+    #[error("feed has no entry for the offered release")]
+    MissingRelease,
     #[error("invalid security build evidence: {0}")]
     Invalid(&'static str),
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json {
+            line: error.line(),
+            column: error.column(),
+        }
+    }
 }
 
 pub(super) fn client() -> Result<Client, Error> {
@@ -77,33 +89,51 @@ struct Release {
 #[derive(Deserialize)]
 struct Build {
     serial: String,
-    manifest: String,
-    url: Url,
+    manifest: Option<String>,
+    url: String,
     format: String,
     sha256: String,
 }
 
+pub(super) struct TargetEvidence<'a> {
+    pub issues: Vec<SecurityIssue>,
+    builds: &'a [Build],
+}
+
 impl Feed {
     pub(super) fn parse(body: &[u8]) -> Result<Self, Error> {
-        let feed: Self = serde_json::from_slice(body)?;
+        let mut feed: Self = serde_json::from_slice(body)?;
         if feed.version != 1 {
             return Err(Error::Invalid("unsupported feed version"));
         }
         let mut keys = BTreeSet::new();
-        for release in &feed.releases {
+        for release in &mut feed.releases {
             let key = (&release.source, &release.distro, &release.release);
             if !keys.insert(key) {
                 return Err(Error::Invalid("duplicate source, distro and release"));
             }
+            if release.distro == "rocky" {
+                continue;
+            }
+            let mut builds = BTreeMap::new();
+            for mut build in release.builds.drain(..) {
+                let key = serial_key(&build.serial)?;
+                build.validate(&release.distro)?;
+                if builds.insert(key, build).is_some() {
+                    return Err(Error::Invalid("duplicate build serial"));
+                }
+            }
+            release.builds = builds.into_values().collect();
         }
         Ok(feed)
     }
 
-    pub(super) fn for_target(
-        &self,
-        target: &Target,
-        current_serial: &str,
-    ) -> Result<(Vec<SecurityIssue>, Option<CandidateBuild>), Error> {
+    pub(super) fn for_target(&self, target: &Target) -> Result<Option<TargetEvidence<'_>>, Error> {
+        // Rocky publishes no supported package manifests. Its advisories
+        // cannot authorize a download, so leave them unparsed.
+        if target.distro == "rocky" {
+            return Ok(None);
+        }
         let release = self
             .releases
             .iter()
@@ -112,7 +142,7 @@ impl Feed {
                     && row.distro == target.distro
                     && row.release == target.release
             })
-            .ok_or(Error::Invalid("feed has no entry for the offered release"))?;
+            .ok_or(Error::MissingRelease)?;
         let advisories = release.advisories.to_string();
         let issues = match target.distro.as_str() {
             "ubuntu" => parse_ubuntu_feed(&advisories, &target.release).ok(),
@@ -123,50 +153,58 @@ impl Feed {
                     .ok_or(Error::Invalid("Debian release has no codename"))?;
                 parse_debian_feed(&advisories, codename).ok()
             }
-            "rocky" => parse_rocky_feed(&advisories, &target.release).ok(),
             _ => None,
         }
         .ok_or(Error::Invalid("unreadable distro advisories"))?;
         if issues.iter().any(|issue| {
             !token(&issue.id)
                 || !token(&issue.package)
-                || issue.fixed_version.as_deref().is_some_and(|version| {
-                    if target.distro == "rocky" {
-                        !token(version)
-                    } else {
-                        !deb_version(version)
-                    }
-                })
+                || issue
+                    .fixed_version
+                    .as_deref()
+                    .is_some_and(|version| !deb_version(version))
         }) {
             return Err(Error::Invalid(
                 "advisory has an invalid id, package or version",
             ));
         }
-        let current = serial_key(current_serial)?;
-        let mut builds = BTreeMap::new();
-        for build in &release.builds {
-            let key = serial_key(&build.serial)?;
-            let image = build.image(target)?;
-            if builds.insert(key, (build, image)).is_some() {
-                return Err(Error::Invalid("duplicate build serial"));
+        Ok(Some(TargetEvidence {
+            issues,
+            builds: &release.builds,
+        }))
+    }
+}
+
+impl TargetEvidence<'_> {
+    pub(super) fn candidate(
+        &self,
+        release_id: Uuid,
+        current: &str,
+        pending: Option<&str>,
+    ) -> Result<Option<CandidateBuild>, Error> {
+        let build = if let Some(serial) = pending {
+            let build = self
+                .builds
+                .iter()
+                .find(|build| build.serial == serial)
+                .ok_or(Error::Invalid(
+                    "feed has no entry for the interrupted build",
+                ))?;
+            Some(build)
+        } else {
+            let current = serial_key(current)?;
+            match self.builds.last() {
+                Some(build) if serial_key(&build.serial)? > current => Some(build),
+                _ => None,
             }
-        }
-        let candidate =
-            builds
-                .pop_last()
-                .filter(|(key, _)| *key > current)
-                .map(|(_, (build, image))| CandidateBuild {
-                    serial: build.serial.clone(),
-                    manifest: Some(build.manifest.clone()),
-                    image,
-                });
-        Ok((issues, candidate))
+        };
+        build.map(|build| build.candidate(release_id)).transpose()
     }
 }
 
 impl Build {
-    fn image(&self, target: &Target) -> Result<CandidateImage, Error> {
-        match read_build_manifest(&target.distro, Some(&self.manifest)) {
+    fn validate(&mut self, distro: &str) -> Result<(), Error> {
+        match read_build_manifest(distro, self.manifest.as_deref()) {
             Ok(BuildManifest::Packages(packages))
                 if packages
                     .iter()
@@ -177,29 +215,34 @@ impl Build {
                 ));
             }
         }
-        let url = &self.url;
-        if url.scheme() != "https"
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.as_str().len() > 2048
-            || !matches!(self.format.as_str(), "qcow2" | "raw" | "vmdk" | "ova")
-        {
-            return Err(Error::Invalid("invalid candidate image URL or format"));
-        }
-        let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &self.sha256)
-            .map_err(|_| Error::Invalid("invalid candidate SHA-256"))?;
-        Ok(CandidateImage {
-            url: url.to_string(),
-            filename: format!(
-                "nephos-{}-{}-{}.{}",
-                target.release_id,
-                self.serial,
-                checksum.hex(),
-                self.format
-            ),
-            checksum,
+        let url = parse_security_https_url(&self.url)
+            .filter(|_| matches!(self.format.as_str(), "qcow2" | "raw" | "vmdk" | "ova"))
+            .ok_or(Error::Invalid("invalid candidate image URL or format"))?;
+        self.url = url.to_string();
+        self.checksum()?;
+        Ok(())
+    }
+
+    fn checksum(&self) -> Result<Checksum, Error> {
+        Checksum::new(ChecksumAlgorithm::Sha256, &self.sha256)
+            .map_err(|_| Error::Invalid("invalid candidate SHA-256"))
+    }
+
+    fn candidate(&self, release_id: Uuid) -> Result<CandidateBuild, Error> {
+        let checksum = self.checksum()?;
+        Ok(CandidateBuild {
+            serial: self.serial.clone(),
+            manifest: self.manifest.clone(),
+            image: CandidateImage {
+                url: self.url.clone(),
+                filename: format!(
+                    "nephos-{release_id}-{}-{}.{}",
+                    self.serial,
+                    checksum.hex(),
+                    self.format
+                ),
+                checksum,
+            },
         })
     }
 }

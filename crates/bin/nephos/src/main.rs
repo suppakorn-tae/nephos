@@ -264,6 +264,8 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     let pve = vm_ctx.pve.clone();
     let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
     let gate = ClusterGate::new();
+    gate.set_quorate(false);
+    gate.poll_once(&pve).await;
     let registry = {
         let mut r = Registry::new();
         r.register(Box::new(TypedProvider::new(

@@ -5,7 +5,8 @@
 use serde_json::Value;
 use sqlx::PgPool;
 use std::ops::RangeInclusive;
-use uuid::Uuid;
+mod write;
+pub use write::{set_admin_setting, set_setting};
 
 use crate::{Result, SECURITY_EVIDENCE_URL_KEY, security_evidence_url};
 
@@ -165,32 +166,6 @@ fn cpu_type(value: &Value) -> std::result::Result<&str, &'static str> {
         .filter(|cpu| matches!(*cpu, DEFAULT_CPU_TYPE | "host"))
         .ok_or("CPU type must be x86-64-v3 or host")
 }
-/// Stores a validated admin setting, or deletes the row to restore its default.
-pub async fn set_admin_setting(
-    pool: &PgPool,
-    key: &str,
-    value: &Value,
-    updated_by: Uuid,
-) -> Result<()> {
-    if value.is_null() {
-        sqlx::query("DELETE FROM settings WHERE key = $1")
-            .bind(key)
-            .execute(pool)
-            .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO settings (key, value, updated_by) VALUES ($1, $2, $3) \
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
-             updated_by = EXCLUDED.updated_by, updated_at = now()",
-        )
-        .bind(key)
-        .bind(value)
-        .bind(updated_by)
-        .execute(pool)
-        .await?;
-    }
-    Ok(())
-}
 /// Reads a setting's JSON value as text.
 ///
 /// Returns `None` when the key is absent.
@@ -202,18 +177,6 @@ async fn setting_value(pool: &PgPool, key: &str) -> sqlx::Result<Option<String>>
         .bind(key)
         .fetch_optional(pool)
         .await
-}
-/// Writes (inserts or replaces) a setting's JSON value as text.
-pub async fn set_setting(pool: &PgPool, key: &str, value: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO settings (key, value) VALUES ($1, $2::jsonb) \
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-    )
-    .bind(key)
-    .bind(value)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 /// The default CPU type for new VMs, falling back to `x86-64-v3`.
 pub async fn default_cpu_type(pool: &PgPool) -> Result<String> {

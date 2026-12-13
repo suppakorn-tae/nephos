@@ -37,7 +37,9 @@ pub mod vpc_firewall;
 pub mod vpc_tunnel;
 
 pub use error::{Error, Result};
-pub use image_settings::{SECURITY_EVIDENCE_URL_KEY, security_evidence_url};
+pub use image_settings::{
+    SECURITY_EVIDENCE_URL_KEY, parse_security_https_url, security_evidence_url,
+};
 pub use settings::{
     CLUSTER_LIMITS_KEY, DEFAULT_CPU_TYPE, DEFAULT_CPU_TYPE_KEY, DEFAULT_GATEWAY_CPUUNITS,
     DEFAULT_GATEWAY_MEMORY_MIB, DEFAULT_GATEWAY_SWAP_MIB, DEFAULT_PROJECT_QUOTA_KEY,

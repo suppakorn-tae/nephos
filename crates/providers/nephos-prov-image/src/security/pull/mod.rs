@@ -23,14 +23,14 @@ mod job;
 mod store;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    BuildManifest, Package, SecurityIssue, VersionScheme, cmp_deb, cmp_rpm, open_major_issues,
-    read_build_manifest,
+    BuildManifest, Package, SecurityIssue, VersionScheme, check::open_major_package_issues,
+    cmp_deb, cmp_rpm, read_build_manifest,
 };
 use crate::builds::store as builds_store;
 use crate::download::{Checksum, DownloadRequest, ImageOps, download_build};
@@ -55,6 +55,8 @@ pub enum PullOutcome {
     NoFix,
     /// The candidate was already pulled for a fix; nothing left to do.
     AlreadyPulled,
+    /// Cluster writes are paused. The next pass can resume the build.
+    ReadOnly,
     /// The build was pulled with `reason = 'security'` and the issues it
     /// fixes are recorded in `image_build_fixes`.
     Pulled {
@@ -166,7 +168,7 @@ impl<'a> SecurityPull<'a> {
     /// The check for one offered release: the testable entry point (issue
     /// #721's Done-when).
     ///
-    /// Runs `open_major_issues` against the current build's recorded package
+    /// Checks open major issues against the current build's recorded package
     /// list; when the candidate's manifest proves it fixes at least one of
     /// those issues, the build is pulled through the existing download and
     /// test-boot path with `reason = 'security'` and its fixes recorded in
@@ -177,18 +179,20 @@ impl<'a> SecurityPull<'a> {
         let Some(current) = store::current_build(self.pool, check.release_id).await? else {
             return Ok(PullOutcome::NoCurrentBuild);
         };
-        self.process_current(check, current).await
+        self.process_current(check, current, &|| true).await
     }
 
     async fn process_current(
         &self,
         check: &ReleaseCheck<'_>,
         current: store::CurrentBuild,
+        writes_enabled: &impl Fn() -> bool,
     ) -> Result<PullOutcome> {
         let packages: Vec<Package> = serde_json::from_value(current.packages)?;
         // The open major issues the current build still has (IMG-04).
-        let open = open_major_issues(&packages, check.issues, version_scheme(check.distro));
-        if open.is_empty() {
+        let scheme = version_scheme(check.distro);
+        let mut open = open_major_package_issues(&packages, check.issues, scheme).peekable();
+        if open.peek().is_none() {
             return Ok(PullOutcome::NoOpenIssues);
         }
         // The candidate: a newer upstream build. Without one there is
@@ -221,35 +225,32 @@ impl<'a> SecurityPull<'a> {
             };
         // The issues the candidate fixes: open in the current build, and the
         // candidate states their package at or above the fix.
-        let fixed = fixed_issues(
-            &open,
-            check.issues,
-            &candidate_packages,
-            version_scheme(check.distro),
-        );
+        let fixed = fixed_issues(open, &candidate_packages, scheme);
         if fixed.is_empty() {
             return Ok(PullOutcome::NoFix);
         }
-        // The build row, with the security reason (idempotent: the same
-        // serial is one build, ARC-03).
-        let build = builds_store::insert_build(
-            self.pool,
-            check.release_id,
-            &candidate.serial,
-            "security",
-            None,
-            None,
-        )
-        .await?;
-        // Idempotent (issue #721: a second run does nothing): a build whose
-        // fixes are already recorded was pulled; never pull it twice.
-        if store::fixes_recorded(self.pool, build.id).await? {
+        if !writes_enabled() {
+            return Ok(PullOutcome::ReadOnly);
+        }
+        let (build_id, pending) =
+            store::reserve_build(self.pool, check.release_id, candidate, &fixed).await?;
+        if !pending {
             return Ok(PullOutcome::AlreadyPulled);
         }
-        // Everything after the decision is the normal download and
-        // test-boot path (AD-10).
+        self.finish_build(build_id, candidate, writes_enabled).await
+    }
+
+    async fn finish_build(
+        &self,
+        build_id: Uuid,
+        candidate: &CandidateBuild,
+        writes_enabled: &impl Fn() -> bool,
+    ) -> Result<PullOutcome> {
+        if !writes_enabled() {
+            return Ok(PullOutcome::ReadOnly);
+        }
         let request = DownloadRequest {
-            build_id: build.id,
+            build_id,
             node: self.config.shared.node.clone(),
             storage: self.config.shared.storage.clone(),
             url: candidate.image.url.clone(),
@@ -258,24 +259,23 @@ impl<'a> SecurityPull<'a> {
             timeout: self.config.shared.task_timeout,
         };
         download_build(self.pool, self.image_ops, &request).await?;
-        make_build_template(self.pool, self.image_ops, &self.config.shared, build.id).await?;
-        let outcome = TestBoot::new(self.pool, self.vm_ops, self.config.testboot.clone())
-            .run(build.id)
+        if !writes_enabled() {
+            return Ok(PullOutcome::ReadOnly);
+        }
+        make_build_template(self.pool, self.image_ops, &self.config.shared, build_id).await?;
+        if !writes_enabled() {
+            return Ok(PullOutcome::ReadOnly);
+        }
+        TestBoot::new(self.pool, self.vm_ops, self.config.testboot.clone())
+            .run(build_id)
             .await?;
-        // Record what the build fixes (IMG-04, IMG-20): one row per issue.
-        store::record_fixes(self.pool, build.id, &fixed).await?;
-        let fixed_ids = fixed_issue_ids(&fixed);
-        tracing::info!(
-            build_id = %build.id,
-            serial = %candidate.serial,
-            fixed = ?fixed_ids,
-            label = ?outcome.label,
-            "security build pulled"
-        );
-        Ok(PullOutcome::Pulled {
-            build_id: build.id,
-            fixed: fixed_ids,
-        })
+        self.complete_build(build_id, &candidate.serial).await
+    }
+
+    async fn complete_build(&self, build_id: Uuid, serial: &str) -> Result<PullOutcome> {
+        let fixed = store::record_fixes(self.pool, build_id).await?;
+        tracing::info!(%build_id, %serial, ?fixed, "security build pulled");
+        Ok(PullOutcome::Pulled { build_id, fixed })
     }
 }
 
@@ -294,41 +294,24 @@ fn version_scheme(distro: &str) -> VersionScheme {
 /// version at or above the fix (the distro's version scheme). Fail-closed
 /// (IMG-04, #720): a package the manifest does not state, or an issue
 /// without a fixed version, is never a fix. Feed order.
-fn fixed_issues(
-    open: &[String],
-    issues: &[SecurityIssue],
+fn fixed_issues<'a>(
+    open: impl IntoIterator<Item = &'a SecurityIssue>,
     candidate: &BTreeMap<String, String>,
     scheme: VersionScheme,
-) -> Vec<SecurityIssue> {
-    let mut fixed = Vec::new();
-    for issue in issues {
-        if !open.iter().any(|id| id == &issue.id) {
-            continue;
-        }
-        let Some(fixed_version) = issue.fixed_version.as_deref() else {
-            continue;
-        };
-        let Some(version) = candidate.get(&issue.package) else {
-            continue;
-        };
-        let candidate_vs_fixed = match scheme {
-            VersionScheme::Deb => cmp_deb(version, fixed_version),
-            VersionScheme::Rpm => cmp_rpm(version, fixed_version),
-        };
-        if candidate_vs_fixed != Ordering::Less {
-            fixed.push(issue.clone());
-        }
-    }
-    fixed
-}
-
-/// The fixed issues' ids, sorted and de-duplicated: one issue can state
-/// several packages, and `image_build_fixes` holds one row per issue.
-fn fixed_issue_ids(fixed: &[SecurityIssue]) -> Vec<String> {
-    fixed
-        .iter()
-        .map(|issue| issue.id.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+) -> Vec<&'a SecurityIssue> {
+    open.into_iter()
+        .filter(|issue| {
+            let Some(fixed_version) = issue.fixed_version.as_deref() else {
+                return false;
+            };
+            let Some(version) = candidate.get(&issue.package) else {
+                return false;
+            };
+            let candidate_vs_fixed = match scheme {
+                VersionScheme::Deb => cmp_deb(version, fixed_version),
+                VersionScheme::Rpm => cmp_rpm(version, fixed_version),
+            };
+            candidate_vs_fixed != Ordering::Less
+        })
         .collect()
 }

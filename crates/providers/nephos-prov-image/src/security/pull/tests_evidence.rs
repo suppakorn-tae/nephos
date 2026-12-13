@@ -1,9 +1,13 @@
 //! Integration tests for the configured security build evidence source.
 
+use std::io::{self, Write};
+use std::sync::Arc;
+
 use nephos_store::{Database, SECURITY_EVIDENCE_URL_KEY, TestDatabase, set_setting};
 use reqwest::{Client, Url};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tracing::instrument::WithSubscriber;
 
 use super::*;
 use crate::security::pull::{evidence, job, store};
@@ -56,15 +60,36 @@ fn distro_evidence_uses_debian_codename_and_requires_a_supported_manifest() {
     row["builds"][0]["serial"] = json!("20261209-2687");
     row["builds"].as_array_mut().unwrap().truncate(1);
     let parsed = evidence::Feed::parse(feed.to_string().as_bytes()).unwrap();
-    let (issues, candidate) = parsed.for_target(&target, "20261209-999").unwrap();
-    assert!(!issues.is_empty());
+    let evidence = parsed.for_target(&target).unwrap().unwrap();
+    assert!(!evidence.issues.is_empty());
+    let candidate = evidence
+        .candidate(target.release_id, "20261209-999", None)
+        .unwrap();
     assert_eq!(candidate.unwrap().serial, "20261209-2687");
 
     target.distro = "rocky".into();
     feed["releases"][0]["distro"] = json!(target.distro);
     feed["releases"][0]["advisories"] = json!({"advisories": []});
     let parsed = evidence::Feed::parse(feed.to_string().as_bytes()).unwrap();
-    assert!(parsed.for_target(&target, "20261209-999").is_err());
+    assert!(parsed.for_target(&target).unwrap().is_none());
+}
+
+#[test]
+fn upload_items_cannot_supply_a_debian_package_manifest() {
+    let mut feed = recorded_feed();
+    let release = &mut feed["releases"][0];
+    release["distro"] = json!("debian");
+    release["builds"][0]["manifest"] = json!(
+        r#"{"items": [{"kind": "Upload", "data": {"packages": [
+            {"name": "openssl", "version": "3.5.4"}]}}]}"#
+    );
+    release["builds"].as_array_mut().unwrap().truncate(1);
+    assert!(matches!(
+        evidence::Feed::parse(feed.to_string().as_bytes()),
+        Err(evidence::Error::Invalid(
+            "candidate package manifest is missing, unsupported or malformed"
+        ))
+    ));
 }
 
 #[tokio::test]
@@ -129,9 +154,13 @@ async fn configured_source_pulls_the_newest_fix_and_records_it_once() {
         .unwrap();
     let mut changed = recorded_feed();
     changed["releases"][0]["builds"][0]["sha256"] = json!("de".repeat(32));
-    let feed = evidence::Feed::parse(changed.to_string().as_bytes()).unwrap();
-    let target = store::security_targets(pool).await.unwrap().remove(0);
-    let error = job::check_target(&pull, &feed, &target).await.unwrap_err();
+    let error = job::daily_pass(
+        &pull,
+        || true,
+        async |_| Ok(changed.to_string().into_bytes()),
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("previously recorded image"));
     job::daily_pass(&pull, || true, async |_| Ok(body.into_bytes()))
         .await
@@ -198,6 +227,17 @@ async fn absent_unreachable_or_malformed_source_pulls_nothing() {
         result,
         Err(job::Error::Evidence(evidence::Error::Http(_)))
     ));
+    let still_held: bool = sqlx::query_scalar(
+        "select exists (select 1 from pg_locks where locktype = 'advisory'
+          and database = (select oid from pg_database where datname = current_database()))",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        !still_held,
+        "the failed pass releases its lock before returning"
+    );
 
     let mut feed = recorded_feed();
     feed["releases"][0]["builds"][0]
@@ -205,22 +245,23 @@ async fn absent_unreachable_or_malformed_source_pulls_nothing() {
         .unwrap()
         .remove("manifest");
     let result = job::daily_pass(&pull, || true, async |_| Ok(feed.to_string().into_bytes())).await;
-    assert!(matches!(
-        result,
-        Err(job::Error::Evidence(evidence::Error::Json(_)))
-    ));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("candidate package manifest")
+    );
 
+    seed_current_build(pool, "z-upstream-ubuntu").await;
     let mut feed = recorded_feed();
-    feed["releases"][0]["builds"][1]["manifest"] = json!("openssl\tmalformed-version");
-    let parsed = evidence::Feed::parse(feed.to_string().as_bytes()).unwrap();
-    let target = store::security_targets(pool).await.unwrap().remove(0);
-    let error = job::check_target(&pull, &parsed, &target)
-        .await
-        .unwrap_err();
+    let mut invalid = feed["releases"][0].clone();
+    invalid["source"] = json!("z-upstream-ubuntu");
+    invalid["builds"][1]["manifest"] = json!("openssl\tmalformed-version");
+    feed["releases"].as_array_mut().unwrap().push(invalid);
+    let (result, logs) = logged_pass(&pull, &feed).await;
+    let error = result.unwrap_err();
     assert!(error.to_string().contains("candidate package manifest"));
-    job::daily_pass(&pull, || true, async |_| Ok(feed.to_string().into_bytes()))
-        .await
-        .unwrap();
+    assert!(logs.contains("daily security build pull pass failed"));
     assert_eq!(image.state(|state| state.downloads), 0);
     let builds: i64 =
         sqlx::query_scalar("select count(*) from image_builds where reason = 'security'")
@@ -228,4 +269,302 @@ async fn absent_unreachable_or_malformed_source_pulls_nothing() {
             .await
             .unwrap();
     assert_eq!(builds, 0);
+}
+
+async fn configure_feed(pool: &sqlx::PgPool) {
+    set_setting(
+        pool,
+        SECURITY_EVIDENCE_URL_KEY,
+        &json!(FEED_URL).to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn pass(
+    pull: &SecurityPull<'_>,
+    feed: &Value,
+    writes_enabled: impl Fn() -> bool,
+) -> Result<usize, job::Error> {
+    job::daily_pass(pull, writes_enabled, async |_| {
+        Ok(feed.to_string().into_bytes())
+    })
+    .await
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn logged_pass(pull: &SecurityPull<'_>, feed: &Value) -> (Result<usize, job::Error>, String) {
+    let buffer = LogBuffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let result = pass(pull, feed, || true).with_subscriber(subscriber).await;
+    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    (result, logs)
+}
+
+#[tokio::test]
+async fn a_fixed_package_cannot_match_a_different_package_in_the_same_advisory() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, current) = seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    sqlx::query("update image_builds set packages = $2 where id = $1")
+        .bind(current)
+        .bind(packages_json(&[
+            ("openssl", "3.0.13-0ubuntu3.3"),
+            ("curl", "8.5.0-2ubuntu10.3"),
+        ]))
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut feed = recorded_feed();
+    feed["releases"][0]["advisories"][0]["affected"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "package": {"name": "curl", "ecosystem": "Ubuntu:24.04:LTS"},
+            "ranges": [{"events": [{"fixed": "8.5.0-2ubuntu10.3"}]}]
+        }));
+    feed["releases"][0]["builds"][0]["manifest"] =
+        json!("openssl\t3.0.13-0ubuntu3.3\ncurl\t8.5.0-2ubuntu10.4\n");
+
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+    assert_eq!(pass(&pull, &feed, || true).await.unwrap(), 1);
+    assert_eq!(image.state(|state| state.downloads), 0);
+}
+
+#[tokio::test]
+async fn rocky_with_malformed_unicode_advisory_is_skipped_and_next_pass_runs() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (rocky, _) = seed_current_build(pool, "upstream-rocky").await;
+    sqlx::query("update image_releases set distro = 'rocky', release = '9' where id = $1")
+        .bind(rocky)
+        .execute(pool)
+        .await
+        .unwrap();
+    configure_feed(pool).await;
+    let mut feed = recorded_feed();
+    let mut rocky_feed = feed["releases"][0].clone();
+    rocky_feed["source"] = json!("upstream-rocky");
+    rocky_feed["distro"] = json!("rocky");
+    rocky_feed["release"] = json!("9");
+    rocky_feed["advisories"] = serde_json::from_str(&fixture("rocky-errata.json")).unwrap();
+    rocky_feed["advisories"]["advisories"][0]["severity"] = json!("aaaaaaaaé");
+    rocky_feed["builds"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("manifest");
+    let ubuntu_feed = feed["releases"].as_array_mut().unwrap().pop().unwrap();
+    feed["releases"].as_array_mut().unwrap().push(rocky_feed);
+
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+    let (result, logs) = logged_pass(&pull, &feed).await;
+    assert_eq!(result.unwrap(), 1);
+    assert!(logs.contains("Rocky package manifests are unsupported"));
+    assert_eq!(image.state(|state| state.downloads), 0);
+
+    seed_current_build(pool, "upstream-ubuntu").await;
+    feed["releases"].as_array_mut().unwrap().push(ubuntu_feed);
+    assert_eq!(pass(&pull, &feed, || true).await.unwrap(), 2);
+    assert_eq!(image.state(|state| state.downloads), 1);
+}
+
+#[tokio::test]
+async fn malformed_candidate_url_is_redacted_in_the_worker_error() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+
+    for bad_url in [
+        "https://[malformed?token=example-secret",
+        "https://example.com/image?token=example-secret",
+    ] {
+        let mut feed = recorded_feed();
+        feed["releases"][0]["builds"][0]["url"] = json!(bad_url);
+        let (result, logs) = logged_pass(&pull, &feed).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid security build evidence: invalid candidate image URL or format"
+        );
+        assert!(logs.contains("invalid candidate image URL or format"));
+        assert!(!logs.contains(bad_url));
+        assert!(!logs.contains("example-secret"));
+        assert!(!format!("{error:?}").contains("example-secret"));
+    }
+
+    // Serde's own type errors may echo values. A wrong JSON type stays redacted too.
+    let mut feed = recorded_feed();
+    feed["releases"][0]["builds"][0]["url"] = json!({"token": "example-secret"});
+    let error = pass(&pull, &feed, || true).await.unwrap_err();
+    assert!(matches!(
+        error,
+        job::Error::Evidence(evidence::Error::Json { .. })
+    ));
+    assert!(!error.to_string().contains("example-secret"));
+    assert_eq!(image.state(|state| state.downloads), 0);
+}
+
+#[tokio::test]
+async fn losing_quorum_during_download_defers_template_creation_until_recovery() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+
+    assert_eq!(
+        job::daily_pass(&pull, || false, async |_| panic!("read-only first tick"))
+            .await
+            .unwrap(),
+        0
+    );
+    let feed = recorded_feed();
+    pass(&pull, &feed, || image.state(|state| state.downloads == 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        image.state(|state| (state.downloads, state.creates)),
+        (1, 0)
+    );
+    assert!(guest.state(|state| state.calls.is_empty()));
+
+    pass(&pull, &feed, || true).await.unwrap();
+    assert_eq!(
+        image.state(|state| (state.downloads, state.creates)),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn interrupted_fix_transaction_recovers_every_fix_before_a_newer_serial() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (release, _) = seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let mut feed = recorded_feed();
+    let mut second = feed["releases"][0]["advisories"][0].clone();
+    second["id"] = json!("USN-7002-1");
+    feed["releases"][0]["advisories"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    sqlx::raw_sql(
+        r#"create function interrupt_fixes() returns trigger language plpgsql as $$
+        begin
+            if NEW.issue_id = 'USN-7002-1' and exists
+                (select 1 from image_build_fixes where issue_id = 'USN-7001-1') then
+                raise exception 'interrupted after the first fix insert';
+            end if;
+            return NEW;
+        end $$;
+        create trigger interrupt_fixes before insert on image_build_fixes
+          for each row execute function interrupt_fixes();"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+    pass(&pull, &feed, || true).await.unwrap();
+    assert_eq!(image.state(|state| state.downloads), 1);
+    let pending = store::pending_build(pool, release).await.unwrap().unwrap();
+    assert!(pending.tested);
+    let fixes_for_build = || {
+        sqlx::query_scalar::<_, String>(
+            "select issue_id from image_build_fixes where build_id = $1 order by issue_id",
+        )
+        .bind(pending.id)
+        .fetch_all(pool)
+    };
+    assert!(fixes_for_build().await.unwrap().is_empty());
+    sqlx::query("drop trigger interrupt_fixes on image_build_fixes")
+        .execute(pool)
+        .await
+        .unwrap();
+    // Even if a partially written fix row already exists, the pending plan
+    // keeps this build out of the baseline until every fix is recorded.
+    sqlx::query("insert into image_build_fixes values ($1, 'USN-7001-1', 'high')")
+        .bind(pending.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store::current_build(pool, release)
+            .await
+            .unwrap()
+            .unwrap()
+            .serial,
+        "20261201"
+    );
+
+    feed["releases"][0]["builds"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    feed["releases"][0]["builds"][0]["serial"] = json!("20261211");
+    feed["releases"][0]["advisories"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    feed["releases"][0]["advisories"][0]["id"] = json!("USN-7003-1");
+    feed["releases"][0]["advisories"][0]["affected"][0]["ranges"][0]["events"][0]["fixed"] =
+        json!("3.0.13-0ubuntu3.17");
+    feed["releases"][0]["builds"][0]["manifest"] = json!("openssl\t3.0.13-0ubuntu3.18\n");
+    pass(&pull, &feed, || true).await.unwrap();
+
+    assert_eq!(
+        fixes_for_build().await.unwrap(),
+        ["USN-7001-1", "USN-7002-1"]
+    );
+    assert_eq!(
+        store::current_build(pool, release)
+            .await
+            .unwrap()
+            .unwrap()
+            .serial,
+        "20261210"
+    );
+    assert!(store::pending_build(pool, release).await.unwrap().is_none());
+    assert_eq!(image.state(|state| state.downloads), 1);
 }

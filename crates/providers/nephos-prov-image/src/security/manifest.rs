@@ -96,13 +96,18 @@ pub fn parse_ubuntu_manifest(content: &str) -> Result<BTreeMap<String, String>, 
 pub fn parse_debian_manifest(content: &str) -> Result<BTreeMap<String, String>, ManifestError> {
     let doc: RawDoc = serde_json::from_str(content)?;
     let mut packages = BTreeMap::new();
-    for item in doc.items {
-        let Some(list) = item.data.packages else {
-            continue;
-        };
-        for pkg in list {
-            insert_package(&mut packages, &pkg.name, &pkg.version)?;
-        }
+    let mut builds = doc.items.into_iter().filter_map(|item| match item {
+        RawItem::Build { data } => Some(data),
+        RawItem::Other => None,
+    });
+    let data = builds
+        .next()
+        .ok_or_else(|| ManifestError::Invalid("no Build item".to_owned()))?;
+    if builds.next().is_some() {
+        return Err(ManifestError::Invalid("multiple Build items".to_owned()));
+    }
+    for pkg in data.packages.unwrap_or_default() {
+        insert_package(&mut packages, &pkg.name, &pkg.version)?;
     }
     require_packages(packages)
 }
@@ -153,8 +158,13 @@ struct RawDoc {
 
 /// One item of the document; only the build item carries a package list.
 #[derive(Deserialize)]
-struct RawItem {
-    data: RawData,
+#[serde(tag = "kind")]
+enum RawItem {
+    Build {
+        data: RawData,
+    },
+    #[serde(other)]
+    Other,
 }
 
 /// An item's data; `packages` is present only on the build item.
@@ -301,11 +311,11 @@ mod tests {
             Err(ManifestError::Invalid(_))
         ));
         assert!(matches!(
-            parse_debian_manifest(r#"{"items": [{"data": {}}]}"#),
+            parse_debian_manifest(r#"{"items": [{"kind": "Build", "data": {}}]}"#),
             Err(ManifestError::Invalid(_))
         ));
         // A package stated twice with two versions: the whole manifest fails.
-        let conflict = r#"{"items": [{"data": {"packages": [
+        let conflict = r#"{"items": [{"kind": "Build", "data": {"packages": [
             {"name": "adduser", "version": "3.152"},
             {"name": "adduser", "version": "3.14"}]}}]}"#;
         assert!(matches!(

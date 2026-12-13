@@ -256,7 +256,6 @@ impl VmOps for FakeGuest {
 
 #[test]
 fn a_candidate_at_or_above_the_fix_fixes_the_issue() {
-    let open = vec!["USN-7001-1".to_owned()];
     let issues = [issue(
         "USN-7001-1",
         "openssl",
@@ -270,16 +269,13 @@ fn a_candidate_at_or_above_the_fix_fixes_the_issue() {
     let below =
         std::collections::BTreeMap::from([("openssl".to_owned(), "3.0.13-0ubuntu3.3".to_owned())]);
     assert_eq!(
-        fixed_issues(&open, &issues, &at, VersionScheme::Deb).len(),
+        fixed_issues(&issues, &at, VersionScheme::Deb).len(),
         1,
         "the candidate at the fix version fixes the issue"
     );
-    assert_eq!(
-        fixed_issues(&open, &issues, &above, VersionScheme::Deb).len(),
-        1
-    );
+    assert_eq!(fixed_issues(&issues, &above, VersionScheme::Deb).len(), 1);
     assert!(
-        fixed_issues(&open, &issues, &below, VersionScheme::Deb).is_empty(),
+        fixed_issues(&issues, &below, VersionScheme::Deb).is_empty(),
         "below the fix is not a fix"
     );
 }
@@ -287,7 +283,6 @@ fn a_candidate_at_or_above_the_fix_fixes_the_issue() {
 #[test]
 fn a_package_the_manifest_does_not_state_is_never_a_fix() {
     // Fail-closed (IMG-04): the manifest must state the issue's package.
-    let open = vec!["USN-7001-1".to_owned()];
     let issues = [issue(
         "USN-7001-1",
         "openssl",
@@ -295,7 +290,7 @@ fn a_package_the_manifest_does_not_state_is_never_a_fix() {
         Severity::High,
     )];
     let other = std::collections::BTreeMap::from([("curl".to_owned(), "9.9.9".to_owned())]);
-    assert!(fixed_issues(&open, &issues, &other, VersionScheme::Deb).is_empty());
+    assert!(fixed_issues(&issues, &other, VersionScheme::Deb).is_empty());
 }
 
 #[test]
@@ -304,29 +299,14 @@ fn an_issue_not_open_or_unfixed_is_never_a_fix() {
         std::collections::BTreeMap::from([("openssl".to_owned(), "3.0.13-0ubuntu3.16".to_owned())]);
     // The issue is not open in the current build: the candidate is not
     // pulled for it here (it is not an open major issue).
-    let issues = [issue(
-        "USN-7001-1",
-        "openssl",
-        Some("3.0.13-0ubuntu3.4"),
-        Severity::High,
-    )];
-    assert!(fixed_issues(&[], &issues, &candidate, VersionScheme::Deb).is_empty());
+    assert!(fixed_issues(&[], &candidate, VersionScheme::Deb).is_empty());
     // The feed states no fixed version: nothing to prove.
     let unfixed = [issue("USN-7003-1", "openssl", None, Severity::Critical)];
-    assert!(
-        fixed_issues(
-            &["USN-7003-1".to_owned()],
-            &unfixed,
-            &candidate,
-            VersionScheme::Deb
-        )
-        .is_empty()
-    );
+    assert!(fixed_issues(&unfixed, &candidate, VersionScheme::Deb).is_empty());
 }
 
 #[test]
 fn the_rpm_scheme_compares_with_rpm_order() {
-    let open = vec!["RLSA-2026:1234".to_owned()];
     let issues = [issue(
         "RLSA-2026:1234",
         "kernel",
@@ -337,11 +317,8 @@ fn the_rpm_scheme_compares_with_rpm_order() {
         std::collections::BTreeMap::from([("kernel".to_owned(), "5.14.0-570.el9".to_owned())]);
     let at =
         std::collections::BTreeMap::from([("kernel".to_owned(), "5.14.0-570.el9_1".to_owned())]);
-    assert!(fixed_issues(&open, &issues, &below, VersionScheme::Rpm).is_empty());
-    assert_eq!(
-        fixed_issues(&open, &issues, &at, VersionScheme::Rpm).len(),
-        1
-    );
+    assert!(fixed_issues(&issues, &below, VersionScheme::Rpm).is_empty());
+    assert_eq!(fixed_issues(&issues, &at, VersionScheme::Rpm).len(), 1);
     // The scheme follows the distro: Rocky is RPM, the rest Debian order.
     assert_eq!(version_scheme("rocky"), VersionScheme::Rpm);
     assert_eq!(version_scheme("ubuntu"), VersionScheme::Deb);

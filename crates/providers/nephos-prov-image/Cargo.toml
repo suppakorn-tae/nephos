@@ -32,5 +32,8 @@ pve-client = { workspace = true }
 nephos-ipam = { workspace = true }
 nephos-store = { workspace = true }
 
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
+
 [lints]
 workspace = true
