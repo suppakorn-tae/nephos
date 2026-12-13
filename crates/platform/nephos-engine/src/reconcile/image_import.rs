@@ -29,8 +29,8 @@ impl Reconciler {
             .with_heartbeat(job, worker, async {
                 if let Some(import) = &self.image_import {
                     import.run(&self.pool, build).await?;
-                } else {
-                    mark_failed(&mut *self.pool.acquire().await?, build).await?;
+                } else if !mark_failed(&mut *self.pool.acquire().await?, build).await? {
+                    return Err(nephos_prov_image::import::Error::CleanupPending.into());
                 }
                 Ok(())
             })

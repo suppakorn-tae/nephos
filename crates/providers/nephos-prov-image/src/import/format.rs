@@ -2,9 +2,19 @@
 
 use std::io;
 
+mod manifest;
+mod vmdk;
+
+use futures::TryStreamExt;
+use tokio_util::io::{ReaderStream, StreamReader};
+
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{Error, ovf};
+use super::{
+    Error,
+    ovf::{self, DiskFormat},
+};
+use manifest::Digests;
 
 const TAR_BLOCK: usize = 512;
 const MAX_DESCRIPTOR: u64 = 1024 * 1024;
@@ -15,8 +25,8 @@ pub(super) async fn validate(
 ) -> Result<(), Error> {
     let valid = match extension {
         "ova" => validate_ova(&mut reader).await,
-        "raw" => validate_raw(&mut reader).await,
-        "qcow2" => validate_qcow2(&mut reader).await,
+        "raw" => validate_raw(&mut reader, None).await,
+        "qcow2" => validate_qcow2(&mut reader, None).await,
         _ => Ok(false),
     };
     match valid {
@@ -33,8 +43,7 @@ pub(super) async fn validate(
 }
 
 async fn validate_ova(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool> {
-    // DSP0243 requires the regular USTAR descriptor first and the files in
-    // References order. The manifest and certificate can precede or follow them.
+    // A USTAR descriptor comes first. The manifest may precede or follow the disk.
     let mut block = [0; TAR_BLOCK];
     reader.read_exact(&mut block).await?;
     let Some((name, size)) = tar_member(&block) else {
@@ -49,67 +58,83 @@ async fn validate_ova(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool>
     if size == 0 || size > MAX_DESCRIPTOR {
         return Ok(false);
     }
-    let (manifest, certificate) = (format!("{stem}.mf"), format!("{stem}.cert"));
+    let (descriptor_name, manifest_name) = (name.to_owned(), format!("{stem}.mf"));
     let mut descriptor = vec![0; size as usize];
     reader.read_exact(&mut descriptor).await?;
-    let Some(files) = ovf::files(&descriptor) else {
+    let Some(disk) = ovf::disk(&descriptor) else {
         return Ok(false);
     };
-    if files
-        .iter()
-        .any(|file| file.name == manifest || file.name == certificate)
-        || !zeroes(reader, tar_padding(size)).await?
-    {
+    if !zeroes(reader, tar_padding(size)).await? {
         return Ok(false);
     }
 
     reader.read_exact(&mut block).await?;
-    let metadata_at_start = skip_metadata(reader, &mut block, &manifest, &certificate).await?;
+    let mut manifest = read_manifest(reader, &mut block, &manifest_name).await?;
+    let Some((name, size)) = tar_member(&block) else {
+        return Ok(false);
+    };
+    if name != disk.name || size == 0 || disk.size.is_some_and(|expected| expected != size) {
+        return Ok(false);
+    }
+    let mut digests = Digests::default();
+    let mut member = reader.take(size);
+    let mut payload = StreamReader::new(ReaderStream::new(&mut member).map_ok(|bytes| {
+        digests.update(&bytes);
+        bytes
+    }));
+    let valid = match disk.format {
+        DiskFormat::Raw => validate_raw(&mut payload, Some(disk.capacity)).await?,
+        DiskFormat::Qcow2 => validate_qcow2(&mut payload, Some(disk.capacity)).await?,
+        DiskFormat::StreamOptimized => vmdk::validate(&mut payload, &disk, size).await?,
+    };
+    if !valid || member.limit() != 0 || !zeroes(reader, tar_padding(size)).await? {
+        return Ok(false);
+    }
 
-    for file in files {
-        let Some((name, size)) = tar_member(&block) else {
-            return Ok(false);
-        };
-        if name != file.name
-            || size == 0
-            || file.size.is_some_and(|expected| expected != size)
-            || !skip_member(reader, size).await?
-        {
+    reader.read_exact(&mut block).await?;
+    if manifest.is_none() {
+        manifest = read_manifest(reader, &mut block, &manifest_name).await?;
+    }
+    if let Some(manifest) = manifest {
+        let mut descriptor_digests = Digests::default();
+        descriptor_digests.update(&descriptor);
+        if !manifest::verify(
+            &manifest,
+            (&descriptor_name, descriptor_digests),
+            (&disk.name, digests),
+        ) {
             return Ok(false);
         }
-        reader.read_exact(&mut block).await?;
     }
-    if !metadata_at_start {
-        skip_metadata(reader, &mut block, &manifest, &certificate).await?;
-    }
-    // Reject extra members, duplicate descriptors, truncated archives and any
-    // nonzero bytes after the two end-of-archive blocks.
+    // This profile has no certificate verification. Any certificate or other
+    // extra member fails the end-of-archive check.
     Ok(block == [0; TAR_BLOCK]
         && zeroes(reader, TAR_BLOCK as u64).await?
         && zeroes(reader, u64::MAX).await?)
 }
 
-async fn skip_metadata(
+async fn read_manifest(
     reader: &mut (impl AsyncRead + Unpin),
     block: &mut [u8; TAR_BLOCK],
     manifest: &str,
-    certificate: &str,
-) -> io::Result<bool> {
-    let mut found_manifest = false;
-    for metadata in [manifest, certificate] {
-        let Some((name, size)) = tar_member(block) else {
-            break;
-        };
-        if name != metadata {
-            break;
-        }
-        if size == 0 || !skip_member(reader, size).await? {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        found_manifest = true;
-        reader.read_exact(block).await?;
+) -> io::Result<Option<Vec<u8>>> {
+    const MAX_MANIFEST: u64 = 4096;
+    let Some((name, size)) = tar_member(block) else {
+        return Ok(None);
+    };
+    if name != manifest {
+        return Ok(None);
     }
-    Ok(found_manifest)
+    if size == 0 || size > MAX_MANIFEST {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let mut bytes = vec![0; size as usize];
+    reader.read_exact(&mut bytes).await?;
+    if !zeroes(reader, tar_padding(size)).await? {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    reader.read_exact(block).await?;
+    Ok(Some(bytes))
 }
 
 fn tar_member(block: &[u8; TAR_BLOCK]) -> Option<(&str, u64)> {
@@ -144,13 +169,6 @@ fn tar_padding(size: u64) -> u64 {
     (TAR_BLOCK as u64 - size % TAR_BLOCK as u64) % TAR_BLOCK as u64
 }
 
-async fn skip_member(reader: &mut (impl AsyncRead + Unpin), size: u64) -> io::Result<bool> {
-    Ok(
-        tokio::io::copy(&mut reader.take(size), &mut tokio::io::sink()).await? == size
-            && zeroes(reader, tar_padding(size)).await?,
-    )
-}
-
 async fn zeroes(reader: &mut (impl AsyncRead + Unpin), count: u64) -> io::Result<bool> {
     let mut bytes = [0; 8192];
     let mut reader = reader.take(count);
@@ -169,7 +187,10 @@ async fn zeroes(reader: &mut (impl AsyncRead + Unpin), count: u64) -> io::Result
     }
 }
 
-async fn validate_raw(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool> {
+async fn validate_raw(
+    reader: &mut (impl AsyncRead + Unpin),
+    capacity: Option<u64>,
+) -> io::Result<bool> {
     // Raw has no container signature. Require a partitioned disk, so text,
     // archives and arbitrary unrecognized bytes have no default format.
     let mut sectors = [0; 1024];
@@ -188,7 +209,8 @@ async fn validate_raw(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool>
     if partitions.peek().is_none() {
         return Ok(false);
     }
-    Ok(len.is_multiple_of(512)
+    Ok(capacity.is_none_or(|capacity| capacity == len)
+        && len.is_multiple_of(512)
         && partitions.all(|entry| {
             let start = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
             let count = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
@@ -200,10 +222,13 @@ async fn validate_raw(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool>
         }))
 }
 
-async fn validate_qcow2(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool> {
+async fn validate_qcow2(
+    reader: &mut (impl AsyncRead + Unpin),
+    capacity: Option<u64>,
+) -> io::Result<bool> {
     let mut prefix = [0; 72];
     reader.read_exact(&mut prefix).await?;
-    let Some((cluster_size, minimum_size)) = qcow2_header(&prefix) else {
+    let Some((cluster_size, minimum_size)) = qcow2_header(&prefix, capacity) else {
         return Ok(false);
     };
     let mut header_size = prefix.len() as u64;
@@ -221,7 +246,7 @@ async fn validate_qcow2(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<boo
     Ok(len >= minimum_size)
 }
 
-fn qcow2_header(prefix: &[u8; 72]) -> Option<(u64, u64)> {
+fn qcow2_header(prefix: &[u8; 72], capacity: Option<u64>) -> Option<(u64, u64)> {
     let cluster_bits = u32::from_be_bytes(prefix[20..24].try_into().ok()?);
     let virtual_size = u64::from_be_bytes(prefix[24..32].try_into().ok()?);
     if prefix[..4] != *b"QFI\xfb"
@@ -229,6 +254,7 @@ fn qcow2_header(prefix: &[u8; 72]) -> Option<(u64, u64)> {
         || prefix[8..16] != [0; 8] // No external backing file.
         || !(9..=21).contains(&cluster_bits)
         || virtual_size == 0
+        || capacity.is_some_and(|capacity| capacity != virtual_size)
     {
         return None;
     }

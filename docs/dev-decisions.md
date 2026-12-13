@@ -467,18 +467,24 @@ require a partition table. The URL endpoint accepts qcow2, raw, img and OVA.
 OVA imports implement the DSP8023 OVF 1.x structure used by Proxmox for a
 single BIOS Virtual Machine with one disk. The worker parses the complete
 UTF-8 descriptor, capped at 1 MiB, from the first USTAR member. It checks
-required sections and references and matches archive members to the descriptor.
-Standalone descriptors, UEFI appliances, chunked or compressed members and
-unsupported sections fail validation. [DMTF OVF specification](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf)
+required sections and references, accepts regular hardware items with an
+omitted or explicit `normal` bound, and checks the disk's declared capacity
+and format against its streamed payload. Supported disk formats are
+partitioned raw, qcow2 and self-contained stream-optimized VMDK. An optional
+manifest must match both the descriptor and disk using SHA-1 or SHA-256.
+Standalone descriptors, certificates, UEFI appliances, hardware ranges and
+chunked or tar-level compressed members fail validation. [DMTF OVF specification](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf)
 
 The worker pins the download node and storage after validation and reattaches to
 an active Proxmox task for the same build filename after a lease expires.
-The test boot requires a guest agent response as evidence of boot. A booting
-guest with a working console can earn Basic if cloud-init fails to complete.
-The project image name identifies a submission.
+A guest agent reply or a serial login prompt establishes that the guest
+booted. A booting guest with a working console earns Basic when the agent or
+cloud-init is unavailable. The project image name identifies a submission.
 An identical retry returns the existing build, and a different source or
-checksum for that name conflicts. A test boot interrupted after its durable
-start marker fails the build on retry, preserving one test boot per build.
+checksum for that name conflicts. The worker reserves the test VMID before
+issuing the clone request. A replacement lease checks for in-flight tasks and
+cleans up the guarded clone before marking an interrupted build failed and
+releasing the VMID.
 
 ## SDN zone drift (#880)
 

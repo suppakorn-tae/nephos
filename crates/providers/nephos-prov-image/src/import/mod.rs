@@ -3,6 +3,7 @@
 mod format;
 mod ovf;
 mod source;
+mod test_boot;
 #[cfg(test)]
 mod tests;
 
@@ -14,8 +15,9 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::download::{DownloadRequest, ImageOps, PveImageOps, download_build};
-use crate::templates::{SharedStorage, make_build_template};
-use crate::testboot::{PveOps, TestBoot, TestBootConfig, VmOps};
+use crate::templates::SharedStorage;
+use crate::testboot::{PveOps, TestBootConfig};
+use test_boot::{resume_test_boot, test_template};
 
 pub use source::{Source, configured_origin};
 
@@ -31,16 +33,26 @@ pub fn build_id(key: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
-/// Fails a pending URL import without overwriting a test result already written.
-pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+/// Fails a pending URL import when no test clone needs cleanup.
+/// Returns false while a clone reservation still requires recovery.
+pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
         "update image_builds set test_result = 'failed', tested_at = now()
-                 where id = $1 and import_url is not null and test_result = 'pending'",
+                 where id = $1 and import_url is not null and test_result = 'pending'
+                   and import_test_vmid is null",
     )
     .bind(build)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(())
+    if updated.rows_affected() != 0 {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "select not exists (select 1 from image_builds where id = $1 and import_test_vmid is not null)",
+    )
+    .bind(build)
+    .fetch_one(conn)
+    .await
 }
 
 /// Why an image import could not continue.
@@ -52,6 +64,10 @@ pub enum Error {
     InterruptedTestBoot,
     #[error("the source did not serve the declared image format")]
     InvalidSource,
+    #[error("the image test clone still requires cleanup")]
+    CleanupPending,
+    #[error("test VMID allocation: {0}")]
+    TestVmid(#[from] nephos_ipam::Error),
     #[error("reading image source: {0}")]
     Probe(reqwest::Error),
     #[error("no eligible host has the shared image storage")]
@@ -103,7 +119,7 @@ impl ImportWorker {
             "select b.import_url, b.checksum, b.nas_volid from image_builds b
              join image_releases r on r.id = b.release_id join projects p on p.id = r.project_id
              where b.id = $1 and b.import_url is not null and b.test_result = 'pending'
-               and p.deleting_at is null for share of p",
+               and (p.deleting_at is null or b.import_test_vmid is not null) for share of p",
         )
         .bind(build)
         .fetch_optional(&mut *tx)
@@ -115,15 +131,19 @@ impl ImportWorker {
             if let Err(error) = result {
                 if matches!(
                     error,
-                    Error::Sql(_) | Error::Download(crate::download::Error::Sql(_))
+                    Error::Sql(_)
+                        | Error::TestVmid(_)
+                        | Error::Download(crate::download::Error::Sql(_))
                 ) {
                     return Err(error);
                 }
                 tracing::warn!(build_id = %build, error = %error, "project image import failed");
-                mark_failed(&mut tx, build).await?;
+                if !mark_failed(&mut tx, build).await? {
+                    return Err(error);
+                }
             }
-        } else {
-            mark_failed(&mut tx, build).await?;
+        } else if !mark_failed(&mut tx, build).await? {
+            return Err(Error::CleanupPending);
         }
         tx.commit().await?;
         Ok(())
@@ -137,13 +157,19 @@ impl ImportWorker {
         checksum: &str,
         volume: Option<&str>,
     ) -> Result<(), Error> {
+        let vmid_min = i32::try_from(self.pve.guard().min_vmid()).map_err(|_| Error::NoStorage)?;
+        let config = TestBootConfig {
+            vmid_min,
+            ..Default::default()
+        };
+        let vms = PveOps::new(self.pve.clone());
+        resume_test_boot(pool, &vms, &config, build).await?;
+
         let sha256 = checksum
             .strip_prefix("sha256:")
             .ok_or(Error::InvalidSource)?;
         let source = Source::parse(url, sha256, &self.origin).map_err(|_| Error::InvalidSource)?;
-        let vmid_min = i32::try_from(self.pve.guard().min_vmid()).map_err(|_| Error::NoStorage)?;
         let images = PveImageOps::for_project_import(self.pve.clone());
-        let vms = PveOps::new(self.pve.clone());
         let (node, storage) = if let Some((storage, _)) = volume.and_then(|vol| vol.split_once(':'))
         {
             (eligible_node(pool, storage).await?, storage.to_owned())
@@ -156,18 +182,7 @@ impl ImportWorker {
             vmid_min,
             task_timeout: TASK_TIMEOUT,
         };
-        test_template(
-            pool,
-            &images,
-            &vms,
-            &shared,
-            TestBootConfig {
-                vmid_min,
-                ..Default::default()
-            },
-            build,
-        )
-        .await
+        test_template(pool, &images, &vms, &shared, config, build).await
     }
 }
 
@@ -231,32 +246,4 @@ async fn download_source(
     )
     .await?;
     Ok((node, storage))
-}
-
-async fn test_template(
-    pool: &PgPool,
-    images: &dyn ImageOps,
-    vms: &dyn VmOps,
-    shared: &SharedStorage,
-    config: TestBootConfig,
-    build: Uuid,
-) -> Result<(), Error> {
-    make_build_template(pool, images, shared, build).await?;
-    let first_boot = sqlx::query(
-        "update image_builds set import_test_started_at = now()
-         where id = $1 and import_test_started_at is null and test_result = 'pending'",
-    )
-    .bind(build)
-    .execute(pool)
-    .await?
-    .rows_affected()
-        == 1;
-    if !first_boot {
-        return Err(Error::InterruptedTestBoot);
-    }
-    if let Err(error) = TestBoot::new(pool, vms, config).run(build).await {
-        mark_failed(&mut *pool.acquire().await?, build).await?;
-        return Err(error.into());
-    }
-    Ok(())
 }

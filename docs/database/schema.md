@@ -1298,6 +1298,7 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 | `import_download_node` | `text` | yes |  |  | Proxmox download node pinned after image validation |
 | `import_download_storage` | `text` | yes |  |  | shared storage pinned with the download node |
 | `import_test_started_at` | `timestamptz` | yes |  |  | durable checkpoint before a project image test boot |
+| `import_test_vmid` | `integer` | yes | FK U |  | test clone VMID reserved until guarded cleanup finishes |
 | `size_bytes` | `bigint` | yes |  |  |  |
 | `nas_volid` | `text` | yes | U |  | template on backup-nfs |
 | `template_vmid` | `integer` | yes | FK U |  |  |

@@ -61,13 +61,16 @@ impl Queue {
         .await?;
         for (id, attempts, job_type, resource_id, operation_id) in &reaped {
             if *attempts >= REAP_DEAD_LETTER_LIMIT {
+                if let Some(build) = image_builds.get(id)
+                    && !nephos_prov_image::import::mark_failed(&mut tx, *build).await?
+                {
+                    // Keep the job available until a worker can remove the test clone.
+                    continue;
+                }
                 sqlx::query("delete from jobs where id = $1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
-                if let Some(build) = image_builds.get(id) {
-                    nephos_prov_image::import::mark_failed(&mut tx, *build).await?;
-                }
                 Self::fail_dead_work(
                     &mut tx,
                     job_type,

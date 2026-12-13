@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::download::tests::Fake;
-use crate::testboot::tests::{failing_test_boot, fast_config, passing_test_boot};
+use crate::testboot::tests::{fast_config, interrupted_test_boot, passing_test_boot};
 use crate::testutil::fresh_db;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -22,7 +22,7 @@ async fn seed_project_build(pool: &PgPool, volume: Option<&str>) -> Uuid {
 }
 
 #[tokio::test]
-async fn project_import_marks_a_test_boot_error_failed() {
+async fn replacement_lease_cleans_up_the_persisted_test_clone_before_failing() {
     let Some((_test, db)) = fresh_db().await else {
         return;
     };
@@ -35,24 +35,76 @@ async fn project_import_marks_a_test_boot_error_failed() {
         vmid_min: nephos_ipam::DEFAULT_VMID_MIN,
         task_timeout: Duration::from_secs(1),
     };
-    let result = test_template(
-        pool,
-        &images,
-        &failing_test_boot(),
-        &shared,
-        fast_config(),
-        build,
-    )
-    .await;
-    assert!(matches!(result, Err(Error::TestBoot(_))));
-    let (label, tested): (String, bool) = sqlx::query_as(
-        "select test_result::text, tested_at is not null from image_builds where id = $1",
+    let vms = interrupted_test_boot();
+    let config = fast_config();
+    let vmid = {
+        let boot = test_template(pool, &images, &vms, &shared, config.clone(), build);
+        tokio::pin!(boot);
+        tokio::select! {
+            result = &mut boot => panic!("clone did not wait: {result:?}"),
+            () = async {
+                while !vms.clone_started() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        // The clone request already reached Proxmox. Read the checkpoint
+        // before dropping the worker future, the same way lease loss does.
+        sqlx::query_scalar::<_, i32>(
+            "select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
+        )
+        .bind(build)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+
+    assert!(
+        !mark_failed(&mut pool.acquire().await.unwrap(), build)
+            .await
+            .unwrap()
+    );
+    sqlx::query("update vmids set allocated_at = now() - interval '1 day' where vmid = $1")
+        .bind(vmid)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(nephos_ipam::reap_orphan_vmid(pool, 0).await.unwrap(), 0);
+
+    assert!(matches!(
+        resume_test_boot(pool, &vms, &config, build).await,
+        Err(Error::TestBoot(crate::testboot::Error::Pve(
+            pve_client::Error::Locked { .. }
+        )))
+    ));
+    assert!(!vms.clone_deleted());
+    vms.finish_clone();
+
+    let result = resume_test_boot(pool, &vms, &config, build).await;
+    assert!(matches!(result, Err(Error::InterruptedTestBoot)));
+    assert!(vms.clone_deleted());
+    assert!(resume_test_boot(pool, &vms, &config, build).await.is_ok());
+    let calls = vms.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("clone "))
+            .count(),
+        1
+    );
+    assert!(calls.contains(&format!("recover {vmid}")));
+    assert!(calls.contains(&format!("delete {vmid}")));
+
+    let (label, released): (String, bool) = sqlx::query_as(
+        "select test_result::text, tested_at is not null and import_test_vmid is null
+             and not exists (select 1 from vmids where vmid = $2) from image_builds where id = $1",
     )
     .bind(build)
+    .bind(vmid)
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!((label.as_str(), tested), ("failed", true));
+    assert_eq!((label.as_str(), released), ("failed", true));
     assert_eq!(images.state(|state| state.creates), 1);
 }
 
@@ -121,6 +173,41 @@ fn raw_disk() -> [u8; 1024] {
     image[458] = 1;
     image[510..512].copy_from_slice(&[0x55, 0xaa]);
     image
+}
+
+fn vmdk_descriptor() -> String {
+    DESCRIPTOR
+        .replace("root.raw", "root.vmdk")
+        .replace("size=\"1024\"", "size=\"65536\"")
+        .replace("capacity=\"1024\"", "capacity=\"1048576\"")
+        .replace("/formats/raw", "/formats/vmdk#streamOptimized")
+}
+
+fn stream_optimized_disk() -> Vec<u8> {
+    // Empty 1 MiB extent, with the header and grain directories at the front.
+    const SECTOR: usize = 512;
+    let mut disk = vec![0; 128 * SECTOR];
+    disk[..4].copy_from_slice(b"KDMV");
+    disk[4..8].copy_from_slice(&3_u32.to_le_bytes());
+    disk[8..12].copy_from_slice(&0x0003_0003_u32.to_le_bytes());
+    for (offset, value) in [
+        (12, 2048_u64),
+        (20, 128),
+        (28, 1),
+        (36, 20),
+        (48, 21),
+        (56, 26),
+        (64, 128),
+    ] {
+        disk[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    disk[44..48].copy_from_slice(&512_u32.to_le_bytes());
+    disk[73..79].copy_from_slice(b"\n \r\n\x01\0");
+    let descriptor = b"# Disk DescriptorFile\nversion=1\nCID=00000000\nparentCID=ffffffff\ncreateType=\"streamOptimized\"\nRW 2048 SPARSE \"root.vmdk\"\n";
+    disk[SECTOR..SECTOR + descriptor.len()].copy_from_slice(descriptor);
+    disk[21 * SECTOR..21 * SECTOR + 4].copy_from_slice(&22_u32.to_le_bytes());
+    disk[26 * SECTOR..26 * SECTOR + 4].copy_from_slice(&27_u32.to_le_bytes());
+    disk
 }
 
 fn tar_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -230,6 +317,64 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ("OVA as qcow2", "qcow2", valid.clone()),
         ("raw as OVA", "ova", raw_disk().to_vec()),
         (
+            "unknown hardware bound",
+            "ova",
+            ova(&DESCRIPTOR.replacen("<Item>", r#"<Item ovf:bound="unexpected">"#, 1)),
+        ),
+        (
+            "minimum hardware range marker",
+            "ova",
+            ova(&DESCRIPTOR.replacen("<Item>", r#"<Item ovf:bound="min">"#, 1)),
+        ),
+        (
+            "maximum hardware range marker",
+            "ova",
+            ova(&DESCRIPTOR.replacen("<Item>", r#"<Item ovf:bound="max">"#, 1)),
+        ),
+        (
+            "disk contents are not raw",
+            "ova",
+            tar_fixture(&[("image.ovf", DESCRIPTOR.as_bytes()), ("root.raw", &[0; 1024])]),
+        ),
+        (
+            "disk contents are not VMDK",
+            "ova",
+            tar_fixture(&[
+                ("image.ovf", vmdk_descriptor().as_bytes()),
+                ("root.vmdk", &[0; 65536]),
+            ]),
+        ),
+        (
+            "descriptor format disagrees with disk",
+            "ova",
+            ova(&DESCRIPTOR.replace("/formats/raw", "/formats/qcow2")),
+        ),
+        (
+            "invalid manifest",
+            "ova",
+            ova_with_metadata("image.mf", b"invalid manifest"),
+        ),
+        (
+            "incorrect disk digest",
+            "ova",
+            ova_with_metadata("image.mf", manifest(&[0; 1024]).as_bytes()),
+        ),
+        (
+            "missing disk digest",
+            "ova",
+            ova_with_metadata("image.mf", format!("SHA256(image.ovf)= {}\n", sha256(DESCRIPTOR.as_bytes())).as_bytes()),
+        ),
+        (
+            "unsupported signed archive metadata",
+            "ova",
+            tar_fixture(&[
+                ("image.ovf", DESCRIPTOR.as_bytes()),
+                ("image.mf", manifest(&raw_disk()).as_bytes()),
+                ("image.cert", b"invalid certificate"),
+                ("root.raw", &raw_disk()),
+            ]),
+        ),
+        (
             "missing disk member",
             "ova",
             tar_fixture(&[("image.ovf", DESCRIPTOR.as_bytes())]),
@@ -254,22 +399,41 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
 
 #[tokio::test]
 async fn image_formats_require_their_declared_structure() {
-    assert!(ovf::files(DESCRIPTOR.as_bytes()).is_some());
-    let manifest = format!(
-        "SHA256(image.ovf)= {}\nSHA256(root.raw)= {}\n",
-        sha256(DESCRIPTOR.as_bytes()),
-        sha256(&raw_disk()),
+    assert!(ovf::disk(DESCRIPTOR.as_bytes()).is_some());
+    let normal = DESCRIPTOR.replace("<Item>", r#"<Item ovf:bound="normal">"#);
+    assert!(ovf::disk(normal.as_bytes()).is_some());
+    for entries in [
+        [
+            ("image.mf", manifest(&raw_disk()).into_bytes()),
+            ("root.raw", raw_disk().to_vec()),
+        ],
+        [
+            ("root.raw", raw_disk().to_vec()),
+            ("image.mf", manifest(&raw_disk()).into_bytes()),
+        ],
+    ] {
+        let archive = tar_fixture(&[
+            ("image.ovf", DESCRIPTOR.as_bytes()),
+            (entries[0].0, &entries[0].1),
+            (entries[1].0, &entries[1].1),
+        ]);
+        assert!(format::validate("ova", archive.as_slice()).await.is_ok());
+    }
+    use sha1::{Digest, Sha1};
+    let sha1 = |bytes: &[u8]| hex::encode(Sha1::digest(bytes));
+    let legacy_manifest = format!(
+        "SHA1(image.ovf) = {}\nSHA1(root.raw) = {}\n",
+        sha1(DESCRIPTOR.as_bytes()),
+        sha1(&raw_disk()),
     );
-    let with_manifest = tar_fixture(&[
-        ("image.ovf", DESCRIPTOR.as_bytes()),
-        ("root.raw", &raw_disk()),
-        ("image.mf", manifest.as_bytes()),
+    let archive = ova_with_metadata("image.mf", legacy_manifest.as_bytes());
+    assert!(format::validate("ova", archive.as_slice()).await.is_ok());
+    let vmdk = stream_optimized_disk();
+    let archive = tar_fixture(&[
+        ("image.ovf", vmdk_descriptor().as_bytes()),
+        ("root.vmdk", &vmdk),
     ]);
-    assert!(
-        format::validate("ova", with_manifest.as_slice())
-            .await
-            .is_ok()
-    );
+    assert!(format::validate("ova", archive.as_slice()).await.is_ok());
     // Put a structural error beyond the previous prefix limit.
     let comment = format!("<!-- {} -->", "x".repeat(5000));
     let large = DESCRIPTOR.replace("<References>", &format!("{comment}<References>"));
@@ -401,6 +565,22 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
             .await
             .unwrap();
     assert_eq!(label, "full");
+}
+
+fn ova_with_metadata(name: &str, bytes: &[u8]) -> Vec<u8> {
+    tar_fixture(&[
+        ("image.ovf", DESCRIPTOR.as_bytes()),
+        ("root.raw", &raw_disk()),
+        (name, bytes),
+    ])
+}
+
+fn manifest(disk: &[u8]) -> String {
+    format!(
+        "SHA256(image.ovf)= {}\nSHA256(root.raw)= {}\n",
+        sha256(DESCRIPTOR.as_bytes()),
+        sha256(disk),
+    )
 }
 
 fn sha256(bytes: &[u8]) -> String {

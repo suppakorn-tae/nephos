@@ -76,6 +76,8 @@ enum Console {
 /// The scripted behaviour of one fake Proxmox.
 #[derive(Debug, Clone)]
 struct Plan {
+    pause_clone: bool,
+    serial_login: bool,
     /// The test VM is still there from an earlier run: the clone finds it
     /// and has nothing left to do.
     clone_finds_existing: bool,
@@ -103,6 +105,8 @@ struct Plan {
 impl Default for Plan {
     fn default() -> Self {
         Self {
+            pause_clone: false,
+            serial_login: false,
             clone_finds_existing: false,
             start_task: true,
             running_after_polls: 0,
@@ -124,13 +128,14 @@ struct Observed {
     calls: Vec<String>,
     vm_exists: bool,
     vm_running: bool,
+    clone_in_flight: bool,
     deleted: bool,
     boot_polls: usize,
     last_command: Vec<String>,
 }
 
 /// A fake [`VmOps`] the tests script, recording every call.
-struct Fake {
+pub(crate) struct Fake {
     plan: Plan,
     observed: Mutex<Observed>,
 }
@@ -151,7 +156,7 @@ impl Fake {
             .push(call.into());
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(crate) fn calls(&self) -> Vec<String> {
         self.observed.lock().expect("no poisoning").calls.clone()
     }
 
@@ -196,6 +201,7 @@ impl VmOps for Fake {
         }
         let found_existing = self.plan.clone_finds_existing;
         o.vm_exists = true;
+        o.clone_in_flight = self.plan.pause_clone;
         drop(o);
         if found_existing {
             return Ok(None);
@@ -203,8 +209,23 @@ impl VmOps for Fake {
         Ok(Some(upid("qmclone")))
     }
 
+    async fn recover_clone(&self, _template: u32, vmid: u32) -> Result<bool, PveError> {
+        self.record(format!("recover {vmid}"));
+        let observed = self.observed();
+        if observed.clone_in_flight {
+            return Err(PveError::Locked {
+                vmid,
+                lock: "clone".into(),
+            });
+        }
+        Ok(observed.vm_exists)
+    }
+
     async fn wait_task(&self, upid: &Upid, _timeout: Duration) -> Result<(), PveError> {
         self.record(format!("wait {}", upid.as_str()));
+        if self.plan.pause_clone && upid.as_str().contains(":qmclone:") {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 
@@ -321,6 +342,10 @@ impl VmOps for Fake {
             return Ok(status(true, Some(0), self.plan.packages_out));
         }
         Ok(status(true, Some(127), None))
+    }
+
+    async fn console_booted(&self, _vmid: u32, _deadline: Duration) -> Result<bool, PveError> {
+        Ok(self.plan.serial_login)
     }
 
     async fn console_ok(&self, vmid: u32) -> Result<bool, PveError> {
@@ -763,15 +788,5 @@ async fn run_keeps_the_build_pending_when_the_cleanup_fails() {
     assert_eq!(build.test_result, TestResult::Pending);
 }
 
-/// A real test boot over a scripted Proxmox cleanup failure.
-pub(crate) fn failing_test_boot() -> impl VmOps {
-    Fake::scripted(Plan {
-        delete_fails: true,
-        ..Plan::default()
-    })
-}
-
-/// A real test boot over a scripted guest with working cloud-init and agent.
-pub(crate) fn passing_test_boot() -> impl VmOps {
-    Fake::scripted(Plan::default())
-}
+mod import;
+pub(crate) use import::{interrupted_test_boot, passing_test_boot};

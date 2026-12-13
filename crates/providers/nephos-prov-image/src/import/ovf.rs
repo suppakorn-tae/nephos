@@ -13,7 +13,32 @@ const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 type Element<'a> = Node<'a, 'a>;
 
-pub(super) struct File {
+#[derive(Clone, Copy)]
+pub(super) enum DiskFormat {
+    Raw,
+    Qcow2,
+    StreamOptimized,
+}
+
+impl DiskFormat {
+    fn parse(uri: &str, name: &str) -> Option<Self> {
+        let uri = reqwest::Url::parse(uri).ok()?;
+        let label = uri
+            .fragment()
+            .or_else(|| uri.path_segments()?.next_back())?;
+        let (format, suffix) = match label {
+            "raw" => (Self::Raw, ".raw"),
+            "qcow2" => (Self::Qcow2, ".qcow2"),
+            "streamOptimized" => (Self::StreamOptimized, ".vmdk"),
+            _ => return None,
+        };
+        name.ends_with(suffix).then_some(format)
+    }
+}
+
+pub(super) struct Disk {
+    pub(super) format: DiskFormat,
+    pub(super) capacity: u64,
     pub(super) name: String,
     pub(super) size: Option<u64>,
 }
@@ -25,7 +50,7 @@ pub(super) fn identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-~".contains(&byte))
 }
 
-pub(super) fn files(bytes: &[u8]) -> Option<Vec<File>> {
+pub(super) fn disk(bytes: &[u8]) -> Option<Disk> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = Document::parse_with_options(
         text,
@@ -49,35 +74,23 @@ pub(super) fn files(bytes: &[u8]) -> Option<Vec<File>> {
     }
     let mut envelope = elements(root)?;
     let refs = take(&mut envelope, "References")?;
-    let mut ids = HashSet::new();
-    let mut names = HashSet::new();
-    let mut files = Vec::new();
-    for file in elements(refs)? {
-        let id = attr(file, "id").filter(|id| identifier(id))?;
-        let name = attr(file, "href").filter(|href| identifier(href))?;
-        if !file.has_tag_name((OVF, "File"))
-            || !empty(file)
-            || !ids.insert(id)
-            || !names.insert(name)
-            || name.to_ascii_lowercase().ends_with(".ovf")
-            || attr(file, "chunkSize").is_some()
-            || attr(file, "compression").is_some_and(|c| !c.is_empty())
-        {
-            return None;
-        }
-        files.push((
-            id,
-            File {
-                name: name.to_owned(),
-                size: optional_u64(attr(file, "size"))?,
-            },
-        ));
+    let mut references = elements(refs)?;
+    let file = take(&mut references, "File")?;
+    let file_id = attr(file, "id").filter(|id| identifier(id))?;
+    let file_name = attr(file, "href").filter(|name| identifier(name))?;
+    let size = optional_u64(attr(file, "size"))?;
+    if references.next().is_some()
+        || !empty(file)
+        || attr(file, "chunkSize").is_some()
+        || attr(file, "compression").is_some_and(|c| !c.is_empty())
+    {
+        return None;
     }
     let (mut disk, mut networks) = (None, None);
     for section in envelope.by_ref() {
         match section.tag_name().name() {
             "DiskSection" if section.has_tag_name((OVF, "DiskSection")) && disk.is_none() => {
-                disk = Some(read_disk(section, &files)?);
+                disk = Some(read_disk(section, file_id, file_name)?);
             }
             "NetworkSection"
                 if section.has_tag_name((OVF, "NetworkSection")) && networks.is_none() =>
@@ -88,8 +101,14 @@ pub(super) fn files(bytes: &[u8]) -> Option<Vec<File>> {
                 if envelope.next().is_some() {
                     return None;
                 }
-                read_vm(section, disk?, &networks.unwrap_or_default())?;
-                return Some(files.into_iter().map(|(_, file)| file).collect());
+                let (disk_id, capacity, format) = disk?;
+                read_vm(section, disk_id, &networks.unwrap_or_default())?;
+                return Some(Disk {
+                    name: file_name.to_owned(),
+                    size,
+                    capacity,
+                    format,
+                });
             }
             _ => return None,
         }
@@ -145,26 +164,28 @@ fn utf8_xml_declaration(xml: &str) -> bool {
     attributes.trim_ascii().is_empty()
 }
 
-fn read_disk<'a>(section: Element<'a>, files: &[(&str, File)]) -> Option<&'a str> {
+fn read_disk<'a>(
+    section: Element<'a>,
+    file_id: &str,
+    file_name: &str,
+) -> Option<(&'a str, u64, DiskFormat)> {
     let mut children = section_body(section)?;
     let disk = take(&mut children, "Disk")?;
     let id = attr(disk, "diskId").filter(|id| identifier(id))?;
-    let file_ref = attr(disk, "fileRef")?;
-    let file = &files.iter().find(|(id, _)| *id == file_ref)?.1;
+    if attr(disk, "fileRef")? != file_id {
+        return None;
+    }
     let capacity = attr(disk, "capacity")?.parse::<i64>().ok()?;
     let unit = capacity_unit(attr(disk, "capacityAllocationUnits").unwrap_or("byte"))?;
     let capacity = capacity.checked_mul(unit)?;
     let populated = optional_u64(attr(disk, "populatedSize"))?;
-    reqwest::Url::parse(attr(disk, "format")?).ok()?;
+    let format = DiskFormat::parse(attr(disk, "format")?, file_name)?;
     (children.next().is_none()
         && empty(disk)
         && capacity > 0
         && populated.is_none_or(|size| size <= capacity as u64)
-        && attr(disk, "parentRef").is_none()
-        && [".vmdk", ".qcow2", ".raw"]
-            .iter()
-            .any(|ext| file.name.ends_with(ext)))
-    .then_some(id)
+        && attr(disk, "parentRef").is_none())
+    .then_some((id, capacity as u64, format))
 }
 
 fn capacity_unit(unit: &str) -> Option<i64> {
@@ -242,6 +263,11 @@ fn supported_xml_attributes(node: Element<'_>) -> bool {
             (Some(XSI), name) => {
                 node.parent().is_some_and(|parent| parent.is_root())
                     && matches!(name, "schemaLocation" | "noNamespaceSchemaLocation")
+            }
+            // DSP0243 §8.4 defines min, max and normal. Only normal is
+            // regular hardware and this profile cannot apply range overrides.
+            (Some(OVF), "bound") => {
+                node.has_tag_name((OVF, "Item")) && attribute.value() == "normal"
             }
             (Some(OVF), "required") => matches!(attribute.value(), "true" | "false" | "1" | "0"),
             _ => true,
