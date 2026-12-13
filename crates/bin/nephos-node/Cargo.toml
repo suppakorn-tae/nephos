@@ -11,10 +11,13 @@ publish = false
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
+hex = "0.4"
+minisign-verify = "0.3.2"
 nephos-core = { workspace = true }
 nephos-proto = { workspace = true }
 rcgen = "0.14"
 reqwest = { workspace = true }
+semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"

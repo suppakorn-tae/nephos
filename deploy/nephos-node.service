@@ -12,9 +12,9 @@ ConditionPathExists=/var/lib/nephos-node/enrolled.json
 Type=simple
 ExecStart=/usr/local/bin/nephos-node run --interval 30
 Environment=RUST_LOG=info
-# Keep running (and keep the data plane as it is) whatever the panel does.
+# A clean exit after an atomic agent update must also restart the service.
 Restart=always
-RestartSec=5
+RestartSec=2s
 StateDirectory=nephos-node
 StateDirectoryMode=0700
 # Runs as root: pct exec for VPC gateways needs root (nftables, VRF routes, keepalived); only sandbox options pct/LXC tolerate are kept.
