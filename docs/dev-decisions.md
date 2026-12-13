@@ -380,3 +380,11 @@ reference already removed from the desired rules by a concurrent edit.
 An unreadable snapshot defers firewall writes. A rule without a Nephos
 marker blocks rule reconciliation or peer cleanup that would require
 modifying it.
+
+## 2026-12-13 — Panel delivery of the agent-managed VPC firewall (#722)
+
+Tae selected stock Proxmox support on #722. The panel delivers the ordered stored rules through the #886 protocol 1.1 snapshot. The node's existing renderer applies the VPC defaults and atomically replaces its table as specified in [the firewall reference](firewall-reference.md#agent-managed-vpc-enforcement-876).
+
+The VPC provider currently creates unrestricted EVPN zones. Every enrolled cluster host can forward VPC traffic, so both exits and the other hosts receive all allocated subnets and each zone's VRF and VNet names. Allocations enter the snapshot before SDN apply and remain through SDN teardown until released. The last subnet removal sends an explicit empty snapshot. Rule and placement changes advance receiving hosts' desired revisions in the same database transaction. Identical lists and comment-only changes keep the existing enforcement revision.
+
+A host receives protocol 1.0 until its authenticated report advertises protocol 1.1. The first 1.1 snapshot has a fresh revision, and a host has converged when it supports 1.1 and reports that revision as applied. Upgrade every forwarding host before relying on VPC policy across the cluster. Legacy configurations leave the agent-managed table in place. An invalid snapshot is withheld so the agent retains the last applied table.

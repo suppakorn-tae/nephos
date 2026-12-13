@@ -244,3 +244,35 @@ fn sorting_topology_keeps_each_direction_in_storage_order() {
     config.vpc_firewalls.as_mut().unwrap()[1].inbound.reverse();
     assert_ne!(render(&config).unwrap(), wanted);
 }
+
+#[test]
+fn changed_rule_replaces_the_complete_live_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("desired.json");
+    let mut config = config();
+    config.version += 1;
+    config.vpc_firewalls.as_mut().unwrap()[0].inbound.remove(0);
+    let replaced = RULESET.replace("        ip saddr 198.51.100.1 tcp dport 22 accept\n", "");
+    let plane = VpcFirewallPlane {
+        inner: FileDataPlane::new(directory.path().to_owned()),
+        host: FakeHost::new([ok(RULESET), ok(""), ok(&replaced), ok(&replaced)]),
+    };
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let result = crate::apply_file::run(&path, &plane).unwrap();
+    assert!(result.errors.is_empty());
+    assert!(result.changed.contains(&SECTION));
+    let again = crate::apply_file::run(&path, &plane).unwrap();
+    assert!(again.errors.is_empty());
+    assert!(again.changed.is_empty());
+    let writes: Vec<_> = plane
+        .host
+        .calls()
+        .into_iter()
+        .filter(|call| call.args == ["-f", "-"])
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].stdin.as_deref(),
+        Some(format!("destroy table ip nephos_vpc\n{replaced}").as_bytes())
+    );
+}

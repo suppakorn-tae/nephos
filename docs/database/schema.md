@@ -852,6 +852,7 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 | `cpu_thread_limit` | `integer` | yes |  |  | Nephos CPU thread limit; NULL = all threads (CAP-08) |
 | `memory_limit_mib` | `integer` | yes |  |  | Nephos memory limit in MiB; NULL = host memory minus 4 GiB (CAP-02) |
 | `agent_version` | `text` | yes |  |  | Last reported agent version; NULL until the agent reports (UPD-01) |
+| `agent_vpc_firewall` | `boolean` | no | `false` | The enrolled agent reports support for protocol 1.1 VPC firewall snapshots (#722) |
 
 - **PK** `(id)`
 - **Unique** `(name)`

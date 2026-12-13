@@ -489,3 +489,174 @@ async fn enrolment_without_an_agent_url_is_unavailable() {
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn firewall_delivery_tracks_rules_and_placement_on_every_forwarder() {
+    use nephos_store::vpc_firewall::{Action, Protocol, Rule, replace_both};
+
+    let Some(server) = Server::start(false, None).await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let pool = &server.pool;
+    let mut hosts = Vec::new();
+    for node in ["node-1", "node-2", "node-3", "node-4"] {
+        let host = server.add_host(node).await;
+        sqlx::query("update hosts set agent_cert_fingerprint = $2 where id = $1")
+            .bind(host)
+            .bind(node)
+            .execute(pool)
+            .await
+            .unwrap();
+        hosts.push((node, host));
+    }
+    let pull = |node| {
+        let server = &server;
+        async move {
+            let (status, body) = server
+                .call(Method::GET, super::CONFIG_PATH, Some(node), None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let apply = |node, host, version| {
+        let mut report = report_body(host, version, None);
+        report["protocol_version"]["minor"] = 1.into();
+        let server = &server;
+        async move {
+            let (status, _) = server
+                .call(Method::POST, super::REPORT_PATH, Some(node), Some(report))
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+    };
+    let (project, vpc): (Uuid, Uuid) = sqlx::query_as(
+        "with p as (insert into projects (name) values ('test') returning id),
+         r as (insert into resources (project_id, kind, name)
+               select id, 'vpc', 'firewall-vpc' from p returning id, project_id),
+         v as (insert into vpcs (id, vrf_vni, sdn_zone) select id, 5000, 'labz' from r)
+         select project_id, id from r",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for (node, host) in hosts[..3].iter().copied() {
+        assert!(pull(node).await.get("vpc_firewalls").is_none());
+        apply(node, host, 4).await;
+        let empty = pull(node).await;
+        assert_eq!(empty["protocol_version"], json!({"major":1,"minor":1}));
+        assert_eq!(empty["version"], 5);
+        assert_eq!(empty["vpc_firewalls"], json!([]));
+    }
+    sqlx::query(
+        "with r as (
+            insert into resources (project_id, kind, name)
+            values ($1, 'subnet', 'second'), ($1, 'subnet', 'first') returning id, name
+         )
+         insert into subnets (id, vpc_id, cidr, vni, vnet_id)
+         select id, $2, case name when 'first' then '172.16.4.0/24'::cidr
+                                else '172.16.5.0/24'::cidr end,
+                case name when 'first' then 5001 else 5002 end, name from r",
+    )
+    .bind(project)
+    .bind(vpc)
+    .execute(pool)
+    .await
+    .unwrap();
+    let defaults = pull("node-1").await;
+    assert_eq!(
+        defaults["vpc_firewalls"],
+        json!([{
+            "vpc_id": vpc,
+            "subnets": ["172.16.4.0", "172.16.5.0"],
+            "interfaces": ["first", "second", "vrf_labz"],
+            "inbound": [],
+            "outbound": []
+        }])
+    );
+
+    let accept = Rule {
+        action: Action::Accept,
+        protocol: Protocol::Tcp,
+        peer_cidr: Some("198.51.100.1/32".parse().unwrap()),
+        port_range: Some((22, 22)),
+        comment: Some("panel only".into()),
+    };
+    let drop = Rule {
+        action: Action::Drop,
+        protocol: Protocol::Icmp,
+        peer_cidr: None,
+        port_range: None,
+        comment: None,
+    };
+    let reject = Rule {
+        action: Action::Reject,
+        protocol: Protocol::Udp,
+        peer_cidr: Some("192.0.2.0/24".parse().unwrap()),
+        port_range: Some((53, 54)),
+        comment: None,
+    };
+    let inbound = [accept, drop];
+    let outbound = [reject];
+    let replace = |inbound, outbound| async move {
+        let mut tx = pool.begin().await.unwrap();
+        replace_both(&mut tx, vpc, inbound, outbound).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    replace(&inbound, &outbound).await;
+    let initial = pull("node-1").await;
+    let initial_version = initial["version"].as_u64().unwrap();
+    assert_eq!(initial_version, defaults["version"].as_u64().unwrap() + 1);
+    assert_eq!(
+        initial["vpc_firewalls"][0]["inbound"],
+        json!([
+            {"action": "accept", "protocol": "tcp", "peer_cidr":"198.51.100.1/32", "port_range":[22,22]},
+            {"action": "drop", "protocol": "icmp", "peer_cidr":null, "port_range":null}
+        ])
+    );
+    assert_eq!(
+        initial["vpc_firewalls"][0]["outbound"],
+        json!([{"action": "reject", "protocol": "udp", "peer_cidr":"192.0.2.0/24", "port_range":[53,54]}])
+    );
+    for (node, host) in hosts[..3].iter().copied() {
+        let config = pull(node).await;
+        assert_eq!(config["vpc_firewalls"], initial["vpc_firewalls"]);
+        assert_eq!(config["version"], initial_version);
+        apply(node, host, initial_version).await;
+    }
+    assert!(pull("node-4").await.get("vpc_firewalls").is_none());
+
+    replace(&inbound, &outbound).await;
+    let mut edited = inbound.clone();
+    edited[0].comment = Some("edited metadata".into());
+    replace(&edited, &outbound).await;
+    assert_eq!(pull("node-1").await, initial);
+
+    replace(&edited[1..], &outbound).await;
+    for (node, host) in hosts[..3].iter().copied() {
+        let config = pull(node).await;
+        assert_eq!(config["version"], initial_version + 1);
+        assert_eq!(
+            config["vpc_firewalls"][0]["inbound"],
+            json!([initial["vpc_firewalls"][0]["inbound"][1]])
+        );
+        let applied: i64 = sqlx::query_scalar("select applied_version from hosts where id = $1")
+            .bind(host)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(u64::try_from(applied).unwrap(), initial_version);
+    }
+
+    sqlx::query("delete from subnets where vpc_id = $1")
+        .bind(vpc)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (node, _) in &hosts[..3] {
+        let config = pull(node).await;
+        assert!(config["version"].as_u64().unwrap() > initial_version + 1);
+        assert_eq!(config["vpc_firewalls"], json!([]));
+    }
+}

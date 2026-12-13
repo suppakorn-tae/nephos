@@ -2089,6 +2089,7 @@ dependencies = [
  "nephos-prov-image",
  "nephos-prov-tsnode",
  "nephos-prov-vm",
+ "nephos-prov-vpc",
  "nephos-sched",
  "nephos-store",
  "openidconnect",
