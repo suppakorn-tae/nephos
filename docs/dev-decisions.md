@@ -569,10 +569,15 @@ The write transaction locks the target groups and stores the array order in
 `vm_security_groups.position`.
 
 The VM provider waits for each stored `pve_group` to appear in Proxmox before
-attaching it. The security group provider publishes the exact `nephos-uid-<group UUID>`
-comment. On reconcile or first attachment, a legacy group with its allocated name
-and no comment receives the marker through a digest-guarded update. A different
-comment fails the ownership check.
+attaching it, and waits for the group's stored rules to be published before the
+first attachment can rely on them. The security group provider publishes the
+exact `nephos-uid-<group UUID>` comment only after the group and its rules are
+installed, so a first attachment never observes a marker on a half-built group.
+On reconcile or first attachment, a legacy group receives the marker through a
+digest-guarded update only with independent evidence of ownership: the exact
+name allocated from the ID, no comment, and rules in the provider's shape that
+carry no foreign marker. A comment or content that does not match fails the
+ownership check and the group is left untouched.
 
 Proxmox prepends creates. The VM provider creates rules disabled, moves them
 behind operator rules with the ruleset digest, then enables them in place.
@@ -585,12 +590,30 @@ baseline and keeps the guest and NIC firewalls enabled.
 Before a rule POST, the provider checkpoints the marker in
 `resource_conditions`. The guarded client checks VM ownership again when
 it sends the POST. A retry re-reads the rules and gives an unobserved write
-two minutes from its checkpoint to appear. After that, a fresh read allows
-the current attachment list to drive recovery. A late create starts disabled,
-and reconciliation removes duplicates before enabling rules.
+two minutes from its checkpoint to appear. After that, a fresh read taken
+immediately before the replacement lets the current attachment list drive
+recovery; a create that lands late is observed or collapsed by the next
+reconciliation, which removes duplicates before enabling rules. Removing a
+reference checkpoints it too, so the delete route can see a live reference
+while its VM rule is still being removed.
 
 The attachment API returns 403 for unavailable IDs. The delete route returns
-409 while any VM still requests the group. The security group provider also
-waits for pending creates and live references in project VMs to clear before
-deleting the Proxmox group. This covers the interval between committing a
-detach in the database and applying it to a VM's firewall.
+409 while any VM still requests the group or a Virtual Machine is still
+removing a live reference. The security group provider also waits for pending
+creates and tracked reference removals, and for live references on managed
+Virtual Machines in every project, to clear before deleting the Proxmox group,
+and it refuses a same-name group whose marker belongs to another resource.
+This covers the interval between committing a detach in the database and
+applying it to a VM's firewall.
+
+### Managed rule order (#725)
+
+Managed security-group rules follow operator rules, and the same-VPC baseline
+follows the group rules. Proxmox evaluates firewall rules top-down and the
+first match wins, so an operator DROP must precede group allows: operator
+denials stay in force regardless of which groups a VM requests. A round 4
+review proposed placing the group rules ahead of operator rules so a group
+DROP could take effect before an operator ACCEPT. That would invert the round
+1 guarantee that operator decisions outrank group rules, so the order is
+unchanged and a layout test enforces it: operator rules first, group rules in
+the requested order, then the baseline.
