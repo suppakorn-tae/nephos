@@ -5,26 +5,12 @@ use std::time::Instant;
 use super::*;
 
 impl TestBoot<'_> {
-    /// Clone the template, bring up the guest-agent channel, start the VM,
-    /// and read what answers.
+    /// Bring up the guest-agent channel on the verified clone and observe boot.
     pub(super) async fn observe(
         ops: &dyn VmOps,
         config: &TestBootConfig,
         req: &TestBootRequest,
     ) -> Result<(TestSignals, Option<Value>)> {
-        // Clone: a full clone into the Nephos pool; `None` means the clone
-        // is already there from an earlier run — nothing to do (ARC-03).
-        let clone_req = CloneRequest {
-            source_vmid: req.template_vmid,
-            new_vmid: req.vmid,
-            name: Some(req.name.clone()),
-            target_node: None,
-            storage: None,
-        };
-        if let Some(upid) = ops.clone_vm(&clone_req).await? {
-            ops.wait_task(&upid, config.task_timeout).await?;
-        }
-
         // Configure: the guest-agent channel, so the clone can answer as
         // soon as the guest OS has the agent. Writing the same keys twice
         // gives the same config.

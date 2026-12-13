@@ -1,12 +1,13 @@
 //! URL admission and streamed validation for project image sources.
 
-use std::{io, time::Duration};
+use std::time::Duration;
 
 use futures::TryStreamExt;
 
 use reqwest::{Client, Url, header, redirect};
 use sha2::{Digest, Sha256};
-use tokio_util::io::StreamReader;
+use tokio::fs::File;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufReader};
 
 use crate::download::{Checksum, ChecksumAlgorithm};
 
@@ -65,9 +66,10 @@ impl Source {
         format!("nephos-{build_id}.{}", self.extension)
     }
 
-    pub(super) async fn validate(&self) -> Result<(), Error> {
+    pub(super) async fn stage(&self) -> Result<(File, u64), Error> {
         let client = Client::builder()
             .redirect(redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(15))
             .timeout(TASK_TIMEOUT)
@@ -84,18 +86,24 @@ impl Source {
             return Err(Error::InvalidSource);
         }
 
-        // Bind validation to the exact bytes Proxmox will accept on its own download.
+        // Stage anonymously so cancellation drops the file and clients can
+        // only upload the exact bytes checked here.
+        let mut file = File::from_std(tempfile::tempfile()?);
         let mut digest = Sha256::new();
-        let stream = response.bytes_stream().map_ok(|chunk| {
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.try_next().await? {
             digest.update(&chunk);
-            chunk
-        });
-        let reader = StreamReader::new(stream.map_err(io::Error::other));
-        format::validate(self.extension, reader).await?;
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        let size = file.metadata().await?.len();
         if hex::encode(digest.finalize()) != self.checksum.hex() {
             return Err(Error::InvalidSource);
         }
-        Ok(())
+        file.rewind().await?;
+        format::validate(self.extension, BufReader::new(&mut file)).await?;
+        file.rewind().await?;
+        Ok((file, size))
     }
 }
 

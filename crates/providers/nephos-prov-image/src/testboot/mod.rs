@@ -83,9 +83,7 @@ pub trait VmOps: Send + Sync {
     /// Clone the template to `req.new_vmid` (full clone, Nephos pool).
     async fn clone_vm(&self, req: &CloneRequest) -> OpsResult<Option<Upid>>;
     /// Check for a test clone once any tasks from an earlier attempt have settled.
-    async fn recover_clone(&self, _template: u32, _vmid: u32) -> OpsResult<bool> {
-        Err(PveError::Config("test clone recovery unavailable".into()))
-    }
+    async fn recover_clone(&self, template: u32, vmid: u32, name: &str) -> OpsResult<bool>;
     /// Wait for a Proxmox task to leave `running`.
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()>;
     /// Apply config keys; setting the same values twice is a no-op.
@@ -110,7 +108,7 @@ pub trait VmOps: Send + Sync {
     /// default display). A guard refusal is an error, never `false`:
     /// an isolation problem must not read as "no console" (ISO-01/02).
     async fn console_ok(&self, vmid: u32) -> OpsResult<bool>;
-    /// Observe a guest login prompt over the serial console.
+    /// Observe boot evidence from the serial or graphical console.
     async fn console_booted(&self, _vmid: u32, _deadline: Duration) -> OpsResult<bool> {
         Ok(false)
     }
@@ -256,7 +254,7 @@ impl<'a> TestBoot<'a> {
         let req = TestBootRequest {
             template_vmid,
             vmid,
-            name: test_vm_name(vmid),
+            name: test_vm_name(build_id, vmid),
             distro: build.distro.clone(),
         };
         let mut outcome = Self::run_steps(self.ops, &self.config, &req).await?;
@@ -296,8 +294,25 @@ impl<'a> TestBoot<'a> {
         config: &TestBootConfig,
         req: &TestBootRequest,
     ) -> Result<Outcome> {
+        let clone_req = CloneRequest {
+            source_vmid: req.template_vmid,
+            new_vmid: req.vmid,
+            name: Some(req.name.clone()),
+            target_node: None,
+            storage: None,
+        };
+        if let Some(upid) = ops.clone_vm(&clone_req).await? {
+            ops.wait_task(&upid, config.task_timeout).await?;
+        }
+        if !ops
+            .recover_clone(req.template_vmid, req.vmid, &req.name)
+            .await?
+        {
+            return Err(PveError::Config("the test clone is missing".into()).into());
+        }
+
         let observed = Self::observe(ops, config, req).await;
-        let cleaned = Self::cleanup(ops, config, req.vmid).await;
+        let cleaned = Self::cleanup(ops, config, req).await;
         // Report what the observation found only after the cleanup ran its
         // course; a failed cleanup is the error that matters to the caller.
         cleaned?;
@@ -315,9 +330,26 @@ impl<'a> TestBoot<'a> {
     /// Force the VM off and remove it: always runs, whatever was observed
     /// (acceptance: the test boot cleans up after itself). Both calls are
     /// no-ops when the VM is already gone (ARC-03).
-    pub(crate) async fn cleanup(ops: &dyn VmOps, config: &TestBootConfig, vmid: u32) -> Result<()> {
+    pub(crate) async fn cleanup(
+        ops: &dyn VmOps,
+        config: &TestBootConfig,
+        req: &TestBootRequest,
+    ) -> Result<()> {
+        let vmid = req.vmid;
+        if !ops
+            .recover_clone(req.template_vmid, vmid, &req.name)
+            .await?
+        {
+            return Ok(());
+        }
         if let Some(upid) = ops.stop_vm(vmid).await? {
             ops.wait_task(&upid, config.task_timeout).await?;
+        }
+        if !ops
+            .recover_clone(req.template_vmid, vmid, &req.name)
+            .await?
+        {
+            return Ok(());
         }
         if let Some(upid) = ops.delete_vm(vmid).await? {
             ops.wait_task(&upid, config.task_timeout).await?;
@@ -326,8 +358,7 @@ impl<'a> TestBoot<'a> {
     }
 }
 
-/// The name a test VM carries while it lives: recognisable, unique per
-/// VMID, and valid as a Proxmox name.
-pub(crate) fn test_vm_name(vmid: u32) -> String {
-    format!("nephos-test-boot-{vmid}")
+/// A Proxmox name bound to both the build and its test VMID.
+pub(crate) fn test_vm_name(build: Uuid, vmid: u32) -> String {
+    format!("nephos-test-{build}-{vmid}")
 }

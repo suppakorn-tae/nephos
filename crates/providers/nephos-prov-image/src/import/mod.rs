@@ -9,12 +9,12 @@ mod tests;
 
 use std::time::Duration;
 
-use pve_client::PveClient;
+use pve_client::{Error as PveError, ProjectImage, ProjectImageTransfer, PveClient};
 use reqwest::Url;
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::download::{DownloadRequest, ImageOps, PveImageOps, download_build};
+use crate::download::{ImageOps, PveImageOps, record_download};
 use crate::templates::SharedStorage;
 use crate::testboot::{PveOps, TestBootConfig};
 use test_boot::{resume_test_boot, test_template};
@@ -33,13 +33,13 @@ pub fn build_id(key: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
-/// Fails a pending URL import when no test clone needs cleanup.
-/// Returns false while a clone reservation still requires recovery.
+/// Fails a pending URL import once there is no transfer or clone to reconcile.
 pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query(
         "update image_builds set test_result = 'failed', tested_at = now()
                  where id = $1 and import_url is not null and test_result = 'pending'
-                   and import_test_vmid is null",
+                   and import_test_vmid is null
+                   and (import_download_node is null or nas_volid is not null)",
     )
     .bind(build)
     .execute(&mut *conn)
@@ -48,7 +48,9 @@ pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, s
         return Ok(true);
     }
     sqlx::query_scalar(
-        "select not exists (select 1 from image_builds where id = $1 and import_test_vmid is not null)",
+        "select not exists (select 1 from image_builds where id = $1 and test_result = 'pending'
+             and (import_test_vmid is not null
+                  or (import_download_node is not null and nas_volid is null)))",
     )
     .bind(build)
     .fetch_one(conn)
@@ -70,6 +72,16 @@ pub enum Error {
     TestVmid(#[from] nephos_ipam::Error),
     #[error("reading image source: {0}")]
     Probe(reqwest::Error),
+    #[error("staging image source: {0}")]
+    Stage(#[from] std::io::Error),
+    #[error("the image upload may still be copying")]
+    CopyPending,
+    #[error("the project image build is no longer pending")]
+    BuildSettled,
+    #[error("the image transfer outcome is unknown: {0}")]
+    TransferPending(#[source] PveError),
+    #[error("the image transfer failed: {0}")]
+    TransferFailed(#[source] PveError),
     #[error("no eligible host has the shared image storage")]
     NoStorage,
     #[error("download or template: {0}")]
@@ -133,9 +145,21 @@ impl ImportWorker {
                     error,
                     Error::Sql(_)
                         | Error::TestVmid(_)
+                        | Error::Stage(_)
+                        | Error::CopyPending
+                        | Error::TransferPending(_)
                         | Error::Download(crate::download::Error::Sql(_))
                 ) {
                     return Err(error);
+                }
+                if matches!(error, Error::TransferFailed(_)) {
+                    sqlx::query(
+                        "update image_builds set import_download_node = null, import_download_storage = null
+                         where id = $1 and nas_volid is null",
+                    )
+                    .bind(build)
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 tracing::warn!(build_id = %build, error = %error, "project image import failed");
                 if !mark_failed(&mut tx, build).await? {
@@ -169,7 +193,7 @@ impl ImportWorker {
             .strip_prefix("sha256:")
             .ok_or(Error::InvalidSource)?;
         let source = Source::parse(url, sha256, &self.origin).map_err(|_| Error::InvalidSource)?;
-        let images = PveImageOps::for_project_import(self.pve.clone());
+        let images = PveImageOps::new(self.pve.clone());
         let (node, storage) = if let Some((storage, _)) = volume.and_then(|vol| vol.split_once(':'))
         {
             (eligible_node(pool, storage).await?, storage.to_owned())
@@ -213,37 +237,85 @@ async fn download_source(
     .bind(build)
     .fetch_optional(pool)
     .await?;
-    let (node, storage) = if let Some(target) = target {
-        target
+    let (node, storage, staged) = if let Some((node, storage)) = target {
+        (node, storage, None)
     } else {
-        source.validate().await?;
+        let staged = source.stage().await?;
         let node = eligible_node(pool, configured_storage).await?;
         // The target records successful validation and survives a worker crash
         // before Proxmox returns the task ID.
-        sqlx::query(
+        let pinned = sqlx::query(
             "update image_builds set import_download_node = $2, import_download_storage = $3
-             where id = $1",
+             where id = $1 and test_result = 'pending'",
         )
         .bind(build)
         .bind(&node)
         .bind(configured_storage)
         .execute(pool)
         .await?;
-        (node, configured_storage.to_owned())
+        if pinned.rows_affected() == 0 {
+            return Err(Error::BuildSettled);
+        }
+        (node, configured_storage.to_owned(), Some(staged))
     };
-    download_build(
-        pool,
-        images,
-        &DownloadRequest {
-            build_id: build,
-            node: node.clone(),
-            storage: storage.clone(),
-            url: source.url().to_owned(),
-            filename: source.filename(build),
-            checksum: source.checksum.clone(),
-            timeout: TASK_TIMEOUT,
+    let image = ProjectImage {
+        node: node.clone(),
+        storage: storage.clone(),
+        filename: source.filename(build),
+        checksum: source.checksum.clone(),
+    };
+    let transfer = match staged {
+        Some(staged) => Some(upload(images, &image, staged).await?),
+        None => match images
+            .project_image_transfer(&image)
+            .await
+            .map_err(Error::TransferPending)?
+        {
+            ProjectImageTransfer::Ready => None,
+            ProjectImageTransfer::Downloading(task) => Some(task),
+            ProjectImageTransfer::Copying => return Err(Error::CopyPending),
+            ProjectImageTransfer::Missing => {
+                let staged = source.stage().await?;
+                // The earlier request can publish a task while restaging.
+                if images
+                    .project_image_transfer(&image)
+                    .await
+                    .map_err(Error::TransferPending)?
+                    != ProjectImageTransfer::Missing
+                {
+                    return Err(Error::CopyPending);
+                }
+                Some(upload(images, &image, staged).await?)
+            }
         },
-    )
-    .await?;
+    };
+    if let Some(task) = transfer {
+        images
+            .wait_task(&task, TASK_TIMEOUT)
+            .await
+            .map_err(|error| match error {
+                PveError::TaskFailed { .. } => Error::TransferFailed(error),
+                _ => Error::TransferPending(error),
+            })?;
+    }
+    record_download(pool, build, &image.volume_id(), &image.checksum).await?;
     Ok((node, storage))
+}
+
+async fn upload(
+    images: &dyn ImageOps,
+    image: &ProjectImage,
+    (file, size): (tokio::fs::File, u64),
+) -> Result<pve_client::Upid, Error> {
+    images
+        .upload_project_image(image, file, size, TASK_TIMEOUT)
+        .await
+        .map_err(|error| match error {
+            PveError::Config(_)
+            | PveError::Api {
+                status: 400 | 401 | 403 | 404 | 413 | 415,
+                ..
+            } => Error::TransferFailed(error),
+            _ => Error::TransferPending(error),
+        })
 }

@@ -1,4 +1,4 @@
-//! Validates a project image stream before Proxmox can download it.
+//! Validates a staged project image before it is sent to Proxmox.
 
 use std::io;
 
@@ -8,7 +8,7 @@ mod vmdk;
 use futures::TryStreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
 
 use super::{
     Error,
@@ -21,7 +21,7 @@ const MAX_DESCRIPTOR: u64 = 1024 * 1024;
 
 pub(super) async fn validate(
     extension: &str,
-    mut reader: impl AsyncRead + Unpin,
+    mut reader: impl AsyncRead + AsyncSeek + Unpin,
 ) -> Result<(), Error> {
     let valid = match extension {
         "ova" => validate_ova(&mut reader).await,
@@ -32,17 +32,19 @@ pub(super) async fn validate(
     match valid {
         Ok(true) => Ok(()),
         Ok(false) => Err(Error::InvalidSource),
-        Err(error) => match error
-            .into_inner()
-            .and_then(|inner| inner.downcast::<reqwest::Error>().ok())
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) =>
         {
-            Some(error) => Err(Error::from(*error)),
-            None => Err(Error::InvalidSource),
-        },
+            Err(Error::InvalidSource)
+        }
+        Err(error) => Err(Error::Stage(error)),
     }
 }
 
-async fn validate_ova(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool> {
+async fn validate_ova(reader: &mut (impl AsyncRead + AsyncSeek + Unpin)) -> io::Result<bool> {
     // A USTAR descriptor comes first. The manifest may precede or follow the disk.
     let mut block = [0; TAR_BLOCK];
     reader.read_exact(&mut block).await?;
@@ -76,6 +78,7 @@ async fn validate_ova(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool>
     if name != disk.name || size == 0 || disk.size.is_some_and(|expected| expected != size) {
         return Ok(false);
     }
+    let disk_start = reader.stream_position().await?;
     let mut digests = Digests::default();
     let mut member = reader.take(size);
     let mut payload = StreamReader::new(ReaderStream::new(&mut member).map_ok(|bytes| {
@@ -85,9 +88,21 @@ async fn validate_ova(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<bool>
     let valid = match disk.format {
         DiskFormat::Raw => validate_raw(&mut payload, Some(disk.capacity)).await?,
         DiskFormat::Qcow2 => validate_qcow2(&mut payload, Some(disk.capacity)).await?,
-        DiskFormat::StreamOptimized => vmdk::validate(&mut payload, &disk, size).await?,
+        DiskFormat::StreamOptimized => {
+            tokio::io::copy(&mut payload, &mut tokio::io::sink()).await? == size
+        }
     };
-    if !valid || member.limit() != 0 || !zeroes(reader, tar_padding(size)).await? {
+    if !valid || member.limit() != 0 {
+        return Ok(false);
+    }
+    if matches!(disk.format, DiskFormat::StreamOptimized) {
+        let disk_end = reader.stream_position().await?;
+        if !vmdk::validate(reader, &disk, disk_start, size).await? {
+            return Ok(false);
+        }
+        reader.seek(SeekFrom::Start(disk_end)).await?;
+    }
+    if !zeroes(reader, tar_padding(size)).await? {
         return Ok(false);
     }
 
@@ -232,6 +247,7 @@ async fn validate_qcow2(
         return Ok(false);
     };
     let mut header_size = prefix.len() as u64;
+    let mut l2_entry_bytes = 8;
     if prefix[7] == 3 {
         let mut v3 = [0; 32];
         reader.read_exact(&mut v3).await?;
@@ -241,6 +257,20 @@ async fn validate_qcow2(
         if v3[7] & 4 != 0 || !(header_size..=cluster_size).contains(&length) {
             return Ok(false);
         }
+        if v3[7] & 16 != 0 {
+            l2_entry_bytes = 16;
+        }
+    }
+    let l1_entries = u64::from(u32::from_be_bytes([
+        prefix[36], prefix[37], prefix[38], prefix[39],
+    ]));
+    let virtual_size = u64::from_be_bytes([
+        prefix[24], prefix[25], prefix[26], prefix[27], prefix[28], prefix[29], prefix[30],
+        prefix[31],
+    ]);
+    let l1_coverage = cluster_size * (cluster_size / l2_entry_bytes);
+    if l1_entries < virtual_size.div_ceil(l1_coverage) {
+        return Ok(false);
     }
     let len = header_size + tokio::io::copy(reader, &mut tokio::io::sink()).await?;
     Ok(len >= minimum_size)

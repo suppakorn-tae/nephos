@@ -108,6 +108,30 @@ struct VncProxyResponse {
 }
 
 impl PveClient {
+    /// Bytes read by a guarded, running VM from its virtual disks.
+    pub async fn console_disk_reads(&self, vmid: u32) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct DiskReads {
+            #[serde(default)]
+            diskread: u64,
+        }
+        let vm = self.require_guest(GuestKind::Vm, vmid).await?;
+        let stats: DiskReads = self
+            .get(
+                &[
+                    "nodes",
+                    &vm.node,
+                    "qemu",
+                    &vmid.to_string(),
+                    "status",
+                    "current",
+                ],
+                &[],
+            )
+            .await?;
+        Ok(stats.diskread)
+    }
+
     /// A serial-console ticket (VM-09). `serial` is 0 to 3 for `serial0` to
     /// `serial3`; `None` opens the default display.
     ///

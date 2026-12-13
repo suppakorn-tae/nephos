@@ -15,7 +15,7 @@ contract = []
 
 [dependencies]
 futures = { workspace = true }
-reqwest = { workspace = true, features = ["form", "query"] }
+reqwest = { workspace = true, features = ["form", "multipart", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

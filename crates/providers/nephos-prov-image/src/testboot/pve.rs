@@ -25,7 +25,7 @@ impl VmOps for PveOps {
         self.client.clone_vm(req).await
     }
 
-    async fn recover_clone(&self, template: u32, vmid: u32) -> OpsResult<bool> {
+    async fn recover_clone(&self, template: u32, vmid: u32, name: &str) -> OpsResult<bool> {
         let source =
             self.client.find_vm(template).await?.ok_or_else(|| {
                 PveError::Config("cannot locate the test clone's template".into())
@@ -41,8 +41,20 @@ impl VmOps for PveOps {
                 });
             }
         }
+        let source_token = source
+            .config_str("description")
+            .filter(|description| Uuid::parse_str(description).is_ok());
         match self.client.find_vm(vmid).await? {
-            Some(vm) if vm.config_str("name").as_deref() == Some(&test_vm_name(vmid)) => {
+            Some(vm)
+                if let Some(clone_name) = vm.config_str("name")
+                    && source_token.as_ref().is_none_or(|token| {
+                        vm.config_str("description").as_ref() == Some(token)
+                    })
+                    // Older reservations used the VMID-only name. The
+                    // inherited template token identifies their build.
+                    && (clone_name == name
+                        || source_token.is_some() && clone_name == format!("nephos-test-boot-{vmid}")) =>
+            {
                 if vm.node != source.node
                     && self.client.node_has_active_tasks(&vm.node, vmid).await?
                 {
@@ -110,8 +122,7 @@ impl VmOps for PveOps {
             Ok(_ticket) => Ok(true),
             // A refused read is never a missing console: say so.
             Err(e @ PveError::Guard(_)) => Err(e),
-            // No serial device on this template — the default display counts.
-            Err(_serial_error) => match self.client.term_ticket(vmid, None).await {
+            Err(_serial_error) => match self.client.vnc_ticket(vmid).await {
                 Ok(_ticket) => Ok(true),
                 Err(e @ PveError::Guard(_)) => Err(e),
                 Err(_) => Ok(false),

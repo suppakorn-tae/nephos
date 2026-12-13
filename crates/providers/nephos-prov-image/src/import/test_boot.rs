@@ -32,15 +32,17 @@ pub(super) async fn resume_test_boot(
         let template =
             u32::try_from(template).map_err(|_| testboot::Error::BadTemplate(build, template))?;
         let target = u32::try_from(vmid).map_err(|_| testboot::Error::BadVmid(vmid))?;
-        if vms
-            .recover_clone(template, target)
-            .await
-            .map_err(testboot::Error::from)?
-        {
-            TestBoot::cleanup(vms, config, target).await?;
-        } else if !submission_settled {
-            // A lost clone response can precede Proxmox publishing its task.
-            return Err(Error::CleanupPending);
+        let req = TestBootRequest {
+            template_vmid: template,
+            vmid: target,
+            name: test_vm_name(build, target),
+            distro: String::new(),
+        };
+        match vms.recover_clone(template, target, &req.name).await {
+            Ok(true) => TestBoot::cleanup(vms, config, &req).await?,
+            Ok(false) if !submission_settled => return Err(Error::CleanupPending),
+            Ok(false) | Err(PveError::Guard(pve_client::GuardViolation::NotOwned { .. })) => {}
+            Err(error) => return Err(testboot::Error::from(error).into()),
         }
         finish_test(pool, build, vmid, TestResult::Failed, None).await?;
     }
@@ -85,11 +87,16 @@ pub(super) async fn test_template(
     let req = TestBootRequest {
         template_vmid,
         vmid,
-        name: test_vm_name(vmid),
+        name: test_vm_name(build, vmid),
         distro: row.distro,
     };
-    let outcome = TestBoot::run_steps(vms, &config, &req).await?;
-    finish_test(pool, build, allocated, outcome.label, outcome.packages).await
+    match TestBoot::run_steps(vms, &config, &req).await {
+        Ok(outcome) => finish_test(pool, build, allocated, outcome.label, outcome.packages).await,
+        Err(testboot::Error::Pve(PveError::Guard(pve_client::GuardViolation::NotOwned {
+            ..
+        }))) => finish_test(pool, build, allocated, TestResult::Failed, None).await,
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn finish_test(

@@ -1,53 +1,154 @@
-//! Submit checksummed storage downloads and recover active project downloads.
+//! Transfers checksummed files into Proxmox storage.
 
+use std::time::Duration;
+
+use reqwest::{
+    Body, Method,
+    multipart::{Form, Part},
+};
 use serde::Deserialize;
 
-use super::{DownloadUrlRequest, StorageContent, valid_filename, valid_storage};
+use super::{Checksum, DownloadUrlRequest, StorageContent, valid_filename, valid_storage};
 use crate::client::upid_from;
 use crate::{Error, PveClient, Result, Upid};
 
+/// The reserved destination and digest of a project image.
+pub struct ProjectImage {
+    /// Node with access to the target storage.
+    pub node: String,
+    /// Shared file storage with import content enabled.
+    pub storage: String,
+    /// Build-specific filename.
+    pub filename: String,
+    /// SHA-256 of the already validated bytes.
+    pub checksum: Checksum,
+}
+
+impl ProjectImage {
+    /// The volume ID once the transfer completes.
+    pub fn volume_id(&self) -> String {
+        format!("{}:import/{}", self.storage, self.filename)
+    }
+
+    fn validate(&self) -> Result<()> {
+        valid_storage(&self.node, "node")?;
+        valid_storage(&self.storage, "storage")?;
+        if !valid_filename(&self.filename, StorageContent::Import)
+            || !self.filename.rsplit_once('.').is_some_and(|(name, _)| {
+                name.strip_prefix("nephos-")
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            })
+            || self.checksum.algorithm() != super::ChecksumAlgorithm::Sha256
+        {
+            return Err(Error::Config(
+                "invalid project image destination or checksum".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The state of a reserved project image transfer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectImageTransfer {
+    /// No transfer is active and the volume is absent.
+    Missing,
+    /// The volume exists and no worker is still writing it.
+    Ready,
+    /// This build's legacy URL download is still active.
+    Downloading(Upid),
+    /// An upload from this API token could still be copying the file.
+    Copying,
+}
+
 #[derive(Deserialize)]
-struct DownloadTask {
+struct StorageTask {
     upid: String,
 }
 
 impl PveClient {
-    /// Resume the active download of a build's unique file on its reserved
-    /// node, or submit it if the task and final volume are both absent.
-    pub async fn download_project_image(&self, req: &DownloadUrlRequest) -> Result<Option<Upid>> {
-        valid_storage(&req.node, "node")?;
-        valid_storage(&req.storage, "storage")?;
-        if req.content != StorageContent::Import
-            || !valid_filename(&req.filename, req.content)
-            || !req.filename.rsplit_once('.').is_some_and(|(name, _)| {
-                name.strip_prefix("nephos-")
-                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-            })
-        {
-            return Err(Error::Config("invalid project image download name".into()));
-        }
-        // Proxmox uses the filename as the download worker ID. Look before
-        // the volume check so a task finishing between reads is still covered.
-        let tasks: Vec<DownloadTask> = self
-            .get(
-                &["nodes", &req.node, "tasks"],
-                &[
-                    ("source", "active".into()),
-                    ("typefilter", "download".into()),
-                    ("limit", i32::MAX.to_string()),
-                ],
-            )
-            .await?;
-        for task in tasks {
+    /// Check for active writers before reading the reserved volume. Downloads
+    /// were keyed by filename. Proxmox uploads use an anonymous imgcopy
+    /// worker on the API node, which can differ from the storage node.
+    pub async fn project_image_transfer(
+        &self,
+        image: &ProjectImage,
+    ) -> Result<ProjectImageTransfer> {
+        image.validate()?;
+        for task in self.active_storage_tasks(&image.node, "download").await? {
             let mut parts = task.upid.split(':');
-            if parts.nth(1) == Some(req.node.as_str())
+            if parts.nth(1) == Some(image.node.as_str())
                 && parts.nth(3) == Some("download")
-                && parts.next() == Some(req.filename.as_str())
+                && parts.next() == Some(image.filename.as_str())
             {
-                return Upid::parse(&task.upid).map(Some);
+                return Upid::parse(&task.upid).map(ProjectImageTransfer::Downloading);
             }
         }
-        self.download_url(req).await
+        for node in self
+            .nodes()
+            .await?
+            .into_iter()
+            .filter(|node| node.status != "offline")
+        {
+            let uploads = self.active_storage_tasks(&node.node, "imgcopy").await?;
+            if uploads
+                .iter()
+                .any(|task| task.upid.split(':').nth(7) == Some(self.config.token_id.as_str()))
+            {
+                return Ok(ProjectImageTransfer::Copying);
+            }
+        }
+        let volume = image.volume_id();
+        let exists = self
+            .storage_content(&image.node, &image.storage, Some(StorageContent::Import))
+            .await?
+            .iter()
+            .any(|entry| entry.volid == volume);
+        Ok(if exists {
+            ProjectImageTransfer::Ready
+        } else {
+            ProjectImageTransfer::Missing
+        })
+    }
+
+    async fn active_storage_tasks(&self, node: &str, kind: &str) -> Result<Vec<StorageTask>> {
+        self.get(
+            &["nodes", node, "tasks"],
+            &[
+                ("source", "active".into()),
+                ("typefilter", kind.into()),
+                ("limit", i32::MAX.to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// Send the already validated file. PVE receives bytes and a checksum,
+    /// without a source URL that it could fetch or follow through redirects.
+    pub async fn upload_project_image(
+        &self,
+        image: &ProjectImage,
+        body: Body,
+        size: u64,
+        timeout: Duration,
+    ) -> Result<Upid> {
+        image.validate()?;
+        let form = Form::new()
+            .text("content", StorageContent::Import.as_str())
+            .text("checksum-algorithm", image.checksum.algorithm().as_str())
+            .text("checksum", image.checksum.hex().to_owned())
+            .part(
+                "filename",
+                Part::stream_with_length(body, size).file_name(image.filename.clone()),
+            );
+        let request = self
+            .request(
+                Method::POST,
+                &["nodes", &image.node, "storage", &image.storage, "upload"],
+            )?
+            .timeout(timeout)
+            .multipart(form);
+        upid_from(&Self::response(request).await?)
     }
 
     /// Import a file with `POST .../download-url` (IMG-06).

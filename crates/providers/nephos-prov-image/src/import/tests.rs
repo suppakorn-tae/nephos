@@ -1,5 +1,7 @@
 //! Project imports persist test-boot failures with the existing provider fakes.
 
+use std::io::Cursor;
+
 use super::*;
 use crate::download::tests::Fake;
 use crate::testboot::tests::{fast_config, interrupted_test_boot, passing_test_boot};
@@ -203,10 +205,24 @@ fn stream_optimized_disk() -> Vec<u8> {
     }
     disk[44..48].copy_from_slice(&512_u32.to_le_bytes());
     disk[73..79].copy_from_slice(b"\n \r\n\x01\0");
-    let descriptor = b"# Disk DescriptorFile\nversion=1\nCID=00000000\nparentCID=ffffffff\ncreateType=\"streamOptimized\"\nRW 2048 SPARSE \"root.vmdk\"\n";
+    let descriptor = b"# Disk DescriptorFile\nversion=1\nCID=123abcd\nparentCID=ffffffff\ncreateType=\"streamOptimized\"\nRW 2048 SPARSE \"root.vmdk\"\n";
     disk[SECTOR..SECTOR + descriptor.len()].copy_from_slice(descriptor);
     disk[21 * SECTOR..21 * SECTOR + 4].copy_from_slice(&22_u32.to_le_bytes());
     disk[26 * SECTOR..26 * SECTOR + 4].copy_from_slice(&27_u32.to_le_bytes());
+    disk
+}
+
+fn stream_optimized_disk_with_footer() -> Vec<u8> {
+    const SECTOR: usize = 512;
+    let mut disk = stream_optimized_disk();
+    disk.resize(133 * SECTOR, 0);
+    disk[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    for (sector, kind) in [(128, 2_u32), (130, 3)] {
+        disk[sector * SECTOR] = 1;
+        disk[sector * SECTOR + 12..sector * SECTOR + 16].copy_from_slice(&kind.to_le_bytes());
+    }
+    disk.copy_within(..SECTOR, 131 * SECTOR);
+    disk[131 * SECTOR + 56..131 * SECTOR + 64].copy_from_slice(&129_u64.to_le_bytes());
     disk
 }
 
@@ -233,7 +249,22 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     let valid = ova(DESCRIPTOR);
     let mut invalid_tar_checksum = valid.clone();
     invalid_tar_checksum[40] ^= 1;
+    let mut short_l1 = qcow2_fixture();
+    short_l1[24..32].copy_from_slice(&65536_u64.to_be_bytes());
+    let vmdk_archive = |disk: &[u8]| {
+        tar_fixture(&[
+            ("image.ovf", vmdk_descriptor().as_bytes()),
+            ("root.vmdk", disk),
+        ])
+    };
+    let mut bad_directory = stream_optimized_disk();
+    bad_directory[26 * 512..26 * 512 + 4].copy_from_slice(&127_u32.to_le_bytes());
+    let mut bad_table = stream_optimized_disk();
+    bad_table[27 * 512..27 * 512 + 4].copy_from_slice(&128_u32.to_le_bytes());
     vec![
+        ("QCOW2 L1 cannot cover capacity", "qcow2", short_l1.to_vec()),
+        ("VMDK grain table lies outside metadata", "ova", vmdk_archive(&bad_directory)),
+        ("VMDK grain lies outside extent", "ova", vmdk_archive(&bad_table)),
         ("HTML as raw", "raw", html.to_vec()),
         ("HTML as OVA", "ova", html.to_vec()),
         ("ZIP as img", "img", b"PK\x03\x04zip".to_vec()),
@@ -417,7 +448,7 @@ async fn image_formats_require_their_declared_structure() {
             (entries[0].0, &entries[0].1),
             (entries[1].0, &entries[1].1),
         ]);
-        assert!(format::validate("ova", archive.as_slice()).await.is_ok());
+        assert!(format::validate("ova", Cursor::new(archive)).await.is_ok());
     }
     use sha1::{Digest, Sha1};
     let sha1 = |bytes: &[u8]| hex::encode(Sha1::digest(bytes));
@@ -427,27 +458,45 @@ async fn image_formats_require_their_declared_structure() {
         sha1(&raw_disk()),
     );
     let archive = ova_with_metadata("image.mf", legacy_manifest.as_bytes());
-    assert!(format::validate("ova", archive.as_slice()).await.is_ok());
-    let vmdk = stream_optimized_disk();
-    let archive = tar_fixture(&[
-        ("image.ovf", vmdk_descriptor().as_bytes()),
-        ("root.vmdk", &vmdk),
-    ]);
-    assert!(format::validate("ova", archive.as_slice()).await.is_ok());
+    assert!(format::validate("ova", Cursor::new(archive)).await.is_ok());
+    for vmdk in [stream_optimized_disk(), stream_optimized_disk_with_footer()] {
+        let descriptor = vmdk_descriptor().replace("65536", &vmdk.len().to_string());
+        let archive = tar_fixture(&[("image.ovf", descriptor.as_bytes()), ("root.vmdk", &vmdk)]);
+        assert!(format::validate("ova", Cursor::new(archive)).await.is_ok());
+    }
     // Put a structural error beyond the previous prefix limit.
     let comment = format!("<!-- {} -->", "x".repeat(5000));
     let large = DESCRIPTOR.replace("<References>", &format!("{comment}<References>"));
     assert!(
-        format::validate("ova", ova(&large).as_slice())
+        format::validate("ova", Cursor::new(ova(&large)))
             .await
             .is_ok()
     );
     let broken = large.replace("</Envelope>", "</Wrong>");
     assert!(matches!(
-        format::validate("ova", ova(&broken).as_slice()).await,
+        format::validate("ova", Cursor::new(ova(&broken))).await,
         Err(Error::InvalidSource)
     ));
-    assert!(format::validate("raw", raw_disk().as_slice()).await.is_ok());
+    assert!(
+        format::validate("raw", Cursor::new(raw_disk()))
+            .await
+            .is_ok()
+    );
+    let qcow2 = qcow2_fixture();
+    assert!(format::validate("qcow2", Cursor::new(qcow2)).await.is_ok());
+    for (case, extension, bytes) in invalid_formats() {
+        let format = if extension == "img" { "raw" } else { extension };
+        assert!(
+            matches!(
+                format::validate(format, Cursor::new(bytes)).await,
+                Err(Error::InvalidSource)
+            ),
+            "{case}"
+        );
+    }
+}
+
+fn qcow2_fixture() -> [u8; 2048] {
     let mut qcow2 = [0; 2048];
     qcow2[..8].copy_from_slice(b"QFI\xfb\0\0\0\x02");
     qcow2[23] = 9; // 512-byte clusters.
@@ -456,17 +505,7 @@ async fn image_formats_require_their_declared_structure() {
     qcow2[40..48].copy_from_slice(&1536_u64.to_be_bytes());
     qcow2[48..56].copy_from_slice(&512_u64.to_be_bytes());
     qcow2[59] = 1; // One refcount table cluster.
-    assert!(format::validate("qcow2", qcow2.as_slice()).await.is_ok());
-    for (case, extension, bytes) in invalid_formats() {
-        let format = if extension == "img" { "raw" } else { extension };
-        assert!(
-            matches!(
-                format::validate(format, bytes.as_slice()).await,
-                Err(Error::InvalidSource)
-            ),
-            "{case}"
-        );
-    }
+    qcow2
 }
 
 #[tokio::test]
@@ -518,14 +557,38 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
     let checksum = sha256(&bytes);
     let (source, server) = served_source("ova", bytes, &checksum).await;
     let expected = ("node-1".to_owned(), "nas".to_owned());
+    images.state(|state| state.hold_project_copy = true);
+    assert!(matches!(
+        download_source(pool, &images, build, &source, "nas").await,
+        Err(Error::TransferPending(PveError::TaskTimeout { .. }))
+    ));
+    server.await.unwrap();
+    assert_eq!(images.state(|state| state.downloads), 1);
+    assert!(
+        !mark_failed(&mut pool.acquire().await.unwrap(), build)
+            .await
+            .unwrap()
+    );
+    let pending: bool = sqlx::query_scalar(
+        "select test_result = 'pending' and nas_volid is null from image_builds where id = $1",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(pending);
+
+    assert!(matches!(
+        download_source(pool, &images, build, &source, "alternate").await,
+        Err(Error::CopyPending)
+    ));
+    images.state(|state| state.hold_project_copy = false);
     assert_eq!(
-        download_source(pool, &images, build, &source, "nas")
+        download_source(pool, &images, build, &source, "alternate")
             .await
             .unwrap(),
         expected
     );
-    server.await.unwrap();
-    assert_eq!(images.state(|state| state.downloads), 1);
     let volume: String = sqlx::query_scalar("select nas_volid from image_builds where id = $1")
         .bind(build)
         .fetch_one(pool)
@@ -586,6 +649,44 @@ fn manifest(disk: &[u8]) -> String {
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn source_staging_does_not_follow_redirects() {
+    use tokio::net::TcpListener;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let allowed = Url::parse("https://example.com").unwrap();
+    let mut source = Source::parse(
+        "https://example.com/disk.raw",
+        &sha256(&raw_disk()),
+        &allowed,
+    )
+    .unwrap();
+    source.url = Url::parse(&format!("http://{}/disk.raw", origin.local_addr().unwrap())).unwrap();
+    let location = destination.local_addr().unwrap();
+    let serve = async {
+        let (socket, _) = origin.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+        }
+        socket.get_mut().write_all(
+            format!("HTTP/1.1 302 Found\r\nLocation: http://{location}/disk.raw\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+        ).await.unwrap();
+    };
+    let stage = async {
+        tokio::select! {
+        _ = destination.accept() => panic!("source staging followed the redirect"),
+        ((), result) = async { tokio::join!(serve, source.stage()) } => {
+            assert!(matches!(result, Err(Error::InvalidSource)));
+        }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), stage)
+        .await
+        .unwrap();
 }
 
 async fn served_source(

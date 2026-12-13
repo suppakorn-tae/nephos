@@ -451,17 +451,17 @@ packet time. The pair policy's installation and lifecycle belong to #894.
 ## Project image URLs (#783)
 
 Set `NEPHOS_IMAGE_IMPORT_ORIGIN` to a trusted HTTPS image origin on the API and
-worker. Leave it unset to disable URL imports. The origin must serve static
-image files directly and must never redirect to user-chosen destinations.
-Proxmox performs its own download, so enforce the allowed source at Proxmox
-outbound egress as well. Use `NEPHOS_IMAGE_IMPORT_STORAGE` to select shared
+worker. Leave it unset to disable URL imports. The worker fetches the file
+directly over HTTPS with redirects disabled. Use `NEPHOS_IMAGE_IMPORT_STORAGE` to select shared
 file storage with `import` and `images` content, defaulting to `backup-nfs`.
 When enabled in `NEPHOS_ROLE=all`, the process starts the worker alongside the
 API. A split deployment runs the API and worker roles separately.
 
-Imports require the published SHA-256 checksum. Before requesting a Proxmox
-download, the worker streams the source without saving it and checks that the
-validated bytes match the checksum. Raw and img both land as raw disks and
+Imports require the published SHA-256 checksum. The worker stages the source
+in an anonymous local temporary file, validates the image and SHA-256, and
+sends the same bytes to the Proxmox storage upload API with the digest. The
+worker and Proxmox API node both need temporary disk space for the image.
+Raw and img both land as raw disks and
 require a partition table. The URL endpoint accepts qcow2, raw, img and OVA.
 
 OVA imports implement the DSP8023 OVF 1.x structure used by Proxmox for a
@@ -475,15 +475,18 @@ manifest must match both the descriptor and disk using SHA-1 or SHA-256.
 Standalone descriptors, certificates, UEFI appliances, hardware ranges and
 chunked or tar-level compressed members fail validation. [DMTF OVF specification](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf)
 
-The worker pins the download node and storage after validation and reattaches to
-an active Proxmox task for the same build filename after a lease expires.
-A guest agent reply or a serial login prompt establishes that the guest
-booted. A booting guest with a working console earns Basic when the agent or
-cloud-init is unavailable. The project image name identifies a submission.
+The worker pins the transfer node and storage after validation. A replacement
+lease waits for active copy tasks from its API token before using the reserved
+volume. An ambiguous transfer keeps the build pending. A guest agent reply,
+a serial login prompt, or a responsive graphical console with substantial
+boot-disk reads provides boot evidence. A booting guest with a working console
+earns Basic when the agent or cloud-init is unavailable. The project image
+name identifies a submission.
 An identical retry returns the existing build, and a different source or
 checksum for that name conflicts. The worker reserves the test VMID before
-issuing the clone request. A replacement lease checks for in-flight tasks and
-cleans up the guarded clone before marking an interrupted build failed and
+issuing the clone request. It verifies the clone's build-specific identity
+before configuring it or cleaning it up. A replacement lease also checks for
+in-flight tasks before cleaning up, marking the interrupted build failed and
 releasing the VMID.
 
 ## SDN zone drift (#880)

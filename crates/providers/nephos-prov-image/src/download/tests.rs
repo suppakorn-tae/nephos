@@ -9,7 +9,9 @@ use super::{
     download_build,
 };
 use crate::testutil::{Seed, fresh_db, seed_build, seed_release};
-use pve_client::{CloneRequest, DownloadUrlRequest, Error as PveError, Upid};
+use pve_client::{
+    CloneRequest, DownloadUrlRequest, Error as PveError, ProjectImage, ProjectImageTransfer, Upid,
+};
 
 pub(crate) fn upid(task: &str) -> Upid {
     Upid::parse(&format!(
@@ -33,6 +35,7 @@ pub(crate) struct State {
     pub fail_finish: bool,
     pub clones: Vec<(u32, u32, Option<String>)>,
     pub fail_download_with: Option<String>,
+    pub hold_project_copy: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +49,41 @@ impl Fake {
 
 #[async_trait::async_trait]
 impl ImageOps for Fake {
+    async fn project_image_transfer(
+        &self,
+        image: &ProjectImage,
+    ) -> OpsResult<ProjectImageTransfer> {
+        Ok(self.state(|s| {
+            if s.hold_project_copy {
+                ProjectImageTransfer::Copying
+            } else if s.volumes.contains(&image.volume_id()) {
+                ProjectImageTransfer::Ready
+            } else {
+                ProjectImageTransfer::Missing
+            }
+        }))
+    }
+
+    async fn upload_project_image(
+        &self,
+        image: &ProjectImage,
+        file: tokio::fs::File,
+        size: u64,
+        _timeout: Duration,
+    ) -> OpsResult<Upid> {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncReadExt;
+        let mut uploaded = Vec::new();
+        file.take(size).read_to_end(&mut uploaded).await.unwrap();
+        assert_eq!(uploaded.len() as u64, size);
+        assert_eq!(hex::encode(Sha256::digest(&uploaded)), image.checksum.hex());
+        self.state(|s| {
+            s.downloads += 1;
+            s.volumes.insert(image.volume_id());
+        });
+        Ok(upid("imgcopy"))
+    }
+
     async fn download_url(&self, req: &DownloadUrlRequest) -> OpsResult<Option<Upid>> {
         self.state(|s| {
             if s.volumes.contains(&req.volume_id()) {
@@ -126,6 +164,12 @@ impl ImageOps for Fake {
     }
 
     async fn wait_task(&self, upid: &Upid, _timeout: Duration) -> OpsResult<()> {
+        if upid.as_str().contains(":imgcopy:") && self.state(|s| s.hold_project_copy) {
+            return Err(PveError::TaskTimeout {
+                upid: upid.to_string(),
+                secs: 600,
+            });
+        }
         let fail = self.state(|s| s.fail_download_with.clone());
         match fail {
             Some(exit_status) if upid.to_string().contains(":download:") => {

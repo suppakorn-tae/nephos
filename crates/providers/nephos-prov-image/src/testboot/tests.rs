@@ -27,17 +27,6 @@ const VMID_FLOOR: u32 = 10_000;
 // ---- pure helpers ---------------------------------------------------------
 
 #[test]
-fn test_vm_name_carries_the_vmid_and_stays_a_valid_name() {
-    assert_eq!(test_vm_name(10_042), "nephos-test-boot-10042");
-    let name = test_vm_name(10_042);
-    assert!(
-        name.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')),
-        "a name Proxmox would take"
-    );
-}
-
-#[test]
 fn package_command_picks_the_distro_tool() {
     let ubuntu = package_command("ubuntu").expect("ubuntu has a package tool");
     assert_eq!(ubuntu.first().expect("program"), "dpkg-query");
@@ -78,6 +67,8 @@ enum Console {
 struct Plan {
     pause_clone: bool,
     serial_login: bool,
+    graphical_boot: bool,
+    occupied_by_another_vm: bool,
     /// The test VM is still there from an earlier run: the clone finds it
     /// and has nothing left to do.
     clone_finds_existing: bool,
@@ -107,6 +98,8 @@ impl Default for Plan {
         Self {
             pause_clone: false,
             serial_login: false,
+            graphical_boot: false,
+            occupied_by_another_vm: false,
             clone_finds_existing: false,
             start_task: true,
             running_after_polls: 0,
@@ -199,7 +192,7 @@ impl VmOps for Fake {
             // The clone is already there: nothing left to do (ARC-03).
             return Ok(None);
         }
-        let found_existing = self.plan.clone_finds_existing;
+        let found_existing = self.plan.clone_finds_existing || self.plan.occupied_by_another_vm;
         o.vm_exists = true;
         o.clone_in_flight = self.plan.pause_clone;
         drop(o);
@@ -209,7 +202,12 @@ impl VmOps for Fake {
         Ok(Some(upid("qmclone")))
     }
 
-    async fn recover_clone(&self, _template: u32, vmid: u32) -> Result<bool, PveError> {
+    async fn recover_clone(
+        &self,
+        _template: u32,
+        vmid: u32,
+        _name: &str,
+    ) -> Result<bool, PveError> {
         self.record(format!("recover {vmid}"));
         let observed = self.observed();
         if observed.clone_in_flight {
@@ -217,6 +215,14 @@ impl VmOps for Fake {
                 vmid,
                 lock: "clone".into(),
             });
+        }
+        if self.plan.occupied_by_another_vm {
+            return Err(GuardViolation::NotOwned {
+                kind: "image test clone",
+                id: vmid.to_string(),
+                why: "VMID is occupied by another guest".into(),
+            }
+            .into());
         }
         Ok(observed.vm_exists)
     }
@@ -345,7 +351,7 @@ impl VmOps for Fake {
     }
 
     async fn console_booted(&self, _vmid: u32, _deadline: Duration) -> Result<bool, PveError> {
-        Ok(self.plan.serial_login)
+        Ok(self.plan.serial_login || self.plan.graphical_boot)
     }
 
     async fn console_ok(&self, vmid: u32) -> Result<bool, PveError> {
@@ -378,7 +384,7 @@ fn request() -> TestBootRequest {
     TestBootRequest {
         template_vmid: 10_000,
         vmid: 10_042,
-        name: test_vm_name(10_042),
+        name: test_vm_name(uuid::Uuid::now_v7(), 10_042),
         distro: "ubuntu".to_owned(),
     }
 }

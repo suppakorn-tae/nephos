@@ -4,7 +4,8 @@ mod common;
 
 use common::{Fake, UPID};
 use pve_client::{
-    Checksum, ChecksumAlgorithm, DownloadUrlRequest, Error, StorageContent, StorageVolume,
+    Checksum, ChecksumAlgorithm, DownloadUrlRequest, Error, ProjectImage, ProjectImageTransfer,
+    StorageContent, StorageVolume,
 };
 use serde_json::json;
 
@@ -88,69 +89,95 @@ async fn download_url_sends_the_checksum_and_is_retry_safe() {
 }
 
 #[tokio::test]
-async fn project_download_reattaches_after_a_lease_replay() {
+async fn project_image_upload_sends_validated_bytes_without_a_source_url() {
     let f = Fake::start().await;
-    let filename = "nephos-019399d4-311c-743e-88ef-e2b18a14be9f.qcow2";
-    let task = format!("UPID:node-1:1:2:3:download:{filename}:nephos@pve!panel:");
-    let unrelated = task.replace(filename, "unrelated.qcow2");
-    let task_list = "/nodes/node-1/tasks";
-    let status = format!("{task_list}/{task}/status");
-    f.on("GET", task_list, json!([{"upid": unrelated}]));
-    f.on("GET", "/nodes/node-1/storage/backup-nfs/content", json!([]));
+    let image = project_image();
+    let task = "UPID:node-1:1:2:3:imgcopy::nephos@pve!panel:";
     f.on(
         "POST",
-        "/nodes/node-1/storage/backup-nfs/download-url",
+        "/nodes/node-1/storage/backup-nfs/upload",
         json!(task),
     );
-    let req = DownloadUrlRequest::new(
-        "node-1",
-        "backup-nfs",
-        "https://203.0.113.10/image.qcow2",
-        StorageContent::Import,
-        filename,
-        sha256(),
-    );
+    let upid = f
+        .client()
+        .upload_project_image(
+            &image,
+            "verified-image".into(),
+            14,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upid.as_str(), task);
+    let post = &f.mutations()[0];
+    assert!(post.path.ends_with("/upload"));
+    for field in [
+        image.filename.as_str(),
+        image.checksum.hex(),
+        "sha256",
+        "verified-image",
+    ] {
+        assert!(post.body.contains(field));
+    }
+    let algorithm = post.body.find("name=\"checksum-algorithm\"").unwrap();
+    let checksum = post.body.find("name=\"checksum\"").unwrap();
+    let file = post.body.find("name=\"filename\"").unwrap();
+    assert!(algorithm < checksum && checksum < file);
+    assert!(!post.body.contains("name=\"url\""));
+}
 
-    // The worker dies after Proxmox accepts the POST. The transfer is still
-    // active and the final volume is still absent when the lease is replayed.
-    f.client().download_project_image(&req).await.unwrap();
+#[tokio::test]
+async fn project_transfer_checks_active_tasks_before_using_a_volume() {
+    let f = Fake::start().await;
+    let image = project_image();
+    let legacy = format!(
+        "UPID:node-1:1:2:3:download:{}:nephos@pve!panel:",
+        image.filename
+    );
+    let task_list = "/nodes/node-1/tasks?source=active&typefilter=download&limit=2147483647";
+    f.on("GET", task_list, json!([{"upid": legacy}]));
+    let client = f.client();
+    assert!(matches!(
+        client.project_image_transfer(&image).await.unwrap(),
+        ProjectImageTransfer::Downloading(task) if task.as_str() == legacy
+    ));
+
+    f.on("GET", task_list, json!([]));
     f.on(
         "GET",
-        task_list,
-        json!([{"upid": unrelated}, {"upid": task}]),
+        "/nodes",
+        json!([{"node": "node-2", "status": "online"}]),
     );
-    f.on_seq(
+    let upload_list = "/nodes/node-2/tasks?source=active&typefilter=imgcopy&limit=2147483647";
+    f.on(
         "GET",
-        &status,
-        vec![
-            json!({"status": "running"}),
-            json!({"status": "stopped", "exitstatus": "OK"}),
-        ],
+        upload_list,
+        json!([{"upid": "UPID:node-2:1:2:3:imgcopy::nephos@pve!panel:"}]),
     );
-    let replacement = f.client();
-    let recovered = replacement
-        .download_project_image(&req)
-        .await
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        f.mutations().len(),
-        1,
-        "lease replay must not POST a second download"
+        client.project_image_transfer(&image).await.unwrap(),
+        ProjectImageTransfer::Copying
     );
-    assert_eq!(recovered.as_str(), task);
-    let queries = f.requests();
-    let listing = queries
-        .iter()
-        .rev()
-        .find(|req| req.path == task_list)
-        .unwrap();
-    assert!(listing.query.contains("source=active"));
-    assert!(listing.query.contains("typefilter=download"));
-    replacement
-        .wait_task(&recovered, std::time::Duration::from_secs(1))
-        .await
-        .unwrap();
+    f.on("GET", upload_list, json!([]));
+    f.on(
+        "GET",
+        "/nodes/node-1/storage/backup-nfs/content",
+        json!([{"volid": image.volume_id()}]),
+    );
+    assert_eq!(
+        client.project_image_transfer(&image).await.unwrap(),
+        ProjectImageTransfer::Ready
+    );
+    assert!(f.mutations().is_empty());
+}
+
+fn project_image() -> ProjectImage {
+    ProjectImage {
+        node: "node-1".into(),
+        storage: "backup-nfs".into(),
+        filename: "nephos-019399d4-311c-743e-88ef-e2b18a14be9f.qcow2".into(),
+        checksum: sha256(),
+    }
 }
 
 #[tokio::test]

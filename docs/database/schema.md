@@ -1312,12 +1312,15 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 - **PK** `(id)`
 - **Unique** `(nas_volid)`
 - **Unique** `(template_vmid)`
+- **Unique** `(import_test_vmid)`
 - **Unique** `(release_id, serial)`
 - **FK** `(release_id) -> image_releases(id)` — on delete cascade
 - **FK** `(template_vmid) -> vmids(vmid)` — on delete restrict
+- **FK** `(import_test_vmid) -> vmids(vmid)` — on delete restrict
 - **FK** `(from_vm_id) -> virtual_machines(id)` — on delete set null
 - **Check** `size_bytes >= 0`
 - **Check** `import_download_node` and `import_download_storage` are either both set or both null.
+- **Check** A non-null `import_test_vmid` requires both `import_test_started_at` and `template_vmid`.
 - **Index** `(release_id, pulled_at desc) where removed_at is null and test_result in ('full', 'basic')` — — ``latest'' build of a release at create time (IMG-01, IMG-17)
 - **Index** `(from_vm_id)` — — FK: joins, and delete checks on virtual_machines
 
