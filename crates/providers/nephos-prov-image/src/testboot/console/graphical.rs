@@ -1,4 +1,8 @@
-//! Probes an RFB console for a framebuffer response to guest keyboard input.
+//! Probes the graphical console for a Linux virtual-terminal login prompt.
+
+mod login;
+#[cfg(test)]
+mod tests;
 
 use std::{io, time::Duration};
 
@@ -14,8 +18,7 @@ use tokio_util::{bytes::Bytes, io::StreamReader};
 use super::{OpsResult, console_error};
 
 pub(super) async fn observe(client: &PveClient, vmid: u32) -> OpsResult<bool> {
-    // Disk activity rules out the usual firmware screen. QEMU's RFB server
-    // stays alive even when the guest has crashed, so test guest input too.
+    // Wait for boot disk activity before opening the console.
     while client.console_disk_reads(vmid).await? < 1024 * 1024 {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -41,6 +44,8 @@ struct Rfb<R, W> {
     width: u16,
     height: u16,
 }
+
+const DESKTOP_SIZE: i32 = -223;
 
 impl<R: AsyncRead + Unpin, W: Sink<Vec<u8>, Error = io::Error> + Unpin> Rfb<R, W> {
     async fn initialize(&mut self, password: Option<&str>) -> io::Result<()> {
@@ -84,60 +89,39 @@ impl<R: AsyncRead + Unpin, W: Sink<Vec<u8>, Error = io::Error> + Unpin> Rfb<R, W
                 0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
             ])
             .await?;
-        self.sink.send(vec![2, 0, 0, 1, 0, 0, 0, 0]).await // SetEncodings: Raw.
+        // Raw pixels and resolution changes when switching virtual terminals.
+        let mut encodings = vec![2, 0, 0, 2, 0, 0, 0, 0];
+        encodings.extend(DESKTOP_SIZE.to_be_bytes());
+        self.sink.send(encodings).await
     }
 
     async fn observe(&mut self) -> io::Result<bool> {
         loop {
-            if self.responsive().await? {
+            if let Some(frame) = self.frame().await?
+                && login::visible(&frame, usize::from(self.width), usize::from(self.height))
+            {
                 return Ok(true);
             }
+            // A running Linux desktop can bring up a getty on tty3 even
+            // when there is no focused input field on the desktop.
+            self.switch_to_text_console().await?;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
-    async fn responsive(&mut self) -> io::Result<bool> {
-        let before = self.frame().await?;
-        let first = self.echo(b'x', 8).await?;
-        let erased = self.frame().await?;
-        if difference(&before, &erased) > 64 || difference(&before, &first) < 192 {
-            return Ok(false);
-        }
-
-        // Require a second, distinct echo after the display has settled.
-        // A cursor blink, boot animation or panic screen is insufficient.
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        let settled = self.frame().await?;
-        let second = self.echo(b'z', 14).await?;
-        let erased_again = self.frame().await?;
-        Ok(difference(&before, &settled) <= 64
-            && difference(&settled, &erased_again) <= 64
-            && difference(&settled, &second) >= 192
-            && difference(&first, &second) >= 192)
-    }
-
-    async fn echo(&mut self, key: u8, count: usize) -> io::Result<Vec<[u8; 4]>> {
-        const BACKSPACE: u32 = 0xff08;
-        self.keys(u32::from(key), count).await?;
-        let frame = self.frame().await;
-        self.keys(BACKSPACE, count).await?;
-        frame
-    }
-
-    async fn keys(&mut self, keysym: u32, count: usize) -> io::Result<()> {
+    async fn switch_to_text_console(&mut self) -> io::Result<()> {
+        const CHORD: [u32; 3] = [0xffe3, 0xffe9, 0xffc0]; // Control_L, Alt_L, F3.
         let mut keys = Vec::new();
-        for _ in 0..count {
-            for pressed in [1, 0] {
+        for (pressed, symbols) in [(1, CHORD), (0, [CHORD[2], CHORD[1], CHORD[0]])] {
+            for keysym in symbols {
                 keys.extend([4, pressed, 0, 0]); // KeyEvent.
                 keys.extend(keysym.to_be_bytes());
             }
         }
-        self.sink.send(keys).await?;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        Ok(())
+        self.sink.send(keys).await
     }
 
-    async fn frame(&mut self) -> io::Result<Vec<[u8; 4]>> {
+    async fn frame(&mut self) -> io::Result<Option<Vec<[u8; 4]>>> {
         let (width, height) = (usize::from(self.width), usize::from(self.height));
         let pixels = width * height;
         require((1..=4096 * 2160).contains(&pixels))?;
@@ -157,12 +141,19 @@ impl<R: AsyncRead + Unpin, W: Sink<Vec<u8>, Error = io::Error> + Unpin> Rfb<R, W
         let rectangles = self.reader.read_u16().await?;
         let mut frame = vec![[0; 4]; pixels];
         let mut filled = 0;
-        for _ in 0..rectangles {
+        for rectangle in 0..rectangles {
             let x = usize::from(self.reader.read_u16().await?);
             let y = usize::from(self.reader.read_u16().await?);
             let w = usize::from(self.reader.read_u16().await?);
             let h = usize::from(self.reader.read_u16().await?);
-            require(self.reader.read_u32().await? == 0 && x + w <= width && y + h <= height)?;
+            let encoding = self.reader.read_i32().await?;
+            if encoding == DESKTOP_SIZE {
+                require(x == 0 && y == 0 && rectangle + 1 == rectangles)?;
+                self.width = w as u16;
+                self.height = h as u16;
+                return Ok(None);
+            }
+            require(encoding == 0 && x + w <= width && y + h <= height)?;
             filled += w * h;
             require(filled <= pixels)?;
             for row in y..y + h {
@@ -173,60 +164,13 @@ impl<R: AsyncRead + Unpin, W: Sink<Vec<u8>, Error = io::Error> + Unpin> Rfb<R, W
             }
         }
         require(filled == pixels)?;
-        Ok(frame)
+        Ok(Some(frame))
     }
 }
-
 fn require(valid: bool) -> io::Result<()> {
     if valid {
         Ok(())
     } else {
         Err(io::ErrorKind::InvalidData.into())
-    }
-}
-
-fn difference(first: &[[u8; 4]], second: &[[u8; 4]]) -> usize {
-    first
-        .iter()
-        .zip(second)
-        .filter(|(a, b)| a[..3] != b[..3])
-        .count()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    async fn responds(frames: &[u8]) -> bool {
-        let mut input = b"RFB 003.008\n".to_vec();
-        input.extend([1, 2]); // VNC password security.
-        input.extend([0; 16]); // Challenge.
-        input.extend(0_u32.to_be_bytes()); // Authentication succeeded.
-        input.extend([0, 24, 0, 16]); // Display size.
-        input.extend([0; 20]); // Server pixel format and empty name.
-        for &pixel in frames {
-            input.extend([0, 0, 0, 1]); // One raw rectangle.
-            input.extend([0, 0, 0, 0, 0, 24, 0, 16, 0, 0, 0, 0]);
-            input.extend([pixel; 24 * 16 * 4]);
-        }
-        let mut session = Rfb {
-            reader: Cursor::new(input),
-            sink: futures::sink::drain().sink_map_err(|never| match never {}),
-            width: 0,
-            height: 0,
-        };
-        session.initialize(Some("password")).await.unwrap();
-        session.responsive().await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_static_panic_console_cannot_prove_boot() {
-        assert!(!responds(&[1, 1, 1]).await);
-    }
-
-    #[tokio::test]
-    async fn a_graphical_console_that_echoes_and_erases_input_proves_boot() {
-        assert!(responds(&[0, 1, 0, 0, 2, 0]).await);
     }
 }

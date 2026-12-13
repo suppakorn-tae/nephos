@@ -13,11 +13,15 @@ use crate::download::{Checksum, ChecksumAlgorithm};
 
 use super::{Error, TASK_TIMEOUT, format};
 
+const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const TEMP_SPACE_RESERVE: u64 = 512 * 1024 * 1024;
+
 /// A validated import source and its required SHA-256 digest.
 pub struct Source {
     pub(super) url: Url,
     pub(super) checksum: Checksum,
     extension: &'static str,
+    pub(super) max_bytes: u64,
 }
 
 impl Source {
@@ -49,6 +53,7 @@ impl Source {
             url,
             checksum,
             extension,
+            max_bytes: MAX_SOURCE_BYTES,
         })
     }
 
@@ -82,6 +87,9 @@ impl Source {
         if response.status() != reqwest::StatusCode::OK
             || response.headers().contains_key(header::CONTENT_RANGE)
             || response.headers().contains_key(header::CONTENT_ENCODING)
+            || response
+                .content_length()
+                .is_some_and(|size| size > self.max_bytes)
         {
             return Err(Error::InvalidSource);
         }
@@ -89,21 +97,44 @@ impl Source {
         // Stage anonymously so cancellation drops the file and clients can
         // only upload the exact bytes checked here.
         let mut file = File::from_std(tempfile::tempfile()?);
-        let mut digest = Sha256::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.try_next().await? {
-            digest.update(&chunk);
-            file.write_all(&chunk).await?;
-        }
-        file.flush().await?;
-        let size = file.metadata().await?.len();
-        if hex::encode(digest.finalize()) != self.checksum.hex() {
-            return Err(Error::InvalidSource);
-        }
+        let size = self.stage_body(response, &mut file).await?;
         file.rewind().await?;
         format::validate(self.extension, BufReader::new(&mut file)).await?;
         file.rewind().await?;
         Ok((file, size))
+    }
+
+    pub(super) async fn stage_body(
+        &self,
+        response: reqwest::Response,
+        file: &mut File,
+    ) -> Result<u64, Error> {
+        let mut digest = Sha256::new();
+        let mut stream = response.bytes_stream();
+        let mut size = 0;
+        while let Some(chunk) = stream.try_next().await? {
+            let bytes = chunk.len() as u64;
+            size += bytes;
+            if size > self.max_bytes {
+                return Err(Error::InvalidSource);
+            }
+            let space = rustix::fs::fstatvfs(&*file).map_err(std::io::Error::from)?;
+            if bytes
+                > space
+                    .f_bavail
+                    .saturating_mul(space.f_frsize)
+                    .saturating_sub(TEMP_SPACE_RESERVE)
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+            }
+            digest.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        if hex::encode(digest.finalize()) != self.checksum.hex() {
+            return Err(Error::InvalidSource);
+        }
+        Ok(size)
     }
 }
 

@@ -92,6 +92,9 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
             be(&header[60..64]),
         )
         .await?;
+        if header[95] & 1 != 0 {
+            self.bitmaps(&mut metadata, be(&header[100..104])).await?;
+        }
 
         let refcount_offset = be(&header[48..56]);
         let refcount_bytes = be(&header[56..60]) * self.cluster;
@@ -109,10 +112,20 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
             valid(copied.is_none_or(|copied| copied == (references == 1)))?;
             valid(metadata.insert(offset / self.cluster, references).is_none())?;
         }
-        for offset in l2.into_keys() {
-            self.l2(offset, l2_entry_size, version, &metadata).await?;
+        let mut data = BTreeMap::new();
+        for (offset, (references, _)) in l2 {
+            self.l2(
+                offset,
+                l2_entry_size,
+                version,
+                &metadata,
+                &mut data,
+                references,
+            )
+            .await?;
         }
-        self.check_counts(&metadata, &table, refcount_bits).await
+        metadata.append(&mut data);
+        self.check_counts(metadata, &table, refcount_bits).await
     }
 
     async fn l1(
@@ -174,12 +187,64 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
         self.reserve(metadata, offset, end - offset)
     }
 
+    // Persistent dirty bitmaps own metadata and data clusters of their own.
+    async fn bitmaps(&mut self, metadata: &mut BTreeMap<u64, u64>, mut pos: u64) -> io::Result<()> {
+        let mut extension = [0; 8];
+        loop {
+            valid(pos + 8 <= self.cluster)?;
+            self.read_at(pos, &mut extension).await?;
+            let kind = be(&extension[..4]);
+            let size = be(&extension[4..]);
+            pos += 8;
+            valid(kind != 0 && pos + size <= self.cluster)?;
+            if kind == 0x2385_2875 {
+                valid(size == 24)?;
+                break;
+            }
+            pos += size.next_multiple_of(8);
+        }
+        let mut directory = [0; 24];
+        self.read_at(pos, &mut directory).await?;
+        let count = be(&directory[..4]);
+        valid((1..=65_535).contains(&count))?;
+        let mut pos = be(&directory[16..24]);
+        let size = be(&directory[8..16]);
+        self.reserve(metadata, pos, size)?;
+        let end = pos + size;
+        let mut entry = [0; 24];
+        let mut block = vec![0; self.cluster as usize];
+        for _ in 0..count {
+            valid(end - pos >= 24)?;
+            self.read_at(pos, &mut entry).await?;
+            let table = be(&entry[..8]);
+            let bytes = be(&entry[8..12]) * 8;
+            valid(bytes != 0)?;
+            self.reserve(metadata, table, bytes)?;
+            for offset in (0..bytes).step_by(block.len()) {
+                let chunk = &mut block[..(bytes - offset).min(self.cluster) as usize];
+                self.read_at(table + offset, chunk).await?;
+                for &word in chunk.as_chunks::<8>().0 {
+                    let cluster = u64::from_be_bytes(word);
+                    if cluster > 1 {
+                        valid(cluster & !OFFSET_MASK == 0)?;
+                        self.reserve(metadata, cluster, self.cluster)?;
+                    }
+                }
+            }
+            pos += (24 + be(&entry[18..20]) + be(&entry[20..24])).next_multiple_of(8);
+            valid(pos <= end)?;
+        }
+        valid(pos == end)
+    }
+
     async fn l2(
         &mut self,
         offset: u64,
         entry_size: u64,
         version: u64,
         metadata: &BTreeMap<u64, u64>,
+        data: &mut BTreeMap<u64, u64>,
+        references: u64,
     ) -> io::Result<()> {
         let mut table = vec![0; self.cluster as usize];
         self.read_at(offset, &mut table).await?;
@@ -190,26 +255,26 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
                 let data_offset = value & ((1 << shift) - 1);
                 let sectors = ((value & (COMPRESSED - 1)) >> shift) + 1;
                 let end = (data_offset / 512 + sectors) * 512;
+                let clusters = data_offset / self.cluster..end.div_ceil(self.cluster);
                 valid(
                     value & COPIED == 0
                         && data_offset < 1 << 56
                         && data_offset >= self.cluster
                         && data_offset < self.len
                         && (end - 512) < self.len
-                        && metadata
-                            .range(data_offset / self.cluster..end.div_ceil(self.cluster))
-                            .next()
-                            .is_none(),
+                        && metadata.range(clusters.clone()).next().is_none(),
                 )?;
+                for cluster in clusters {
+                    *data.entry(cluster).or_default() += references;
+                }
             } else {
                 let data_offset = value & OFFSET_MASK;
                 let zero = u64::from(version == 3 && entry_size == 8);
                 valid(value & !(OFFSET_MASK | COPIED | zero) == 0)?;
                 if data_offset != 0 {
-                    valid(
-                        self.fits_cluster(data_offset)
-                            && !metadata.contains_key(&(data_offset / self.cluster)),
-                    )?;
+                    let cluster = data_offset / self.cluster;
+                    valid(self.fits_cluster(data_offset) && !metadata.contains_key(&cluster))?;
+                    *data.entry(cluster).or_default() += references;
                 } else {
                     valid(value & COPIED == 0)?;
                 }
@@ -228,33 +293,35 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Disk<R> {
 
     async fn check_counts(
         &mut self,
-        metadata: &BTreeMap<u64, u64>,
+        references: BTreeMap<u64, u64>,
         table: &[u8],
         bits: u64,
     ) -> io::Result<()> {
         let entries = self.cluster * 8 / bits;
         let mut block = vec![0; self.cluster as usize];
-        let mut loaded = None;
-        for (&cluster, &expected) in metadata {
-            let index = cluster / entries;
-            if loaded != Some(index) {
-                valid(index < table.len() as u64 / 8)?;
-                let pos = index as usize * 8;
-                let offset = be(&table[pos..pos + 8]);
-                valid(offset != 0)?;
-                self.read_at(offset, &mut block).await?;
-                loaded = Some(index);
+        let mut expected = references.into_iter();
+        // Walk nonzero counts in host-cluster order. A missing, extra or
+        // mismatched count makes this sequence differ from the references.
+        for (index, &entry) in table.as_chunks::<8>().0.iter().enumerate() {
+            let offset = u64::from_be_bytes(entry);
+            if offset == 0 {
+                continue;
             }
-            let bit = (cluster % entries) * bits;
-            let byte = (bit / 8) as usize;
-            let count = if bits < 8 {
-                (u64::from(block[byte]) >> (bit % 8)) & ((1 << bits) - 1)
-            } else {
-                be(&block[byte..byte + (bits / 8) as usize])
-            };
-            valid(count == expected)?;
+            self.read_at(offset, &mut block).await?;
+            for slot in 0..entries {
+                let bit = slot * bits;
+                let byte = (bit / 8) as usize;
+                let count = if bits < 8 {
+                    (u64::from(block[byte]) >> (bit % 8)) & ((1 << bits) - 1)
+                } else {
+                    be(&block[byte..byte + (bits / 8) as usize])
+                };
+                if count != 0 {
+                    valid(expected.next() == Some((index as u64 * entries + slot, count)))?;
+                }
+            }
         }
-        Ok(())
+        valid(expected.next().is_none())
     }
 
     fn reserve(&self, metadata: &mut BTreeMap<u64, u64>, offset: u64, size: u64) -> io::Result<()> {

@@ -1,5 +1,7 @@
 //! Project imports persist test-boot failures with the existing provider fakes.
 
+mod oversize;
+
 use std::io::Cursor;
 
 use super::*;
@@ -265,6 +267,10 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     aliased_refcount_block[520..528].copy_from_slice(&1024_u64.to_be_bytes());
     let mut missing_l1_refcount = qcow2_fixture();
     missing_l1_refcount[1030..1032].fill(0);
+    let mut missing_data_refcount = qcow2_with_data();
+    missing_data_refcount[1034..1036].fill(0);
+    let mut leaked_cluster = qcow2_with_data();
+    leaked_cluster[2048..2056].fill(0);
     let vmdk_archive = |disk: &[u8]| {
         tar_fixture(&[
             ("image.ovf", vmdk_descriptor().as_bytes()),
@@ -280,6 +286,8 @@ fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ("QCOW2 missing refcount block", "qcow2", missing_refcount_block.to_vec()),
         ("QCOW2 refcount blocks alias", "qcow2", aliased_refcount_block.to_vec()),
         ("QCOW2 missing L1 refcount", "qcow2", missing_l1_refcount.to_vec()),
+        ("QCOW2 missing data refcount", "qcow2", missing_data_refcount),
+        ("QCOW2 leaked data cluster", "qcow2", leaked_cluster),
         ("OVA disk missing L1 refcount", "ova", qcow2_ova(&missing_l1_refcount)),
         ("VMDK grain table lies outside metadata", "ova", vmdk_archive(&bad_directory)),
         ("VMDK grain lies outside extent", "ova", vmdk_archive(&bad_table)),
@@ -503,6 +511,11 @@ async fn image_formats_require_their_declared_structure() {
     let qcow2 = qcow2_fixture();
     assert!(format::validate("qcow2", Cursor::new(qcow2)).await.is_ok());
     assert!(
+        format::validate("qcow2", Cursor::new(qcow2_with_data()))
+            .await
+            .is_ok()
+    );
+    assert!(
         format::validate("ova", Cursor::new(qcow2_ova(&qcow2)))
             .await
             .is_ok()
@@ -531,6 +544,16 @@ fn qcow2_fixture() -> [u8; 2048] {
     qcow2[512..520].copy_from_slice(&1024_u64.to_be_bytes());
     // The header, refcount table, refcount block and L1 each own one cluster.
     qcow2[1024..1032].copy_from_slice(&[0, 1, 0, 1, 0, 1, 0, 1]);
+    qcow2
+}
+
+fn qcow2_with_data() -> Vec<u8> {
+    let mut qcow2 = qcow2_fixture().to_vec();
+    qcow2.resize(3072, 0);
+    qcow2[1536..1544].copy_from_slice(&(2048_u64 | 1 << 63).to_be_bytes());
+    qcow2[2048..2056].copy_from_slice(&(2560_u64 | 1 << 63).to_be_bytes());
+    qcow2[1032..1036].copy_from_slice(&[0, 1, 0, 1]);
+    qcow2[2560] = 45;
     qcow2
 }
 
@@ -570,7 +593,11 @@ async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_
             matches!(result, Err(Error::InvalidSource)),
             "{case}: {result:?}"
         );
-        assert_eq!(images.state(|state| state.downloads), 0, "{case}");
+        assert_eq!(
+            images.state(|s| (s.downloads, s.project_transfer_checks)),
+            (0, 0),
+            "{case}"
+        );
     }
     let unmodified: bool = sqlx::query_scalar(
         "select import_download_node is null and import_download_storage is null

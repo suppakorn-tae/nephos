@@ -465,6 +465,8 @@ Imports require the published SHA-256 checksum. The worker stages the source
 in an anonymous local temporary file, validates the image and SHA-256, and
 sends the same bytes to the Proxmox storage upload API with the digest. The
 worker and Proxmox API node both need temporary disk space for the image.
+The worker accepts at most 32 GiB per source and leaves a 512 MiB reserve on
+its temporary filesystem.
 Raw and img both land as raw disks and
 require a partition table. The URL endpoint accepts qcow2, raw, img and OVA.
 
@@ -481,10 +483,10 @@ chunked or tar-level compressed members fail validation. [DMTF OVF specification
 
 The worker pins the transfer node and storage after validation. A replacement
 lease waits for active copy tasks from its API token before using the reserved
-volume. An ambiguous transfer keeps the build pending. A guest agent reply,
-a serial login prompt, or a graphical console that visibly responds to keyboard
-input after boot-disk activity provides boot evidence. A booting guest with a working console
-earns Basic when the agent or cloud-init is unavailable. The project image
+volume. An ambiguous transfer keeps the build pending. A guest agent reply
+or a login prompt on the serial console or Linux graphical virtual terminal
+provides boot evidence. A booting guest with a working console earns Basic
+when the agent or cloud-init is unavailable. The project image
 name identifies a submission.
 An identical retry returns the existing build, and a different source or
 checksum for that name conflicts. The worker reserves the test VMID before

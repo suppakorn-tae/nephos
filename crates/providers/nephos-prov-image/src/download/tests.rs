@@ -28,6 +28,7 @@ pub(crate) struct State {
     /// VMID -> is a template.
     pub vms: std::collections::BTreeMap<u32, bool>,
     pub downloads: u32,
+    pub project_transfer_checks: u32,
     pub creates: u32,
     pub vm_lookups: u32,
     /// VMID -> the create token in its description, until it is tagged.
@@ -56,8 +57,10 @@ impl ImageOps for Fake {
         image: &ProjectImage,
         directory: &Path,
     ) -> OpsResult<ProjectImageTransfer> {
-        let (copying, present) =
-            self.state(|s| (s.hold_project_copy, s.volumes.contains(&image.volume_id())));
+        let (copying, present) = self.state(|s| {
+            s.project_transfer_checks += 1;
+            (s.hold_project_copy, s.volumes.contains(&image.volume_id()))
+        });
         Ok(if copying {
             ProjectImageTransfer::Copying
         } else if present && image.verify_file(directory).await? {
