@@ -30,10 +30,7 @@ async-trait = { workspace = true }
 # the test VM's VMID is allocated by the database (ARC-03).
 pve-client = { workspace = true }
 nephos-ipam = { workspace = true }
+nephos-store = { workspace = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# Test database harness and fixtures.
-nephos-store = { workspace = true }

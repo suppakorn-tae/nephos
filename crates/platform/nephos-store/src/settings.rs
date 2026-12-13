@@ -19,6 +19,23 @@ pub const DEFAULT_PROJECT_QUOTA_KEY: &str = "quota.default";
 pub const MAX_PROJECTS_PER_USER_KEY: &str = "projects.max_per_user";
 /// Setting key for who may create projects (ACC-05).
 pub const PROJECTS_CREATION_KEY: &str = "projects.creation";
+/// Setting key for the trusted security build evidence feed.
+pub const SECURITY_EVIDENCE_URL_KEY: &str = "image.security_evidence_url";
+
+/// Parses an HTTPS evidence feed URL suitable for storage as a setting.
+pub fn security_evidence_url(value: &Value) -> std::result::Result<url::Url, &'static str> {
+    value
+        .as_str()
+        .filter(|url| url.starts_with("https://") && url.len() <= 2048)
+        .and_then(|url| url::Url::parse(url).ok())
+        .filter(|url| {
+            url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        })
+        .ok_or("security evidence URL must be an HTTPS URL without credentials or a fragment")
+}
 
 /// The default quota for new projects. A field set to `None` is unlimited.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -89,6 +106,7 @@ const QUOTA_FIELDS: [&str; 6] = [
 pub fn validate_admin_setting(key: &str, value: &Value) -> std::result::Result<(), &'static str> {
     let (range, rule) = match key {
         DEFAULT_CPU_TYPE_KEY => return cpu_type(value).map(|_| ()),
+        SECURITY_EVIDENCE_URL_KEY => return security_evidence_url(value).map(|_| ()),
         DEFAULT_PROJECT_QUOTA_KEY => {
             return value
                 .as_object()

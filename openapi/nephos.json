@@ -2313,7 +2313,7 @@
           {
             "name": "key",
             "in": "path",
-            "description": "An editable setting key",
+            "description": "An editable setting key. Set image.security_evidence_url to a trusted HTTPS feed URL, or null to disable security build pulls.",
             "required": true,
             "schema": {
               "type": "string"

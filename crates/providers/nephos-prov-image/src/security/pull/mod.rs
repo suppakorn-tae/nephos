@@ -13,20 +13,17 @@
 //! and the `image_build_fixes` rows gate a re-pull, so a fixing build is
 //! pulled once.
 //!
-//! The upstream evidence — the feed's issues and the candidate's recorded
-//! manifest — is a recorded input of the check, so the job is testable from
-//! fixtures without a network. The daily pass reports the targets; when an
-//! upstream evidence source is wired, the pass runs [`SecurityPull`] per
-//! target with the evidence it fetched.
+//! The daily pass reads the configured evidence feed before checking targets.
 
 #[cfg(test)]
 mod tests;
 
+mod evidence;
+mod job;
 mod store;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -40,8 +37,7 @@ use crate::download::{Checksum, DownloadRequest, ImageOps, download_build};
 use crate::templates::{SharedStorage, make_build_template};
 use crate::testboot::{TestBoot, TestBootConfig, VmOps};
 
-/// How often the daily security pull pass runs (issue #721: daily).
-pub const SECURITY_PULL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub use job::{SECURITY_PULL_INTERVAL, run_security_pull};
 
 /// Why the pull did not happen: the outcome of one release check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +177,14 @@ impl<'a> SecurityPull<'a> {
         let Some(current) = store::current_build(self.pool, check.release_id).await? else {
             return Ok(PullOutcome::NoCurrentBuild);
         };
+        self.process_current(check, current).await
+    }
+
+    async fn process_current(
+        &self,
+        check: &ReleaseCheck<'_>,
+        current: store::CurrentBuild,
+    ) -> Result<PullOutcome> {
         let packages: Vec<Package> = serde_json::from_value(current.packages)?;
         // The open major issues the current build still has (IMG-04).
         let open = open_major_issues(&packages, check.issues, version_scheme(check.distro));
@@ -327,45 +331,4 @@ fn fixed_issue_ids(fixed: &[SecurityIssue]) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
-}
-
-/// One daily pass over every offered release whose source rule is
-/// `releases_security` (IMG-03): reports each target and its current build.
-///
-/// The check itself needs the release's upstream evidence — the distro
-/// feed's issues and the newest candidate build with its recorded manifest.
-/// No evidence source is wired yet (the issue that wires it is not in
-/// #721's scope), so a pass pulls nothing: fail-closed (IMG-04), no guess.
-/// When an evidence source is wired, the pass runs [`SecurityPull`] per
-/// target with the evidence it fetched.
-async fn daily_pass(pool: &PgPool) -> Result<usize> {
-    let targets = store::security_targets(pool).await?;
-    for target in &targets {
-        let current = store::current_build(pool, target.release_id).await?;
-        tracing::info!(
-            release_id = %target.release_id,
-            distro = %target.distro,
-            release = %target.release,
-            current_serial = current.as_ref().map(|b| b.serial.as_str()),
-            "security pull target: no upstream evidence source wired yet; nothing pulled (fail-closed)"
-        );
-    }
-    Ok(targets.len())
-}
-
-/// Runs the daily security build pull pass every `interval` until the task
-/// is cancelled (issue #721). A failing pass is logged and the loop goes
-/// on; every step is safe to run twice (ARC-03).
-pub async fn run_security_pull(pool: PgPool, interval: Duration) {
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        match daily_pass(&pool).await {
-            Ok(targets) => {
-                tracing::info!(targets, "daily security build pull pass finished")
-            }
-            Err(error) => tracing::warn!(%error, "daily security build pull pass failed"),
-        }
-    }
 }

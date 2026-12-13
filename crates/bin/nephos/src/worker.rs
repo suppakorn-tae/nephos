@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use nephos_prov_vm::VmCtx;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use tokio::sync::broadcast;
@@ -18,6 +19,39 @@ use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
 use crate::{Engine, shutdown_signal};
+
+/// Starts security pulls when the worker has an explicit shared image destination.
+pub(crate) fn start_security_pull(vm: &VmCtx, gate: nephos_engine::gate::ClusterGate) {
+    use nephos_prov_image::security::{PullConfig, SECURITY_PULL_INTERVAL, run_security_pull};
+    use nephos_prov_image::templates::SharedStorage;
+    use nephos_prov_image::testboot::TestBootConfig;
+
+    let destination = std::env::var("NEPHOS_IMAGE_NODE")
+        .ok()
+        .zip(std::env::var("NEPHOS_IMAGE_STORAGE").ok())
+        .filter(|(node, storage)| !node.trim().is_empty() && !storage.trim().is_empty());
+    let Some((node, storage)) = destination else {
+        warn!("security build pulls disabled: set NEPHOS_IMAGE_NODE and NEPHOS_IMAGE_STORAGE");
+        return;
+    };
+    let testboot = TestBootConfig::default();
+    let config = PullConfig {
+        shared: SharedStorage {
+            node,
+            storage,
+            vmid_min: testboot.vmid_min,
+            task_timeout: Duration::from_secs(1800),
+        },
+        testboot,
+    };
+    tokio::spawn(run_security_pull(
+        vm.pool.clone(),
+        vm.pve.clone(),
+        config,
+        SECURITY_PULL_INTERVAL,
+        move || !gate.is_read_only(),
+    ));
+}
 
 /// Register route intake alongside the worker provider.
 pub(crate) fn route_specs(

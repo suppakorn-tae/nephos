@@ -388,3 +388,32 @@ Tae selected stock Proxmox support on #722. The panel delivers the ordered store
 The VPC provider currently creates unrestricted EVPN zones. Every enrolled cluster host can forward VPC traffic, so both exits and the other hosts receive all allocated subnets and each zone's VRF and VNet names. Allocations enter the snapshot before SDN apply and remain through SDN teardown until released. The last subnet removal sends an explicit empty snapshot. Rule and placement changes advance receiving hosts' desired revisions in the same database transaction. Identical lists and comment-only changes keep the existing enforcement revision.
 
 A host receives protocol 1.0 until its authenticated report advertises protocol 1.1. The first 1.1 snapshot has a fresh revision, and a host has converged when it supports 1.1 and reports that revision as applied. Upgrade every forwarding host before relying on VPC policy across the cluster. Legacy configurations leave the agent-managed table in place. An invalid snapshot is withheld so the agent retains the last applied table.
+
+## 2026-12-13 — Security build evidence feed (#879)
+
+On the worker, set `NEPHOS_IMAGE_NODE` to a Proxmox node and `NEPHOS_IMAGE_STORAGE` to shared storage with `import` and `images` content. For example, use `node-1` and `example-image-store`. Set `image.security_evidence_url` through `PUT /api/admin/settings/image.security_evidence_url` with a JSON body of `{"value":"https://example.com/security-builds.json"}`. A null value disables the pulls. The worker reads the setting on each daily pass and logs the reason when it cannot obtain evidence.
+
+Publish a version 1 JSON snapshot from a trusted HTTPS endpoint. Each release record matches the configured image source's name, distro, and release. Include the distro's recorded advisory JSON and candidate builds with their upstream serials, HTTPS image URLs, formats, SHA-256 digests and inline package manifests. The publisher must pair each manifest and checksum with the exact image, including its architecture. An Ubuntu example follows.
+
+```json
+{
+  "version": 1,
+  "releases": [{
+    "source": "example-ubuntu",
+    "distro": "ubuntu",
+    "release": "24.04",
+    "advisories": [],
+    "builds": [{
+      "serial": "20261210",
+      "url": "https://example.com/ubuntu-20261210.qcow2",
+      "format": "qcow2",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "manifest": "openssl\t3.0.13-0ubuntu3.16\n"
+    }]
+  }]
+}
+```
+
+Ubuntu uses an array of OSV records and a tab-separated cloud-image manifest. Debian uses the Security Tracker object keyed by package and CVE, filtered by the release's stored codename, and the cloud-image metadata JSON encoded as a string. Both compare package versions in Debian order. Rocky Linux uses RPM order for advisories. Its candidate builds are skipped because the current manifest reader cannot verify a Rocky package list. The check evaluates the newest build by `YYYYMMDD` and optional numeric revision after `.` or `-`. Supported image formats are `qcow2`, `raw`, `vmdk` and `ova`.
+
+The feed must return HTTP 200 within 60 seconds and fit in 64 MiB. Redirects are rejected. A missing feed or invalid snapshot structure skips the pass. A missing release record or unusable manifest skips the affected release. Empty advisory and build lists are valid and produce no pull.

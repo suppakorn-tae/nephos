@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use super::{
     CandidateBuild, CandidateImage, PullConfig, PullOutcome, ReleaseCheck, SecurityPull,
-    daily_pass, fixed_issues, version_scheme,
+    fixed_issues, version_scheme,
 };
 use crate::builds::{TestResult, store as builds_store};
 use crate::download::tests::Fake as ImageFake;
@@ -26,6 +26,9 @@ use crate::testutil::{Seed, fresh_db, seed_build, seed_release};
 use pve_client::{AgentExecStatus, CloneRequest, Error as PveError, Upid, VmConfigUpdate};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[path = "tests_evidence.rs"]
+mod evidence_tests;
 
 // ---- helpers and fakes ----------------------------------------------------
 
@@ -695,6 +698,22 @@ async fn the_daily_pass_targets_only_offered_releases_security_sources() {
     .await
     .expect("release");
 
-    let targets = daily_pass(pool).await.expect("the pass runs");
+    nephos_store::set_setting(
+        pool,
+        nephos_store::SECURITY_EVIDENCE_URL_KEY,
+        r#""https://example.com/evidence.json""#,
+    )
+    .await
+    .expect("configure evidence source");
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+    let targets = super::job::daily_pass(
+        &pull,
+        || true,
+        async |_| Ok(br#"{"version":1,"releases":[]}"#.to_vec()),
+    )
+    .await
+    .expect("the pass runs");
     assert_eq!(targets, 1, "only the offered releases_security release");
 }
