@@ -41,6 +41,18 @@ pub enum HostError {
 
 impl Host for RealHost {
     fn run(&self, program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, HostError> {
+        self.run_with_arping(program, args, stdin, arping::run)
+    }
+}
+
+impl RealHost {
+    fn run_with_arping(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        run_arping: impl FnOnce(&[&str]) -> io::Result<ProcessOutput>,
+    ) -> Result<Output, HostError> {
         let spawn = |source| HostError::Spawn {
             program: program.to_owned(),
             source,
@@ -75,7 +87,7 @@ impl Host for RealHost {
             )));
         }
         let (output, input_result) = if program == "arping" {
-            (arping::run(args).map_err(spawn)?, Ok(()))
+            (run_arping(args).map_err(spawn)?, Ok(()))
         } else {
             let mut command = Command::new(program);
             command.args(args);

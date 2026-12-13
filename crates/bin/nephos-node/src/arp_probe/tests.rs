@@ -72,6 +72,19 @@ fn reply_without_a_parseable_mac_still_reports_conflict() {
 }
 
 #[test]
+fn matching_reply_with_no_successful_send_still_reports_conflict() {
+    let stdout = REPLY.replace("Unicast reply", "Broadcast request").replace(
+        "Sent 1 probes (1 broadcast(s))",
+        "Sent 0 probes (0 broadcast(s))",
+    );
+    let host = FakeHost::arping(false, &stdout, "");
+    let result = probe_address(&host, INTERFACE, ADDRESS)
+        .into_report(&target())
+        .unwrap();
+    assert!(result.conflict);
+}
+
+#[test]
 fn completed_probe_without_a_reply_reports_no_conflict() {
     let host = FakeHost::arping(true, NO_REPLY, "");
     let outcome = probe_address(&host, INTERFACE, ADDRESS);
@@ -144,6 +157,53 @@ fn inconclusive_tool_output_never_produces_a_report() {
             outcome.into_report(&target()),
             Err(ProbeError::Inconclusive { .. })
         ));
+    }
+}
+
+#[test]
+fn mutated_probe_transcripts_fail_closed() {
+    for (case, status, stdout) in [
+        ("truncated summary", true, NO_REPLY.trim_end().to_owned()),
+        (
+            "malformed send summary",
+            true,
+            NO_REPLY.replace("(1 broadcast(s))", "(send failed)"),
+        ),
+        (
+            "truncated reply breakdown",
+            false,
+            REPLY.replace("response(s)", "response(s) (1 request(s)"),
+        ),
+        (
+            "conflicting response summaries",
+            true,
+            format!("{NO_REPLY}Received 1 response(s)\n"),
+        ),
+        (
+            "nonzero response count on a successful exit",
+            true,
+            NO_REPLY.replace("Received 0", "Received 1"),
+        ),
+        (
+            "wrong probe target",
+            true,
+            NO_REPLY.replace("10.10.40.5", "10.10.40.6"),
+        ),
+        (
+            "wrong reply sender",
+            false,
+            REPLY.replace("from 10.10.40.5", "from 10.10.40.6"),
+        ),
+    ] {
+        let host = FakeHost::arping(status, &stdout, "");
+        let outcome = probe_address(&host, INTERFACE, ADDRESS);
+        assert!(
+            matches!(
+                outcome.into_report(&target()),
+                Err(ProbeError::Inconclusive { .. })
+            ),
+            "accepted {case}"
+        );
     }
 }
 

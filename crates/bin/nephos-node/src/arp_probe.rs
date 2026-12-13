@@ -7,6 +7,8 @@ use nephos_proto::{ArpProbeResult, ArpProbeTarget};
 use crate::host::{Host, HostError};
 
 pub(crate) const ARPING_ARGS: &[&str] = &["-D", "-c", "1", "-w", "2", "-I"];
+const SENT_ONE: &str = "Sent 1 probes (1 broadcast(s))";
+const SENT_NONE: &str = "Sent 0 probes (0 broadcast(s))";
 
 pub(crate) fn valid_interface(interface: &str) -> bool {
     !interface.is_empty()
@@ -76,19 +78,11 @@ pub(crate) fn probe_address(host: &dyn Host, interface: &str, address: Ipv4Addr)
     };
 
     // RealHost checks for probe completion before passing through the DAD output.
-    if output.stderr.is_empty() {
-        let responses = summary_count(&output.stdout, "Received ", "response(s)");
-        match (output.success, responses) {
-            (false, Some(1..)) => {
-                return ProbeOutcome::Replied {
-                    mac: reply_mac(&output.stdout, &address),
-                };
-            }
-            (true, Some(0)) if summary_count(&output.stdout, "Sent ", "probes") == Some(1) => {
-                return ProbeOutcome::NoReply;
-            }
-            _ => {}
-        }
+    if output.stderr.is_empty()
+        && let Some(outcome) =
+            classify_transcript(&output.stdout, output.success, interface, &address)
+    {
+        return outcome;
     }
     ProbeOutcome::Error {
         kind: ProbeError::Inconclusive {
@@ -97,39 +91,53 @@ pub(crate) fn probe_address(host: &dyn Host, interface: &str, address: Ipv4Addr)
     }
 }
 
-fn summary_count(stdout: &str, prefix: &str, unit: &str) -> Option<u32> {
-    stdout.lines().find_map(|line| {
-        let (count, rest) = line.strip_prefix(prefix)?.split_once(' ')?;
-        (rest.split_whitespace().next()? == unit)
-            .then(|| count.parse().ok())
-            .flatten()
-    })
+fn classify_transcript(
+    stdout: &str,
+    success: bool,
+    interface: &str,
+    address: &str,
+) -> Option<ProbeOutcome> {
+    // With the fixed Debian iputils DAD arguments, at most one packet is
+    // sent and the probe finishes on the first answer or the receive timer.
+    let (header, body) = stdout.strip_suffix('\n')?.split_once('\n')?;
+    if header != format!("ARPING {address} from 0.0.0.0 {interface}") {
+        return None;
+    }
+
+    let (body, received) = body.rsplit_once('\n')?;
+    match (success, received) {
+        (true, "Received 0 response(s)") if body == SENT_ONE => Some(ProbeOutcome::NoReply),
+        (false, "Received 1 response(s)") => {
+            let (reply, sent) = body.split_once('\n')?;
+            if !matches!(sent, SENT_ONE | SENT_NONE) {
+                return None;
+            }
+            reply_outcome(reply, address)
+        }
+        _ => None,
+    }
 }
 
-fn reply_mac(stdout: &str, address: &str) -> Option<String> {
-    stdout.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let (delivery, kind, from, sender, mac) = (
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-        );
-        if !matches!(delivery, "Unicast" | "Broadcast")
-            || !matches!(kind, "reply" | "request")
-            || from != "from"
-            || sender != address
-        {
-            return None;
-        }
-        let mac = mac.strip_prefix('[')?.strip_suffix(']')?;
-        (mac.len() == 17
-            && mac.split(':').all(|octet| {
-                octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }))
-        .then(|| mac.to_ascii_lowercase())
-    })
+fn reply_outcome(reply: &str, address: &str) -> Option<ProbeOutcome> {
+    let mut fields = reply.split_whitespace();
+    if !matches!(fields.next()?, "Unicast" | "Broadcast")
+        || !matches!(fields.next()?, "reply" | "request")
+        || fields.next()? != "from"
+        || fields.next()? != address
+    {
+        return None;
+    }
+    let mac = fields.next().and_then(parse_mac);
+    Some(ProbeOutcome::Replied { mac })
+}
+
+fn parse_mac(field: &str) -> Option<String> {
+    let mac = field.strip_prefix('[')?.strip_suffix(']')?;
+    (mac.len() == 17
+        && mac
+            .split(':')
+            .all(|octet| octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    .then(|| mac.to_ascii_lowercase())
 }
 
 #[cfg(test)]
