@@ -42,6 +42,7 @@ struct MutatingCall {
 #[derive(Debug, Clone, Default)]
 struct FakeProxmox {
     vms: Arc<Mutex<Vec<VmSummary>>>,
+    zones: Vec<Zone>,
     calls: Arc<Mutex<Vec<String>>>,
     mutating: Arc<Mutex<Vec<MutatingCall>>>,
 }
@@ -104,6 +105,10 @@ impl ProxmoxSource for FakeProxmox {
             .expect("fake lock")
             .push("list_vms".into());
         Ok(self.vms.lock().expect("fake lock").clone())
+    }
+
+    async fn list_zones(&self) -> Result<Vec<Zone>> {
+        Ok(self.zones.clone())
     }
 }
 
@@ -423,5 +428,109 @@ async fn extra_drift_is_report_only() {
     // Proxmox source records no mutating calls.
     assert_eq!(audit_count(&pool).await, before, "audit log unchanged");
     assert!(repaired_rows(&pool).await.is_empty());
+    assert!(fake.mutating_calls().is_empty());
+}
+
+#[tokio::test]
+async fn reports_zone_drift_without_flagging_zones_in_sync_or_in_flight() {
+    let Some((_test, pool)) = test_db().await else {
+        return;
+    };
+    let project: Uuid =
+        sqlx::query_scalar("insert into projects (name) values ('test-project') returning id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut resource_ids = Vec::new();
+    for (name, zone, vni, ready, deleting) in [
+        ("matching", "nxmatch", 1001, true, false),
+        ("missing", "nxmiss", 1002, true, false),
+        ("changed", "nxchange", 1003, true, false),
+        ("new", "nxnew", 1004, false, false),
+        ("deleting", "nxdelete", 1005, true, true),
+        ("primary", "nxprim", 1006, true, false),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "with resource as (
+                 insert into resources (project_id, kind, name, status, deleting_at)
+                 values ($1, 'vpc', $2, $5, case when $6 then now() end) returning id
+             )
+             insert into vpcs (id, sdn_zone, vrf_vni)
+             select id, $3, $4 from resource returning id",
+        )
+        .bind(project)
+        .bind(name)
+        .bind(zone)
+        .bind(vni)
+        .bind(json!({ "ready": ready }))
+        .bind(deleting)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        resource_ids.push(id);
+    }
+    let zone_spec = |id, vrf_vxlan| ZoneSpec {
+        id,
+        controller: "evpn1".into(),
+        vrf_vxlan,
+        exit_nodes: vec!["node-1".into(), "node-2".into()],
+        exit_node_primary: Some("node-1".into()),
+        nodes: vec![],
+    };
+    let fake = FakeProxmox {
+        zones: serde_json::from_value(json!([
+            {"zone": "nxmatch", "type": "evpn", "vrf-vxlan": "1001", "controller": "evpn1",
+             "exitnodes": "node-2,node-1", "exitnodes-primary": "node-1"},
+            {"zone": "nxchange", "type": "simple", "vrf-vxlan": 1999, "controller": "other",
+             "exitnodes": "node-2", "exitnodes-primary": "node-2", "nodes": "node-2"},
+            {"zone": "nxdelete", "type": "evpn"},
+            {"zone": "nxprim", "type": "evpn", "vrf-vxlan": 1006, "controller": "evpn1",
+             "exitnodes": "node-1,node-2", "exitnodes-primary": "node-2"},
+            {"zone": "nxextra", "type": "evpn"},
+        ]))
+        .unwrap(),
+        ..FakeProxmox::new()
+    };
+
+    assert_eq!(zones::detect(&pool, &fake, zone_spec).await.unwrap(), 4);
+    let rows: Vec<(Option<Uuid>, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
+        "select target_id, project_id, detail from audit_log
+         where action = 'drift.detected' and target_kind = 'sdn_zone'
+         order by detail->>'drift_kind', detail->>'zone_id'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                Some(resource_ids[2]),
+                Some(project),
+                json!({
+                    "drift_kind": "changed", "zone_id": "nxchange",
+                    "differing_fields": ["type", "vrf-vxlan", "controller", "exitnodes", "exitnodes-primary", "nodes"],
+                })
+            ),
+            (
+                Some(resource_ids[5]),
+                Some(project),
+                json!({"drift_kind": "changed", "zone_id": "nxprim", "differing_fields": ["exitnodes-primary"]}),
+            ),
+            (
+                None,
+                None,
+                json!({"drift_kind": "extra", "zone_id": "nxextra", "differing_fields": []})
+            ),
+            (
+                Some(resource_ids[1]),
+                Some(project),
+                json!({
+                    "drift_kind": "missing", "zone_id": "nxmiss", "differing_fields": [],
+                })
+            ),
+        ]
+    );
+    assert_eq!(repair_once(&pool, &fake).await.unwrap(), 0);
     assert!(fake.mutating_calls().is_empty());
 }

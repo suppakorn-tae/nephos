@@ -308,6 +308,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     tokio::spawn(run_drift_detector(
         pool.clone(),
         drift_source,
+        nephos_prov_vpc::zone_spec,
         DRIFT_INTERVAL,
     ));
     Ok(Engine::new(pool, registry, gate))

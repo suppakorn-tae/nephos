@@ -64,6 +64,12 @@ pub struct DriftFindingView {
     pub name: Option<String>,
     /// The name Proxmox reports, for `changed` findings.
     pub proxmox_name: Option<String>,
+    /// The Proxmox SDN zone ID, for zone findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
+    /// Proxmox configuration keys that differ for an SDN zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub differing_fields: Option<Vec<String>>,
     /// The Proxmox node, for `extra` findings.
     pub node: Option<String>,
     /// The project the finding belongs to, when known.
@@ -131,6 +137,13 @@ fn detail_kind(detail: &Option<Value>) -> String {
 
 /// Projects one `drift.detected` audit row into its report view.
 fn finding_of(entry: &AuditEntry) -> DriftFindingView {
+    let zone_id = (entry.target_kind.as_deref() == Some("sdn_zone"))
+        .then(|| detail_str(&entry.detail, "zone_id"))
+        .flatten();
+    let differing_fields = zone_id
+        .as_ref()
+        .and_then(|_| entry.detail.as_ref()?.get("differing_fields"))
+        .and_then(|fields| serde_json::from_value(fields.clone()).ok());
     DriftFindingView {
         id: entry.id,
         at: entry.at,
@@ -138,6 +151,8 @@ fn finding_of(entry: &AuditEntry) -> DriftFindingView {
         vmid: detail_i64(&entry.detail, "vmid"),
         name: detail_str(&entry.detail, "name"),
         proxmox_name: detail_str(&entry.detail, "proxmox_name"),
+        zone_id,
+        differing_fields,
         node: detail_str(&entry.detail, "node"),
         project_id: entry.project_id,
     }

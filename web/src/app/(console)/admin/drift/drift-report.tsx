@@ -48,14 +48,14 @@ function findingColumns(): DataTableColumn<Finding>[] {
     {
       id: 'vmid',
       header: 'Proxmox ID',
-      cell: (row) => row.vmid ?? dash,
-      sortValue: (row) => row.vmid,
+      cell: (row) => row.zone_id ?? row.vmid ?? dash,
+      sortValue: (row) => row.zone_id ?? row.vmid,
     },
     {
       id: 'name',
-      header: 'Virtual Machine',
-      cell: (row) => optionalText(row.name),
-      sortValue: (row) => row.name ?? '',
+      header: 'Resource',
+      cell: (row) => (row.zone_id ? 'SDN zone' : optionalText(row.name)),
+      sortValue: (row) => (row.zone_id ? 'SDN zone' : row.name ?? ''),
       isRowHeader: true,
     },
     {
@@ -69,6 +69,11 @@ function findingColumns(): DataTableColumn<Finding>[] {
       header: 'Node',
       cell: (row) => optionalText(row.node),
       sortValue: (row) => row.node ?? '',
+    },
+    {
+      id: 'differing_fields',
+      header: 'Differing fields',
+      cell: (row) => row.differing_fields?.join(', ') || dash,
     },
     {
       id: 'project_id',

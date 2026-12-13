@@ -6,6 +6,7 @@ use nephos_core::ids::{ProjectId, ResourceId, UserId};
 use nephos_core::kinds::Kind;
 use nephos_core::resource::Resource;
 use pve_client::Zone;
+use pve_client::ZoneSpec;
 use std::result::Result as StdResult;
 use time::OffsetDateTime;
 
@@ -91,12 +92,15 @@ impl FakeSdn {
     }
 
     fn with_zone(self, id: &str, vrf_vxlan: Option<u32>) -> Self {
+        let spec = zone_spec(id.to_owned(), 1);
         self.zones.lock().unwrap().push(Zone {
-            id: id.to_owned(),
+            id: spec.id,
             kind: "evpn".to_owned(),
             vrf_vxlan,
-            controller: Some(EVPN_CONTROLLER.to_owned()),
-            exit_nodes: vec!["node-1".to_owned(), "node-2".to_owned()],
+            controller: Some(spec.controller),
+            exit_nodes: spec.exit_nodes,
+            exit_node_primary: spec.exit_node_primary,
+            nodes: spec.nodes,
         });
         self
     }
@@ -119,6 +123,8 @@ impl SdnClient for FakeSdn {
                 vrf_vxlan: Some(spec.vrf_vxlan),
                 controller: Some(spec.controller.clone()),
                 exit_nodes: spec.exit_nodes.clone(),
+                exit_node_primary: spec.exit_node_primary.clone(),
+                nodes: spec.nodes.clone(),
             });
             self.created.lock().unwrap().push(spec.id.clone());
             Ok(true)

@@ -2523,6 +2523,8 @@ export interface components {
              * @description When the detector recorded the finding (UTC, AD-11).
              */
             at: string;
+            /** @description Proxmox configuration keys that differ for an SDN zone. */
+            differing_fields?: string[] | null;
             /**
              * Format: int64
              * @description The audit row's id (grows with insertion order; the sort key).
@@ -2546,6 +2548,8 @@ export interface components {
              * @description The Virtual Machine's Proxmox id, when known.
              */
             vmid?: number | null;
+            /** @description The Proxmox SDN zone ID, for zone findings. */
+            zone_id?: string | null;
         };
         /**
          * @description One drift repair, as the audit log recorded it (`drift.repaired`).

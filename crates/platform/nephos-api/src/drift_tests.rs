@@ -151,7 +151,14 @@ async fn seed_drift_row(
             actor_name: "nephos-engine".into(),
             project_id,
             action: action.into(),
-            target_kind: Some("virtual_machine".into()),
+            target_kind: Some(
+                if detail.get("zone_id").is_some() {
+                    "sdn_zone"
+                } else {
+                    "virtual_machine"
+                }
+                .into(),
+            ),
             target_id,
             operation_id: None,
             outcome: Outcome::Ok,
@@ -245,6 +252,18 @@ async fn admin_sees_findings_and_repairs_newest_first() {
         json!({ "drift_kind": "extra", "vmid": 202, "name": "rogue-1", "node": "node-1" }),
     )
     .await;
+    seed_drift_row(
+        pool,
+        "drift.detected",
+        Some(project),
+        Some(target),
+        json!({
+            "drift_kind": "changed",
+            "zone_id": "nxvpc1",
+            "differing_fields": ["controller", "exitnodes-primary"],
+        }),
+    )
+    .await;
     // An unrelated audit row must never show up in the report.
     seed_drift_row(pool, "vm.create", Some(project), Some(target), json!({})).await;
 
@@ -253,18 +272,27 @@ async fn admin_sees_findings_and_repairs_newest_first() {
     let body = response.json();
 
     let findings = body["findings"].as_array().expect("findings array");
-    assert_eq!(findings.len(), 2, "only drift.detected rows: {}", body);
-    // Newest first: the `extra` finding was recorded last.
-    assert_eq!(findings[0]["kind"], "extra");
-    assert_eq!(findings[0]["vmid"], 202);
-    assert_eq!(findings[0]["name"], "rogue-1");
-    assert_eq!(findings[0]["node"], "node-1");
-    assert_eq!(findings[0]["project_id"], Value::Null);
-    assert_eq!(findings[1]["kind"], "missing");
-    assert_eq!(findings[1]["vmid"], 101);
-    assert_eq!(findings[1]["name"], "web-1");
-    assert_eq!(findings[1]["project_id"], project.to_string());
-    assert!(findings[0]["at"].as_str().is_some(), "the time is RFC 3339");
+    assert_eq!(findings.len(), 3, "only drift.detected rows: {}", body);
+    // Newest first: the `extra` finding was recorded before the zone.
+    assert_eq!(findings[1]["kind"], "extra");
+    assert_eq!(findings[1]["vmid"], 202);
+    assert_eq!(findings[1]["name"], "rogue-1");
+    assert_eq!(findings[1]["node"], "node-1");
+    assert_eq!(findings[1]["project_id"], Value::Null);
+    assert_eq!(findings[2]["kind"], "missing");
+    assert_eq!(findings[2]["vmid"], 101);
+    assert_eq!(findings[2]["name"], "web-1");
+    assert_eq!(findings[2]["project_id"], project.to_string());
+    assert!(findings[1]["at"].as_str().is_some(), "the time is RFC 3339");
+
+    assert_eq!(findings[0]["kind"], "changed");
+    assert_eq!(findings[0]["zone_id"], "nxvpc1");
+    assert_eq!(
+        findings[0]["differing_fields"],
+        json!(["controller", "exitnodes-primary"])
+    );
+    assert_eq!(findings[0]["vmid"], Value::Null);
+    assert_eq!(findings[0]["project_id"], project.to_string());
 
     let repairs = body["repairs"].as_array().expect("repairs array");
     assert_eq!(repairs.len(), 1, "only drift.repaired rows: {}", body);

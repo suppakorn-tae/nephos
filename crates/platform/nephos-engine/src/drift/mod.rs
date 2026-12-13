@@ -1,5 +1,5 @@
-//! Drift detection: a periodic read-only compare of Nephos-managed Proxmox
-//! VMs with the database. Findings are recorded in the audit log.
+//! Read-only drift detection for Nephos-managed Proxmox VMs and SDN zones.
+//! Findings are recorded in the audit log.
 //!
 //! ISO-01: the detector only ever reads the Nephos-managed set
 //! ([`ProxmoxSource::list_vms`], backed by [`PveClient::list_vms`]), which
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nephos_store::audit::{ActorKind, NewAuditEntry, Outcome, record};
-use pve_client::VmSummary;
+use pve_client::{VmSummary, Zone, ZoneSpec};
 use serde_json::json;
 use sqlx::PgPool;
 use tracing::warn;
@@ -51,6 +51,7 @@ impl DriftKind {
 /// report-only kinds never write.
 mod repair;
 pub use repair::{RepairRule, repair_once};
+mod zones;
 
 /// A VM as known to the database.
 #[derive(Debug, sqlx::FromRow)]
@@ -82,12 +83,18 @@ pub trait ProxmoxSource: Send + Sync {
     /// All Nephos-managed VMs in the pool (tagged, in-range VMID).
     /// Non-Nephos guests are never returned.
     async fn list_vms(&self) -> Result<Vec<VmSummary>>;
+    /// Zones whose IDs match the Nephos SDN ownership rule.
+    async fn list_zones(&self) -> Result<Vec<Zone>>;
 }
 
 #[async_trait]
 impl ProxmoxSource for pve_client::PveClient {
     async fn list_vms(&self) -> Result<Vec<VmSummary>> {
         self.list_vms().await.map_err(Error::Proxmox)
+    }
+
+    async fn list_zones(&self) -> Result<Vec<Zone>> {
+        self.list_zones().await.map_err(Error::Proxmox)
     }
 }
 
@@ -111,6 +118,7 @@ pub async fn drift_once(pool: &PgPool, source: &dyn ProxmoxSource) -> Result<u64
             None => {
                 record_finding(
                     pool,
+                    "virtual_machine",
                     Some(vm.project_id),
                     Some(vm.id),
                     json!({
@@ -126,6 +134,7 @@ pub async fn drift_once(pool: &PgPool, source: &dyn ProxmoxSource) -> Result<u64
                 if summary.name.as_deref() != Some(vm.name.as_str()) {
                     record_finding(
                         pool,
+                        "virtual_machine",
                         Some(vm.project_id),
                         Some(vm.id),
                         json!({
@@ -146,6 +155,7 @@ pub async fn drift_once(pool: &PgPool, source: &dyn ProxmoxSource) -> Result<u64
         if !db_vmids.contains(&(summary.vmid as i32)) {
             record_finding(
                 pool,
+                "virtual_machine",
                 None,
                 None,
                 json!({
@@ -180,6 +190,7 @@ async fn list_db_vms(pool: &PgPool) -> Result<Vec<DbVm>> {
 /// Records one drift finding as an audit row (`drift.detected`, system actor).
 async fn record_finding(
     pool: &PgPool,
+    target_kind: &str,
     project_id: Option<Uuid>,
     target_id: Option<Uuid>,
     detail: serde_json::Value,
@@ -192,7 +203,7 @@ async fn record_finding(
             actor_name: "nephos-engine".into(),
             project_id,
             action: "drift.detected".into(),
-            target_kind: Some("virtual_machine".into()),
+            target_kind: Some(target_kind.into()),
             target_id,
             operation_id: None,
             outcome: Outcome::Ok,
@@ -205,19 +216,31 @@ async fn record_finding(
     Ok(())
 }
 
-/// Runs [`drift_once`] every `interval` until the task is cancelled.
+/// Checks VM and SDN zone drift every `interval` until the task is cancelled.
 ///
 /// Infrastructure errors (Proxmox unreachable, audit write failure) are
 /// logged and the loop goes on; a pass never mutates anything.
-pub async fn run_drift_detector(pool: PgPool, source: Arc<dyn ProxmoxSource>, interval: Duration) {
+pub async fn run_drift_detector(
+    pool: PgPool,
+    source: Arc<dyn ProxmoxSource>,
+    zone_spec: fn(String, u32) -> ZoneSpec,
+    interval: Duration,
+) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        match drift_once(&pool, &*source).await {
-            Ok(n) if n > 0 => tracing::info!(findings = n, "drift pass recorded findings"),
-            Ok(_) => {}
-            Err(error) => warn!(%error, "drift detection failed"),
+        for (kind, result) in [
+            ("vm", drift_once(&pool, &*source).await),
+            ("sdn_zone", zones::detect(&pool, &*source, zone_spec).await),
+        ] {
+            match result {
+                Ok(n) if n > 0 => {
+                    tracing::info!(kind, findings = n, "drift pass recorded findings")
+                }
+                Ok(_) => {}
+                Err(error) => warn!(kind, %error, "drift detection failed"),
+            }
         }
     }
 }
