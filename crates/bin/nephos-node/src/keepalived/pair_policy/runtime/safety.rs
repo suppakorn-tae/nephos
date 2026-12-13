@@ -55,8 +55,15 @@ impl Runtime<'_> {
             // Old hooks must lose authorization before their guard can disappear.
             let previous_count = journal.targets.len();
             journal.targets.retain(|target| targets.contains(target));
-            if had_journal && journal.targets.len() != previous_count {
-                self.save(&journal)?;
+            if journal.targets.len() != previous_count {
+                if had_journal {
+                    self.save(&journal)?;
+                } else {
+                    // Recovery reads the topology file: persist the revocation
+                    // there before the guard disappears, so a failed apply
+                    // cannot leave stale authorization a later hook resurrects.
+                    Self::save_to(&self.topology_path(), &journal)?;
+                }
             }
             configure()
         })();

@@ -345,3 +345,80 @@ fn pair_lock_is_private_on_creation_and_upgrade() {
         0o600
     );
 }
+
+#[test]
+fn detached_pair_stays_withdrawn_when_a_journalless_apply_fails() {
+    for corrupt in [false, true] {
+        let lab = Lab::new();
+        let plane = nat_plane(&lab);
+        let path = lab.dir.path().join("desired.json");
+        lab.hold_vips(&["10.10.40.101", "10.10.40.102"]);
+        fs::write(&path, serde_json::to_vec(&config()).unwrap()).unwrap();
+        assert!(
+            crate::apply_file::run(&path, &plane)
+                .unwrap()
+                .errors
+                .is_empty()
+        );
+        assert_ingress(&lab, "172.16.4.11", true);
+        // The journal is lost, so the topology file is the recovery
+        // authorization the next hook reads.
+        if corrupt {
+            fs::write(journal(&lab), br#"{"installed":["#).unwrap();
+        } else {
+            fs::remove_file(journal(&lab)).unwrap();
+        }
+        // Detach the first pair while its VIP is still held, and change the
+        // keepalived instances so the Keepalived section must run its config
+        // test after the NAT guard is replaced.
+        let mut config = config();
+        config.nat_rules.remove(0);
+        config.keepalived_instances[0].priority -= 1;
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        lab.host.0.lock().unwrap().fail_config_test = true;
+        lab.operations();
+        let failed = crate::apply_file::run(&path, &plane).unwrap();
+        assert_eq!(failed.errors.len(), 1);
+        assert_eq!(failed.errors[0].0, ConfigSection::Keepalived);
+        assert!(
+            failed.errors[0]
+                .1
+                .to_string()
+                .contains("config test rejected")
+        );
+        assert!(failed.changed.contains(&ConfigSection::NatRules));
+        let ops = lab.operations();
+        let withdraw = ops
+            .iter()
+            .position(|op| op.starts_with("rule del pref 800"))
+            .unwrap();
+        let replace = ops.iter().position(|op| op == "nft replace").unwrap();
+        assert!(withdraw < replace, "{ops:?}");
+        assert_ingress(&lab, "172.16.4.11", false);
+        assert_ingress(&lab, "172.16.4.12", true);
+        // A later MASTER hook must not resurrect the detached pair from the
+        // old authorization: the nftables guard is gone, so reinstalling the
+        // ingress would route traffic into the VRF unguarded.
+        lab.operations();
+        lab.event("pool-a", "MASTER").unwrap();
+        assert!(lab.operations().is_empty(), "the hook stays a no-op");
+        assert_ingress(&lab, "172.16.4.11", false);
+        assert_ingress(&lab, "172.16.4.12", true);
+        assert_eq!(
+            fs::read_to_string(lab.dir.path().join("vrrp").join("pool-a")).unwrap(),
+            "MASTER"
+        );
+        // Re-running the failed cycle and the hook changes nothing.
+        let retry = crate::apply_file::run(&path, &plane).unwrap();
+        assert_eq!(retry.errors.len(), 1);
+        assert!(
+            retry.errors[0]
+                .1
+                .to_string()
+                .contains("config test rejected")
+        );
+        lab.event("pool-a", "MASTER").unwrap();
+        assert_ingress(&lab, "172.16.4.11", false);
+        assert_ingress(&lab, "172.16.4.12", true);
+    }
+}
