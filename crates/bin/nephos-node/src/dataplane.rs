@@ -30,6 +30,9 @@ pub enum DataPlaneError {
     /// A host command could not be run or exited unsuccessfully.
     #[error(transparent)]
     Host(#[from] crate::host::HostError),
+    /// A 1:1 NAT pair could not be bound to the host's routing topology.
+    #[error(transparent)]
+    NatPair(#[from] crate::egress::PairError),
     /// Invalid VPC firewall input.
     #[error(transparent)]
     FirewallConfig(#[from] nephos_proto::ProtocolError),

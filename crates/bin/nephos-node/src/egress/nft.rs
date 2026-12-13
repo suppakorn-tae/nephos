@@ -1,7 +1,10 @@
 //! Renders the `nat_rules` egress section into the `inet nephos` nftables table
 //! that `docs/egress-reference.md` proved on the lab, as one `nft -f` file.
 
-use nephos_proto::{EgressSnat, NatRule};
+use nephos_proto::{EgressSnat, NatRule, OneToOneNat};
+
+use super::pairs::{self, Pair, PairError, RETURN_MARK};
+use crate::host::Host;
 
 /// The private ranges the guard blocks for every egress VPC — "everything else
 /// private stays blocked" (`docs/egress-reference.md`). The order is the
@@ -20,8 +23,8 @@ fn guarded_set() -> String {
 }
 
 /// The whole `table inet nephos` for these rules, as one `nft -f` file that
-/// first deletes and re-creates the table (atomic replace). `OneToOne` rules
-/// are ignored here (phase 2, #58).
+/// first deletes and re-creates the table (atomic replace). Pair topology
+/// is resolved before any rules are emitted.
 ///
 /// The text follows `docs/egress-reference.md` (step 3, proven on the lab in
 /// runs 3+4) exactly:
@@ -43,14 +46,15 @@ fn guarded_set() -> String {
 ///   so a panel that does not send it decodes as `""`) gets no `iifname` rule:
 ///   `iifname ""` could never match, and the source-address backstop still
 ///   guards.
-/// - No conntrack zones: the reference documents them as not needed on the lab
-///   (R-01; revisit on real hosts running several VRFs per node).
-pub fn render_nft(rules: &[NatRule]) -> String {
+/// - Only 1:1 NAT flows use conntrack zones. Their guards require the
+///   routing realm installed by the pair policy (#894).
+pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairError> {
+    let pairs = pairs::resolve(rules, host)?;
     let mut snats: Vec<&EgressSnat> = rules
         .iter()
         .filter_map(|rule| match rule {
             NatRule::EgressSnat(snat) => Some(snat),
-            NatRule::OneToOne(_) => None, // phase 2, #58
+            NatRule::OneToOne(_) => None,
         })
         .collect();
     // Deterministic order: the same input always renders the same text.
@@ -60,8 +64,32 @@ pub fn render_nft(rules: &[NatRule]) -> String {
     let mut out = String::new();
     out.push_str("destroy table inet nephos\n");
     out.push_str("table inet nephos {\n");
+    pair_chain(
+        &mut out,
+        &pairs,
+        "zone",
+        "filter hook prerouting priority -300",
+        zone,
+    );
+    pair_chain(
+        &mut out,
+        &pairs,
+        "pre",
+        "nat hook prerouting priority -100",
+        pre,
+    );
+    pair_chain(
+        &mut out,
+        &pairs,
+        "local_guard",
+        "filter hook input priority 0",
+        local_guard,
+    );
     out.push_str("    chain guard {\n");
     out.push_str("        type filter hook forward priority 0;\n");
+    for pair in &pairs {
+        out.push_str(&guard(pair));
+    }
     for snat in &snats {
         out.push_str(&format!("        ip daddr {}/24 accept\n", snat.subnet));
         if !snat.vrf_device.is_empty() {
@@ -78,6 +106,18 @@ pub fn render_nft(rules: &[NatRule]) -> String {
     out.push_str("    }\n");
     out.push_str("    chain post {\n");
     out.push_str("        type nat hook postrouting priority 100;\n");
+    for pair in &pairs {
+        let OneToOneNat {
+            public_address,
+            private_address,
+            public_interface,
+            vrf_id,
+            ..
+        } = pair.rule;
+        out.push_str(&format!(
+            "        ip saddr {private_address} oifname {public_interface:?} ct zone {vrf_id} counter snat ip to {public_address}\n"
+        ));
+    }
     for snat in &snats {
         out.push_str(&format!(
             "        ip saddr {}/24 oifname {:?} counter snat to {}\n",
@@ -85,6 +125,120 @@ pub fn render_nft(rules: &[NatRule]) -> String {
         ));
     }
     out.push_str("    }\n");
+    pair_chain(
+        &mut out,
+        &pairs,
+        "vip_guard",
+        "filter hook postrouting priority 101",
+        vip_guard,
+    );
     out.push_str("}\n");
-    out
+    Ok(out)
+}
+
+fn pair_chain(
+    out: &mut String,
+    pairs: &[Pair<'_>],
+    name: &str,
+    hook: &str,
+    rules: fn(&Pair<'_>) -> String,
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    out.push_str(&format!("    chain {name} {{\n        type {hook};\n"));
+    for pair in pairs {
+        out.push_str(&rules(pair));
+    }
+    out.push_str("    }\n");
+}
+
+fn zone(pair: &Pair<'_>) -> String {
+    let OneToOneNat {
+        public_address,
+        private_address,
+        public_interface,
+        vrf_id,
+        ..
+    } = pair.rule;
+    let ingress = names(pair.bridges.iter().map(String::as_str));
+    format!(
+        "        ip daddr {public_address} iifname != {public_interface:?} counter drop
+        iifname {public_interface:?} ip daddr {public_address} fib daddr . iif type != local counter drop
+        iifname {public_interface:?} ip daddr {public_address} ct zone set {vrf_id}
+        iifname {ingress} ip saddr {private_address} meta mark set meta mark | {RETURN_MARK}
+        iifname {ingress} ip saddr {private_address} fib daddr . mark oifname {public_interface:?} ct zone set {vrf_id}
+"
+    )
+}
+
+fn pre(pair: &Pair<'_>) -> String {
+    let OneToOneNat {
+        public_address,
+        private_address,
+        public_interface,
+        vrf_id,
+        ..
+    } = pair.rule;
+    format!(
+        "        iifname {public_interface:?} ip daddr {public_address} ct zone {vrf_id} counter dnat ip to {private_address}\n"
+    )
+}
+
+fn local_guard(pair: &Pair<'_>) -> String {
+    let OneToOneNat {
+        public_address,
+        private_address,
+        public_interface,
+        ..
+    } = pair.rule;
+    format!(
+        "        iifname {public_interface:?} ip daddr {{ {public_address}, {private_address} }} counter drop\n"
+    )
+}
+
+fn guard(pair: &Pair<'_>) -> String {
+    let OneToOneNat {
+        private_address,
+        public_interface,
+        vrf_id,
+        ..
+    } = pair.rule;
+    let vrf = &pair.vrf;
+    let bridges = names(pair.bridges.iter().map(String::as_str));
+    let allowed = names(
+        pair.bridges
+            .iter()
+            .chain([public_interface, vrf])
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+    );
+    format!(
+        "        iifname {public_interface:?} ip daddr {private_address} ct zone {vrf_id} oifname {bridges} rt classid & 0x0000ffff == {vrf_id} counter accept
+        iifname {public_interface:?} ip daddr {private_address} counter drop
+        oifname {public_interface:?} ip saddr {private_address} rt classid & 0x0000ffff != {vrf_id} counter drop
+        oifname {public_interface:?} ip saddr {private_address} ct state invalid,untracked counter drop
+        oifname {public_interface:?} ip saddr {private_address} ct zone != {vrf_id} counter drop
+        iifname {vrf:?} oifname {public_interface:?} ip saddr {private_address} ct zone {vrf_id} ct direction reply ct status dnat counter accept
+        iifname {vrf:?} ip saddr {private_address} ct zone {vrf_id} ct direction reply ct status dnat counter drop
+        iifname {vrf:?} ip saddr {private_address} oifname != {allowed} counter drop
+"
+    )
+}
+
+fn vip_guard(pair: &Pair<'_>) -> String {
+    let OneToOneNat {
+        public_address,
+        public_interface,
+        vrf_id,
+        ..
+    } = pair.rule;
+    format!(
+        "        oifname {public_interface:?} ip saddr {public_address} ct zone {vrf_id} fib saddr . oif type != local counter drop\n"
+    )
+}
+
+fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let quoted: Vec<_> = names.into_iter().map(|name| format!("{name:?}")).collect();
+    format!("{{ {} }}", quoted.join(", "))
 }

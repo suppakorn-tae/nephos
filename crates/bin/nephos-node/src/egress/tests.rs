@@ -5,13 +5,16 @@
 //! route or rule on the machine is touched.
 
 use nephos_core::ResourceId;
-use nephos_proto::{ConfigSection, EgressSnat, NatRule, OneToOneNat, VPC_MTU, VrfEgressRoute};
+use nephos_proto::{ConfigSection, EgressSnat, NatRule, VPC_MTU, VrfEgressRoute};
 
 use super::nft::{GUARDED, render_nft};
 use super::plane::EgressPlane;
 use super::routes::{RoutePlane, del_from_line, is_agent_owned};
 use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, HostCall, HostError, Output};
+
+#[path = "tests_pairs.rs"]
+mod pairs;
 
 /// The reference's proven values (docs/egress-reference.md): the egress
 /// router, the shared egress address and the egress device of the lab VRF
@@ -325,16 +328,8 @@ fn snat(
     })
 }
 
-fn one_to_one() -> NatRule {
-    NatRule::OneToOne(OneToOneNat {
-        ip_id: ResourceId::new(),
-        vm_id: ResourceId::new(),
-        vpc_id: ResourceId::new(),
-        public_address: "10.10.40.101".parse().unwrap(),
-        private_address: "172.16.7.5".parse().unwrap(),
-        vrf_id: 1003,
-        public_interface: "vmbr0.40".to_owned(),
-    })
+fn render_subnets(rules: &[NatRule]) -> String {
+    render_nft(rules, &FakeHost::new([])).unwrap()
 }
 
 #[test]
@@ -343,7 +338,7 @@ fn empty_rules_render_an_empty_table() {
     // rules are valid nft — same shape as `/etc/nftables.conf`), so applying an
     // empty `nat_rules` clears any previous egress state instead of leaving it.
     assert_eq!(
-        render_nft(&[]),
+        render_subnets(&[]),
         "destroy table inet nephos
 table inet nephos {
     chain guard {
@@ -359,7 +354,7 @@ table inet nephos {
 
 #[test]
 fn one_subnet_matches_the_reference() {
-    let rendered = render_nft(&[lab_snat()]);
+    let rendered = render_subnets(&[lab_snat()]);
     let fixture = include_str!("fixtures/one_subnet.nft");
     // The file first destroys the table (the spec: "first deletes and re-creates
     // the table"); everything after that line is the reference's step-3 block,
@@ -392,7 +387,7 @@ fn two_vpcs_sorted_and_stable() {
     let rules = vec![second, first.clone(), third.clone()];
 
     // Sorted by (vrf_id, subnet): 1001/172.16.3.0, 1001/172.16.4.0, 1002/172.16.5.0.
-    let text = render_nft(&rules);
+    let text = render_subnets(&rules);
     let positions = ["172.16.3.0", "172.16.4.0", "172.16.5.0"]
         .map(|subnet| text.find(subnet).expect("subnet missing from the text"));
     assert!(
@@ -403,21 +398,10 @@ fn two_vpcs_sorted_and_stable() {
     // The same rules in any other input order render the same text.
     let mut reversed = rules.clone();
     reversed.reverse();
-    assert_eq!(text, render_nft(&reversed));
+    assert_eq!(text, render_subnets(&reversed));
     let mut rotated = rules.clone();
     rotated.rotate_left(1);
-    assert_eq!(text, render_nft(&rotated));
-}
-
-#[test]
-fn one_to_one_rules_are_ignored() {
-    // Alone, a OneToOne rule renders nothing but the empty table (phase 2, #58).
-    assert_eq!(render_nft(&[one_to_one()]), render_nft(&[]));
-    // Mixed in, it leaves the egress rendering untouched — in either position.
-    let egress = lab_snat();
-    let alone = render_nft(std::slice::from_ref(&egress));
-    assert_eq!(render_nft(&[one_to_one(), egress.clone()]), alone);
-    assert_eq!(render_nft(&[egress, one_to_one()]), alone);
+    assert_eq!(text, render_subnets(&rotated));
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +462,7 @@ fn forwarding_on() -> Result<Output, HostError> {
 #[test]
 fn apply_checks_then_loads_then_stores() {
     let rules = vec![lab_snat()];
-    let text = render_nft(&rules);
+    let text = render_subnets(&rules);
     let rendered = serde_json::to_string_pretty(&rules).unwrap();
     let (plane, dir) = nat_plane(None, [forwarding_on(), Ok(ok("")), Ok(ok(""))]);
     plane
@@ -539,7 +523,7 @@ fn a_failing_forwarding_step_loads_nothing() {
 /// still loads and clears any previous egress state.
 #[test]
 fn empty_rules_do_not_touch_forwarding() {
-    let empty = render_nft(&[]);
+    let empty = render_subnets(&[]);
     let (plane, _dir) = nat_plane(None, [Ok(ok("")), Ok(ok(""))]);
     plane
         .apply(ConfigSection::NatRules, "[]", &empty_config())
@@ -560,7 +544,7 @@ fn empty_rules_do_not_touch_forwarding() {
 #[test]
 fn a_failing_check_loads_nothing_and_stores_nothing() {
     let rules = vec![lab_snat()];
-    let text = render_nft(&rules);
+    let text = render_subnets(&rules);
     let rendered = serde_json::to_string_pretty(&rules).unwrap();
     let failed = || -> Result<Output, HostError> {
         Err(HostError::Failed {

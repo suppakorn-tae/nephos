@@ -68,7 +68,19 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
             &["list", "table", "inet", "nephos"],
             None,
         ) {
-            Ok(_) => Ok(Some(text)),
+            Ok(output) => {
+                // Older agents stored OneToOne entries while loading only
+                // subnet SNAT. Re-render those snapshots on upgrade.
+                let wants_pairs = config
+                    .nat_rules
+                    .iter()
+                    .any(|rule| matches!(rule, NatRule::OneToOne(_)));
+                let has_pairs = output
+                    .stdout
+                    .lines()
+                    .any(|line| line.trim() == "chain zone {");
+                Ok((wants_pairs == has_pairs).then_some(text))
+            }
             Err(error) => {
                 warn!(%error, "cannot list the nephos nftables table; counting it as not in place");
                 Ok(None)
@@ -84,6 +96,7 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
     ) -> Result<(), DataPlaneError> {
         if section == ConfigSection::NatRules {
             let rules = parse(rendered)?;
+            let text = render_nft(&rules, &self.host)?;
             // The node must forward for any egress to work, and Debian guests
             // ship with `net.ipv4.ip_forward` off: the reference's step 1 is
             // `sysctl -w net.ipv4.ip_forward=1` (docs/egress-reference.md), and
@@ -93,11 +106,7 @@ impl<D: DataPlane, H: Host> DataPlane for EgressPlane<D, H> {
             if !rules.is_empty() {
                 run_ok(&self.host, "sysctl", &["-w", "net.ipv4.ip_forward=1"], None)?;
             }
-            // The rendered text is the whole `nft -f` file (#272, proven on
-            // the lab): this plane runs it, it does not re-render. The `-`
-            // argument makes `nft` read the ruleset from stdin, so the text
-            // never travels on the command line.
-            let text = render_nft(&rules);
+            // The `-` argument makes nft read the batch from stdin.
             // Check before load: `nft -c` parses the file without touching
             // the kernel, so a bad ruleset fails here and the host keeps
             // running the previous one.
