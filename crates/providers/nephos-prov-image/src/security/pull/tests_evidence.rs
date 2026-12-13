@@ -281,6 +281,76 @@ async fn configure_feed(pool: &sqlx::PgPool) {
     .unwrap();
 }
 
+#[tokio::test]
+async fn malformed_package_name_in_another_release_rejects_the_whole_snapshot() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_current_build(pool, "upstream-ubuntu").await;
+    seed_current_build(pool, "z-upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let mut feed = recorded_feed();
+    let mut invalid = feed["releases"][0].clone();
+    invalid["source"] = json!("z-upstream-ubuntu");
+    feed["releases"].as_array_mut().unwrap().push(invalid);
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+
+    for name in ["openssl!", "openssl:amd64!"] {
+        feed["releases"][1]["builds"][1]["manifest"] =
+            json!(format!("{name}\t3.0.13-0ubuntu3.3\n"));
+        let error = pass(&pull, &feed, || true).await.unwrap_err();
+        assert!(error.to_string().contains("candidate package manifest"));
+        assert_eq!(image.state(|state| state.downloads), 0);
+    }
+}
+
+#[tokio::test]
+async fn malformed_advisories_for_unmatched_releases_reject_the_whole_snapshot() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+
+    for unmatched in [
+        json!({
+            "source": "example-ubuntu", "distro": "ubuntu", "release": "22.04",
+            "advisories": [{
+                "id": "USN-7001-1",
+                "affected": [{
+                    "package": {"name": "openssl", "ecosystem": "Ubuntu:22.04:LTS"},
+                    "ranges": [{"events": [{"fixed": "invalid"}]}]
+                }]
+            }],
+            "builds": []
+        }),
+        json!({
+            "source": "example-debian", "distro": "debian", "release": "13",
+            "advisories": {
+                "openssl": {
+                    "CVE-2026-1234": {
+                        "releases": {"trixie": {"fixed_version": "invalid"}}
+                    }
+                }
+            },
+            "builds": []
+        }),
+    ] {
+        let mut feed = recorded_feed();
+        feed["releases"].as_array_mut().unwrap().push(unmatched);
+        let error = pass(&pull, &feed, || true).await.unwrap_err();
+        assert!(matches!(error, job::Error::Evidence(_)));
+        assert_eq!(image.state(|state| state.downloads), 0);
+    }
+}
+
 async fn pass(
     pull: &SecurityPull<'_>,
     feed: &Value,
@@ -470,6 +540,107 @@ async fn losing_quorum_during_download_defers_template_creation_until_recovery()
         image.state(|state| (state.downloads, state.creates)),
         (1, 1)
     );
+}
+
+#[tokio::test]
+async fn losing_quorum_during_vm_lookup_prevents_template_writes() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (release, _) = seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+    let feed = recorded_feed();
+
+    pass(&pull, &feed, || image.state(|state| state.vm_lookups == 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        image.state(|state| (state.downloads, state.vm_lookups, state.creates)),
+        (1, 1, 0)
+    );
+    assert!(image.state(|state| state.vms.is_empty()));
+    assert!(guest.state(|state| state.calls.is_empty()));
+
+    // The next lookup finds a tagged VM, as after a crash before mark_created.
+    let vmid: i32 = sqlx::query_scalar(
+        "select template_vmid from image_builds where release_id = $1 and reason = 'security'",
+    )
+    .bind(release)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let vmid = u32::try_from(vmid).unwrap();
+    image.state(|state| state.vms.insert(vmid, false));
+    pass(&pull, &feed, || image.state(|state| state.vm_lookups == 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        image.state(|state| (state.vm_lookups, state.creates, state.vms[&vmid])),
+        (2, 0, false)
+    );
+    assert!(guest.state(|state| state.calls.is_empty()));
+
+    pass(&pull, &feed, || true).await.unwrap();
+    assert_eq!(
+        image.state(|state| (state.downloads, state.creates, state.vms[&vmid])),
+        (1, 0, true)
+    );
+}
+
+#[tokio::test]
+async fn tested_plan_is_published_when_the_next_snapshot_omits_the_release() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let (release, _) = seed_current_build(pool, "upstream-ubuntu").await;
+    configure_feed(pool).await;
+    let feed = recorded_feed();
+    let parsed = evidence::Feed::parse(feed.to_string().as_bytes()).unwrap();
+    let targets = store::security_targets(pool).await.unwrap();
+    let release_evidence = parsed.for_target(&targets[0]).unwrap().unwrap();
+    let candidate = release_evidence
+        .candidate(release, "20261201", None)
+        .unwrap()
+        .unwrap();
+    let (build, pending) =
+        store::reserve_build(pool, release, &candidate, &[&release_evidence.issues[0]])
+            .await
+            .unwrap();
+    assert!(pending);
+    sqlx::query("update image_builds set tested_at = now(), packages = '[]' where id = $1")
+        .bind(build)
+        .execute(pool)
+        .await
+        .unwrap();
+    let image = ImageFake::default();
+    let guest = FakeGuest::default();
+    let pull = SecurityPull::new(pool, &image, &guest, pull_config());
+
+    let missing = json!({"version": 1, "releases": []});
+    let invalid = json!({"version": 0, "releases": []});
+    assert!(pass(&pull, &invalid, || true).await.is_err());
+    assert!(store::pending_build(pool, release).await.unwrap().is_some());
+    pass(&pull, &missing, || true).await.unwrap();
+    let fixes: Vec<String> =
+        sqlx::query_scalar("select issue_id from image_build_fixes where build_id = $1")
+            .bind(build)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(fixes, ["USN-7001-1"]);
+    assert!(store::pending_build(pool, release).await.unwrap().is_none());
+    let current = store::current_build(pool, release).await.unwrap().unwrap();
+    assert_eq!(current.serial, candidate.serial);
+    assert_eq!(
+        image.state(|state| (state.downloads, state.creates)),
+        (0, 0)
+    );
+    assert!(guest.state(|state| state.calls.is_empty()));
 }
 
 #[tokio::test]

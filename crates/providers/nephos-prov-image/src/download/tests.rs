@@ -26,6 +26,7 @@ pub(crate) struct State {
     pub vms: std::collections::BTreeMap<u32, bool>,
     pub downloads: u32,
     pub creates: u32,
+    pub vm_lookups: u32,
     /// VMID -> the create token in its description, until it is tagged.
     pub untagged: std::collections::BTreeMap<u32, uuid::Uuid>,
     /// Stop after the create task, as if the process died before tagging.
@@ -77,7 +78,11 @@ impl ImageOps for Fake {
     }
 
     async fn nephos_vm_exists(&self, vmid: u32) -> OpsResult<bool> {
-        Ok(self.state(|s| s.vms.contains_key(&vmid) && !s.untagged.contains_key(&vmid)))
+        tokio::task::yield_now().await;
+        Ok(self.state(|s| {
+            s.vm_lookups += 1;
+            s.vms.contains_key(&vmid) && !s.untagged.contains_key(&vmid)
+        }))
     }
 
     async fn finish_create(&self, vmid: u32, token: uuid::Uuid) -> OpsResult<()> {

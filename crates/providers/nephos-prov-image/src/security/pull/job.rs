@@ -143,17 +143,20 @@ async fn prepare_target(
     target: &store::Target,
 ) -> Result<Work, Error> {
     let evidence = match feed.for_target(target) {
-        Ok(Some(evidence)) => evidence,
+        Ok(Some(evidence)) => Some(evidence),
         Ok(None) => return Ok(Work::UnsupportedManifest),
-        Err(evidence::Error::MissingRelease) => return Ok(Work::MissingRelease),
+        Err(evidence::Error::MissingRelease) => None,
         Err(error) => return Err(error.into()),
     };
     let pending = match store::pending_build(pull.pool, target.release_id).await? {
-        // A newer snapshot can drop the serial once its test boot finishes.
+        // A newer snapshot can drop the serial or release after test boot.
         Some(build) if build.filename.is_some() && build.tested => {
             return Ok(Work::RecordFixes(build));
         }
         pending => pending,
+    };
+    let Some(evidence) = evidence else {
+        return Ok(Work::MissingRelease);
     };
     let current = store::current_build(pull.pool, target.release_id).await?;
     if current.is_none()

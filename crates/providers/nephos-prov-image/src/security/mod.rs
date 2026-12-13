@@ -18,6 +18,7 @@ mod model;
 pub mod pull;
 mod rocky;
 mod ubuntu;
+mod validation;
 mod version;
 
 pub use check::open_major_issues;

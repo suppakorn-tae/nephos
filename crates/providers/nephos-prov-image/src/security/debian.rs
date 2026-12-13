@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use super::model::{SecurityIssue, Severity};
+use super::validation::{deb_package_name, deb_version, token};
+
+type RawTracker = BTreeMap<String, BTreeMap<String, RawRecord>>;
 
 /// Why parsing the Debian security tracker failed.
 #[derive(Debug, thiserror::Error)]
@@ -42,7 +45,7 @@ pub fn parse_debian_feed(
     content: &str,
     release: &str,
 ) -> Result<Vec<SecurityIssue>, DebianFeedError> {
-    let packages: BTreeMap<String, BTreeMap<String, RawRecord>> = serde_json::from_str(content)?;
+    let packages: RawTracker = serde_json::from_str(content)?;
     let mut issues = Vec::new();
     for (package, cves) in &packages {
         for (cve, record) in cves {
@@ -64,6 +67,22 @@ pub fn parse_debian_feed(
         }
     }
     Ok(issues)
+}
+
+/// Validate all tracker entries before filtering by a target's codename.
+pub(super) fn valid_advisories(advisories: &serde_json::Value) -> bool {
+    let Ok(packages) = RawTracker::deserialize(advisories) else {
+        return false;
+    };
+    packages.iter().all(|(package, cves)| {
+        deb_package_name(package)
+            && cves.iter().all(|(id, record)| {
+                token(id)
+                    && record.releases.iter().all(|(release, entry)| {
+                        token(release) && entry.fixed_version.as_deref().is_none_or(deb_version)
+                    })
+            })
+    })
 }
 
 /// One CVE's record as the tracker states it; only `releases` is required,

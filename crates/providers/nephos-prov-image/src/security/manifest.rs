@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::validation::deb_package_name;
+
 /// What an upstream build's package manifest states.
 #[derive(Debug, PartialEq)]
 pub enum BuildManifest {
@@ -69,7 +71,8 @@ pub fn read_build_manifest(
 /// (`bind9-libs:amd64`) is stripped, so the keys match the build's package
 /// list (read with `${binary:Package}`). A line that is not
 /// `name<TAB>version`, a manifest stating no packages, or a package stated
-/// twice with two versions fails the whole manifest.
+/// twice with two versions fails the whole manifest, as does an invalid
+/// package name or architecture suffix.
 pub fn parse_ubuntu_manifest(content: &str) -> Result<BTreeMap<String, String>, ManifestError> {
     let mut packages = BTreeMap::new();
     for (index, text) in content.lines().enumerate() {
@@ -79,7 +82,25 @@ pub fn parse_ubuntu_manifest(content: &str) -> Result<BTreeMap<String, String>, 
                 "line {number} is not name<TAB>version: {text:?}"
             )));
         };
-        let name = name.split_once(':').map_or(name, |(base, _)| base);
+        let name = match name.split_once(':') {
+            Some((base, arch))
+                if arch
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && arch
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
+            {
+                base
+            }
+            Some(_) => {
+                return Err(ManifestError::Invalid(
+                    "invalid package architecture".into(),
+                ));
+            }
+            None => name,
+        };
         insert_package(&mut packages, name, version)?;
     }
     require_packages(packages)
@@ -119,9 +140,9 @@ fn insert_package(
     name: &str,
     version: &str,
 ) -> Result<(), ManifestError> {
-    if name.is_empty() || version.is_empty() {
+    if !deb_package_name(name) || version.is_empty() {
         return Err(ManifestError::Invalid(format!(
-            "package {name:?} is stated without a name or a version"
+            "package {name:?} has an invalid name or is missing its version"
         )));
     }
     if let Some(existing) = packages.get(name) {

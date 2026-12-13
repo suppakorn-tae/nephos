@@ -36,6 +36,9 @@ pub enum Error {
     /// The build has no downloaded image yet.
     #[error("the build has no downloaded image yet")]
     NoImage,
+    /// Template writes were deferred while the cluster was read-only.
+    #[error("the cluster is read-only")]
+    ReadOnly,
     /// A stored VMID is not a valid Nephos VMID.
     #[error("vmid {0} is not a Nephos VMID")]
     BadVmid(i32),

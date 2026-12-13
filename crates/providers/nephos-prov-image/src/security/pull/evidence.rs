@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::{CandidateBuild, CandidateImage, store::Target};
 use crate::download::{Checksum, ChecksumAlgorithm};
 use crate::security::{
-    BuildManifest, SecurityIssue, parse_debian_feed, parse_ubuntu_feed, read_build_manifest,
+    BuildManifest, SecurityIssue, debian, parse_debian_feed, parse_ubuntu_feed,
+    read_build_manifest, ubuntu, validation::deb_version,
 };
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -124,6 +125,14 @@ impl Feed {
                 }
             }
             release.builds = builds.into_values().collect();
+            let valid = match release.distro.as_str() {
+                "ubuntu" => ubuntu::valid_advisories(&release.advisories),
+                "debian" => debian::valid_advisories(&release.advisories),
+                _ => true,
+            };
+            if !valid {
+                return Err(Error::Invalid("malformed distro advisories"));
+            }
         }
         Ok(feed)
     }
@@ -156,18 +165,6 @@ impl Feed {
             _ => None,
         }
         .ok_or(Error::Invalid("unreadable distro advisories"))?;
-        if issues.iter().any(|issue| {
-            !token(&issue.id)
-                || !token(&issue.package)
-                || issue
-                    .fixed_version
-                    .as_deref()
-                    .is_some_and(|version| !deb_version(version))
-        }) {
-            return Err(Error::Invalid(
-                "advisory has an invalid id, package or version",
-            ));
-        }
         Ok(Some(TargetEvidence {
             issues,
             builds: &release.builds,
@@ -206,9 +203,7 @@ impl Build {
     fn validate(&mut self, distro: &str) -> Result<(), Error> {
         match read_build_manifest(distro, self.manifest.as_deref()) {
             Ok(BuildManifest::Packages(packages))
-                if packages
-                    .iter()
-                    .all(|(name, version)| token(name) && deb_version(version)) => {}
+                if packages.values().all(|version| deb_version(version)) => {}
             _ => {
                 return Err(Error::Invalid(
                     "candidate package manifest is missing, unsupported or malformed",
@@ -245,33 +240,6 @@ impl Build {
             },
         })
     }
-}
-
-fn token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-fn deb_version(value: &str) -> bool {
-    let (version, has_epoch) = match value.split_once(':') {
-        Some((epoch, version))
-            if epoch.bytes().all(|b| b.is_ascii_digit()) && epoch.parse::<u64>().is_ok() =>
-        {
-            (version, true)
-        }
-        Some(_) => return false,
-        None => (value, false),
-    };
-    let (upstream, revision) = version
-        .rsplit_once('-')
-        .map_or((version, None), |(upstream, revision)| {
-            (upstream, Some(revision))
-        });
-    let common = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'~');
-    upstream.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && upstream
-            .bytes()
-            .all(|b| common(b) || b == b'-' || (has_epoch && b == b':'))
-        && revision.is_none_or(|r| !r.is_empty() && r.bytes().all(common))
 }
 
 fn serial_key(serial: &str) -> Result<(Date, u32), Error> {

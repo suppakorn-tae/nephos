@@ -34,7 +34,7 @@ use super::{
 };
 use crate::builds::store as builds_store;
 use crate::download::{Checksum, DownloadRequest, ImageOps, download_build};
-use crate::templates::{SharedStorage, make_build_template};
+use crate::templates::{SharedStorage, make_build_template_if_writable};
 use crate::testboot::{TestBoot, TestBootConfig, VmOps};
 
 pub use job::{SECURITY_PULL_INTERVAL, run_security_pull};
@@ -262,7 +262,18 @@ impl<'a> SecurityPull<'a> {
         if !writes_enabled() {
             return Ok(PullOutcome::ReadOnly);
         }
-        make_build_template(self.pool, self.image_ops, &self.config.shared, build_id).await?;
+        match make_build_template_if_writable(
+            self.pool,
+            self.image_ops,
+            &self.config.shared,
+            build_id,
+            writes_enabled,
+        )
+        .await
+        {
+            Err(crate::download::Error::ReadOnly) => return Ok(PullOutcome::ReadOnly),
+            result => result?,
+        };
         if !writes_enabled() {
             return Ok(PullOutcome::ReadOnly);
         }
