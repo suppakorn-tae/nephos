@@ -1,11 +1,14 @@
 //! Tests for authenticated agent downloads and per-host release selection.
 
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use futures::StreamExt as _;
 use nephos_store::updates::{Release, create_run, insert_release, update_run};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tempfile::TempDir;
 use time::OffsetDateTime;
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
 use super::test_support::Server;
@@ -58,6 +61,62 @@ async fn download_without_verified_enrolled_identity_is_unauthorized() {
     }
 }
 
+#[tokio::test]
+async fn download_rejects_malformed_versions() {
+    let server = Server::start(false).await.expect("test postgres");
+    let cache = tempfile::tempdir().unwrap();
+    add_release(&server.pool, &cache, "not-a-version", true).await;
+    let host = server.add_host("node-1").await;
+    set_host_version(&server.pool, host, "node-1", None).await;
+
+    for version in ["1.10.0%00", "%FF", "not-a-version"] {
+        let (status, _) = server
+            .call(
+                Method::GET,
+                &release_path(version),
+                Some("node-1"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn download_holds_its_buffer_slot_until_the_last_bytes_are_released() {
+    let server = Server::start(false).await.expect("test postgres");
+    let cache = tempfile::tempdir().unwrap();
+    add_release(&server.pool, &cache, "1.10.0", true).await;
+    let host = server.add_host("node-1").await;
+    set_host_version(&server.pool, host, "node-1", None).await;
+    let download = || {
+        server.app.clone().oneshot(
+            Request::get(release_path("1.10.0"))
+                .header("x-test-fingerprint", "node-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let response = download().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        download().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let mut body = response.into_body().into_data_stream();
+    let bytes = body.next().await.unwrap().unwrap();
+    assert_eq!(bytes.as_ref(), BINARY);
+    drop(body);
+    assert_eq!(
+        download().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(bytes);
+    assert_eq!(download().await.unwrap().status(), StatusCode::OK);
+}
+
 async fn set_host_version(pool: &PgPool, id: Uuid, name: &str, version: Option<&str>) {
     sqlx::query("update hosts set agent_cert_fingerprint = $2, agent_version = $3 where id = $1")
         .bind(id)
@@ -68,12 +127,70 @@ async fn set_host_version(pool: &PgPool, id: Uuid, name: &str, version: Option<&
         .unwrap();
 }
 
+async fn add_admin(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "insert into users (username, first_name, last_name) values ('admin', 'A', 'B') returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 async fn config_release(server: &Server, fingerprint: &str) -> Option<Value> {
     let (status, config) = server
         .call(Method::GET, CONFIG_PATH, Some(fingerprint), None, None)
         .await;
     assert_eq!(status, StatusCode::OK, "{config}");
     config.get("agent_release").cloned()
+}
+
+#[tokio::test]
+async fn config_omits_release_when_another_run_is_in_preflight() {
+    let server = Server::start(false).await.expect("test postgres");
+    let cache = tempfile::tempdir().unwrap();
+    add_release(&server.pool, &cache, "1.10.0", true).await;
+    add_release(&server.pool, &cache, "2.0.0", true).await;
+    let host = server.add_host("node-1").await;
+    set_host_version(&server.pool, host, "node-1", Some("1.9.0")).await;
+    let admin = add_admin(&server.pool).await;
+    create_run(
+        &server.pool,
+        "1.10.0",
+        admin,
+        "agents",
+        &json!({"agent_host_id": host}),
+    )
+    .await
+    .unwrap();
+    assert!(config_release(&server, "node-1").await.is_some());
+
+    create_run(&server.pool, "2.0.0", admin, "preflight", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(config_release(&server, "node-1").await, None);
+}
+
+#[tokio::test]
+async fn config_omits_release_with_only_new_build_metadata() {
+    let server = Server::start(false).await.expect("test postgres");
+    let cache = tempfile::tempdir().unwrap();
+    add_release(&server.pool, &cache, "1.10.0+build", true).await;
+    let host = server.add_host("node-1").await;
+    set_host_version(&server.pool, host, "node-1", Some("1.9.0")).await;
+    let admin = add_admin(&server.pool).await;
+    create_run(
+        &server.pool,
+        "1.10.0+build",
+        admin,
+        "agents",
+        &json!({"agent_host_id": host}),
+    )
+    .await
+    .unwrap();
+    assert!(config_release(&server, "node-1").await.is_some());
+
+    set_host_version(&server.pool, host, "node-1", Some("1.10.0")).await;
+    assert_eq!(config_release(&server, "node-1").await, None);
 }
 
 #[tokio::test]
@@ -88,12 +205,7 @@ async fn config_advertises_only_the_verified_newer_release_from_its_active_run()
     set_host_version(&server.pool, other_host, "node-2", Some("1.9.0")).await;
     assert_eq!(config_release(&server, "node-1").await, None);
 
-    let admin: Uuid = sqlx::query_scalar(
-        "insert into users (username, first_name, last_name) values ('admin', 'A', 'B') returning id",
-    )
-    .fetch_one(&server.pool)
-    .await
-    .unwrap();
+    let admin = add_admin(&server.pool).await;
     let target = json!({"agent_host_id": host});
     let run = create_run(&server.pool, &release.version, admin, "preflight", &target)
         .await
@@ -143,9 +255,16 @@ async fn config_advertises_only_the_verified_newer_release_from_its_active_run()
     .unwrap();
     assert_eq!(config_release(&server, "node-1").await, None);
     assert_eq!(config_release(&server, "node-2").await, None);
-    update_run(&server.pool, competing.id, "failed", &json!({}), None)
-        .await
-        .unwrap();
+    update_run(
+        &server.pool,
+        competing.id,
+        "failed",
+        &json!({}),
+        Some(OffsetDateTime::now_utc()),
+    )
+    .await
+    .unwrap();
+    assert!(config_release(&server, "node-1").await.is_some());
 
     sqlx::query("update releases set verified_at = null where version = $1")
         .bind(&release.version)

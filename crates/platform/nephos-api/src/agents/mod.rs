@@ -6,10 +6,9 @@
 //! - `POST /api/agent/v1/report` records the applied version and the host's health.
 //! - `GET /api/agent/v1/releases/{version}` downloads a verified agent binary.
 //!
-//! These three identify the host by the fingerprint of its verified client certificate. The TLS
-//! layer that verifies the certificate puts a [`ClientCertFingerprint`] in the request
-//! extensions; without it the routes answer `401`, so nothing is reachable by header spoofing.
-//! These routes are for agents, not the dashboard, so they are not in the OpenAPI document.
+//! The TLS layer inserts a [`ClientCertFingerprint`] after verifying the client certificate.
+//! Config, report and release downloads use that fingerprint to identify the host and return
+//! `401` without it. Agent routes are outside the dashboard's OpenAPI document.
 
 use std::sync::Arc;
 
@@ -171,7 +170,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(ENROL_PATH, post(enrol))
         .route(CONFIG_PATH, get(config))
         .route(REPORT_PATH, post(report))
-        .route(RELEASE_PATH, get(release::download))
+        .route(RELEASE_PATH, release::download_route())
         .route(admin::HOSTS_PATH, get(admin::list_hosts))
         .route(admin::TOKENS_PATH, post(admin::create_token))
         .route(admin::RESET_PATH, post(admin::reset_host))
