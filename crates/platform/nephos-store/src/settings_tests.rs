@@ -1,5 +1,7 @@
 //! Tests for admin settings (settings.rs).
 
+use uuid::Uuid;
+
 use super::*;
 use crate::{Database, TestDatabase};
 
@@ -208,4 +210,40 @@ async fn cluster_limits_ignores_invalid_values() {
             nephos_sched::ClusterLimits::default()
         );
     }
+}
+
+#[tokio::test]
+async fn both_writers_validate_security_evidence_urls() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let pool = db.pool();
+    let key = SECURITY_EVIDENCE_URL_KEY;
+    for url in [
+        "http://example.com/feed",
+        "https:///feed",
+        "https://user@example.com/feed",
+        "https://example.com/feed?token=example-secret",
+        "https://example.com/feed?",
+        "https://example.com/feed#preview",
+    ] {
+        let value = serde_json::json!(url);
+        assert!(matches!(
+            set_setting(pool, key, &value.to_string()).await,
+            Err(crate::Error::InvalidSetting(_))
+        ));
+        assert!(matches!(
+            set_admin_setting(pool, key, &value, Uuid::nil()).await,
+            Err(crate::Error::InvalidSetting(_))
+        ));
+        assert_eq!(get_setting(pool, key).await.unwrap(), None);
+    }
+    set_setting(pool, key, r#""https://example.com/feed""#)
+        .await
+        .unwrap();
+    assert!(get_setting(pool, key).await.unwrap().is_some());
+    set_admin_setting(pool, key, &Value::Null, Uuid::nil())
+        .await
+        .unwrap();
+    assert_eq!(get_setting(pool, key).await.unwrap(), None);
 }

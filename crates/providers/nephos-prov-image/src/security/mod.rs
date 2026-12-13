@@ -8,8 +8,8 @@
 //! The `pull` module is the daily job that consumes the core (issue #721):
 //! it checks each offered `releases_security` release against the feed and,
 //! when a newer upstream build's manifest fixes an open major issue, pulls
-//! it through the download and test-boot path. It reads the database, but
-//! makes no network calls: the upstream evidence is a recorded input.
+//! it through the download and test-boot path. The daily job fetches the
+//! configured evidence feed and supplies it to the check.
 
 mod check;
 mod debian;
@@ -18,6 +18,7 @@ mod model;
 pub mod pull;
 mod rocky;
 mod ubuntu;
+mod validation;
 mod version;
 
 pub use check::open_major_issues;

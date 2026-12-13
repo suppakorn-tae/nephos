@@ -17,8 +17,19 @@ pub fn open_major_issues(
     issues: &[SecurityIssue],
     scheme: VersionScheme,
 ) -> Vec<String> {
-    let mut open = BTreeSet::new();
-    for issue in issues {
+    open_major_package_issues(packages, issues, scheme)
+        .map(|issue| issue.id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(super) fn open_major_package_issues<'a>(
+    packages: &'a [Package],
+    issues: &'a [SecurityIssue],
+    scheme: VersionScheme,
+) -> impl Iterator<Item = &'a SecurityIssue> {
+    issues.iter().filter(move |issue| {
         let major = match issue.severity {
             Severity::Unknown => issue
                 .cvss
@@ -26,23 +37,20 @@ pub fn open_major_issues(
             severity => severity.is_major(),
         };
         if !major {
-            continue;
+            return false;
         }
         let Some(fixed_version) = issue.fixed_version.as_deref() else {
-            continue;
+            return false;
         };
         let Some(package) = packages.iter().find(|p| p.name == issue.package) else {
-            continue;
+            return false;
         };
         let installed_vs_fixed = match scheme {
             VersionScheme::Deb => cmp_deb(&package.version, fixed_version),
             VersionScheme::Rpm => cmp_rpm(&package.version, fixed_version),
         };
-        if installed_vs_fixed == Ordering::Less {
-            open.insert(issue.id.clone());
-        }
-    }
-    open.into_iter().collect()
+        installed_vs_fixed == Ordering::Less
+    })
 }
 
 #[cfg(test)]

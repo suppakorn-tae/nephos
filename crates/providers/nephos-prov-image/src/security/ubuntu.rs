@@ -5,6 +5,7 @@
 use serde::Deserialize;
 
 use super::model::{SecurityIssue, Severity};
+use super::validation::{deb_package_name, deb_version, token};
 
 /// Why parsing the Ubuntu security feed failed.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +78,16 @@ pub fn parse_ubuntu_feed(
     Ok(issues)
 }
 
+/// Validate all OSV entries before filtering by the affected ecosystem.
+pub(super) fn valid_advisories(advisories: &serde_json::Value) -> bool {
+    let Ok(records) = Vec::<RawRecord>::deserialize(advisories) else {
+        return false;
+    };
+    records
+        .iter()
+        .all(|record| token(&record.id) && record.affected.iter().all(RawAffected::is_valid))
+}
+
 /// Whether an OSV package ecosystem such as `Ubuntu:24.04:LTS` belongs to the
 /// release `24.04`. The ecosystem is `Ubuntu:<release>` or
 /// `Ubuntu:<release>:<tag>` (the tag is `LTS` on LTS releases and absent
@@ -135,6 +146,25 @@ struct RawAffected {
     ranges: Vec<RawRange>,
     #[serde(default)]
     ecosystem_specific: Option<RawEcosystemSpecific>,
+}
+
+impl RawAffected {
+    fn is_valid(&self) -> bool {
+        deb_package_name(&self.package.name)
+            && token(&self.package.ecosystem)
+            && self.ranges.iter().all(|range| {
+                range
+                    .events
+                    .iter()
+                    .all(|event| event.fixed.as_deref().is_none_or(deb_version))
+            })
+            && self.ecosystem_specific.as_ref().is_none_or(|specific| {
+                specific.binaries.iter().all(|binary| {
+                    deb_package_name(&binary.binary_name)
+                        && binary.binary_version.as_deref().is_none_or(deb_version)
+                })
+            })
+    }
 }
 
 /// The affected package: its name and its `Ubuntu:<release>[:tag]` ecosystem.

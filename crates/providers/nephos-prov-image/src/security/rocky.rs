@@ -108,12 +108,11 @@ fn matches_release(product: &str, release: &str) -> bool {
 /// severity ([`Severity::from_rocky`]); an unknown word is [`Severity::Unknown`].
 fn rocky_severity(raw: &str) -> Severity {
     let word = raw.trim();
-    let (prefix, rest) = word.split_at(word.len().min("SEVERITY_".len()));
-    if prefix.eq_ignore_ascii_case("SEVERITY_") {
-        Severity::from_rocky(rest)
-    } else {
-        Severity::from_rocky(word)
-    }
+    let severity = match word.split_at_checked("SEVERITY_".len()) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("SEVERITY_") => rest,
+        _ => word,
+    };
+    Severity::from_rocky(severity)
 }
 
 /// The fixed packages one product's `nvras` state, in first-seen order:

@@ -64,3 +64,46 @@ it('shows API validation errors in the dialog', async () => {
   await user.click(screen.getByRole('button', { name: 'Save' }));
   expect((await screen.findByRole('alert')).textContent).toBe('Invalid value');
 });
+
+const evidenceSetting: Setting = {
+  key: 'image.security_evidence_url', value: null, default: null, description: 'Trusted evidence feed',
+};
+
+it('sets and resets the security evidence feed URL as a string', async () => {
+  const fetch = mockPut();
+  const user = userEvent.setup();
+  render(<Settings initialSettings={[...rows, evidenceSetting]} />);
+  expect(screen.getByText('Default (Disabled)')).toBeTruthy();
+  const edit = screen.getByRole('button', { name: 'Edit image.security_evidence_url' });
+  await user.click(edit);
+  const url = 'https://example.com/security-builds.json';
+  await user.type(screen.getByRole('textbox', { name: 'Evidence feed URL' }), url);
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+  expect(await screen.findByText(url)).toBeTruthy();
+  expect(await body(fetch)).toEqual({ value: url });
+  expect(fetch.mock.calls[0]![0].url).toMatch(/\/api\/admin\/settings\/image\.security_evidence_url$/);
+
+  fetch.mockClear();
+  await user.click(edit);
+  expect((screen.getByRole('textbox', { name: 'Evidence feed URL' }) as HTMLInputElement).value).toBe(url);
+  await user.click(screen.getByRole('button', { name: 'Reset to default' }));
+  expect(await screen.findByText('Default (Disabled)')).toBeTruthy();
+  expect(await body(fetch)).toEqual({ value: null });
+});
+
+it.each([
+  'http://example.com/feed',
+  'https:///feed',
+  'https://user@example.com/feed',
+  'https://example.com/feed?token=example-secret',
+  'https://example.com/feed#preview',
+])('rejects an invalid evidence feed URL (%s) without saving', async (url) => {
+  const fetch = mockPut();
+  const user = userEvent.setup();
+  render(<Settings initialSettings={[evidenceSetting]} />);
+  await user.click(screen.getByRole('button', { name: 'Edit image.security_evidence_url' }));
+  await user.type(screen.getByRole('textbox', { name: 'Evidence feed URL' }), url);
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('Enter an HTTPS URL');
+  expect(fetch).not.toHaveBeenCalled();
+});

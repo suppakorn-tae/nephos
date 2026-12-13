@@ -12,6 +12,9 @@ pub enum Error {
     /// The requested operation conflicts with existing data.
     #[error("{0}")]
     Conflict(String),
+    /// A setting value failed validation.
+    #[error("{0}")]
+    InvalidSetting(&'static str),
     /// A connection or query failed.
     #[error("database: {0}")]
     Sql(#[from] sqlx::Error),

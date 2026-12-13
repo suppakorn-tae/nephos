@@ -4,17 +4,18 @@
 import { useState } from 'react';
 import type { components } from '@/api/schema';
 import { Button } from '@/components/ui/button';
-import { SettingsDialog } from './settings-dialog';
+import { SECURITY_EVIDENCE_URL_KEY, SettingsDialog } from './settings-dialog';
 
 export type Setting = components['schemas']['SettingView'];
 const groups = [
   { name: 'Compute', prefixes: ['compute.', 'capacity.'] },
   { name: 'Network gateway', prefixes: ['network.'] },
   { name: 'Projects and quotas', prefixes: ['projects.', 'quota.'] },
+  { name: 'Images', prefixes: ['image.'] },
 ];
 
-function display(value: unknown): string {
-  if (value == null) return 'Unlimited';
+function display(value: unknown, key: string): string {
+  if (value == null) return key === SECURITY_EVIDENCE_URL_KEY ? 'Disabled' : 'Unlimited';
   if (typeof value === 'object') {
     const entries = Object.entries(value);
     if (!entries.length) return 'Unlimited';
@@ -36,7 +37,7 @@ export function Settings({ initialSettings }: { initialSettings: Setting[] | und
           <div className="min-w-0">
             <h3 className="font-medium text-fg">{setting.key}</h3>
             <p className="text-sm text-fg-muted">{setting.description}</p>
-            <p className="mt-1 text-sm text-fg">{setting.value == null ? `Default (${display(setting.default)})` : display(setting.value)}</p>
+            <p className="mt-1 wrap-anywhere text-sm text-fg">{setting.value == null ? `Default (${display(setting.default, setting.key)})` : display(setting.value, setting.key)}</p>
           </div>
           <Button size="sm" aria-label={`Edit ${setting.key}`} onPress={() => setSelected(setting)}>Edit</Button>
         </div>)}

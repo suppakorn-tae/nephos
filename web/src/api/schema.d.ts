@@ -6048,7 +6048,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description An editable setting key */
+                /** @description An editable setting key. Set image.security_evidence_url to a trusted HTTPS feed URL, or null to disable security build pulls. */
                 key: string;
             };
             cookie?: never;

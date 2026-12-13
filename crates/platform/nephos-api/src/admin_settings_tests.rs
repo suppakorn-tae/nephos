@@ -180,6 +180,7 @@ async fn lists_keys_with_defaults() {
         ("projects.max_per_user", Value::Null),
         ("capacity.vm_memory_overhead_mib", json!(64)),
         ("projects.creation", json!({"mode": "open"})),
+        ("image.security_evidence_url", Value::Null),
     ];
     assert_eq!(listed.as_array().unwrap().len(), expected.len());
     for (key, default) in expected {
@@ -209,6 +210,10 @@ async fn put_then_get_round_trips() {
         ("projects.max_per_user", json!(1)),
         ("capacity.vm_memory_overhead_mib", json!(1024)),
         ("projects.creation", json!({"mode": "admins_only"})),
+        (
+            "image.security_evidence_url",
+            json!("https://example.com/security-builds.json"),
+        ),
     ];
     for (key, value) in &valid {
         assert_eq!(
@@ -311,6 +316,19 @@ async fn null_resets_to_default() {
         nephos_store::gateway_swap_mib(&server.pool).await.unwrap(),
         128
     );
+    let key = "image.security_evidence_url";
+    assert_eq!(
+        server
+            .put(&cookie, key, json!("https://example.com/feed"))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        server.put(&cookie, key, Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(server.stored(key).await.is_none());
 }
 
 #[tokio::test]
@@ -363,6 +381,21 @@ async fn invalid_value_is_400() {
             json!({"mode": "all"}),
             "open or admins_only",
         ),
+        (
+            "image.security_evidence_url",
+            json!("http://example.com/feed"),
+            "HTTPS URL",
+        ),
+        (
+            "image.security_evidence_url",
+            json!("https://user@example.com/feed"),
+            "without credentials",
+        ),
+        (
+            "image.security_evidence_url",
+            json!("https://example.com/feed?token=example-secret"),
+            "without credentials",
+        ),
     ] {
         let (status, body) = server.put(&cookie, key, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {body}");
@@ -372,6 +405,24 @@ async fn invalid_value_is_400() {
         );
         assert!(server.stored(key).await.is_none());
     }
+}
+
+#[tokio::test]
+async fn admin_settings_hide_a_legacy_url_with_query_credentials() {
+    let Some(server) = Server::start().await else {
+        return;
+    };
+    let (cookie, _) = server.sign_in("admin", true).await;
+    let key = "image.security_evidence_url";
+    sqlx::query("insert into settings (key, value) values ($1, $2)")
+        .bind(key)
+        .bind(json!("https://example.com/feed?token=example-secret"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let listed = server.list(&cookie).await;
+    assert_eq!(entry(&listed, key)["value"], Value::Null);
+    assert!(!listed.to_string().contains("example-secret"));
 }
 
 #[tokio::test]

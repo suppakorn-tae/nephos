@@ -27,7 +27,6 @@ use nephos_engine::queue::Queue;
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
 use nephos_engine::sdn_applier::SdnApplier;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
-use nephos_prov_image::security::{SECURITY_PULL_INTERVAL, run_security_pull};
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::VmCtx;
 use nephos_prov_vpc::{SdnClient, VpcCtx, VpcProvider};
@@ -265,6 +264,8 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     let pve = vm_ctx.pve.clone();
     let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
     let gate = ClusterGate::new();
+    gate.set_quorate(false);
+    gate.poll_once(&pve).await;
     let registry = {
         let mut r = Registry::new();
         r.register(Box::new(TypedProvider::new(
@@ -297,11 +298,10 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         gate_poller.run(quorum_source, POLL_INTERVAL).await;
     });
     let drift_source = Arc::new(pve.clone()) as Arc<dyn ProxmoxSource>;
+    worker::start_security_pull(&vm_ctx, gate.clone());
     worker::start_backup_schedules(vm_ctx, gate.clone());
     let alert_source = Arc::new(pve.clone()) as Arc<dyn MetricsSource>;
     tokio::spawn(run_alert_checks(pool.clone(), alert_source, ALERT_INTERVAL));
-    // Pull newer security builds when their manifest fixes an open major issue.
-    tokio::spawn(run_security_pull(pool.clone(), SECURITY_PULL_INTERVAL));
     // The one batched SDN applier (AD-05): applies staged SDN edits once for
     // everything requested and records how far it got.
     tokio::spawn(SdnApplier::new(pool.clone(), Arc::new(pve)).run());

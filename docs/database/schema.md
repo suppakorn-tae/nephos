@@ -1292,6 +1292,7 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 | `reason` | `build_reason` |  |  |  | why it was pulled |
 | `test_result` | `test_result` |  |  | `'pending'` |  |
 | `packages` | `jsonb` | yes |  |  | package list from test boot |
+| `security_pull_plan` | `jsonb` | yes |  |  | image filename and proven fixes until the fix rows commit |
 | `checksum` | `text` | yes |  |  |  |
 | `size_bytes` | `bigint` | yes |  |  |  |
 | `nas_volid` | `text` | yes | U |  | template on backup-nfs |

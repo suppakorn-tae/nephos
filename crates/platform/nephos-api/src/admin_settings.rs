@@ -11,7 +11,8 @@ use nephos_store::{
     DEFAULT_CPU_TYPE, DEFAULT_CPU_TYPE_KEY, DEFAULT_GATEWAY_CPUUNITS, DEFAULT_GATEWAY_MEMORY_MIB,
     DEFAULT_GATEWAY_SWAP_MIB, DEFAULT_PROJECT_QUOTA_KEY, DEFAULT_VM_MEMORY_OVERHEAD_MIB,
     GATEWAY_CPUUNITS_KEY, GATEWAY_MEMORY_MIB_KEY, GATEWAY_SWAP_MIB_KEY, MAX_PROJECTS_PER_USER_KEY,
-    PROJECTS_CREATION_KEY, VM_MEMORY_OVERHEAD_MIB_KEY, set_admin_setting, validate_admin_setting,
+    PROJECTS_CREATION_KEY, SECURITY_EVIDENCE_URL_KEY, VM_MEMORY_OVERHEAD_MIB_KEY,
+    set_admin_setting, validate_admin_setting,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -55,7 +56,7 @@ impl TryFrom<Map<String, Value>> for SettingRequest {
     }
 }
 
-fn definitions() -> [(&'static str, Value, &'static str); 8] {
+fn definitions() -> [(&'static str, Value, &'static str); 9] {
     [
         (
             DEFAULT_CPU_TYPE_KEY,
@@ -97,6 +98,11 @@ fn definitions() -> [(&'static str, Value, &'static str); 8] {
             json!({"mode": "open"}),
             "Who may create projects",
         ),
+        (
+            SECURITY_EVIDENCE_URL_KEY,
+            Value::Null,
+            "Trusted HTTPS feed for image security pulls. Unset disables the pull.",
+        ),
     ]
 }
 
@@ -130,7 +136,13 @@ pub async fn list_settings(
             .into_iter()
             .map(|(key, default, description)| SettingView {
                 key,
-                value: stored.remove(key).unwrap_or(Value::Null),
+                value: stored
+                    .remove(key)
+                    .filter(|value| {
+                        key != SECURITY_EVIDENCE_URL_KEY
+                            || validate_admin_setting(key, value).is_ok()
+                    })
+                    .unwrap_or(Value::Null),
                 default,
                 description,
             })
@@ -143,7 +155,7 @@ pub async fn list_settings(
     put,
     path = "/api/admin/settings/{key}",
     tag = "admin",
-    params(("key" = String, Path, description = "An editable setting key")),
+    params(("key" = String, Path, description = "An editable setting key. Set image.security_evidence_url to a trusted HTTPS feed URL, or null to disable security build pulls.")),
     request_body = SettingRequest,
     responses(
         (status = 204, description = "Setting updated or reset"),
