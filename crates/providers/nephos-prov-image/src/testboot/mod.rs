@@ -321,7 +321,22 @@ impl<'a> TestBoot<'a> {
             return Err(PveError::Config("the test clone is missing".into()).into());
         }
 
-        let observed = Self::observe(ops, config, req).await;
+        Self::run_clone(ops, config, req).await
+    }
+
+    /// Tests a clone whose identity and settled tasks have already been checked.
+    pub(crate) async fn run_clone(
+        ops: &dyn VmOps,
+        config: &TestBootConfig,
+        req: &TestBootRequest,
+    ) -> Result<Outcome> {
+        let observed = match Self::observe(ops, config, req).await {
+            Err(error @ Error::Pve(PveError::ReadOnly | PveError::QuorumUnavailable(_))) => {
+                // Leave the verified clone available for the next writable run.
+                return Err(error);
+            }
+            outcome => outcome,
+        };
         let cleaned = Self::cleanup(ops, config, req).await;
         // Report what the observation found only after the cleanup ran its
         // course; a failed cleanup is the error that matters to the caller.

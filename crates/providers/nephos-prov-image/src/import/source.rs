@@ -23,17 +23,27 @@ pub struct Source {
     pub(super) checksum: Checksum,
     extension: &'static str,
     pub(super) max_bytes: u64,
+    can_fetch: bool,
 }
 
 impl Source {
     /// Accepts direct image links on the deployment's trusted HTTPS origin.
     pub fn parse(url: &str, sha256: &str, origin: &Url) -> Result<Self, &'static str> {
+        let source = Self::from_stored(url, sha256, origin)?;
+        if !source.can_fetch {
+            return Err("use a direct HTTPS URL on the configured image import origin");
+        }
+        Ok(source)
+    }
+
+    // A pinned transfer can be reconciled from its filename and checksum
+    // even after the configured origin stops authorizing another fetch.
+    pub(super) fn from_stored(url: &str, sha256: &str, origin: &Url) -> Result<Self, &'static str> {
         let url = (url.len() <= 2048)
             .then(|| Url::parse(url).ok())
             .flatten()
             .filter(|url| {
                 url.scheme() == "https"
-                    && url.origin() == origin.origin()
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.query().is_none()
@@ -51,6 +61,7 @@ impl Source {
         let checksum = Checksum::new(ChecksumAlgorithm::Sha256, sha256)
             .map_err(|_| "sha256 must contain 64 hexadecimal digits")?;
         Ok(Self {
+            can_fetch: url.origin() == origin.origin(),
             url,
             checksum,
             extension,
@@ -73,6 +84,9 @@ impl Source {
     }
 
     pub(super) async fn stage(&self) -> Result<(File, u64), Error> {
+        if !self.can_fetch {
+            return Err(Error::InvalidSource);
+        }
         let client = Client::builder()
             .redirect(redirect::Policy::none())
             .no_proxy()

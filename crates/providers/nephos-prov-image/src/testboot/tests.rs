@@ -124,6 +124,7 @@ struct Observed {
     vm_exists: bool,
     vm_running: bool,
     clone_in_flight: bool,
+    read_only: bool,
     deleted: bool,
     boot_polls: usize,
     last_command: Vec<String>,
@@ -140,22 +141,6 @@ impl Fake {
             plan,
             observed: Mutex::new(Observed::default()),
         }
-    }
-
-    fn record(&self, call: impl Into<String>) {
-        self.observed
-            .lock()
-            .expect("no poisoning")
-            .calls
-            .push(call.into());
-    }
-
-    pub(crate) fn calls(&self) -> Vec<String> {
-        self.observed.lock().expect("no poisoning").calls.clone()
-    }
-
-    fn observed(&self) -> Observed {
-        self.observed.lock().expect("no poisoning").clone()
     }
 }
 
@@ -239,6 +224,9 @@ impl VmOps for Fake {
 
     async fn set_vm_config(&self, vmid: u32, update: &VmConfigUpdate) -> Result<(), PveError> {
         self.record(format!("config {vmid} {update:?}"));
+        if self.observed().read_only {
+            return Err(PveError::ReadOnly);
+        }
         Ok(())
     }
 
@@ -278,6 +266,9 @@ impl VmOps for Fake {
         let mut o = self.observed.lock().expect("no poisoning");
         if !o.vm_exists {
             return Ok(None); // already gone: nothing left to do
+        }
+        if o.read_only {
+            return Err(PveError::ReadOnly);
         }
         o.vm_exists = false;
         o.deleted = true;
@@ -797,4 +788,6 @@ async fn run_keeps_the_build_pending_when_the_cleanup_fails() {
 }
 
 mod import;
-pub(crate) use import::{interrupted_test_boot, passing_test_boot, read_only_test_boot};
+pub(crate) use import::{
+    interrupted_test_boot, passing_test_boot, paused_after_clone, read_only_test_boot,
+};

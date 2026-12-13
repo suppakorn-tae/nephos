@@ -159,6 +159,9 @@ impl ImportWorker {
                     Error::Download(DownloadError::Pve(
                         PveError::Api { .. } | PveError::TaskFailed { .. }
                     )) | Error::TransferFailed(PveError::Api { .. } | PveError::TaskFailed { .. })
+                        | Error::TestBoot(crate::testboot::Error::Pve(
+                            PveError::Api { .. } | PveError::TaskFailed { .. }
+                        ))
                 ) && !self
                     .pve
                     .cluster_status()
@@ -190,12 +193,15 @@ impl ImportWorker {
             ..Default::default()
         };
         let vms = PveOps::new(self.pve.clone());
-        resume_test_boot(pool, &vms, &config, build).await?;
+        if resume_test_boot(pool, &vms, &config, build).await? {
+            return Ok(());
+        }
 
         let sha256 = checksum
             .strip_prefix("sha256:")
             .ok_or(Error::InvalidSource)?;
-        let source = Source::parse(url, sha256, &self.origin).map_err(|_| Error::InvalidSource)?;
+        let source =
+            Source::from_stored(url, sha256, &self.origin).map_err(|_| Error::InvalidSource)?;
         let images = PveImageOps::new(self.pve.clone());
         let storage = volume
             .and_then(|vol| vol.split_once(':'))
@@ -209,18 +215,58 @@ impl ImportWorker {
             self.directory.as_deref(),
         )
         .await?;
-        let node = if volume.is_some() {
-            eligible_node(pool, &images, &storage).await?
-        } else {
-            node
-        };
         let shared = SharedStorage {
-            node,
+            node: self
+                .template_node(pool, &images, build, &node, &storage)
+                .await?,
             storage,
             vmid_min,
             task_timeout: TASK_TIMEOUT,
         };
         test_template(pool, &images, &vms, &shared, config, build).await
+    }
+
+    async fn template_node(
+        &self,
+        pool: &PgPool,
+        images: &PveImageOps,
+        build: Uuid,
+        pinned: &str,
+        storage: &str,
+    ) -> Result<String, Error> {
+        let node = eligible_node(pool, images, storage, Some(pinned)).await?;
+        if node != pinned {
+            // A prior create may still be active on the previous host before
+            // the VM is visible in the pool. Keep checking that host until it settles.
+            let creating: Option<i32> = sqlx::query_scalar(
+                "select template_vmid from image_builds where id = $1 and template_vmid is not null
+                 and template_create_token is not null and template_created_at is null",
+            )
+            .bind(build)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(vmid) = creating {
+                let vmid =
+                    u32::try_from(vmid).map_err(|_| crate::testboot::Error::BadVmid(vmid))?;
+                if self
+                    .pve
+                    .node_has_active_vm_mutations(pinned, vmid)
+                    .await
+                    .map_err(Error::TransferPending)?
+                {
+                    return Err(Error::TransferPending(PveError::Locked {
+                        vmid,
+                        lock: "active task".into(),
+                    }));
+                }
+            }
+            sqlx::query("update image_builds set import_download_node = $2 where id = $1 and test_result = 'pending'")
+                .bind(build)
+                .bind(&node)
+                .execute(pool)
+                .await?;
+        }
+        Ok(node)
     }
 }
 

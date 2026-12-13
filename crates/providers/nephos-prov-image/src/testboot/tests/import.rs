@@ -86,7 +86,33 @@ pub(crate) fn interrupted_test_boot() -> Fake {
     })
 }
 
+pub(crate) fn paused_after_clone() -> Fake {
+    let fake = Fake::scripted(Plan::default());
+    fake.observed.lock().expect("no poisoning").read_only = true;
+    fake
+}
+
 impl Fake {
+    pub(super) fn record(&self, call: impl Into<String>) {
+        self.observed
+            .lock()
+            .expect("no poisoning")
+            .calls
+            .push(call.into());
+    }
+
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.observed.lock().expect("no poisoning").calls.clone()
+    }
+
+    pub(super) fn observed(&self) -> Observed {
+        self.observed.lock().expect("no poisoning").clone()
+    }
+
+    pub(crate) fn restore_quorum(&self) {
+        self.observed.lock().expect("no poisoning").read_only = false;
+    }
+
     pub(crate) fn clone_started(&self) -> bool {
         self.observed().vm_exists
     }

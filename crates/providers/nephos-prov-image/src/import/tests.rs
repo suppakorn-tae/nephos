@@ -27,7 +27,7 @@ async fn seed_project_build(pool: &PgPool, volume: Option<&str>) -> Uuid {
 }
 
 #[tokio::test]
-async fn replacement_lease_cleans_up_the_persisted_test_clone_before_failing() {
+async fn replacement_lease_cleans_up_the_persisted_test_clone_for_a_deleting_project() {
     let Some((_test, db)) = fresh_db().await else {
         return;
     };
@@ -53,10 +53,10 @@ async fn replacement_lease_cleans_up_the_persisted_test_clone_before_failing() {
                 }
             } => {}
         }
-        // The clone request already reached Proxmox. Read the checkpoint
-        // before dropping the worker future, the same way lease loss does.
+        // Start deletion after the clone request, then drop the worker lease.
         sqlx::query_scalar::<_, i32>(
-            "select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
+            "with deleting as (update projects set deleting_at = now() where name = 'images')
+             select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
         )
         .bind(build)
         .fetch_one(pool)

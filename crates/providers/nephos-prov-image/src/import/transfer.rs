@@ -12,6 +12,7 @@ pub(super) async fn eligible_node(
     pool: &PgPool,
     images: &dyn ImageOps,
     storage: &str,
+    preferred: Option<&str>,
 ) -> Result<String, Error> {
     let online = images
         .online_nodes()
@@ -20,10 +21,11 @@ pub(super) async fn eligible_node(
     sqlx::query_scalar(
         "select h.pve_node from hosts h join host_storages s on s.host_id = h.id
          where s.pve_storage = $1 and not h.maintenance and h.pve_node = any($2)
-         order by h.id limit 1",
+         order by (h.pve_node = $3) desc, h.id limit 1",
     )
     .bind(storage)
     .bind(online)
+    .bind(preferred)
     .fetch_optional(pool)
     .await?
     .ok_or(Error::NoStorage)
@@ -50,7 +52,7 @@ pub(super) async fn download_source(
         target
     } else {
         staged = Some(source.stage().await?);
-        let node = eligible_node(pool, images, configured_storage).await?;
+        let node = eligible_node(pool, images, configured_storage, None).await?;
         (node, configured_storage.to_owned(), None)
     };
     let default_directory = Path::new("/mnt/pve").join(&storage).join("import");

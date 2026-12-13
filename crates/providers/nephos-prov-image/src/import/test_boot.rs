@@ -1,4 +1,4 @@
-//! Checkpoints project test clones and cleans up interrupted tests without rebooting.
+//! Checkpoints project test clones and resumes tests on verified clones.
 
 use nephos_ipam::{VmidPurpose, allocate_vmid_in, release_vmid_in};
 use serde_json::Value;
@@ -10,23 +10,41 @@ use crate::testboot::{self, TestBoot, TestBootRequest, VmOps, test_vm_name};
 
 use super::*;
 
+#[derive(sqlx::FromRow)]
+struct TestCheckpoint {
+    vmid: Option<i32>,
+    template: Option<i32>,
+    submission_settled: bool,
+    distro: String,
+    active: bool,
+}
+
 pub(super) async fn resume_test_boot(
     pool: &PgPool,
     vms: &dyn VmOps,
     config: &TestBootConfig,
     build: Uuid,
-) -> Result<(), Error> {
-    let checkpoint: Option<(Option<i32>, Option<i32>, bool)> = sqlx::query_as(
-        "select import_test_vmid, template_vmid,
-                import_test_started_at < now() - interval '2 minutes'
-         from image_builds
-         where id = $1 and import_test_started_at is not null and test_result = 'pending'",
+) -> Result<bool, Error> {
+    let checkpoint = sqlx::query_as::<_, TestCheckpoint>(
+        "select b.import_test_vmid as vmid, b.template_vmid as template,
+                b.import_test_started_at < now() - interval '2 minutes' as submission_settled,
+                r.distro, p.deleting_at is null as active
+         from image_builds b join image_releases r on r.id = b.release_id
+         join projects p on p.id = r.project_id
+         where b.id = $1 and b.import_test_started_at is not null and b.test_result = 'pending'",
     )
     .bind(build)
     .fetch_optional(pool)
     .await?;
-    let Some((vmid, template, submission_settled)) = checkpoint else {
-        return Ok(());
+    let Some(TestCheckpoint {
+        vmid,
+        template,
+        submission_settled,
+        distro,
+        active,
+    }) = checkpoint
+    else {
+        return Ok(false);
     };
     if let Some(vmid) = vmid {
         let template = template.ok_or(testboot::Error::NoTemplate(build))?;
@@ -37,9 +55,14 @@ pub(super) async fn resume_test_boot(
             template_vmid: template,
             vmid: target,
             name: test_vm_name(build, target),
-            distro: String::new(),
+            distro,
         };
         match vms.recover_clone(template, target, &req.name).await {
+            Ok(true) if active => {
+                let outcome = TestBoot::run_clone(vms, config, &req).await?;
+                finish_test(pool, build, vmid, outcome.label, outcome.packages).await?;
+                return Ok(true);
+            }
             Ok(true) => TestBoot::cleanup(vms, config, &req).await?,
             Ok(false) if !submission_settled => return Err(Error::CleanupPending),
             Ok(false) | Err(PveError::Guard(pve_client::GuardViolation::NotOwned { .. })) => {}

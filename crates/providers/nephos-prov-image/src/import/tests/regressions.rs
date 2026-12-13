@@ -255,6 +255,56 @@ async fn quorum_pause_before_clone_submission_releases_the_unused_checkpoint() {
 }
 
 #[tokio::test]
+async fn quorum_loss_after_clone_resumes_the_test_on_the_reserved_clone() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let build = seed_project_build(pool, Some("nas:import/disk.raw")).await;
+    let images = Fake::default();
+    let vms = crate::testboot::tests::paused_after_clone();
+    let config = fast_config();
+    let shared = SharedStorage {
+        node: "example-online".into(),
+        storage: "nas".into(),
+        vmid_min: config.vmid_min,
+        task_timeout: config.task_timeout,
+    };
+    let error = test_template(pool, &images, &vms, &shared, config.clone(), build)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        settle_error(&mut pool.acquire().await.unwrap(), build, error).await,
+        Err(Error::ReadOnly)
+    ));
+    let vmid: i32 = sqlx::query_scalar(
+        "select import_test_vmid from image_builds where id = $1 and test_result = 'pending'",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(vms.clone_started() && !vms.clone_deleted());
+
+    vms.restore_quorum();
+    assert!(resume_test_boot(pool, &vms, &config, build).await.unwrap());
+    assert_eq!(build_label(pool, build).await, "full");
+    assert!(vms.clone_deleted());
+    let calls = vms.calls();
+    assert_eq!(calls.iter().filter(|c| c.starts_with("clone ")).count(), 1);
+    assert!(calls.contains(&format!("start {vmid}")));
+    assert!(!resume_test_boot(pool, &vms, &config, build).await.unwrap());
+    assert_eq!(vms.calls(), calls);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists (select 1 from vmids where vmid = $1)")
+            .bind(vmid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn offline_and_maintenance_hosts_are_skipped_for_project_imports() {
     let Some((_test, db)) = fresh_db().await else {
         return;
@@ -266,14 +316,122 @@ async fn offline_and_maintenance_hosts_are_skipped_for_project_imports() {
         s.online_nodes = Some(vec!["example-maintenance".into(), "example-online".into()])
     });
     assert_eq!(
-        eligible_node(pool, &images, "nas").await.unwrap(),
+        eligible_node(pool, &images, "nas", None).await.unwrap(),
         "example-online"
     );
     images.state(|s| s.online_nodes = Some(vec!["example-maintenance".into()]));
     assert!(matches!(
-        eligible_node(pool, &images, "nas").await,
+        eligible_node(pool, &images, "nas", None).await,
         Err(Error::NoStorage)
     ));
+}
+
+#[tokio::test]
+async fn verified_transfer_repins_before_creating_on_an_eligible_host() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_hosts(pool).await;
+    let directory = tempfile::tempdir().unwrap();
+    let build = seed_downloaded(pool, directory.path()).await;
+    sqlx::query("update image_builds set nas_volid = null, import_download_node = 'example-maintenance' where id = $1")
+        .bind(build).execute(pool).await.unwrap();
+
+    let eligible_creates = Arc::new(AtomicUsize::new(0));
+    let writes = eligible_creates.clone();
+    let pve = mock_pve(Router::new()
+        .route("/api2/json/nodes", get(async || Json(json!({"data": [
+            {"node": "example-maintenance", "status": "online"},
+            {"node": "example-online", "status": "online"}
+        ]}))))
+        .route("/api2/json/nodes/{node}/tasks", get(async || Json(json!({"data": []}))))
+        .route("/api2/json/nodes/{node}/storage/nas/content", get(async move || {
+            Json(json!({"data": [{"volid": format!("nas:import/nephos-{build}.qcow2"), "content": "import", "size": 2048}]}))
+        }))
+        .route("/api2/json/pools/nephos", get(async || Json(json!({"data": {"members": []}}))))
+        .route("/api2/json/cluster/status", get(async || Json(json!({"data": [{"type": "cluster", "name": "example", "quorate": 1}]}))))
+        .route("/api2/json/nodes/example-online/qemu", axum::routing::post(move || async move {
+            writes.fetch_add(1, Ordering::SeqCst);
+            StatusCode::GATEWAY_TIMEOUT
+        })))
+        .await;
+    let worker = test_worker(pve, directory.path());
+    for attempt in 1..=2 {
+        assert!(matches!(
+            worker.run(pool, build).await,
+            Err(Error::Download(DownloadError::Pve(PveError::Api {
+                status: 504,
+                ..
+            })))
+        ));
+        assert_eq!(eligible_creates.load(Ordering::SeqCst), attempt);
+        let checkpoint: (String, String, String) = sqlx::query_as(
+            "select import_download_node, nas_volid, test_result::text from image_builds where id = $1"
+        ).bind(build).fetch_one(pool).await.unwrap();
+        assert_eq!(
+            checkpoint,
+            (
+                "example-online".into(),
+                format!("nas:import/nephos-{build}.qcow2"),
+                "pending".into()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_origin_waits_for_transfer_recovery_and_settles_a_missing_transfer_once() {
+    let Some((_test, db)) = fresh_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let directory = tempfile::tempdir().unwrap();
+    let build = seed_downloaded(pool, directory.path()).await;
+    sqlx::query("update image_builds set nas_volid = null where id = $1")
+        .bind(build)
+        .execute(pool)
+        .await
+        .unwrap();
+    tokio::fs::remove_file(directory.path().join(format!("nephos-{build}.qcow2")))
+        .await
+        .unwrap();
+
+    let copying = Arc::new(AtomicBool::new(true));
+    let active = copying.clone();
+    let pve = mock_pve(Router::new()
+        .route("/api2/json/nodes", get(async || Json(json!({"data": [{"node": "example-online", "status": "online"}]}))))
+        .route("/api2/json/nodes/example-online/tasks", get(move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+            let tasks = if active.load(Ordering::SeqCst) && query["typefilter"] == "imgcopy" {
+                json!([{"upid": "UPID:example-online:0003A2F1:00F4B5C2:6750A1B3:imgcopy::nephos@pve!test:"}])
+            } else {
+                json!([])
+            };
+            Json(json!({"data": tasks}))
+        }))
+        .route("/api2/json/nodes/example-online/storage/nas/content", get(async || Json(json!({"data": []})))))
+        .await;
+    let mut worker = test_worker(pve, directory.path());
+    worker.origin = Url::parse("https://other.example.com").unwrap();
+    assert!(matches!(
+        worker.run(pool, build).await,
+        Err(Error::CopyPending)
+    ));
+    assert_eq!(build_label(pool, build).await, "pending");
+
+    copying.store(false, Ordering::SeqCst);
+    let receipt = || {
+        sqlx::query_scalar::<_, String>(
+            "select tested_at::text from image_builds where id = $1 and test_result = 'failed'
+         and import_download_node is null and import_download_storage is null",
+        )
+        .bind(build)
+        .fetch_one(pool)
+    };
+    worker.run(pool, build).await.unwrap();
+    let tested_at = receipt().await.unwrap();
+    worker.run(pool, build).await.unwrap();
+    assert_eq!(receipt().await.unwrap(), tested_at);
 }
 
 #[tokio::test]
