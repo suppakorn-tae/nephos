@@ -1,5 +1,7 @@
 //! Project image jobs run the existing verified download, template and test boot.
 
+mod format;
+mod ovf;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -50,14 +52,20 @@ pub enum Error {
     InterruptedTestBoot,
     #[error("the source did not serve the declared image format")]
     InvalidSource,
-    #[error("image URL probe: {0}")]
-    Probe(#[from] reqwest::Error),
+    #[error("reading image source: {0}")]
+    Probe(reqwest::Error),
     #[error("no eligible host has the shared image storage")]
     NoStorage,
     #[error("download or template: {0}")]
     Download(#[from] crate::download::Error),
     #[error("test boot: {0}")]
     TestBoot(#[from] crate::testboot::Error),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Probe(error.without_url())
+    }
 }
 
 /// Worker access to the guarded Proxmox client and the trusted source origin.
@@ -193,10 +201,10 @@ async fn download_source(
     let (node, storage) = if let Some(target) = target {
         target
     } else {
-        source.probe().await?;
+        source.validate().await?;
         let node = eligible_node(pool, configured_storage).await?;
-        // Commit the target outside the project-lock transaction so it survives
-        // a worker crash before Proxmox returns the task ID.
+        // The target records successful validation and survives a worker crash
+        // before Proxmox returns the task ID.
         sqlx::query(
             "update image_builds set import_download_node = $2, import_download_storage = $3
              where id = $1",

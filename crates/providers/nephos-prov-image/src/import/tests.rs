@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::download::tests::Fake;
-use crate::testboot::tests::{failing_test_boot, fast_config};
+use crate::testboot::tests::{failing_test_boot, fast_config, passing_test_boot};
 use crate::testutil::fresh_db;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -56,8 +56,257 @@ async fn project_import_marks_a_test_boot_error_failed() {
     assert_eq!(images.state(|state| state.creates), 1);
 }
 
+#[test]
+fn source_extensions_preserve_the_import_contract() {
+    let origin = Url::parse("https://example.com").unwrap();
+    let sha = "ab".repeat(32);
+    let id = Uuid::now_v7();
+    for (extension, target) in [
+        ("qcow2", "qcow2"),
+        ("raw", "raw"),
+        ("IMG", "raw"),
+        ("ova", "ova"),
+    ] {
+        let url = format!("https://example.com/image.{extension}");
+        assert!(
+            Source::parse(&url, &sha, &origin)
+                .unwrap()
+                .filename(id)
+                .ends_with(target)
+        );
+    }
+    assert!(Source::parse("https://example.com/image.iso", &sha, &origin).is_err());
+    assert!(Source::parse("https://example.com/image.ovf", &sha, &origin).is_err());
+    assert!(Source::parse("https://other.example.com/image.raw", &sha, &origin).is_err());
+}
+
+const DESCRIPTOR: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/1"
+          xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1"
+          xmlns:vmw="http://www.vmware.com/schema/ovf"
+          xmlns:rasd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData">
+    <References><File ovf:id="file1" ovf:href="root.raw" ovf:size="1024"/></References>
+    <DiskSection>
+        <Info>Virtual disk</Info>
+        <Disk ovf:diskId="root" ovf:fileRef="file1" ovf:capacity="1024"
+              ovf:format="https://example.com/formats/raw"/>
+    </DiskSection>
+    <VirtualSystem ovf:id="image">
+        <Info>Virtual Machine</Info>
+        <VirtualHardwareSection>
+            <Info>Virtual hardware</Info>
+            <Item>
+                <rasd:ElementName>SCSI controller</rasd:ElementName>
+                <rasd:InstanceID>1</rasd:InstanceID>
+                <rasd:ResourceType>6</rasd:ResourceType>
+            </Item>
+            <Item>
+                <rasd:AddressOnParent>0</rasd:AddressOnParent>
+                <rasd:ElementName>Boot disk</rasd:ElementName>
+                <rasd:HostResource>ovf:/disk/root</rasd:HostResource>
+                <rasd:InstanceID>2</rasd:InstanceID>
+                <rasd:Parent>1</rasd:Parent>
+                <rasd:ResourceType>17</rasd:ResourceType>
+            </Item>
+            <vmw:Config ovf:required="false" vmw:key="firmware" vmw:value="bios"/>
+        </VirtualHardwareSection>
+    </VirtualSystem>
+</Envelope>
+"#;
+
+fn raw_disk() -> [u8; 1024] {
+    let mut image = [0; 1024];
+    image[450] = 0x83;
+    image[454] = 1;
+    image[458] = 1;
+    image[510..512].copy_from_slice(&[0x55, 0xaa]);
+    image
+}
+
+fn tar_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = tar::Builder::new(Vec::new());
+    for (name, bytes) in entries {
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(bytes.len() as u64);
+        archive.append_data(&mut header, name, *bytes).unwrap();
+    }
+    archive.into_inner().unwrap()
+}
+
+fn ova(descriptor: &str) -> Vec<u8> {
+    tar_fixture(&[
+        ("image.ovf", descriptor.as_bytes()),
+        ("root.raw", &raw_disk()),
+    ])
+}
+
+fn invalid_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let html = b"<!DOCTYPE\nhtml><html><body>Error</body></html>";
+    let valid = ova(DESCRIPTOR);
+    let mut invalid_tar_checksum = valid.clone();
+    invalid_tar_checksum[40] ^= 1;
+    vec![
+        ("HTML as raw", "raw", html.to_vec()),
+        ("HTML as OVA", "ova", html.to_vec()),
+        ("ZIP as img", "img", b"PK\x03\x04zip".to_vec()),
+        (
+            "ordinary tar",
+            "ova",
+            tar_fixture(&[("readme.txt", b"notes")]),
+        ),
+        (
+            "plain-text OVF",
+            "ova",
+            tar_fixture(&[("notes.ovf", b"notes")]),
+        ),
+        (
+            "malformed XML",
+            "ova",
+            tar_fixture(&[(
+                "notes.ovf",
+                DESCRIPTOR
+                    .replacen(
+                        "<Envelope ",
+                        "<Envelope \"http://schemas.dmtf.org/ovf/envelope/1\" ",
+                        1,
+                    )
+                    .as_bytes(),
+            )]),
+        ),
+        (
+            "wrong namespace",
+            "ova",
+            ova(&DESCRIPTOR.replace("ovf/envelope/1", "ovf/wrong/1")),
+        ),
+        (
+            "missing VirtualSystem id",
+            "ova",
+            ova(&DESCRIPTOR.replace(" ovf:id=\"image\"", "")),
+        ),
+        (
+            "invalid CIM property",
+            "ova",
+            ova(&DESCRIPTOR.replace("<rasd:ResourceType>17</rasd:ResourceType>",
+                "<rasd:ResourceType>17</rasd:ResourceType><rasd:VirtualQuantity>text</rasd:VirtualQuantity>")),
+        ),
+        (
+            "missing CIM element name",
+            "ova",
+            ova(&DESCRIPTOR.replace("<rasd:ElementName>Boot disk</rasd:ElementName>", "")),
+        ),
+        (
+            "unknown section",
+            "ova",
+            ova(&DESCRIPTOR.replace("VirtualHardwareSection", "UnknownSection")),
+        ),
+        (
+            "dangling disk reference",
+            "ova",
+            ova(&DESCRIPTOR.replace("ovf:/disk/root", "ovf:/disk/missing")),
+        ),
+        (
+            "dangling file reference",
+            "ova",
+            ova(&DESCRIPTOR.replace("ovf:fileRef=\"file1\"", "ovf:fileRef=\"missing\"")),
+        ),
+        (
+            "UEFI appliance",
+            "ova",
+            ova(&DESCRIPTOR.replace("vmw:value=\"bios\"", "vmw:value=\"efi\"")),
+        ),
+        (
+            "multiple descriptors",
+            "ova",
+            tar_fixture(&[
+                ("image.ovf", DESCRIPTOR.as_bytes()),
+                ("root.raw", &raw_disk()),
+                ("notes.ovf", DESCRIPTOR.as_bytes()),
+            ]),
+        ),
+        ("direct OVF as OVA", "ova", DESCRIPTOR.as_bytes().to_vec()),
+        ("direct OVF as raw", "raw", DESCRIPTOR.as_bytes().to_vec()),
+        ("OVA as raw", "raw", valid.clone()),
+        ("OVA as qcow2", "qcow2", valid.clone()),
+        ("raw as OVA", "ova", raw_disk().to_vec()),
+        (
+            "missing disk member",
+            "ova",
+            tar_fixture(&[("image.ovf", DESCRIPTOR.as_bytes())]),
+        ),
+        (
+            "truncated archive",
+            "ova",
+            valid[..valid.len() - 513].to_vec(),
+        ),
+        ("bad tar checksum", "ova", invalid_tar_checksum),
+        (
+            "external entity",
+            "ova",
+            ova(&DESCRIPTOR.replacen(
+                "<Envelope",
+                "<!DOCTYPE Envelope SYSTEM 'https://example.com/entity'><Envelope",
+                1,
+            )),
+        ),
+    ]
+}
+
 #[tokio::test]
-async fn format_mismatches_are_rejected_before_any_download() {
+async fn image_formats_require_their_declared_structure() {
+    assert!(ovf::files(DESCRIPTOR.as_bytes()).is_some());
+    let manifest = format!(
+        "SHA256(image.ovf)= {}\nSHA256(root.raw)= {}\n",
+        sha256(DESCRIPTOR.as_bytes()),
+        sha256(&raw_disk()),
+    );
+    let with_manifest = tar_fixture(&[
+        ("image.ovf", DESCRIPTOR.as_bytes()),
+        ("root.raw", &raw_disk()),
+        ("image.mf", manifest.as_bytes()),
+    ]);
+    assert!(
+        format::validate("ova", with_manifest.as_slice())
+            .await
+            .is_ok()
+    );
+    // Put a structural error beyond the previous prefix limit.
+    let comment = format!("<!-- {} -->", "x".repeat(5000));
+    let large = DESCRIPTOR.replace("<References>", &format!("{comment}<References>"));
+    assert!(
+        format::validate("ova", ova(&large).as_slice())
+            .await
+            .is_ok()
+    );
+    let broken = large.replace("</Envelope>", "</Wrong>");
+    assert!(matches!(
+        format::validate("ova", ova(&broken).as_slice()).await,
+        Err(Error::InvalidSource)
+    ));
+    assert!(format::validate("raw", raw_disk().as_slice()).await.is_ok());
+    let mut qcow2 = [0; 2048];
+    qcow2[..8].copy_from_slice(b"QFI\xfb\0\0\0\x02");
+    qcow2[23] = 9; // 512-byte clusters.
+    qcow2[24..32].copy_from_slice(&1024_u64.to_be_bytes());
+    qcow2[39] = 1; // One L1 entry.
+    qcow2[40..48].copy_from_slice(&1536_u64.to_be_bytes());
+    qcow2[48..56].copy_from_slice(&512_u64.to_be_bytes());
+    qcow2[59] = 1; // One refcount table cluster.
+    assert!(format::validate("qcow2", qcow2.as_slice()).await.is_ok());
+    for (case, extension, bytes) in invalid_formats() {
+        let format = if extension == "img" { "raw" } else { extension };
+        assert!(
+            matches!(
+                format::validate(format, bytes.as_slice()).await,
+                Err(Error::InvalidSource)
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_sources_have_no_download_side_effects_and_valid_ova_reuses_its_target() {
     let Some((_test, db)) = fresh_db().await else {
         return;
     };
@@ -71,96 +320,133 @@ async fn format_mismatches_are_rejected_before_any_download() {
     .execute(pool)
     .await
     .unwrap();
-    let origin = Url::parse("https://example.com").unwrap();
     let images = Fake::default();
-    for (case, extension, bytes) in [
-        ("ZIP", "raw", b"PK\x03\x04zip".to_vec()),
-        ("empty ZIP", "img", b"PK\x05\x06zip".to_vec()),
-        ("DOCTYPE", "raw", b"  <!doctype HTML><body>error".to_vec()),
-        ("HTML tag", "img", b"\xef\xbb\xbf\n<HTML>error".to_vec()),
-        ("newline DOCTYPE", "raw", b"<!DOCTYPE\nhtml>".to_vec()),
-        (
-            "PUBLIC DOCTYPE",
-            "img",
-            b" \n<!DoCtYpE\n\t HtMl PUBLIC '-//W3C//DTD HTML 4.01//EN'>".to_vec(),
-        ),
-        (
-            "SYSTEM DOCTYPE",
-            "ova",
-            b"<!DOCTYPE\nhtml SYSTEM 'about:legacy-compat'>".to_vec(),
-        ),
-        ("ordinary tar", "ova", tar_fixture(b"readme.txt", b"txt")),
-        (
-            "plain-text OVF",
-            "ova",
-            tar_fixture(b"notes.ovf", b"This archive contains notes."),
-        ),
-    ] {
-        let mut source = Source::parse(
-            &format!("https://example.com/image.{extension}"),
-            &"ab".repeat(32),
-            &origin,
-        )
-        .unwrap();
-        // The source's HTTPS admission is tested separately. Serve the probe
-        // bytes over loopback so the test never contacts an external host.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        source.url = Url::parse(&format!(
-            "http://{}/image.{extension}",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
-        let range_end = if extension == "ova" { 4607 } else { 511 };
-        let server = tokio::spawn(serve_probe(listener, bytes, range_end));
+    for (case, extension, bytes) in
+        invalid_formats()
+            .into_iter()
+            .chain([("wrong checksum", "ova", ova(DESCRIPTOR))])
+    {
+        let checksum = if case == "wrong checksum" {
+            "ab".repeat(32)
+        } else {
+            sha256(&bytes)
+        };
+        let (source, server) = served_source(extension, bytes, &checksum).await;
         let result = download_source(pool, &images, build, &source, "nas").await;
-        tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            images.state(|state| state.downloads),
-            0,
-            "{case} as .{extension}"
-        );
+        server.await.unwrap();
         assert!(
             matches!(result, Err(Error::InvalidSource)),
-            "{case} as .{extension}: {result:?}"
+            "{case}: {result:?}"
         );
+        assert_eq!(images.state(|state| state.downloads), 0, "{case}");
     }
+    let unmodified: bool = sqlx::query_scalar(
+        "select import_download_node is null and import_download_storage is null
+             and nas_volid is null from image_builds where id = $1",
+    )
+    .bind(build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(unmodified);
+
+    let bytes = ova(DESCRIPTOR);
+    let checksum = sha256(&bytes);
+    let (source, server) = served_source("ova", bytes, &checksum).await;
+    let expected = ("node-1".to_owned(), "nas".to_owned());
+    assert_eq!(
+        download_source(pool, &images, build, &source, "nas")
+            .await
+            .unwrap(),
+        expected
+    );
+    server.await.unwrap();
+    assert_eq!(images.state(|state| state.downloads), 1);
+    let volume: String = sqlx::query_scalar("select nas_volid from image_builds where id = $1")
+        .bind(build)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(volume, format!("nas:import/nephos-{build}.ova"));
+
+    // Simulate a replacement lease after the original worker pinned the
+    // verified target. The origin is now offline and the configured storage changed.
+    assert_eq!(
+        download_source(pool, &images, build, &source, "alternate")
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(images.state(|state| state.downloads), 1);
+    let shared = SharedStorage {
+        node: expected.0,
+        storage: expected.1,
+        vmid_min: nephos_ipam::DEFAULT_VMID_MIN,
+        task_timeout: Duration::from_secs(1),
+    };
+    test_template(
+        pool,
+        &images,
+        &passing_test_boot(),
+        &shared,
+        fast_config(),
+        build,
+    )
+    .await
+    .unwrap();
+    let label: String =
+        sqlx::query_scalar("select test_result::text from image_builds where id = $1")
+            .bind(build)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(label, "full");
 }
 
-pub(super) fn tar_fixture(name: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut tar = vec![0; 512 + data.len().next_multiple_of(512) + 1024];
-    tar[..name.len()].copy_from_slice(name);
-    tar[100..108].copy_from_slice(b"0000644\0");
-    tar[108..116].copy_from_slice(b"0000000\0");
-    tar[116..124].copy_from_slice(b"0000000\0");
-    tar[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
-    tar[136..148].copy_from_slice(b"00000000000\0");
-    tar[148..156].fill(b' ');
-    tar[156] = b'0';
-    tar[257..265].copy_from_slice(b"ustar\0\x30\x30");
-    let sum: u32 = tar[..512].iter().copied().map(u32::from).sum();
-    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    tar[512..512 + data.len()].copy_from_slice(data);
-    tar
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
 }
 
-async fn serve_probe(listener: tokio::net::TcpListener, bytes: Vec<u8>, range_end: usize) {
+async fn served_source(
+    extension: &str,
+    bytes: Vec<u8>,
+    checksum: &str,
+) -> (Source, tokio::task::JoinHandle<()>) {
+    let origin = Url::parse("https://example.com").unwrap();
+    let mut source = Source::parse(
+        &format!("https://example.com/image.{extension}"),
+        checksum,
+        &origin,
+    )
+    .unwrap();
+    // Exercise the real HTTP reader without using an external origin.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    source.url = Url::parse(&format!(
+        "http://{}/image.{extension}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), serve_source(listener, bytes))
+            .await
+            .unwrap();
+    });
+    (source, server)
+}
+
+async fn serve_source(listener: tokio::net::TcpListener, bytes: Vec<u8>) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut line = String::new();
-    let expected_range = format!("range: bytes=0-{range_end}");
-    let mut range = false;
     loop {
         line.clear();
         assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
         if line == "\r\n" {
             break;
         }
-        range |= line.trim_end() == expected_range;
+        assert!(!line.to_ascii_lowercase().starts_with("range:"));
     }
-    assert!(range);
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()

@@ -459,12 +459,19 @@ file storage with `import` and `images` content, defaulting to `backup-nfs`.
 When enabled in `NEPHOS_ROLE=all`, the process starts the worker alongside the
 API. A split deployment runs the API and worker roles separately.
 
-Imports require the published SHA-256 checksum. The worker probes the file
-prefix before submitting the verified Proxmox download. OVA archives must
-start with the OVF descriptor. Raw and img both land as raw disks, and the
-probe rejects recognizable archive and HTML signatures. OVA imports support a
-single disk in a BIOS appliance. UEFI appliances are unsupported.
-The worker pins the download node and storage after probing and reattaches to
+Imports require the published SHA-256 checksum. Before requesting a Proxmox
+download, the worker streams the source without saving it and checks that the
+validated bytes match the checksum. Raw and img both land as raw disks and
+require a partition table. The URL endpoint accepts qcow2, raw, img and OVA.
+
+OVA imports implement the DSP8023 OVF 1.x structure used by Proxmox for a
+single BIOS Virtual Machine with one disk. The worker parses the complete
+UTF-8 descriptor, capped at 1 MiB, from the first USTAR member. It checks
+required sections and references and matches archive members to the descriptor.
+Standalone descriptors, UEFI appliances, chunked or compressed members and
+unsupported sections fail validation. [DMTF OVF specification](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf)
+
+The worker pins the download node and storage after validation and reattaches to
 an active Proxmox task for the same build filename after a lease expires.
 The test boot requires a guest agent response as evidence of boot. A booting
 guest with a working console can earn Basic if cloud-init fails to complete.

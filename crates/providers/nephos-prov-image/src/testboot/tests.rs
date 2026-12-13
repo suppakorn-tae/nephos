@@ -770,3 +770,8 @@ pub(crate) fn failing_test_boot() -> impl VmOps {
         ..Plan::default()
     })
 }
+
+/// A real test boot over a scripted guest with working cloud-init and agent.
+pub(crate) fn passing_test_boot() -> impl VmOps {
+    Fake::scripted(Plan::default())
+}

@@ -1295,7 +1295,7 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 | `security_pull_plan` | `jsonb` | yes |  |  | image filename and proven fixes until the fix rows commit |
 | `checksum` | `text` | yes |  |  |  |
 | `import_url` | `text` | yes |  |  | trusted HTTPS URL for a project import |
-| `import_download_node` | `text` | yes |  |  | Proxmox download node pinned after the format probe |
+| `import_download_node` | `text` | yes |  |  | Proxmox download node pinned after image validation |
 | `import_download_storage` | `text` | yes |  |  | shared storage pinned with the download node |
 | `import_test_started_at` | `timestamptz` | yes |  |  | durable checkpoint before a project image test boot |
 | `size_bytes` | `bigint` | yes |  |  |  |
