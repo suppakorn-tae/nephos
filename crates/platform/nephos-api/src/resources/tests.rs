@@ -48,10 +48,18 @@ impl TestServer {
     }
 
     async fn start_with_specs(specs: impl FnOnce(&PgPool) -> KindSpecs) -> Option<Self> {
+        Self::start_with_state(move |state| {
+            let kind_specs = specs(state.db().pool());
+            state.with_kind_specs(kind_specs)
+        })
+        .await
+    }
+
+    /// A server over a prepared state (tests install extra fakes).
+    async fn start_with_state(prepare: impl FnOnce(AppState) -> AppState) -> Option<Self> {
         let database = TestDatabase::new().await.ok()?;
         let db = Database::connect(database.url()).await.ok()?;
-        let specs = specs(db.pool());
-        let state = AppState::new(db).with_kind_specs(specs);
+        let state = prepare(AppState::new(db));
         let app = crate::router(state.clone());
         Some(Self {
             app,

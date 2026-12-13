@@ -332,6 +332,45 @@ pub async fn delete_resource(
             Error::Conflict("detach the security group from all Virtual Machines first").into(),
         );
     }
+    // A recorded deletion must be completable: an operator-created live rule
+    // on any managed Virtual Machine, in any project, has no association and
+    // no removal checkpoint, so refuse the delete while anything still
+    // references the group live instead of recording a deletion the group
+    // worker could never finish.
+    if kind == "secgroup" {
+        let group: Option<String> =
+            sqlx::query_scalar("select pve_group from security_groups where id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(group) = group
+            && let Some(scanner) = state.secgroup_refs_source().await
+        {
+            let vmids: Vec<i32> = sqlx::query_scalar("select vmid from virtual_machines")
+                .fetch_all(&mut *tx)
+                .await?;
+            let vmids: Vec<u32> = vmids
+                .iter()
+                .filter_map(|vmid| u32::try_from(*vmid).ok())
+                .collect();
+            let refused = match scanner.live_references(&vmids, &group).await {
+                Ok(references) => !references.is_empty(),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "live security-group reference scan failed; refusing the delete"
+                    );
+                    true
+                }
+            };
+            if refused {
+                return Err(Error::Conflict(
+                    "detach the security group from all Virtual Machines first",
+                )
+                .into());
+            }
+        }
+    }
     let op = nephos_engine::reconcile::request_delete(&mut tx, id, Some(caller.id()))
         .await?
         .ok_or(Error::NotFound)?;

@@ -175,3 +175,92 @@ async fn group_attachments_reject_foreign_missing_and_duplicate_ids() {
     let detail = get_json(&server, &path, Some(&token)).await.json();
     assert_eq!(detail["spec"]["security_group_ids"], json!([local]));
 }
+
+/// Reports the seeded Virtual Machines as live-referencing the group.
+struct FakeSecGroupRefs(Vec<u32>);
+
+#[async_trait::async_trait]
+impl crate::secgroup_refs::SecGroupRefs for FakeSecGroupRefs {
+    async fn live_references(&self, vmids: &[u32], _group: &str) -> pve_client::Result<Vec<u32>> {
+        Ok(vmids
+            .iter()
+            .copied()
+            .filter(|vmid| self.0.contains(vmid))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn group_delete_conflicts_while_another_project_holds_a_live_reference() {
+    let server = TestServer::start_with_state(|state| {
+        let pool = state.db().pool().clone();
+        state
+            .with_kind_specs(
+                KindSpecs::new()
+                    .with(Arc::new(VmSpecStore::new(pool)))
+                    .with(Arc::new(crate::resources::SecgroupSpecStore)),
+            )
+            .with_secgroup_refs(Arc::new(FakeSecGroupRefs(vec![10000])))
+    })
+    .await;
+    assert!(server.is_some() || std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+    let Some(server) = server else {
+        return;
+    };
+    let (_, token) = signed_in(&server, "group-owner", false).await;
+    let own = project(&server, &token).await;
+    let a = group(&server, &token, own, "a").await;
+    // A managed Virtual Machine in ANOTHER project carries a live
+    // operator-created reference: no association, no removal checkpoint.
+    let (_, other_token) = signed_in(&server, "other-owner", false).await;
+    let response = post_json(
+        &server,
+        "/api/projects",
+        json!({"name": "beta"}),
+        Some(&other_token),
+    )
+    .await;
+    let other = uuid_of(&response.json(), "id");
+    let world = seed_vm_world(server.pool(), other).await;
+    let vm: Uuid = sqlx::query_scalar(
+        "insert into resources (project_id, kind, name) values ($1, 'vm', 'guest') returning id",
+    )
+    .bind(other)
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    sqlx::query("insert into vmids (vmid, purpose) values (10000, 'vm')")
+        .execute(server.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into virtual_machines (id, vmid, subnet_id, image_build_id, vcpu, memory_mib, boot_disk_gib, boot_storage_class_id, mac_address, login_user) \
+         values ($1, 10000, $2, $3, 2, 2048, 20, $4, '02:00:00:00:00:01', 'debian')",
+    )
+    .bind(vm)
+    .bind(world.subnet)
+    .bind(world.build)
+    .bind(world.class)
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let group_path = format!("/api/projects/{own}/secgroup/{a}");
+    // The live reference in the other project keeps the documented 409 ...
+    let refused = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    // ... and the deletion is not recorded.
+    let recorded: bool =
+        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
+            .bind(a)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert!(!recorded);
+    // Once the live reference is gone, the delete proceeds.
+    sqlx::query("delete from virtual_machines where vmid = 10000")
+        .execute(server.pool())
+        .await
+        .unwrap();
+    let accepted = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text);
+}
