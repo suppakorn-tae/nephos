@@ -4,9 +4,10 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 
 ## 2026-12-14 — Create-time add-on integration (#777)
 
-- The add-on provider exposes `install.rs` from its crate root so a future VM create caller can validate exact version and tag selections against the enabled catalog and record them as pending within its transaction. Validation refuses missing requirements and cycles. Replaying a selection preserves its observed status.
+- The add-on provider validates exact version and tag selections against the enabled catalog and records them as pending within the VM create transaction. Validation refuses missing requirements and cycles. Replaying a selection preserves its observed status.
 - The VM cloud-init renderer can extend vendor data with the ordered manifest scripts. It takes an explicit execution account for each add-on since the manifest has no account field and the bundled scripts have different privilege requirements.
-- VM create continues to reject unrecognized spec keys. Wiring selections into that path needs an API change. Attaching the generated vendor data also needs a supported way to stage per-VM snippets, and progress after first boot needs a way to collect installation results from the guest. The existing static Tailscale snippet can only be referenced after an operator has already staged it.
+- Project VM create accepts an optional list of add-on IDs and exact versions. The admission transaction pins the cached default when omitted, snapshots the validated scripts in dependency order, and inserts pending rows. A cache refresh or manifest edit cannot change the scripts for an accepted create.
+- The VM provider renders the snapshot before boot. Node.js, Python and Rust run as the login user. Other scripts run as root. Tailscale opt-in uses the same vendor data when add-ons are selected. The VM provider waits for a staged snippet named with the VM UUID and a hash of its contents. Host-side staging and first-boot results are handled separately.
 
 ## 2026-12-13 — Agent self-update (#695)
 

@@ -1,7 +1,10 @@
 //! Boot path: cloud-init, start, ready, rollback.
 
 use super::*;
-use crate::cloudinit::{TAILSCALE_STORAGE, TAILSCALE_VOLUME};
+use crate::cloudinit::{
+    TAILSCALE_STORAGE, TAILSCALE_VOLUME, addon_vendor_data_for_vm, addon_vendor_volume,
+    cloud_init_with_vendor,
+};
 
 impl VmProvider {
     // ---- step 4: cloud-init ------------------------------------------------
@@ -15,8 +18,35 @@ impl VmProvider {
         now: OffsetDateTime,
     ) -> Result<Outcome> {
         let input = self.cloud_init_input(ctx, r, row).await?;
+        let addon_vendor = if row.restore_snapshot_id.is_none() {
+            addon_vendor_data_for_vm(&ctx.pool, row.id, &input)
+                .await?
+                .map(|data| addon_vendor_volume(row.id, &data))
+        } else {
+            None
+        };
         let update = if row.restore_snapshot_id.is_some() {
             crate::cloudinit::restore_cloud_init_update(&input, vm)
+        } else if let Some(volume) = &addon_vendor {
+            let expected = format!("vendor={volume}");
+            if vm
+                .config_str("cicustom")
+                .is_some_and(|value| value != expected)
+            {
+                return Err(Error::AddonCloudInitConflict);
+            }
+            // The host-side writer stages this content-addressed volume before boot.
+            let volumes = ctx
+                .pve
+                .storage_content(&vm.node, TAILSCALE_STORAGE, None)
+                .await?;
+            if !volumes.iter().any(|item| &item.volid == volume) {
+                return Ok(wait(
+                    "waiting for the add-on cloud-init snippet",
+                    VISIBLE_POLL,
+                ));
+            }
+            cloud_init_with_vendor(&input, vm, volume)
         } else {
             (!cloud_init_applied(&input, vm)).then(|| cloud_init_update(&input))
         };
@@ -33,7 +63,7 @@ impl VmProvider {
                 outcome: StepOutcome::Skipped,
             }));
         };
-        if input.install_tailscale {
+        if input.install_tailscale && addon_vendor.is_none() {
             let expected = format!("vendor={TAILSCALE_VOLUME}");
             if vm
                 .config_str("cicustom")

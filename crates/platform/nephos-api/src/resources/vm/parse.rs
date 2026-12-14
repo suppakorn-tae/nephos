@@ -4,6 +4,7 @@ use super::*;
 
 /// The fields a client may send; anything else is refused instead of ignored.
 const FIELDS: &[&str] = &[
+    "addons",
     "image_build_id",
     "subnet_id",
     "shape_id",

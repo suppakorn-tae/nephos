@@ -309,4 +309,5 @@ mod firewall;
 mod restart_sync;
 mod restore;
 mod start;
+mod start_addons;
 mod stop;

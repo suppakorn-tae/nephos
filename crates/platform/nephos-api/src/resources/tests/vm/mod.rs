@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod addons;
 mod create;
 mod ip;
 mod login;

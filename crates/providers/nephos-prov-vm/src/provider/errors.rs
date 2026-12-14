@@ -9,6 +9,7 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
             (*reason).to_owned(),
             Some("check the install-only Tailscale vendor snippet on the VM host".to_owned()),
         ),
+        Error::AddonCloudInitConflict | Error::AddonCloudInit(_) => (e.to_string(), None),
         Error::Placement(nephos_sched::PlacementError::NoCapacity(reasons)) => {
             let detail = reasons
                 .iter()

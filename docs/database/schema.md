@@ -1445,8 +1445,12 @@ Add-ons installed on a VM with the exact version (ADD-04, ADD-06, ADD-10).
 | `started_at` | `timestamptz` | yes |  |  |  |
 | `finished_at` | `timestamptz` | yes |  |  |  |
 | `error` | `text` | yes |  |  |  |
+| `install_order` | `integer` | yes | UQ |  | Dependency order within the VM, starting at 1 |
+| `install_scripts` | `jsonb` | yes |  |  | Install and verify scripts pinned at create for the image distro |
 
 - **PK** `(vm_id, addon_id)`
+- **Unique** `(vm_id, install_order)`
+- **Check** `install_order > 0` with order and scripts both present or both absent
 - **FK** `(vm_id) -> virtual_machines(id)` — on delete cascade
 - **FK** `(addon_id) -> addons(id)` — on delete restrict
 - **Index** `(addon_id)` — — FK: joins, and delete checks on addons

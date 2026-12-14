@@ -18,7 +18,7 @@ use super::*;
         (status = 403, description = "Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only)", body = ErrorView),
         (status = 404, description = "Not a member, or unknown kind", body = ErrorView),
         (status = 409, description = "The name is taken, or the project is being deleted", body = ErrorView),
-        (status = 422, description = "The spec is refused", body = ErrorView),
+        (status = 422, description = "The spec is refused. Invalid add-on selections include unknown or disabled IDs, unavailable versions, missing dependencies and dependency cycles.", body = ErrorView),
         (status = 501, description = "The server cannot create this kind yet", body = ErrorView),
     )
 )]

@@ -23,6 +23,12 @@ pub enum Error {
     /// Install-only vendor data could not be attached safely.
     #[error("cannot configure Tailscale cloud-init: {0}")]
     TailscaleCloudInit(&'static str),
+    /// The guest already has a different custom cloud-init configuration.
+    #[error("cannot attach add-ons: the image already has custom cloud-init data")]
+    AddonCloudInitConflict,
+    /// The ordered scripts could not be rendered as cloud-init.
+    #[error("cannot render add-on cloud-init: {0}")]
+    AddonCloudInit(#[from] serde_json::Error),
     /// A database query failed.
     #[error("database: {0}")]
     Db(#[from] sqlx::Error),

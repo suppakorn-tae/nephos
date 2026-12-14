@@ -35,7 +35,7 @@ export function createResizeApi(client = createNephosClient({ baseUrl: '' })): R
         '/api/projects/{id}/{kind}/{resource_id}',
         {
           params: { path: { id: projectId, kind: 'vm', resource_id: vmId } },
-          body: { spec },
+          body: { spec: { ...spec } },
         },
       );
       return data

@@ -12,6 +12,11 @@ use std::net::Ipv4Addr;
 use nephos_core::addon::Scripts;
 use pve_client::{Vm, VmConfigUpdate};
 
+mod addons;
+
+pub use addons::addon_vendor_data_for_vm;
+pub(crate) use addons::addon_vendor_volume;
+
 pub(crate) const TAILSCALE_STORAGE: &str = "nephos-snippets";
 pub(crate) const TAILSCALE_VOLUME: &str = "nephos-snippets:snippets/tailscale-vendor.yaml";
 
@@ -180,6 +185,18 @@ fn config_update((set, delete): (BTreeMap<String, String>, Vec<String>)) -> VmCo
 /// Whether the update would be empty when applied to the observed config.
 pub fn cloud_init_applied(input: &CloudInitInput, vm: &Vm) -> bool {
     matches_config(&cloud_init(input), vm)
+}
+
+/// Apply custom vendor data while retaining Proxmox-generated user data.
+pub(crate) fn cloud_init_with_vendor(
+    input: &CloudInitInput,
+    vm: &Vm,
+    volume: &str,
+) -> Option<VmConfigUpdate> {
+    let (mut set, delete) = cloud_init(input);
+    set.insert("cicustom".into(), format!("vendor={volume}"));
+    let config = (set, delete);
+    (!matches_config(&config, vm)).then(|| config_update(config))
 }
 
 fn matches_config((set, delete): &(BTreeMap<String, String>, Vec<String>), vm: &Vm) -> bool {

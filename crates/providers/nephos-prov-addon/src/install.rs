@@ -4,8 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nephos_core::addon::{Manifest, ManifestError, Scripts, VersionSource};
 use semver::VersionReq;
-use sqlx::{PgPool, Postgres, Transaction};
+use serde::Deserialize;
+use sqlx::{PgConnection, PgExecutor, PgPool, types::Json};
+use utoipa::ToSchema;
 use uuid::Uuid;
+
+/// An add-on requested when creating a project Virtual Machine.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VmAddonSelection {
+    /// The add-on's catalog ID.
+    pub id: Uuid,
+    /// An exact version from the cached list. Omit to use the cached default.
+    pub version: Option<String>,
+}
 
 /// The exact version and display tag selected for a VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +58,8 @@ pub enum Error {
         tag: String,
         version: String,
     },
+    #[error("no cached version matching {version} is available for {addon}")]
+    UnavailableVersion { addon: String, version: String },
     #[error("add-on {addon} requires {dependency} to be selected")]
     Missing { addon: String, dependency: String },
     #[error("add-on {addon} requires {dependency} {constraint}")]
@@ -68,7 +82,8 @@ struct CatalogEntry {
     name: String,
     manifest: String,
     enabled: bool,
-    cached_version: bool,
+    cached_version: Option<String>,
+    cached_tag: Option<String>,
 }
 
 impl Plan {
@@ -80,71 +95,53 @@ impl Plan {
         selections: &[Selection],
     ) -> Result<Self, Error> {
         let ids: Vec<_> = selections.iter().map(|item| item.addon_id).collect();
-        let tags: Vec<_> = selections.iter().map(|item| item.tag.as_str()).collect();
+        let tags: Vec<_> = selections
+            .iter()
+            .map(|item| Some(item.tag.as_str()))
+            .collect();
         let versions: Vec<_> = selections
             .iter()
-            .map(|item| item.version.as_str())
+            .map(|item| Some(item.version.as_str()))
             .collect();
-        if ids.is_empty() {
-            return Ok(Self(Vec::new()));
-        }
-        let mut seen = BTreeSet::new();
-        for id in &ids {
-            if !seen.insert(*id) {
-                return Err(Error::Duplicate(*id));
-            }
-        }
-        let mut entries: BTreeMap<_, _> = sqlx::query_as::<_, CatalogEntry>(
-            "SELECT a.id, a.name, a.manifest, a.enabled, v.addon_id IS NOT NULL AS cached_version
-             FROM unnest($1::uuid[], $2::text[], $3::text[]) AS s(id, tag, version)
-             JOIN addons a ON a.id = s.id
-             LEFT JOIN addon_versions v ON v.addon_id = s.id AND v.tag = s.tag
-                 AND v.version = s.version",
-        )
-        .bind(&ids)
-        .bind(&tags)
-        .bind(&versions)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|entry| (entry.id, entry))
-        .collect();
-
+        let mut entries = catalog(pool, &ids, &tags, &versions).await?;
         let mut selected = BTreeMap::new();
         for item in selections {
-            let entry = entries
-                .remove(&item.addon_id)
-                .ok_or(Error::Unknown(item.addon_id))?;
-            if !entry.enabled {
-                return Err(Error::Disabled(item.addon_id));
-            }
-            let manifest = Manifest::from_json(&entry.manifest)
-                .map_err(|error| Error::Manifest(item.addon_id, error))?;
-            if manifest.name != entry.name {
-                return Err(Error::Name(entry.name));
-            }
-            let available = match &manifest.version {
-                VersionSource::Static { versions } => versions
-                    .iter()
-                    .any(|v| v.tag == item.tag && v.version == item.version),
-                VersionSource::Upstream { .. } => entry.cached_version,
-            };
-            if !available {
-                return Err(Error::Version {
+            let entry = take_enabled(&mut entries, item.addon_id)?;
+            selected.insert(entry.name.clone(), entry.install(distro, item.clone())?);
+        }
+        order(selected).map(Self)
+    }
+
+    /// Pins the requested versions, tags and scripts against one local catalog snapshot.
+    pub async fn resolve(
+        conn: &mut PgConnection,
+        distro: &str,
+        requests: &[VmAddonSelection],
+    ) -> Result<Self, Error> {
+        let ids: Vec<_> = requests.iter().map(|item| item.id).collect();
+        let versions: Vec<_> = requests
+            .iter()
+            .map(|item| item.version.as_deref())
+            .collect();
+        let mut entries = catalog(conn, &ids, &vec![None; ids.len()], &versions).await?;
+        let mut selected = BTreeMap::new();
+        for request in requests {
+            let entry = take_enabled(&mut entries, request.id)?;
+            let (Some(version), Some(tag)) = (&entry.cached_version, &entry.cached_tag) else {
+                return Err(Error::UnavailableVersion {
                     addon: entry.name,
-                    tag: item.tag.clone(),
-                    version: item.version.clone(),
+                    version: request
+                        .version
+                        .clone()
+                        .unwrap_or_else(|| "the default".into()),
                 });
-            }
-            let scripts = manifest.scripts.get(distro).ok_or_else(|| Error::Distro {
-                addon: entry.name.clone(),
-                distro: distro.to_owned(),
-            })?;
-            let install = Install {
-                selection: item.clone(),
-                scripts: scripts.clone(),
             };
-            selected.insert(entry.name, (install, manifest));
+            let item = Selection {
+                addon_id: request.id,
+                version: version.clone(),
+                tag: tag.clone(),
+            };
+            selected.insert(entry.name.clone(), entry.install(distro, item)?);
         }
         order(selected).map(Self)
     }
@@ -156,20 +153,16 @@ impl Plan {
 
     /// Records a validated selection within the VM creation transaction.
     /// Replays preserve the installation status and reject changed selections.
-    pub async fn record_pending(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        vm_id: Uuid,
-    ) -> Result<(), Error> {
+    pub async fn record_pending(&self, conn: &mut PgConnection, vm_id: Uuid) -> Result<(), Error> {
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM virtual_machines WHERE id = $1 FOR UPDATE")
             .bind(vm_id)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *conn)
             .await?;
         let stored: BTreeMap<_, _> = sqlx::query_as::<_, (Uuid, String, String)>(
             "SELECT addon_id, version, tag FROM vm_addons WHERE vm_id = $1",
         )
         .bind(vm_id)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *conn)
         .await?
         .into_iter()
         .map(|(id, version, tag)| (id, (version, tag)))
@@ -192,19 +185,107 @@ impl Plan {
                 .map(|i| i.selection.version.as_str())
                 .collect();
             let tags: Vec<_> = self.0.iter().map(|i| i.selection.tag.as_str()).collect();
+            let scripts: Vec<_> = self.0.iter().map(|i| Json(&i.scripts)).collect();
             sqlx::query(
-                "INSERT INTO vm_addons (vm_id, addon_id, version, tag, status)
-                 SELECT $1, id, version, tag, 'pending'::addon_status
-                 FROM unnest($2::uuid[], $3::text[], $4::text[]) AS s(id, version, tag)",
+                "INSERT INTO vm_addons
+                    (vm_id, addon_id, version, tag, status, install_order, install_scripts)
+                 SELECT $1, id, version, tag, 'pending'::addon_status, ordinality, scripts
+                 FROM unnest($2::uuid[], $3::text[], $4::text[], $5::jsonb[])
+                    WITH ORDINALITY AS s(id, version, tag, scripts)",
             )
             .bind(vm_id)
             .bind(ids)
             .bind(versions)
             .bind(tags)
-            .execute(&mut **tx)
+            .bind(scripts)
+            .execute(conn)
             .await?;
         }
         Ok(())
+    }
+}
+
+async fn catalog<'db>(
+    db: impl PgExecutor<'db>,
+    ids: &[Uuid],
+    tags: &[Option<&str>],
+    versions: &[Option<&str>],
+) -> Result<BTreeMap<Uuid, CatalogEntry>, Error> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(Error::Duplicate(*id));
+        }
+    }
+    Ok(sqlx::query_as::<_, CatalogEntry>(
+        "SELECT a.id, a.name, a.manifest, a.enabled,
+                v.version AS cached_version, v.tag AS cached_tag
+         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS s(id, tag, version)
+         JOIN addons a ON a.id = s.id
+         LEFT JOIN LATERAL (
+            SELECT v.version, v.tag FROM addon_versions v WHERE v.addon_id = a.id
+              AND (s.tag IS NULL OR v.tag = s.tag)
+              AND (CASE WHEN s.version IS NULL THEN v.tag = a.default_tag
+                        ELSE v.version = s.version END)
+            ORDER BY (v.tag = a.default_tag) DESC, v.tag COLLATE \"C\"
+            LIMIT 1
+         ) v ON true",
+    )
+    .bind(ids)
+    .bind(tags)
+    .bind(versions)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|entry| (entry.id, entry))
+    .collect())
+}
+
+fn take_enabled(
+    entries: &mut BTreeMap<Uuid, CatalogEntry>,
+    id: Uuid,
+) -> Result<CatalogEntry, Error> {
+    let entry = entries.remove(&id).ok_or(Error::Unknown(id))?;
+    if !entry.enabled {
+        return Err(Error::Disabled(id));
+    }
+    Ok(entry)
+}
+
+impl CatalogEntry {
+    fn install(&self, distro: &str, selection: Selection) -> Result<(Install, Manifest), Error> {
+        let manifest =
+            Manifest::from_json(&self.manifest).map_err(|error| Error::Manifest(self.id, error))?;
+        if manifest.name != self.name {
+            return Err(Error::Name(self.name.clone()));
+        }
+        let available = match &manifest.version {
+            VersionSource::Static { versions } => versions
+                .iter()
+                .any(|v| v.tag == selection.tag && v.version == selection.version),
+            VersionSource::Upstream { .. } => self.cached_version.is_some(),
+        };
+        if !available {
+            return Err(Error::Version {
+                addon: self.name.clone(),
+                tag: selection.tag,
+                version: selection.version,
+            });
+        }
+        let scripts = manifest.scripts.get(distro).ok_or_else(|| Error::Distro {
+            addon: self.name.clone(),
+            distro: distro.to_owned(),
+        })?;
+        Ok((
+            Install {
+                selection,
+                scripts: scripts.clone(),
+            },
+            manifest,
+        ))
     }
 }
 
