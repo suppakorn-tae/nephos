@@ -11,6 +11,8 @@ const SECTOR: u64 = 512;
 const GD_AT_END: u64 = u64::MAX;
 const TABLE_ENTRIES: u64 = 512;
 const TABLE_SECTORS: u64 = TABLE_ENTRIES * 4 / SECTOR;
+// Grain and metadata extents share a fixed budget, regardless of disk size.
+const MAX_EXTENT_ENTRIES: usize = 1 << 20;
 
 pub(super) async fn validate(
     reader: &mut (impl AsyncRead + AsyncSeek + Unpin),
@@ -223,6 +225,9 @@ impl Layout {
             // The primary and redundant tables can reference the same grain.
             return grain && prior_grain && first == prior && end == prior_end;
         }
+        if self.occupied.len() >= MAX_EXTENT_ENTRIES {
+            return false;
+        }
         self.occupied.insert(first, (end, grain));
         true
     }
@@ -355,4 +360,32 @@ fn field(header: &[u8; SECTOR as usize], offset: usize) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&header[offset..offset + 8]);
     u64::from_le_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_extent_map_only_accepts_already_tracked_grains() {
+        let limit = MAX_EXTENT_ENTRIES as u64;
+        let mut layout = Layout {
+            start: 0,
+            grain_size: 1,
+            capacity: limit + 1,
+            grains: limit + 1,
+            grains_start: 1,
+            metadata: 0..1,
+            grain_end: limit + 1,
+            markers: false,
+            zeroed_grains: false,
+            occupied: (1..=limit)
+                .map(|sector| (sector, (sector + 1, true)))
+                .collect(),
+        };
+        assert!(layout.reserve(1, 2, true));
+        assert!(!layout.reserve(limit + 1, limit + 2, true));
+        assert!(!layout.reserve(0, 1, false));
+        assert_eq!(layout.occupied.len(), MAX_EXTENT_ENTRIES);
+    }
 }
