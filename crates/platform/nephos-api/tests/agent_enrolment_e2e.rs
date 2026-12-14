@@ -158,6 +158,7 @@ async fn token_enrol_pull_report() {
         messages: Vec::new(),
         keepalived: Vec::new(),
         arp_probes: Vec::new(),
+        applied_addon_snippets: Vec::new(),
         gateways: Vec::new(),
     };
     let response = client

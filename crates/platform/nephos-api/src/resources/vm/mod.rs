@@ -29,6 +29,8 @@ use uuid::Uuid;
 use super::spec::{KindSpecStore, SpecError, invalid, merged, object};
 use crate::auth::ProjectMember;
 
+mod addons;
+pub(super) use addons::pin_and_validate_vendor_data;
 mod login;
 mod parse;
 pub(crate) mod quota;
@@ -53,6 +55,7 @@ const PASSWORD_LEN: std::ops::RangeInclusive<usize> = 8..=128;
 
 /// Fields that cannot change after the VM exists; a resize or move is not a spec edit.
 const IMMUTABLE: &[&str] = &[
+    "addons",
     "image_build_id",
     "subnet_id",
     "boot_storage_class_id",
@@ -206,11 +209,13 @@ impl KindSpecStore for VmSpecStore {
         let password_hash = map
             .remove(PASSWORD_HASH)
             .and_then(|v| v.as_str().map(str::to_owned));
+        let selections = map.remove("addons");
         // `project_id` is not a column; the nil id only satisfies the typed parse.
         let spec = parse(with_defaults(map), Uuid::nil())?;
         let image_build_id = spec
             .image_build_id
             .ok_or_else(|| invalid("an image build is required", "choose an image"))?;
+        let addons = addons::plan(conn, image_build_id, selections).await?;
         let vmid_min: Option<i32> =
             sqlx::query_scalar("select vmid_min from proxmox_connections order by id limit 1")
                 .fetch_optional(&mut *conn)
@@ -260,6 +265,11 @@ impl KindSpecStore for VmSpecStore {
         .bind(spec.backup_schedule.as_ref().map(sqlx::types::Json))
         .execute(&mut *conn)
         .await?;
+        if let Some(plan) = addons {
+            plan.record_pending(conn, resource_id)
+                .await
+                .map_err(addons::refused)?;
+        }
         security_groups::sync(conn, resource_id, &spec.security_group_ids).await?;
         for key in keys
             .as_ref()

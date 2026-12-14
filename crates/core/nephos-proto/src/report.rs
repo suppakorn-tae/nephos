@@ -60,6 +60,8 @@ pub enum ConfigSection {
     ArpProbes,
     /// [`vpc_firewalls`](crate::DesiredHostConfig::vpc_firewalls).
     VpcFirewalls,
+    /// [`addon_snippets`](crate::DesiredHostConfig::addon_snippets).
+    AddonSnippets,
     /// A section a newer agent added in a minor bump (rule 2). Receive-only;
     /// the message text is kept.
     #[serde(other)]
@@ -183,6 +185,9 @@ pub struct AgentReport {
     pub arp_probes: Vec<ArpProbeResult>,
     /// The gateway containers on this host.
     pub gateways: Vec<GatewayHealth>,
+    /// Flat volume IDs of requested snippets present with the expected digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_addon_snippets: Vec<String>,
 }
 
 impl AgentReport {
@@ -260,6 +265,7 @@ mod tests {
             }],
             arp_probes: Vec::new(),
             gateways: Vec::new(),
+            applied_addon_snippets: Vec::new(),
         }
     }
 

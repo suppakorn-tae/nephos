@@ -230,26 +230,19 @@ fn pair_routing_requires_protocol_1_2() {
 #[test]
 fn the_agent_refuses_a_config_that_asks_for_a_newer_minor() {
     let mut config = config_with_keepalived(Vec::new());
-    config.protocol_version = ProtocolVersion::new(1, 3);
+    let newer = ProtocolVersion::new(PROTOCOL_VERSION.major, PROTOCOL_VERSION.minor + 1);
+    config.protocol_version = newer;
 
     assert!(matches!(
         config.check_supported_by(PROTOCOL_VERSION),
         Err(ProtocolError::UnsupportedVersion { .. })
     ));
     // Same version, or a newer agent, is fine, and says how compatible it is.
+    assert_eq!(config.check_supported_by(newer), Ok(Compatibility::Exact));
     assert_eq!(
-        config.check_supported_by(ProtocolVersion::new(1, 3)),
-        Ok(Compatibility::Exact)
-    );
-    assert_eq!(
-        config.check_supported_by(ProtocolVersion::new(1, 4)),
+        config.check_supported_by(ProtocolVersion::new(newer.major, newer.minor + 1)),
         Ok(Compatibility::PeerOlder)
     );
-    // An agent older than the config refuses it.
-    assert!(matches!(
-        config.check_supported_by(ProtocolVersion::new(1, 2)),
-        Err(ProtocolError::UnsupportedVersion { .. })
-    ));
     // A different major is never interpreted.
     assert!(matches!(
         config.check_supported_by(ProtocolVersion::new(2, 0)),
@@ -277,6 +270,7 @@ fn config_with_keepalived(instances: Vec<KeepalivedInstance>) -> DesiredHostConf
         gateways: Vec::new(),
         arp_probes: Vec::new(),
         vpc_firewalls: Some(Vec::new()),
+        addon_snippets: Vec::new(),
         agent_release: None,
     }
 }

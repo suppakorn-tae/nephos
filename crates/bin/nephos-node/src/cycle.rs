@@ -8,7 +8,7 @@ use nephos_proto::{
 };
 use tracing::{info, warn};
 
-use crate::dataplane::{DataPlane, SECTIONS, apply_plan, render, section_name};
+use crate::dataplane::{DataPlane, apply_plan, render, section_name, sections};
 use crate::keepalived::{STATE_DIR, state::read_states};
 use crate::panel::Panel;
 use crate::state::{StateDir, StateError};
@@ -133,7 +133,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
         }
 
         let mut plan = Vec::new();
-        for section in SECTIONS {
+        for section in sections(&config) {
             let wanted = render(&config, section)?;
             if self.dataplane.current(section, &config)?.as_deref() != Some(wanted.as_str()) {
                 plan.push(PlannedChange { section });
@@ -152,12 +152,15 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
         ) {
             match result {
                 Ok(()) => changed.push(section),
-                Err(error) => messages.push(ApplyMessage {
-                    section,
-                    severity: Severity::Error,
-                    resource_id: None,
-                    message: error.to_string(),
-                }),
+                Err(error) => {
+                    warn!(section = section_name(section), %error, "config section failed to apply");
+                    messages.push(ApplyMessage {
+                        section,
+                        severity: Severity::Error,
+                        resource_id: None,
+                        message: error.to_string(),
+                    });
+                }
             }
         }
         let outcome = if messages.is_empty() {
@@ -188,6 +191,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
             keepalived: read_states(STATE_DIR.as_ref()),
             arp_probes: Vec::new(),
             gateways: Vec::new(),
+            applied_addon_snippets: self.dataplane.applied_addon_snippets(&config),
         };
         self.send(&report).await;
         Ok(CycleOutcome::Done { changed, outcome })
@@ -220,6 +224,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
             keepalived: Vec::new(),
             arp_probes: Vec::new(),
             gateways: Vec::new(),
+            applied_addon_snippets: Vec::new(),
         };
         self.send(&report).await;
     }
@@ -280,6 +285,7 @@ mod tests {
             keepalived: read_states(dir.path()),
             arp_probes: vec![],
             gateways: vec![],
+            applied_addon_snippets: vec![],
         };
 
         assert_eq!(

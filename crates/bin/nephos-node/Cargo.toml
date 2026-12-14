@@ -17,6 +17,7 @@ nephos-core = { workspace = true }
 nephos-proto = { workspace = true }
 rcgen = "0.14"
 reqwest = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
 semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

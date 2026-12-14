@@ -23,10 +23,7 @@ use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nephos_core::ResourceId;
-use nephos_proto::{
-    AgentReport, ApplyOutcome, DesiredHostConfig, EnrolmentRequest, EnrolmentResponse,
-    PROTOCOL_VERSION, VPC_FIREWALL_VERSION, VrrpState,
-};
+use nephos_proto::{EnrolmentRequest, EnrolmentResponse, PROTOCOL_VERSION};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -152,6 +149,7 @@ impl FromRequestParts<AppState> for AgentHost {
 mod admin;
 mod ca;
 mod ca_store;
+mod delivery;
 mod firewalls;
 pub(crate) mod gateways;
 pub mod mtls;
@@ -168,8 +166,8 @@ pub use admin::{__path_create_token, __path_list_hosts, __path_reset_host};
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(ENROL_PATH, post(enrol))
-        .route(CONFIG_PATH, get(config))
-        .route(REPORT_PATH, post(report))
+        .route(CONFIG_PATH, get(delivery::config))
+        .route(REPORT_PATH, post(delivery::report))
         .route(RELEASE_PATH, release::download_route())
         .route(admin::HOSTS_PATH, get(admin::list_hosts))
         .route(admin::TOKENS_PATH, post(admin::create_token))
@@ -259,111 +257,6 @@ fn already_enrolled(error: sqlx::Error) -> AgentError {
     match &error {
         sqlx::Error::Database(db) if db.is_unique_violation() => AgentError::AlreadyEnrolled,
         _ => error.into(),
-    }
-}
-
-async fn config(
-    State(state): State<AppState>,
-    AgentHost(host_id, fingerprint): AgentHost,
-) -> Result<Json<DesiredHostConfig>, AgentError> {
-    let pool = state.db().pool();
-    sqlx::query("update hosts set agent_seen_at = now() where id = $1")
-        .bind(host_id)
-        .execute(pool)
-        .await?;
-    let (version, vpc_firewalls) = firewalls::desired(pool, host_id, &fingerprint).await?;
-    // The per-host sections are filled in by the network providers as they land; a host
-    // with nothing assigned gets the complete, empty config (empty means "none of these").
-    let config = DesiredHostConfig {
-        protocol_version: if vpc_firewalls.is_some() {
-            VPC_FIREWALL_VERSION
-        } else {
-            nephos_proto::ProtocolVersion::new(1, 0)
-        },
-        host_id: ResourceId::from_uuid(host_id),
-        version: u64::try_from(version).unwrap_or_default(),
-        nat_rules: Vec::new(),
-        vrf_routes: Vec::new(),
-        keepalived_instances: Vec::new(),
-        gateways: gateways::gateways_for_host(&state, host_id).await?,
-        arp_probes: Vec::new(),
-        vpc_firewalls,
-        agent_release: release::for_host(pool, host_id).await?,
-    };
-    // A config that does not validate must not reach an agent: it keeps its last
-    // good config (#199) and the panel answers `500` instead.
-    config
-        .validate()
-        .map_err(|e| AgentError::Internal(e.to_string()))?;
-    Ok(Json(config))
-}
-
-async fn report(
-    State(state): State<AppState>,
-    AgentHost(host_id, fingerprint): AgentHost,
-    body: Bytes,
-) -> Result<StatusCode, AgentError> {
-    let report: AgentReport = nephos_proto::decode(&body, PROTOCOL_VERSION)
-        .map_err(|rejected| AgentError::BadRequest(rejected.detail))?;
-    report
-        .check_supported_by(PROTOCOL_VERSION)
-        .map_err(|e| AgentError::BadRequest(e.to_string()))?;
-    report
-        .validate()
-        .map_err(|e| AgentError::BadRequest(e.to_string()))?;
-    if report.host_id.as_uuid() != host_id {
-        return Err(AgentError::WrongHost);
-    }
-    let agent_version = report.agent_version.trim();
-    if agent_version.chars().count() > 64 {
-        return Err(AgentError::BadRequest(
-            "agent_version is longer than 64 characters".into(),
-        ));
-    }
-    // PostgreSQL text cannot store a NUL character.
-    if agent_version.contains('\0') {
-        return Err(AgentError::BadRequest(
-            "agent_version contains a NUL character".into(),
-        ));
-    }
-    let applied = i64::try_from(report.applied_version)
-        .map_err(|_| AgentError::BadRequest("applied_version is out of range".into()))?;
-    let vrrp = summarise_vrrp(&report);
-    let observed_vrrp = report.outcome != ApplyOutcome::Rejected || vrrp.is_some();
-    // The first 1.1 configuration needs its own revision so the report for
-    // the preceding 1.0 configuration cannot acknowledge it.
-    let supports_firewall = !VPC_FIREWALL_VERSION.is_newer_than(report.protocol_version);
-    let updated = sqlx::query(
-        "update hosts set applied_version = least($2, config_version), \
-         vrrp_state = case when $7 then $3 else vrrp_state end, agent_version = $4, agent_seen_at = now(),
-         config_version = config_version + (not agent_vpc_firewall and $5)::int,
-         agent_vpc_firewall = $5
-         where id = $1 and agent_cert_fingerprint = $6",
-    )
-    .bind(host_id)
-    .bind(applied)
-    .bind(vrrp)
-    .bind(agent_version)
-    .bind(supports_firewall)
-    .bind(fingerprint)
-    .bind(observed_vrrp)
-    .execute(state.db().pool())
-    .await?;
-    if updated.rows_affected() == 0 {
-        return Err(AgentError::Unauthenticated);
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// A master wins, then fault, then backup.
-fn summarise_vrrp(report: &AgentReport) -> Option<&'static str> {
-    let has = |wanted: VrrpState| report.keepalived.iter().any(|k| k.state == wanted);
-    if has(VrrpState::Master) {
-        Some("MASTER")
-    } else if has(VrrpState::Fault) {
-        Some("FAULT")
-    } else {
-        has(VrrpState::Backup).then_some("BACKUP")
     }
 }
 

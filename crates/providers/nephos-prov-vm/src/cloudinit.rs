@@ -9,10 +9,69 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
+use nephos_core::addon::Scripts;
 use pve_client::{Vm, VmConfigUpdate};
+
+mod addons;
+
+pub use addons::addon_vendor_data_for_vm;
+pub(crate) use addons::{addon_vendor_snippet, clear_addon_snippet, queue_addon_snippet};
 
 pub(crate) const TAILSCALE_STORAGE: &str = "nephos-snippets";
 pub(crate) const TAILSCALE_VOLUME: &str = "nephos-snippets:snippets/tailscale-vendor.yaml";
+
+/// One validated manifest's scripts and the guest account chosen to run them.
+pub struct CloudInitAddon<'a> {
+    pub scripts: &'a Scripts,
+    pub version: &'a str,
+    pub run_as: &'a str,
+}
+
+/// Extends vendor data with the ordered add-on scripts, leaving the generated
+/// user, network and metadata intact. The caller must stage this data before
+/// setting `cicustom` and starting the VM.
+pub fn addon_vendor_data(
+    input: &CloudInitInput,
+    addons: &[CloudInitAddon<'_>],
+) -> serde_json::Result<Option<String>> {
+    render_addon_vendor_data(input.install_tailscale, addons)
+}
+
+fn render_addon_vendor_data(
+    install_tailscale: bool,
+    addons: &[CloudInitAddon<'_>],
+) -> serde_json::Result<Option<String>> {
+    if addons.is_empty() {
+        return Ok(None);
+    }
+    let mut data = if install_tailscale {
+        include_str!("tailscale-vendor.yaml").to_owned()
+    } else {
+        "#cloud-config\nruncmd:\n".to_owned()
+    };
+    let mut install_script = String::new();
+    for addon in addons {
+        let account = shell_word(addon.run_as);
+        let version = shell_word(&format!("NEPHOS_ADDON_VERSION={}", addon.version));
+        for script in std::iter::once(&addon.scripts.install).chain(&addon.scripts.verify) {
+            install_script.push_str(&format!(
+                "runuser --user {account} -- env {version} bash -ec {}\n",
+                shell_word(script)
+            ));
+        }
+    }
+    // JSON arrays are valid YAML flow sequences. One shell exits on a failed
+    // install or verify before it reaches dependent add-ons.
+    let command = serde_json::to_string(&["sh", "-ec", &install_script])?;
+    data.push_str("  - ");
+    data.push_str(&command);
+    data.push('\n');
+    Ok(Some(data))
+}
+
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
 
 /// A salted SHA-512 crypt hash of the login password (KEY-04). Its `Debug`
 /// output is redacted so it never reaches a log line.
@@ -133,6 +192,18 @@ fn config_update((set, delete): (BTreeMap<String, String>, Vec<String>)) -> VmCo
 /// Whether the update would be empty when applied to the observed config.
 pub fn cloud_init_applied(input: &CloudInitInput, vm: &Vm) -> bool {
     matches_config(&cloud_init(input), vm)
+}
+
+/// Apply custom vendor data while retaining Proxmox-generated user data.
+pub(crate) fn cloud_init_with_vendor(
+    input: &CloudInitInput,
+    vm: &Vm,
+    volume: &str,
+) -> Option<VmConfigUpdate> {
+    let (mut set, delete) = cloud_init(input);
+    set.insert("cicustom".into(), format!("vendor={volume}"));
+    let config = (set, delete);
+    (!matches_config(&config, vm)).then(|| config_update(config))
 }
 
 fn matches_config((set, delete): &(BTreeMap<String, String>, Vec<String>), vm: &Vm) -> bool {

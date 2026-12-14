@@ -35,6 +35,7 @@ use utoipa::OpenApi;
         crate::resources::ResourceDetail,
         crate::resources::ConditionView,
         crate::resources::WriteResourceRequest,
+        nephos_prov_addon::install::VmAddonSelection,
         crate::resources::Accepted,
         crate::resources::OperationView,
         crate::resources::StepView,

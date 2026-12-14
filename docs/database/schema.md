@@ -853,6 +853,7 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 | `memory_limit_mib` | `integer` | yes |  |  | Nephos memory limit in MiB; NULL = host memory minus 4 GiB (CAP-02) |
 | `agent_version` | `text` | yes |  |  | Last reported agent version; NULL until the agent reports (UPD-01) |
 | `agent_vpc_firewall` | `boolean` | no | `false` | The enrolled agent reports support for protocol 1.1 VPC firewall snapshots (#722) |
+| `agent_addon_snippets` | `boolean` | no | `false` | The enrolled agent reports support for protocol 1.3 snippet staging (#777) |
 
 - **PK** `(id)`
 - **Unique** `(name)`
@@ -968,6 +969,8 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `mac_address` | `macaddr` |  | U |  | chosen before create |
 | `private_ip` | `inet` | yes | U |  | DHCP reservation (AD-06) |
 | `login_user` | `text` |  |  |  | image default (KEY-01) |
+| `addon_install_tailscale` | `boolean` |  |  | `false` | Tailscale opt-in pinned with the create-time add-on plan |
+| `addon_install_login_user` | `text` | yes |  |  | Login user pinned for per-user add-on scripts at create |
 | `password_login` | `boolean` |  |  | `false` | KEY-04; the password is never stored, its hash is (`password_hash`) |
 | `password_hash` | `text` | yes |  |  | SHA-512 crypt hash for cloud-init `cipassword` (KEY-04); the password is never stored; its hash is. Cleared when `password_login` is turned off |
 | `package_upgrade` | `boolean` |  |  | `true` | IMG-13 |
@@ -1445,14 +1448,34 @@ Add-ons installed on a VM with the exact version (ADD-04, ADD-06, ADD-10).
 | `started_at` | `timestamptz` | yes |  |  |  |
 | `finished_at` | `timestamptz` | yes |  |  |  |
 | `error` | `text` | yes |  |  |  |
+| `install_order` | `integer` | yes | UQ |  | Dependency order within the VM, starting at 1 |
+| `install_scripts` | `jsonb` | yes |  |  | Install and verify scripts pinned at create for the image distro |
 
 - **PK** `(vm_id, addon_id)`
+- **Unique** `(vm_id, install_order)`
+- **Check** `install_order > 0` with order and scripts both present or both absent
 - **FK** `(vm_id) -> virtual_machines(id)` — on delete cascade
 - **FK** `(addon_id) -> addons(id)` — on delete restrict
 - **Index** `(addon_id)` — — FK: joins, and delete checks on addons
 
 
 ## Engine, audit and alerts
+
+### `vm_addon_snippets`
+
+Pending cloud-init vendor snippets for VM creates. Staging changes bump the
+host config revision. The provider removes the request after attaching the
+snippet through Proxmox.
+
+| Column | Type | Null | Key | Notes |
+|---|---|---|---|---|
+| `vm_id` | `uuid` | no | PK → virtual_machines | Cascades on delete |
+| `host_id` | `uuid` | no | FK → hosts | Cascades on delete |
+| `volid` | `text` | no | | Flat agent volume ID |
+| `content` | `text` | no | | Up to 128 KiB of vendor data |
+| `checksum` | `text` | no | | Hexadecimal SHA-256 |
+
+- **Index** `(host_id, vm_id)` — bounded delivery per host
 
 ### `operations`
 

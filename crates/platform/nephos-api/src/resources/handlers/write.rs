@@ -18,7 +18,7 @@ use super::*;
         (status = 403, description = "Viewers cannot create, or the role may not set a field (`pinned_host_id` is admin-only)", body = ErrorView),
         (status = 404, description = "Not a member, or unknown kind", body = ErrorView),
         (status = 409, description = "The name is taken, or the project is being deleted", body = ErrorView),
-        (status = 422, description = "The spec is refused", body = ErrorView),
+        (status = 422, description = "The spec is refused. Invalid add-on selections include unknown or disabled IDs, unavailable versions, missing dependencies, dependency cycles and selections whose rendered vendor data exceeds 128 KiB.", body = ErrorView),
         (status = 501, description = "The server cannot create this kind yet", body = ErrorView),
     )
 )]
@@ -90,6 +90,13 @@ pub async fn create_resource(
     .await
     .map_err(name_error)?;
     store.insert(&mut tx, id, &spec).await?;
+    if kind == "vm"
+        && spec["addons"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    {
+        crate::resources::vm::pin_and_validate_vendor_data(&mut tx, id, add_tailscale).await?;
+    }
     let operation_id = insert_operation(&mut tx, &member, &resource, "create", 1).await?;
     enqueue_reconcile(&mut tx, id, operation_id).await?;
     if add_tailscale {

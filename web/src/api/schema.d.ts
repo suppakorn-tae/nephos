@@ -4236,6 +4236,16 @@ export interface components {
                 url: string;
             };
         };
+        /** @description An add-on requested when creating a project Virtual Machine. */
+        VmAddonSelection: {
+            /**
+             * Format: uuid
+             * @description The add-on's catalog ID.
+             */
+            id: string;
+            /** @description An exact version from the cached list. Omit to use the cached default. */
+            version?: string | null;
+        };
         /** @description Live Virtual Machines by power state. */
         VmCounts: {
             /**
@@ -4354,11 +4364,13 @@ export interface components {
              * @description The owning resource, on create.
              */
             parent_id?: string | null;
-            /**
-             * @description The kind-specific spec. Required on create; on update a change bumps
-             *     the generation and starts an operation.
-             */
-            spec?: unknown;
+            /** @description The kind-specific spec. Required on create. Changing it on update bumps the generation and starts an operation. */
+            spec?: ({
+                /** @description Add-ons for project Virtual Machine creation. Select dependencies explicitly. Omit the list or send an empty list to create without add-ons. */
+                addons?: components["schemas"]["VmAddonSelection"][];
+            } & {
+                [key: string]: unknown;
+            }) | null;
         };
         /** @description A Cloudflare zone as the API returns it. */
         ZoneView: {
@@ -10870,7 +10882,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The spec is refused */
+            /** @description The spec is refused. Invalid add-on selections include unknown or disabled IDs, unavailable versions, missing dependencies, dependency cycles and selections whose rendered vendor data exceeds 128 KiB. */
             422: {
                 headers: {
                     [name: string]: unknown;

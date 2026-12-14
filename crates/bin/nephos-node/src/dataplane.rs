@@ -18,6 +18,13 @@ pub const SECTIONS: [ConfigSection; 6] = [
     ConfigSection::ArpProbes,
 ];
 
+/// The usual plan, plus snippet staging when there is work for the host.
+pub fn sections(config: &DesiredHostConfig) -> impl Iterator<Item = ConfigSection> {
+    SECTIONS
+        .into_iter()
+        .chain((!config.addon_snippets.is_empty()).then_some(ConfigSection::AddonSnippets))
+}
+
 /// A data-plane step failed; the other sections are still tried.
 #[derive(Debug, Error)]
 pub enum DataPlaneError {
@@ -44,6 +51,9 @@ pub enum DataPlaneError {
     /// Keepalived policy reconciliation continued after independent failures.
     #[error("{0}")]
     KeepalivedPolicy(String),
+    /// One or more cloud-init snippets could not be staged.
+    #[error("{0}")]
+    AddonSnippets(String),
     /// The section could not be rendered.
     #[error("render {section}: {source}")]
     Render {
@@ -58,6 +68,7 @@ pub enum DataPlaneError {
 pub fn section_name(section: ConfigSection) -> &'static str {
     match section {
         ConfigSection::VpcFirewalls => "vpc_firewalls",
+        ConfigSection::AddonSnippets => "addon_snippets",
         ConfigSection::NatRules => "nat_rules",
         ConfigSection::VrfRoutes => "vrf_routes",
         ConfigSection::Keepalived => "keepalived",
@@ -89,6 +100,7 @@ pub fn render(
     let name = section_name(section);
     let value = match section {
         ConfigSection::NatRules => serde_json::to_string_pretty(&config.nat_rules),
+        ConfigSection::AddonSnippets => serde_json::to_string_pretty(&config.addon_snippets),
         ConfigSection::VrfRoutes => serde_json::to_string_pretty(&config.vrf_routes),
         ConfigSection::Keepalived => serde_json::to_string_pretty(&config.keepalived_instances),
         ConfigSection::Gateways => serde_json::to_string_pretty(&config.gateways),
@@ -121,6 +133,10 @@ pub trait DataPlane: Send + Sync {
         rendered: &str,
         config: &DesiredHostConfig,
     ) -> Result<(), DataPlaneError>;
+    /// Snippets verified on disk for the current request.
+    fn applied_addon_snippets(&self, _config: &DesiredHostConfig) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Apply the plan in order, keeping the previous keepalived policy if NAT
@@ -227,6 +243,7 @@ pub(crate) mod testutil {
             gateways: Vec::new(),
             arp_probes: Vec::new(),
             vpc_firewalls: None,
+            addon_snippets: Vec::new(),
             agent_release: None,
         }
     }

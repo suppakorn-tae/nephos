@@ -97,10 +97,38 @@ pub struct WriteResourceRequest {
     /// The kind-specific spec. Required on create; on update a change bumps
     /// the generation and starts an operation.
     #[serde(default)]
+    #[schema(schema_with = resource_write_spec_schema)]
     pub spec: Option<Value>,
     /// The owning resource, on create.
     #[serde(default)]
     pub parent_id: Option<Uuid>,
+}
+
+fn resource_write_spec_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    use utoipa::openapi::Ref;
+    use utoipa::openapi::schema::{
+        AdditionalProperties, ArrayBuilder, ObjectBuilder, SchemaType, Type,
+    };
+
+    ObjectBuilder::new()
+        .schema_type(SchemaType::from_iter([Type::Object, Type::Null]))
+        .description(Some(concat!(
+            "The kind-specific spec. Required on create. ",
+            "Changing it on update bumps the generation and starts an operation.",
+        )))
+        .property(
+            "addons",
+            ArrayBuilder::new()
+                .items(Ref::from_schema_name("VmAddonSelection"))
+                .description(Some(
+                    concat!(
+                        "Add-ons for project Virtual Machine creation. Select dependencies explicitly. ",
+                        "Omit the list or send an empty list to create without add-ons.",
+                    ),
+                )),
+        )
+        .additional_properties(Some(AdditionalProperties::FreeForm(true)))
+        .into()
 }
 
 /// The answer to a write: the operation to watch (VM-03).

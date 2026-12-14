@@ -2,6 +2,13 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-14 — Create-time add-on integration (#777)
+
+- The add-on provider validates exact version and tag selections against the enabled catalog and records them as pending within the VM create transaction. Validation refuses missing requirements and cycles. Replaying a selection preserves its observed status.
+- The VM cloud-init renderer can extend vendor data with the ordered manifest scripts. It takes an explicit execution account for each add-on since the manifest has no account field and the bundled scripts have different privilege requirements.
+- Project VM create accepts an optional list of add-on IDs and exact versions. The admission transaction pins the cached default when omitted, snapshots the validated scripts in dependency order, and inserts pending rows. A cache refresh or manifest edit cannot change the scripts for an accepted create.
+- The VM provider renders the snapshot before boot. Node.js, Python and Rust run as the login user. Other scripts run as root. Tailscale opt-in uses the same vendor data when add-ons are selected. The VM provider waits for a staged snippet named with the VM UUID and a hash of its contents. Host-side staging and first-boot results are handled separately.
+
 ## 2026-12-13 — Agent self-update (#695)
 
 - After validating a fresh config for this host, the live cycle accepts only a release with higher SemVer precedence. The download must confirm the config digest in `X-Agent-SHA256`, match it byte for byte under SHA-256, and pass minisign verification with the built-in key and the workflow's signed release tag. An update failure is logged and reported through the existing config rejection report before any data-plane work. A same or older release is ignored and normal reconciliation proceeds.

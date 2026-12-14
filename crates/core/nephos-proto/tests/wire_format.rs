@@ -96,6 +96,7 @@ fn config() -> DesiredHostConfig {
             interval_seconds: 3,
         }],
         vpc_firewalls: Some(Vec::new()),
+        addon_snippets: Vec::new(),
         agent_release: None,
     }
 }
@@ -126,6 +127,7 @@ fn report() -> AgentReport {
             conflict: false,
             answered_by: None,
         }],
+        applied_addon_snippets: Vec::new(),
         gateways: vec![GatewayHealth {
             gateway_id: id(6),
             vpc_id: id(4),
@@ -186,6 +188,7 @@ fn rejected_report() -> AgentReport {
             conflict: false,
             answered_by: None,
         }],
+        applied_addon_snippets: Vec::new(),
         gateways: vec![GatewayHealth {
             gateway_id: id(6),
             vpc_id: id(4),
@@ -198,7 +201,7 @@ fn rejected_report() -> AgentReport {
 const ENROLMENT_REQUEST_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "token": "nephos-join-example",
   "hostname": "node-1",
@@ -210,7 +213,7 @@ const ENROLMENT_REQUEST_JSON: &str = r#"{
 const ENROLMENT_RESPONSE_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "panel_url": "https://cloud.example.com",
   "host_id": "01936f8a-0000-7000-8000-000000000003",
@@ -221,7 +224,7 @@ const ENROLMENT_RESPONSE_JSON: &str = r#"{
 const CONFIG_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "host_id": "01936f8a-0000-7000-8000-000000000001",
   "version": 7,
@@ -300,7 +303,7 @@ const CONFIG_JSON: &str = r#"{
 const REPORT_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "host_id": "01936f8a-0000-7000-8000-000000000001",
   "agent_version": "0.0.0",
@@ -346,7 +349,7 @@ const REPORT_JSON: &str = r#"{
 const REJECTED_REPORT_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "host_id": "01936f8a-0000-7000-8000-000000000001",
   "agent_version": "0.0.0",
@@ -392,14 +395,14 @@ const REJECTED_REPORT_JSON: &str = r#"{
 const MESSAGE_REJECTED_JSON: &str = r#"{
   "protocol_version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "received_version": {
     "major": 2,
     "minor": 0
   },
   "reason": "unknown_major",
-  "detail": "this panel speaks protocol 1.2"
+  "detail": "this panel speaks protocol 1.3"
 }"#;
 
 /// Wraps a pinned-JSON test: the fixture serializes to exactly `expected`, and
@@ -507,7 +510,7 @@ fn message_rejected_wire_format_is_stable() {
         protocol_version: PROTOCOL_VERSION,
         received_version: ProtocolVersion::new(2, 0),
         reason: RejectReason::UnknownMajor,
-        detail: "this panel speaks protocol 1.2".to_owned(),
+        detail: "this panel speaks protocol 1.3".to_owned(),
     };
     rejected.validate().expect("valid rejection");
     assert_pinned(&rejected, MESSAGE_REJECTED_JSON, "MessageRejected");
@@ -753,6 +756,7 @@ fn every_enum_variant_has_a_stable_wire_value() {
         (ConfigSection::Gateways, "gateways"),
         (ConfigSection::ArpProbes, "arp_probes"),
         (ConfigSection::VpcFirewalls, "vpc_firewalls"),
+        (ConfigSection::AddonSnippets, "addon_snippets"),
         (ConfigSection::Unknown, "unknown"),
     ] {
         assert_eq!(wire_value(&section), wire, "ConfigSection");

@@ -1,5 +1,6 @@
 //! `nephos-node`: the host agent. Enrols with the panel, pulls desired config and applies it.
 
+mod addon_snippets;
 mod apply_file;
 mod arp_probe;
 mod cycle;
@@ -103,12 +104,15 @@ enum Command {
 /// The cycle applies the sections in
 /// [`SECTIONS`](crate::dataplane::SECTIONS) order.
 fn data_plane(rendered: PathBuf) -> impl DataPlane {
-    vpc_firewall::VpcFirewallPlane::new(GatewayPlane::new(
-        KeepalivedPlane::new(EgressPlane::new(RoutePlane::new(FileDataPlane::new(
-            rendered,
-        )))),
-        RealPct,
-    ))
+    addon_snippets::AddonSnippetPlane::new(
+        vpc_firewall::VpcFirewallPlane::new(GatewayPlane::new(
+            KeepalivedPlane::new(EgressPlane::new(RoutePlane::new(FileDataPlane::new(
+                rendered,
+            )))),
+            RealPct,
+        )),
+        "/etc/pve/storage.cfg",
+    )
 }
 
 #[tokio::main]

@@ -1,4 +1,4 @@
-//! Tests for the gateway section of `GET /api/agent/v1/config` (#255, AD-06).
+//! Tests for the host-scoped sections of `GET /api/agent/v1/config`.
 //!
 //! Each test starts its own database and returns early when no test PostgreSQL is reachable.
 
@@ -510,4 +510,105 @@ async fn tailscale_gateway_key_and_routes_follow_the_vpc() {
     assert_eq!(tailscale["routes"], json!(["172.16.42.0/24"]));
     assert_eq!(tailscale["device_id"], "n-fixture");
     assert!(tailscale.get("auth_key").is_none());
+}
+
+#[tokio::test]
+async fn config_delivers_bounded_snippet_batches_only_to_the_capable_vm_host() {
+    use nephos_proto::{ADDON_SNIPPET_MAX_BYTES, ADDON_SNIPPETS_VERSION, PAIR_ROUTING_VERSION};
+    use sha2::{Digest, Sha256};
+
+    let Some(server) = Server::start(false).await else {
+        assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
+        return;
+    };
+    let (host, fingerprint) = add_enrolled_host(&server, "node-1").await;
+    let (other_host, other_fingerprint) = add_enrolled_host(&server, "node-2").await;
+    let world = make_world(&server, host, 18, None).await;
+    let vm_world = vm_world(&server).await;
+    for index in 0..11 {
+        let vm = add_vm(
+            &server,
+            &vm_world,
+            world.project,
+            world.subnet,
+            100 + index,
+            &format!("vm-{index}"),
+            None,
+        )
+        .await;
+        let content = if index < 2 {
+            "x".repeat(ADDON_SNIPPET_MAX_BYTES)
+        } else {
+            "#cloud-config\n".to_owned()
+        };
+        let checksum = hex::encode(Sha256::digest(content.as_bytes()));
+        sqlx::query(
+            "insert into vm_addon_snippets (vm_id, host_id, volid, content, checksum)
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(vm)
+        .bind(host)
+        .bind(format!("nephos-snippets:vendor-{index}.yaml"))
+        .bind(&content)
+        .bind(checksum)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    let report = |id, fp, protocol, version| {
+        let server = &server;
+        async move {
+            let (status, body) = server
+                .call(
+                    Method::POST,
+                    super::REPORT_PATH,
+                    Some(fp),
+                    None,
+                    Some(json!({
+                        "protocol_version": protocol, "host_id": id, "agent_version": "test",
+                        "applied_version": version, "outcome": "applied", "messages": [],
+                        "keepalived": [], "arp_probes": [], "gateways": []
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+
+    report(host, &fingerprint, PAIR_ROUTING_VERSION, 4).await;
+    let legacy = pull(&server, &fingerprint).await;
+    assert!(legacy.get("addon_snippets").is_none());
+    assert_eq!(legacy["protocol_version"]["minor"], 1);
+    let legacy_version = legacy["version"].as_u64().unwrap();
+
+    report(host, &fingerprint, ADDON_SNIPPETS_VERSION, legacy_version).await;
+    report(other_host, &other_fingerprint, ADDON_SNIPPETS_VERSION, 4).await;
+    let first = pull(&server, &fingerprint).await;
+    assert_eq!(first["protocol_version"], json!(ADDON_SNIPPETS_VERSION));
+    assert_eq!(first["version"], legacy_version + 1);
+    let entries = first["addon_snippets"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["volid"], "nephos-snippets:vendor-0.yaml");
+    assert_eq!(
+        entries[0]["content"].as_str().unwrap().len(),
+        ADDON_SNIPPET_MAX_BYTES
+    );
+    assert!(
+        pull(&server, &other_fingerprint)
+            .await
+            .get("addon_snippets")
+            .is_none()
+    );
+
+    sqlx::query("delete from vm_addon_snippets where octet_length(content) = $1")
+        .bind(ADDON_SNIPPET_MAX_BYTES as i32)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let next = pull(&server, &fingerprint).await;
+    assert_eq!(next["version"], legacy_version + 3);
+    let entries = next["addon_snippets"].as_array().unwrap();
+    assert_eq!(entries.len(), 8);
+    assert_eq!(entries[0]["volid"], "nephos-snippets:vendor-2.yaml");
+    assert_eq!(entries[7]["volid"], "nephos-snippets:vendor-9.yaml");
 }
