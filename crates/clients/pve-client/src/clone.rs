@@ -1,6 +1,10 @@
 //! Full clones of guarded Nephos guests, including stopped image sources.
 
+use std::time::Duration;
+
 use reqwest::Method;
+use serde_json::Value;
+use uuid::Uuid;
 
 use crate::client::{CloneRequest, GuestKind, PveClient, upid_from};
 use crate::error::{Error, GuardViolation, Result};
@@ -25,7 +29,7 @@ impl PveClient {
         &self,
         req: &CloneRequest,
         source: &Vm,
-        description: Option<&str>,
+        image: Option<(&str, &str)>,
     ) -> Result<Option<Upid>> {
         let mut form = vec![
             ("newid", req.new_vmid.to_string()),
@@ -35,8 +39,9 @@ impl PveClient {
         if let Some(name) = &req.name {
             form.push(("name", name.clone()));
         }
-        if let Some(description) = description {
+        if let Some((description, snapshot)) = image {
             form.push(("description", description.to_owned()));
+            form.push(("snapname", snapshot.to_owned()));
         }
         for (key, value) in [("target", &req.target_node), ("storage", &req.storage)] {
             if let Some(v) = value {
@@ -46,8 +51,8 @@ impl PveClient {
                 form.push((key, v.clone()));
             }
         }
-        let request = self
-            .request(
+        let upid = self
+            .send(
                 Method::POST,
                 &[
                     "nodes",
@@ -56,14 +61,10 @@ impl PveClient {
                     &source.vmid.to_string(),
                     "clone",
                 ],
-            )?
-            .form(&form);
-        self.verify_write_quorum().await?;
-        if description.is_some() {
-            // Make the live power check the last request before submitting the clone.
-            self.check_image_source_power(source).await?;
-        }
-        let upid = Self::response(request).await?;
+                &[],
+                &form,
+            )
+            .await?;
         Ok(Some(upid_from(&upid)?))
     }
 
@@ -76,14 +77,7 @@ impl PveClient {
 
     async fn identified_image_source(&self, vmid: u32, identity: &str) -> Result<Vm> {
         let source = self.require_vm(vmid).await?;
-        if source.config_str("description").as_deref() != Some(identity) {
-            return Err(GuardViolation::NotOwned {
-                kind: "image source",
-                id: vmid.to_string(),
-                why: "VM identity differs from the recorded resource".into(),
-            }
-            .into());
-        }
+        check_source_identity(&source, identity)?;
         Ok(source)
     }
 
@@ -104,21 +98,49 @@ impl PveClient {
         Ok(())
     }
 
-    /// Full-clone an identified, stopped VM on its current node. The clone
-    /// has a build-specific description so a retry can prove its identity.
+    /// Take a build-specific snapshot for a later stopped-source clone.
+    pub async fn capture_image_source(
+        &self,
+        vmid: u32,
+        identity: &str,
+        node: &str,
+        build: Uuid,
+        timeout: Duration,
+    ) -> Result<()> {
+        let source = self.image_source_on(vmid, identity, node).await?;
+        ImageSnapshot::new(identity, build)
+            .capture(self, &source, timeout)
+            .await
+    }
+
+    async fn image_source_on(&self, vmid: u32, identity: &str, node: &str) -> Result<Vm> {
+        let source = self.identified_image_source(vmid, identity).await?;
+        if source.node != node {
+            return Err(Error::WrongNode {
+                vmid,
+                found: source.node,
+                expected: node.to_owned(),
+            });
+        }
+        Ok(source)
+    }
+
+    /// Full-clone a snapshot taken while the identified source was stopped.
+    /// The snapshot and clone have build-specific markers for retry recovery.
     pub async fn clone_stopped_image_source(
         &self,
         req: &CloneRequest,
         identity: &str,
         node: &str,
-        description: &str,
+        build: Uuid,
     ) -> Result<Option<Upid>> {
-        if req.source_vmid == req.new_vmid || req.target_node.is_some() || description.is_empty() {
+        if req.source_vmid == req.new_vmid || req.target_node.is_some() {
             return Err(Error::Config("invalid image clone target".into()));
         }
+        let description = format!("nephos-create-token={build}");
         self.guard().check_vmid(req.new_vmid)?;
         if let Some(target) = self.find_vm(req.new_vmid).await? {
-            if target.config_str("description").as_deref() == Some(description) {
+            if target.config_str("description").as_deref() == Some(&description) {
                 return Ok(None);
             }
             return Err(GuardViolation::NotOwned {
@@ -129,16 +151,155 @@ impl PveClient {
             .into());
         }
         let source = self
-            .identified_image_source(req.source_vmid, identity)
+            .image_source_on(req.source_vmid, identity, node)
             .await?;
-        if source.node != node {
-            return Err(Error::WrongNode {
-                vmid: source.vmid,
-                found: source.node,
-                expected: node.to_owned(),
+        let snapshot = ImageSnapshot::new(identity, build);
+        snapshot.verify_stopped(self, &source).await?;
+        self.submit_full_clone(req, &source, Some((&description, &snapshot.name)))
+            .await
+    }
+
+    /// Remove the build's temporary source snapshot after its clone settles.
+    pub async fn delete_image_source_snapshot(
+        &self,
+        vmid: u32,
+        identity: &str,
+        build: Uuid,
+    ) -> Result<Option<Upid>> {
+        let Some(source) = self.find_vm(vmid).await? else {
+            return Ok(None);
+        };
+        check_source_identity(&source, identity)?;
+        if self
+            .node_has_active_vm_mutations(&source.node, vmid)
+            .await?
+        {
+            return Err(Error::Locked {
+                vmid,
+                lock: "active task".into(),
             });
         }
-        self.submit_full_clone(req, &source, Some(description))
-            .await
+        let snapshot = ImageSnapshot::new(identity, build);
+        if snapshot.find(self, &source).await?.is_none() {
+            return Ok(None);
+        }
+        let upid = self
+            .send(
+                Method::DELETE,
+                &[
+                    "nodes",
+                    &source.node,
+                    "qemu",
+                    &vmid.to_string(),
+                    "snapshot",
+                    &snapshot.name,
+                ],
+                &[],
+                &[],
+            )
+            .await?;
+        Ok(Some(upid_from(&upid)?))
+    }
+}
+
+fn check_source_identity(source: &Vm, identity: &str) -> Result<()> {
+    if source.config_str("description").as_deref() != Some(identity) {
+        return Err(GuardViolation::NotOwned {
+            kind: "image source",
+            id: source.vmid.to_string(),
+            why: "VM identity differs from the recorded resource".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+struct ImageSnapshot {
+    name: String,
+    description: String,
+}
+
+impl ImageSnapshot {
+    fn new(identity: &str, build: Uuid) -> Self {
+        Self {
+            name: format!("ns{}", build.simple()),
+            description: format!("nephos-save-{build} {identity}"),
+        }
+    }
+
+    async fn find(&self, pve: &PveClient, source: &Vm) -> Result<Option<Value>> {
+        let snapshots: Vec<Value> = pve
+            .get(
+                &[
+                    "nodes",
+                    &source.node,
+                    "qemu",
+                    &source.vmid.to_string(),
+                    "snapshot",
+                ],
+                &[],
+            )
+            .await?;
+        let snapshot = snapshots
+            .into_iter()
+            .find(|entry| entry["name"] == self.name);
+        if let Some(entry) = &snapshot
+            && entry["description"] != self.description
+        {
+            return Err(GuardViolation::NotOwned {
+                kind: "image source snapshot",
+                id: self.name.clone(),
+                why: "snapshot marker differs from the build".into(),
+            }
+            .into());
+        }
+        Ok(snapshot)
+    }
+
+    async fn capture(&self, pve: &PveClient, source: &Vm, timeout: Duration) -> Result<()> {
+        if self.find(pve, source).await?.is_some() {
+            return Ok(());
+        }
+        let vmid = source.vmid;
+        pve.verify_write_quorum().await?;
+        pve.check_image_source_power(source).await?;
+        // PVE samples power with the config mutex used by start and holds its
+        // snapshot lock through capture. A running VM gets RAM state with vmstate=1.
+        let upid = PveClient::response(
+            pve.request(
+                Method::POST,
+                &["nodes", &source.node, "qemu", &vmid.to_string(), "snapshot"],
+            )?
+            .form(&[
+                ("snapname", self.name.as_str()),
+                ("description", self.description.as_str()),
+                ("vmstate", "1"),
+            ]),
+        )
+        .await?;
+        pve.wait_task(&upid_from(&upid)?, timeout).await
+    }
+
+    async fn verify_stopped(&self, pve: &PveClient, source: &Vm) -> Result<()> {
+        let vmid = source.vmid;
+        let snapshot = self.find(pve, source).await?.ok_or_else(|| {
+            Error::Decode(format!("image source snapshot {} is missing", self.name))
+        })?;
+        if let Some(state) = snapshot.get("snapstate") {
+            return Err(Error::Locked {
+                vmid,
+                lock: format!("snapshot {}: {state}", self.name),
+            });
+        }
+        match &snapshot["vmstate"] {
+            Value::Bool(false) => Ok(()),
+            Value::Number(n) if n.as_i64() == Some(0) => Ok(()),
+            Value::Bool(true) => Err(Error::ImageSourceNotStopped { vmid }),
+            Value::Number(n) if n.as_i64() == Some(1) => Err(Error::ImageSourceNotStopped { vmid }),
+            _ => Err(Error::Decode(format!(
+                "invalid VM state for snapshot {}",
+                self.name
+            ))),
+        }
     }
 }

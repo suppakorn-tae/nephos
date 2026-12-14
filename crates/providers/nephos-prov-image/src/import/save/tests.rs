@@ -34,7 +34,12 @@ struct MockState {
     lose_clone_response: Option<StatusCode>,
     reject_test_boot: bool,
     source_config_reads: usize,
-    start_source_at_clone_quorum: bool,
+    start_source_at_capture_quorum: bool,
+    start_source_before_capture: bool,
+    start_source_at_clone: bool,
+    lose_snapshot_response: bool,
+    live_clones: usize,
+    snapshots: BTreeMap<String, (Guest, String)>,
     fail_clone_poll_once: bool,
     clone_task_polls: usize,
     fail_clone_with_disk: bool,
@@ -179,7 +184,7 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
             json!({"members": members})
         }
         ["cluster", "status"] => {
-            if state.start_source_at_clone_quorum && state.source_config_reads == 3 {
+            if state.start_source_at_capture_quorum && state.source_config_reads == 3 {
                 state.guests.get_mut(&SOURCE).unwrap().running = true;
             }
             json!([{"type": "cluster", "name": "cluster", "quorate": 1}])
@@ -232,12 +237,56 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                 (Method::GET, ["status", "current"]) => {
                     json!({"status": if state.guests[&vmid].running { "running" } else { "stopped" }})
                 }
+                (Method::GET, ["snapshot"]) => json!(
+                    state.snapshots.iter().map(|(name, (guest, description))| json!({
+                        "name": name, "description": description, "vmstate": u8::from(guest.running)
+                    })).collect::<Vec<_>>()
+                ),
+                (Method::POST, ["snapshot"]) => {
+                    assert_eq!(vmid, SOURCE);
+                    if std::mem::take(&mut state.start_source_before_capture) {
+                        state.guests.get_mut(&SOURCE).unwrap().running = true;
+                    }
+                    let fields = form_fields(&form);
+                    assert_eq!(fields["vmstate"], "1");
+                    let captured = state.guests[&SOURCE].clone();
+                    assert!(
+                        state
+                            .snapshots
+                            .insert(
+                                fields["snapname"].clone(),
+                                (captured, fields["description"].clone())
+                            )
+                            .is_none()
+                    );
+                    if std::mem::take(&mut state.lose_snapshot_response) {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    json!(TASK)
+                }
+                (Method::DELETE, ["snapshot", name]) => {
+                    assert_eq!(vmid, SOURCE);
+                    assert!(state.snapshots.remove(*name).is_some());
+                    json!(TASK)
+                }
                 (Method::POST, ["clone"]) => {
-                    let mut guest = state.guests[&vmid].clone();
-                    assert!(!guest.running);
-                    let fields =
-                        reqwest::Url::parse(&format!("http://example.com/?{form}")).unwrap();
-                    let fields: BTreeMap<_, _> = fields.query_pairs().into_owned().collect();
+                    if vmid == SOURCE
+                        && (std::mem::take(&mut state.start_source_before_capture)
+                            || std::mem::take(&mut state.start_source_at_clone))
+                    {
+                        state.guests.get_mut(&SOURCE).unwrap().running = true;
+                    }
+                    let fields = form_fields(&form);
+                    let mut guest = if let Some(name) = fields.get("snapname") {
+                        let captured = &state.snapshots[name].0;
+                        assert!(!captured.running);
+                        captured.clone()
+                    } else {
+                        let guest = state.guests[&vmid].clone();
+                        state.live_clones += usize::from(guest.running);
+                        guest
+                    };
+                    guest.running = false;
                     let new_id: u32 = fields["newid"].parse().unwrap();
                     let config = guest.config.as_object_mut().unwrap();
                     config.remove("template");
@@ -337,6 +386,14 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
     Json(json!({"data": data})).into_response()
 }
 
+fn form_fields(form: &str) -> BTreeMap<String, String> {
+    reqwest::Url::parse(&format!("http://example.com/?{form}"))
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
 async fn assert_save(pool: &PgPool, request: &SaveRequest, expected: &str) {
     let (result, allocated, no_volume, test_vmid, source, reason): (
         String,
@@ -403,6 +460,7 @@ async fn check_lost_clone_response(status: StatusCode) {
     let state = state.lock().unwrap();
     assert_eq!(state.guests.len(), 2);
     assert!(state.guests[&SOURCE].config.get("net0").is_some());
+    assert!(state.snapshots.is_empty());
     let calls = &state.calls;
     let timeline: Vec<_> = calls
         .iter()
@@ -413,7 +471,14 @@ async fn check_lost_clone_response(status: StatusCode) {
             .iter()
             .filter(|&&(vmid, _)| vmid == SOURCE)
             .collect::<Vec<_>>(),
-        [&(SOURCE, "clone")]
+        [
+            &(SOURCE, "snapshot"),
+            &(SOURCE, "clone"),
+            &(
+                SOURCE,
+                format!("snapshot/ns{}", req.build.simple()).as_str()
+            )
+        ]
     );
     let clone = calls
         .iter()
@@ -552,12 +617,12 @@ async fn worker_rechecks_power_after_admission_before_allocating_or_cloning() {
 }
 
 #[tokio::test]
-async fn source_started_at_clone_quorum_is_never_submitted_for_cloning() {
+async fn source_started_before_the_final_status_read_is_refused() {
     let (_test, db, req) = fixture().await;
     let pool = db.pool();
     let (worker, state) = worker(&req, true, false).await;
     worker.queue_save(pool, &req).await.unwrap();
-    state.lock().unwrap().start_source_at_clone_quorum = true;
+    state.lock().unwrap().start_source_at_capture_quorum = true;
 
     assert!(matches!(
         worker.run(pool, req.build).await,
@@ -569,6 +634,56 @@ async fn source_started_at_clone_quorum_is_never_submitted_for_cloning() {
     let state = state.lock().unwrap();
     assert!(state.guests[&SOURCE].running);
     assert!(state.calls.is_empty());
+}
+
+#[tokio::test]
+async fn source_started_after_the_final_status_read_is_never_cloned_live() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    worker.queue_save(pool, &req).await.unwrap();
+    state.lock().unwrap().start_source_before_capture = true;
+
+    let result = worker.run(pool, req.build).await;
+    {
+        let state = state.lock().unwrap();
+        assert!(state.guests[&SOURCE].running);
+        assert_eq!(state.live_clones, 0);
+        assert!(!state.calls.iter().any(|(_, step, _)| step == "clone"));
+    }
+    assert!(matches!(result, Err(Error::CleanupPending)));
+    age_clone_checkpoint(pool, req.build).await;
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "failed").await;
+    assert!(state.lock().unwrap().snapshots.is_empty());
+}
+
+#[tokio::test]
+async fn retry_clones_the_stopped_snapshot_even_if_the_source_has_since_started() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    worker.queue_save(pool, &req).await.unwrap();
+    state.lock().unwrap().lose_snapshot_response = true;
+    assert!(worker.run(pool, req.build).await.is_err());
+    assert_save(pool, &req, "pending").await;
+    age_clone_checkpoint(pool, req.build).await;
+    state.lock().unwrap().start_source_at_clone = true;
+
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "full").await;
+    let state = state.lock().unwrap();
+    assert!(state.guests[&SOURCE].running);
+    assert_eq!(state.live_clones, 0);
+    assert!(state.snapshots.is_empty());
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(_, step, _)| step == "snapshot")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

@@ -51,7 +51,7 @@ impl ImportWorker {
             "failed" => {}
             _ => return Ok(true),
         }
-        self.reap_failed_save(pool, build).await?;
+        self.reap_failed_save(pool, build, row.from_vm_id).await?;
         Ok(true)
     }
 
@@ -79,6 +79,8 @@ impl ImportWorker {
             .ensure_save_clone(pool, build, row, &description, vmid_min)
             .await?;
         if !row.cleaned {
+            self.remove_save_snapshot(row.source_vmid.zip(row.from_vm_id), build)
+                .await?;
             guest::clean(&self.pve, &target, &config).await?;
             sqlx::query("update image_builds set template_created_at = now() where id = $1")
                 .bind(build)
@@ -159,6 +161,9 @@ impl ImportWorker {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.pve
+            .capture_image_source(vm.vmid, &source.identity, node, build, TASK_TIMEOUT)
+            .await?;
         let req = CloneRequest {
             source_vmid: vm.vmid,
             new_vmid: target,
@@ -178,7 +183,7 @@ impl ImportWorker {
         }
         let task = self
             .pve
-            .clone_stopped_image_source(&req, &current.identity, node, description)
+            .clone_stopped_image_source(&req, &current.identity, node, build)
             .await?;
         if let Some(upid) = &task {
             sqlx::query("update image_builds set save_clone_upid = $2 where id = $1")
@@ -210,7 +215,31 @@ impl ImportWorker {
         Ok(vm)
     }
 
-    async fn reap_failed_save(&self, pool: &PgPool, build: Uuid) -> Result<(), Error> {
+    async fn remove_save_snapshot(
+        &self,
+        source: Option<(i32, Uuid)>,
+        build: Uuid,
+    ) -> Result<(), Error> {
+        if let Some((vmid, source)) = source {
+            let task = self
+                .pve
+                .delete_image_source_snapshot(
+                    to_vmid(vmid)?,
+                    &format!("nephos-uid-{source}"),
+                    build,
+                )
+                .await?;
+            wait(&self.pve, task).await?;
+        }
+        Ok(())
+    }
+
+    async fn reap_failed_save(
+        &self,
+        pool: &PgPool,
+        build: Uuid,
+        source_id: Option<Uuid>,
+    ) -> Result<(), Error> {
         let Some((allocated, node, storage, source_vmid, settled)) =
             sqlx::query_as::<_, (i32, String, String, Option<i32>, bool)>(
                 "select template_vmid, import_download_node, import_download_storage, v.vmid,
@@ -240,6 +269,8 @@ impl ImportWorker {
             None if !settled => return Err(Error::CleanupPending),
             None => {}
         }
+        self.remove_save_snapshot(source_vmid.zip(source_id), build)
+            .await?;
         while let Some(task) = self
             .pve
             .free_saved_clone_disk(&node, &storage, target)
