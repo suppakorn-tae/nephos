@@ -9,7 +9,7 @@ hide:
 Nephos is a planned cloud control plane on Proxmox VE 9, bringing projects, private networks, and one-click Virtual Machines together.
 
 !!! warning "Early development"
-    A usable release is not available yet. The repository contains a Compose example and implementation building blocks to explore in a disposable environment. The complete installation workflow on real hardware has not been verified. The project switcher is a placeholder, so the complete first Virtual Machine walkthrough is not available yet.
+    [v0.1.0](releases/v0.1.0.md) is the first **test release**. Use it in a disposable lab. The full installation checklist on real hardware has yet to be verified end to end.
 
 ## Find your path
 
