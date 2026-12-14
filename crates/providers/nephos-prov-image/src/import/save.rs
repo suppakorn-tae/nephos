@@ -5,7 +5,7 @@ mod guest;
 mod tests;
 
 use nephos_ipam::release_vmid_in;
-use pve_client::{CloneRequest, GuardViolation, VmidOccupancy};
+use pve_client::{CloneRequest, Upid};
 
 use crate::templates::claim_template_vmid_in;
 
@@ -20,6 +20,7 @@ impl ImportWorker {
         let Some(row) = sqlx::query_as::<_, SavedBuild>(
             "select b.from_vm_id, p.id as project, p.deleting_at is null as active,
                     b.template_vmid, b.import_download_node as node,
+                    b.import_download_storage as storage, b.save_clone_upid,
                     b.template_created_at is not null as cleaned,
                     v.vmid as source_vmid,
                     coalesce(uuid_extract_timestamp(b.template_create_token)
@@ -96,6 +97,14 @@ impl ImportWorker {
         description: &str,
         vmid_min: i32,
     ) -> Result<pve_client::Vm, Error> {
+        if let Some(upid) = &row.save_clone_upid {
+            let allocated = row.template_vmid.ok_or(Error::BuildSettled)?;
+            wait(&self.pve, Some(Upid::parse(upid)?)).await?;
+            return self
+                .find_save_clone(allocated, description)
+                .await?
+                .ok_or(Error::CleanupPending);
+        }
         if let Some(node) = &row.node {
             if let Some(source) = row.source_vmid {
                 check_idle(&self.pve, node, to_vmid(source)?).await?;
@@ -122,35 +131,40 @@ impl ImportWorker {
         let source_id = row.from_vm_id.ok_or(SaveError::NotFound)?;
         let source = source_vm(&mut tx, row.project, source_id).await?;
         let vm = source.verify(&self.pve).await?;
+        let node = row.node.as_deref().unwrap_or(&vm.node);
+        let storage = row.storage.as_deref().unwrap_or(&self.storage);
+        if vm.node != node {
+            return Err(PveError::WrongNode {
+                vmid: vm.vmid,
+                found: vm.node.clone(),
+                expected: node.to_owned(),
+            }
+            .into());
+        }
         check_idle(&self.pve, &vm.node, vm.vmid).await?;
         let allocated = claim_template_vmid_in(&mut tx, build, vmid_min).await?;
         let target = to_vmid(allocated)?;
-        if self.pve.vmid_occupancy(target).await? != VmidOccupancy::Free {
-            return Err(SaveError::Conflict.into());
-        }
+        self.pve
+            .check_saved_clone_target(node, storage, target)
+            .await?;
         sqlx::query(
             "update image_builds set template_create_token = $2, import_download_node = $3,
-                                     import_download_storage = coalesce(import_download_storage, $4)
+                                     import_download_storage = $4
              where id = $1",
         )
         .bind(build)
         .bind(Uuid::now_v7())
-        .bind(&vm.node)
-        .bind(&self.storage)
+        .bind(node)
+        .bind(storage)
         .execute(&mut *tx)
         .await?;
-        let storage: String =
-            sqlx::query_scalar("select import_download_storage from image_builds where id = $1")
-                .bind(build)
-                .fetch_one(&mut *tx)
-                .await?;
         tx.commit().await?;
         let req = CloneRequest {
             source_vmid: vm.vmid,
             new_vmid: target,
             name: Some(format!("nephos-saved-{build}")),
             target_node: None,
-            storage: Some(storage),
+            storage: Some(storage.to_owned()),
         };
         // Keep a concurrent desired-power update or delete from crossing the
         // final admission check and clone submission. Release before waiting.
@@ -164,8 +178,15 @@ impl ImportWorker {
         }
         let task = self
             .pve
-            .clone_stopped_image_source(&req, &current.identity, &vm.node, description)
+            .clone_stopped_image_source(&req, &current.identity, node, description)
             .await?;
+        if let Some(upid) = &task {
+            sqlx::query("update image_builds set save_clone_upid = $2 where id = $1")
+                .bind(build)
+                .bind(upid.as_str())
+                .execute(&mut *submit)
+                .await?;
+        }
         submit.commit().await?;
         wait(&self.pve, task).await?;
         self.find_save_clone(allocated, description)
@@ -190,43 +211,47 @@ impl ImportWorker {
     }
 
     async fn reap_failed_save(&self, pool: &PgPool, build: Uuid) -> Result<(), Error> {
-        let Some((allocated, node, source_vmid, settled)) = sqlx::query_as::<_, (i32, Option<String>, Option<i32>, bool)>(
-            "select template_vmid, import_download_node, v.vmid, coalesce(uuid_extract_timestamp(template_create_token)
+        let Some((allocated, node, storage, source_vmid, settled)) =
+            sqlx::query_as::<_, (i32, String, String, Option<i32>, bool)>(
+                "select template_vmid, import_download_node, import_download_storage, v.vmid,
+                    coalesce(uuid_extract_timestamp(template_create_token)
                     < now() - interval '2 minutes', true)
              from image_builds b left join virtual_machines v on v.id = b.from_vm_id
              where b.id = $1 and test_result = 'failed'
                and template_vmid is not null and import_test_vmid is null",
-        )
-        .bind(build)
-        .fetch_optional(pool)
-        .await?
+            )
+            .bind(build)
+            .fetch_optional(pool)
+            .await?
         else {
             return Ok(());
         };
-        if let Some(node) = &node {
-            if let Some(source) = source_vmid {
-                check_idle(&self.pve, node, to_vmid(source)?).await?;
-            }
-            check_idle(&self.pve, node, to_vmid(allocated)?).await?;
+        let target = to_vmid(allocated)?;
+        if let Some(source) = source_vmid {
+            check_idle(&self.pve, &node, to_vmid(source)?).await?;
         }
+        check_idle(&self.pve, &node, target).await?;
         let description = format!("nephos-create-token={build}");
-        match self.find_save_clone(allocated, &description).await {
-            Ok(Some(vm)) => {
+        match self.find_save_clone(allocated, &description).await? {
+            Some(vm) => {
                 wait(&self.pve, self.pve.stop_vm(vm.vmid).await?).await?;
                 wait(&self.pve, self.pve.delete_vm(vm.vmid).await?).await?;
             }
-            Ok(None) if !settled => return Err(Error::CleanupPending),
-            Ok(None)
-            | Err(Error::Save(
-                SaveError::Conflict
-                | SaveError::Pve(PveError::Guard(GuardViolation::MissingTag { .. })),
-            )) => {}
-            Err(error) => return Err(error),
+            None if !settled => return Err(Error::CleanupPending),
+            None => {}
+        }
+        while let Some(task) = self
+            .pve
+            .free_saved_clone_disk(&node, &storage, target)
+            .await?
+        {
+            wait(&self.pve, Some(task)).await?;
         }
         let mut tx = pool.begin().await?;
         sqlx::query(
             "update image_builds set template_vmid = null, template_create_token = null,
-                 template_created_at = null, import_download_node = null, import_download_storage = null
+                 template_created_at = null, import_download_node = null,
+                 import_download_storage = null, save_clone_upid = null
              where id = $1",
         )
         .bind(build)
@@ -245,6 +270,8 @@ struct SavedBuild {
     active: bool,
     template_vmid: Option<i32>,
     node: Option<String>,
+    storage: Option<String>,
+    save_clone_upid: Option<String>,
     cleaned: bool,
     source_vmid: Option<i32>,
     settled: bool,
@@ -311,6 +338,10 @@ fn retry_save(error: &Error) -> bool {
                             | PveError::QuorumUnavailable(_)
                             | PveError::TaskTimeout { .. }
                             | PveError::InvalidUpid(_)
+                            | PveError::Api {
+                                status: 502..=504,
+                                ..
+                            }
                     )
             )
             | Error::TestBoot(crate::testboot::Error::Pve(_))

@@ -20,6 +20,50 @@ use crate::auth::{LOGIN_PATH, hash};
 
 mod upload;
 
+#[tokio::test]
+async fn project_images_list_saved_builds_and_show_the_latest_version() {
+    let server = TestServer::start().await.expect("test database");
+    let (owner, token) = signed_in(&server, "saved-image-owner", false).await;
+    let project =
+        nephos_store::projects::create_project(server.pool(), "images", None, owner.id, None)
+            .await
+            .unwrap();
+    let release: Uuid = sqlx::query_scalar(
+        "insert into image_releases(project_id, distro, release, display_name)
+         values ($1, 'custom', 'saved', 'Saved') returning id",
+    )
+    .bind(project.id)
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    let mut builds = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    builds.sort_unstable();
+    // The two newest versions share a timestamp. The largest ID overall is older.
+    sqlx::query(
+        "insert into image_builds(id, release_id, serial, reason, pulled_at)
+         values ($2, $1, '1', 'saved_vm', now() - interval '1 day'),
+                ($3, $1, '2', 'saved_vm', now()), ($4, $1, '3', 'saved_vm', now())",
+    )
+    .bind(release)
+    .bind(builds[2])
+    .bind(builds[0])
+    .bind(builds[1])
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let image = |build| json!({"id": release, "name": "saved", "build_id": build, "test_result": "pending"});
+    let path = format!("/api/projects/{}/images", project.id);
+    let list = get_json(&server, &path, Some(&token)).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(
+        list.json(),
+        json!([image(builds[1]), image(builds[0]), image(builds[2])])
+    );
+    let detail = get_json(&server, &format!("{path}/{release}"), Some(&token)).await;
+    assert_eq!(detail.status, StatusCode::OK);
+    assert_eq!(detail.json(), image(builds[1]));
+}
+
 /// A running API router with its own fresh, migrated database.
 struct TestServer {
     app: Router,

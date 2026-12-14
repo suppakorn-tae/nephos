@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
+    routing::delete,
 };
 use serde_json::{Value, json};
 
@@ -16,6 +17,7 @@ use crate::testutil::{fresh_db, mock_pve, seed_build, seed_release};
 
 const SOURCE: u32 = 10001;
 const TASK: &str = "UPID:node-1:1:1:1:task:10001:nephos@pve!test:";
+const CLONE_TASK: &str = "UPID:node-1:2:1:1:qmclone:10001:nephos@pve!test:";
 
 #[derive(Clone)]
 struct Guest {
@@ -29,8 +31,15 @@ struct MockState {
     calls: Vec<(u32, String, String)>,
     fail_clean: bool,
     fail_delete_once: bool,
-    lose_clone_response: bool,
+    lose_clone_response: Option<StatusCode>,
     reject_test_boot: bool,
+    source_config_reads: usize,
+    start_source_at_clone_quorum: bool,
+    fail_clone_poll_once: bool,
+    clone_task_polls: usize,
+    fail_clone_with_disk: bool,
+    fail_disk_delete_once: bool,
+    storage_disks: BTreeMap<String, u32>,
 }
 
 async fn fixture() -> (
@@ -114,7 +123,16 @@ async fn worker(
         guests: BTreeMap::from([(SOURCE, source)]),
         ..Default::default()
     }));
-    let pve = mock_pve(Router::new().fallback(proxmox).with_state(state.clone())).await;
+    let pve = mock_pve(
+        Router::new()
+            .route(
+                "/api2/json/nodes/node-1/storage/nas/content/{volid}",
+                delete(delete_disk),
+            )
+            .fallback(proxmox)
+            .with_state(state.clone()),
+    )
+    .await;
     (
         ImportWorker {
             pve: pve.with_write_quorum(),
@@ -124,6 +142,19 @@ async fn worker(
         },
         state,
     )
+}
+
+async fn delete_disk(
+    State(state): State<Arc<Mutex<MockState>>>,
+    Path(volid): Path<String>,
+) -> Response {
+    let mut state = state.lock().unwrap();
+    if state.fail_disk_delete_once {
+        state.fail_disk_delete_once = false;
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    assert_ne!(state.storage_disks.remove(&volid).unwrap(), SOURCE);
+    Json(json!({"data": TASK})).into_response()
 }
 
 async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -> Response {
@@ -147,9 +178,43 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                 .collect();
             json!({"members": members})
         }
-        ["cluster", "status"] => json!([{"type": "cluster", "name": "cluster", "quorate": 1}]),
+        ["cluster", "status"] => {
+            if state.start_source_at_clone_quorum && state.source_config_reads == 3 {
+                state.guests.get_mut(&SOURCE).unwrap().running = true;
+            }
+            json!([{"type": "cluster", "name": "cluster", "quorate": 1}])
+        }
+        ["cluster", "resources"] => json!(
+            state
+                .guests
+                .keys()
+                .map(|id| { json!({"type": "qemu", "vmid": id, "node": "node-1"}) })
+                .collect::<Vec<_>>()
+        ),
         ["cluster", "nextid"] => json!(query.strip_prefix("vmid=").unwrap()),
+        ["access", "permissions"] => json!({
+            "/storage/nas": {"Datastore.Allocate": 1}, "/vms": {"VM.Audit": 1}
+        }),
+        ["nodes", "node-1", "storage", "nas", "content"] => {
+            json!(
+                state
+                    .storage_disks
+                    .iter()
+                    .map(|(volid, vmid)| {
+                        json!({"volid": volid, "vmid": vmid, "content": "images"})
+                    })
+                    .collect::<Vec<_>>()
+            )
+        }
         ["nodes", "node-1", "tasks"] => json!([]),
+        ["nodes", "node-1", "tasks", task, "status"] if *task == CLONE_TASK => {
+            state.clone_task_polls += 1;
+            if state.fail_clone_poll_once {
+                state.fail_clone_poll_once = false;
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            json!({"status": "stopped", "exitstatus": if state.fail_clone_with_disk { "copy failed" } else { "OK" }})
+        }
         ["nodes", "node-1", "tasks", _, "status"] => {
             json!({"status": "stopped", "exitstatus": "OK"})
         }
@@ -160,7 +225,10 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                 state.calls.push((vmid, operation.join("/"), form.clone()));
             }
             match (method, operation) {
-                (Method::GET, ["config"]) => state.guests[&vmid].config.clone(),
+                (Method::GET, ["config"]) => {
+                    state.source_config_reads += usize::from(vmid == SOURCE);
+                    state.guests[&vmid].config.clone()
+                }
                 (Method::GET, ["status", "current"]) => {
                     json!({"status": if state.guests[&vmid].running { "running" } else { "stopped" }})
                 }
@@ -179,13 +247,25 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                         assert_eq!(fields["pool"], "nephos");
                         assert_eq!(fields["storage"], "nas");
                         config.insert("description".into(), json!(description));
+                        if state.fail_clone_with_disk {
+                            for name in ["disk-0", "cloudinit"] {
+                                state.storage_disks.insert(
+                                    format!("nas:{new_id}/vm-{new_id}-{name}.qcow2"),
+                                    new_id,
+                                );
+                            }
+                            return Json(json!({"data": CLONE_TASK})).into_response();
+                        }
                     }
                     assert!(state.guests.insert(new_id, guest).is_none());
-                    if state.lose_clone_response {
-                        state.lose_clone_response = false;
-                        return Json(json!({"data": null})).into_response();
+                    if let Some(status) = state.lose_clone_response.take() {
+                        return (status, Json(json!({"data": null}))).into_response();
                     }
-                    json!(TASK)
+                    json!(if fields.contains_key("description") {
+                        CLONE_TASK
+                    } else {
+                        TASK
+                    })
                 }
                 (Method::PUT, ["config"]) => {
                     let fields =
@@ -291,10 +371,21 @@ async fn assert_save(pool: &PgPool, request: &SaveRequest, expected: &str) {
 
 #[tokio::test]
 async fn stopped_owned_vm_produces_one_clean_template_even_after_a_lost_clone_response() {
+    for status in [
+        StatusCode::OK,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        check_lost_clone_response(status).await;
+    }
+}
+
+async fn check_lost_clone_response(status: StatusCode) {
     let (_test, db, req) = fixture().await;
     let pool = db.pool();
     let (worker, state) = worker(&req, true, false).await;
-    state.lock().unwrap().lose_clone_response = true;
+    state.lock().unwrap().lose_clone_response = Some(status);
     for _ in 0..2 {
         assert_eq!(worker.queue_save(pool, &req).await.unwrap(), req.build);
     }
@@ -305,6 +396,7 @@ async fn stopped_owned_vm_produces_one_clean_template_even_after_a_lost_clone_re
             .unwrap();
     assert_eq!(jobs, [format!("image_import:{}", req.build)]);
     assert!(worker.run(pool, req.build).await.is_err());
+    assert_save(pool, &req, "pending").await;
     worker.run(pool, req.build).await.unwrap();
     worker.run(pool, req.build).await.unwrap();
     assert_save(pool, &req, "full").await;
@@ -457,4 +549,105 @@ async fn worker_rechecks_power_after_admission_before_allocating_or_cloning() {
     worker.run(pool, req.build).await.unwrap();
     assert_save(pool, &req, "failed").await;
     assert!(state.lock().unwrap().calls.is_empty());
+}
+
+#[tokio::test]
+async fn source_started_at_clone_quorum_is_never_submitted_for_cloning() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    worker.queue_save(pool, &req).await.unwrap();
+    state.lock().unwrap().start_source_at_clone_quorum = true;
+
+    assert!(matches!(
+        worker.run(pool, req.build).await,
+        Err(Error::CleanupPending)
+    ));
+    age_clone_checkpoint(pool, req.build).await;
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "failed").await;
+    let state = state.lock().unwrap();
+    assert!(state.guests[&SOURCE].running);
+    assert!(state.calls.is_empty());
+}
+
+#[tokio::test]
+async fn retry_waits_for_the_checkpointed_clone_upid() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    state.lock().unwrap().fail_clone_poll_once = true;
+    worker.queue_save(pool, &req).await.unwrap();
+
+    assert!(worker.run(pool, req.build).await.is_err());
+    let upid: String = sqlx::query_scalar("select save_clone_upid from image_builds where id = $1")
+        .bind(req.build)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(upid, CLONE_TASK);
+    assert_save(pool, &req, "pending").await;
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "full").await;
+    let state = state.lock().unwrap();
+    assert_eq!(state.clone_task_polls, 2);
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(id, step, _)| *id == SOURCE && step == "clone")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_clone_keeps_vmid_reserved_until_orphan_disks_are_removed() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    {
+        let mut state = state.lock().unwrap();
+        state.fail_clone_with_disk = true;
+        state.fail_disk_delete_once = true;
+        state
+            .storage_disks
+            .insert("nas:10001/vm-10001-disk-0.qcow2".into(), SOURCE);
+    }
+    worker.queue_save(pool, &req).await.unwrap();
+    assert!(matches!(
+        worker.run(pool, req.build).await,
+        Err(Error::CleanupPending)
+    ));
+    age_clone_checkpoint(pool, req.build).await;
+    assert!(worker.run(pool, req.build).await.is_err());
+    let held: bool = sqlx::query_scalar(
+        "select exists(select 1 from vmids v join image_builds b on v.vmid = b.template_vmid
+                       where b.id = $1 and b.test_result = 'failed')",
+    )
+    .bind(req.build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(held);
+    assert_eq!(state.lock().unwrap().storage_disks.len(), 3);
+
+    worker.run(pool, req.build).await.unwrap();
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "failed").await;
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .storage_disks
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [SOURCE]
+    );
+}
+
+async fn age_clone_checkpoint(pool: &PgPool, build: Uuid) {
+    sqlx::query("update image_builds set template_create_token = uuidv7(interval '-3 minutes') where id = $1")
+        .bind(build).execute(pool).await.unwrap();
 }

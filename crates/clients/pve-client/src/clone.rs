@@ -46,8 +46,8 @@ impl PveClient {
                 form.push((key, v.clone()));
             }
         }
-        let upid = self
-            .send(
+        let request = self
+            .request(
                 Method::POST,
                 &[
                     "nodes",
@@ -56,15 +56,25 @@ impl PveClient {
                     &source.vmid.to_string(),
                     "clone",
                 ],
-                &[],
-                &form,
-            )
-            .await?;
+            )?
+            .form(&form);
+        self.verify_write_quorum().await?;
+        if description.is_some() {
+            // Make the live power check the last request before submitting the clone.
+            self.check_image_source_power(source).await?;
+        }
+        let upid = Self::response(request).await?;
         Ok(Some(upid_from(&upid)?))
     }
 
     /// Verify the source's resource identity and live stopped state.
     pub async fn stopped_image_source(&self, vmid: u32, identity: &str) -> Result<Vm> {
+        let source = self.identified_image_source(vmid, identity).await?;
+        self.check_image_source_power(&source).await?;
+        Ok(source)
+    }
+
+    async fn identified_image_source(&self, vmid: u32, identity: &str) -> Result<Vm> {
         let source = self.require_vm(vmid).await?;
         if source.config_str("description").as_deref() != Some(identity) {
             return Err(GuardViolation::NotOwned {
@@ -74,6 +84,11 @@ impl PveClient {
             }
             .into());
         }
+        Ok(source)
+    }
+
+    async fn check_image_source_power(&self, source: &Vm) -> Result<()> {
+        let vmid = source.vmid;
         let status = self.guest_status(GuestKind::Vm, &source.node, vmid).await?;
         if let Some(lock) = status.lock.clone().or_else(|| source.config_str("lock")) {
             return Err(Error::Locked { vmid, lock });
@@ -86,7 +101,7 @@ impl PveClient {
         {
             return Err(Error::ImageSourceNotStopped { vmid });
         }
-        Ok(source)
+        Ok(())
     }
 
     /// Full-clone an identified, stopped VM on its current node. The clone
@@ -113,7 +128,9 @@ impl PveClient {
             }
             .into());
         }
-        let source = self.stopped_image_source(req.source_vmid, identity).await?;
+        let source = self
+            .identified_image_source(req.source_vmid, identity)
+            .await?;
         if source.node != node {
             return Err(Error::WrongNode {
                 vmid: source.vmid,

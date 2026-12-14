@@ -43,9 +43,10 @@ pub struct ImportProjectImage {
 
 const SELECT: &str = "select r.id, r.release as name, b.id as build_id, b.test_result::text
     from image_releases r join image_builds b on b.release_id = r.id
-    where r.project_id = $1 and (b.import_url is not null or b.import_upload_format is not null)
+    where r.project_id = $1
+      and (b.import_url is not null or b.import_upload_format is not null or b.reason = 'saved_vm')
       and ($2::uuid is null or r.id = $2)
-    order by r.release, b.id";
+    order by r.release, b.pulled_at desc, b.id desc";
 
 /// Lists a project's images, including pending and failed imports.
 #[utoipa::path(
