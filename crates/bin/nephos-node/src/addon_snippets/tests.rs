@@ -48,14 +48,20 @@ fn storage_config(root: &Path) -> String {
 
 #[tokio::test]
 async fn writes_once_and_reports_the_verified_snippet_on_every_apply() {
+    assert_staging("", "snippets").await;
+    assert_staging(
+        "\tcontent-dirs iso=media,snippets=custom/cloud-init\n",
+        "custom/cloud-init",
+    )
+    .await;
+}
+
+async fn assert_staging(content_dirs: &str, subdir: &str) {
     let root = tempfile::tempdir().unwrap();
     let desired = snippet("addons-example.yaml");
-    let agent = fixture(
-        root.path(),
-        &storage_config(root.path()),
-        vec![desired.clone()],
-    );
-    let path = root.path().join("snippets/addons-example.yaml");
+    let config = storage_config(root.path()) + content_dirs;
+    let agent = fixture(root.path(), &config, vec![desired.clone()]);
+    let path = root.path().join(subdir).join("addons-example.yaml");
     assert!(matches!(
         agent.run_once(true).await.unwrap(),
         CycleOutcome::DryRun(plan) if plan.iter().any(|change| change.section == ConfigSection::AddonSnippets)
@@ -68,6 +74,9 @@ async fn writes_once_and_reports_the_verified_snippet_on_every_apply() {
     ));
     let inode = fs::metadata(&path).unwrap().ino();
     assert_eq!(fs::read_to_string(&path).unwrap(), desired.content);
+    if !content_dirs.is_empty() {
+        assert!(!root.path().join("snippets").exists());
+    }
 
     assert_eq!(
         agent.run_once(false).await.unwrap(),
@@ -116,7 +125,19 @@ async fn storage_errors_are_distinct_and_an_escaped_directory_is_refused() {
             config.replace("iso,snippets", "iso"),
             "does not enable snippets content",
         ),
-        (config, "is not writable"),
+        (config.clone(), "is not writable"),
+        (
+            config.clone() + "\tcontent-dirs snippets=snippets/nested\n",
+            "is not writable",
+        ),
+        (
+            config.clone() + "\tcontent-dirs snippets=../snippets\n",
+            "must be relative to the storage root",
+        ),
+        (
+            config + &format!("\tcontent-dirs snippets={}\n", outside.path().display()),
+            "must be relative to the storage root",
+        ),
     ] {
         let agent = fixture(root.path(), &config, vec![snippet("addons-example.yaml")]);
         assert!(matches!(

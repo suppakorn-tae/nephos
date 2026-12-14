@@ -1,6 +1,8 @@
 //! Plans create-time add-ons against the VM image and local catalog cache.
 
+use nephos_proto::ADDON_SNIPPET_MAX_BYTES;
 use nephos_prov_addon::install::{Error, Plan, VmAddonSelection};
+use nephos_prov_vm::cloudinit::addon_vendor_data_for_vm;
 
 use super::*;
 
@@ -48,4 +50,25 @@ pub(super) fn refused(error: Error) -> SpecError {
             "check the selection against the add-on catalog",
         ),
     }
+}
+
+/// Renders the pinned rows before commit, while a refusal can still roll back admission.
+pub(in crate::resources) async fn validate_vendor_data(
+    conn: &mut PgConnection,
+    vm_id: Uuid,
+    install_tailscale: bool,
+) -> Result<(), SpecError> {
+    let data = addon_vendor_data_for_vm(conn, vm_id, install_tailscale)
+        .await
+        .map_err(|error| match error {
+            nephos_prov_vm::Error::Db(error) => SpecError::Database(error),
+            other => invalid(other.to_string(), "check the selected add-ons"),
+        })?;
+    if data.is_some_and(|data| data.len() > ADDON_SNIPPET_MAX_BYTES) {
+        return Err(invalid(
+            format!("rendered add-on vendor data exceeds {ADDON_SNIPPET_MAX_BYTES} bytes"),
+            "select fewer add-ons",
+        ));
+    }
+    Ok(())
 }

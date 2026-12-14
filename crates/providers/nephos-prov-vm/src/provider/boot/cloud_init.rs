@@ -19,7 +19,7 @@ impl VmProvider {
     ) -> Result<Outcome> {
         let input = self.cloud_init_input(ctx, r, row).await?;
         let addon_vendor = if row.restore_snapshot_id.is_none() {
-            addon_vendor_data_for_vm(&ctx.pool, row.id, &input)
+            addon_vendor_data_for_vm(&ctx.pool, row.id, input.install_tailscale)
                 .await?
                 .map(|data| addon_vendor_snippet(row.id, data))
         } else {

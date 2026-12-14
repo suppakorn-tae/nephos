@@ -30,6 +30,7 @@ use super::spec::{KindSpecStore, SpecError, invalid, merged, object};
 use crate::auth::ProjectMember;
 
 mod addons;
+pub(super) use addons::validate_vendor_data;
 mod login;
 mod parse;
 pub(crate) mod quota;

@@ -143,8 +143,9 @@ mod tests {
         .await
         .expect("count tables");
         // 68 tables from 0001, plus sdn_apply, agent_ca, three TOTP
-        // tables, quarantined_vmids, oidc_project_grants and two update tables.
-        assert_eq!(tables.0, 77, "all migration tables");
+        // tables, quarantined_vmids, oidc_project_grants, two update tables
+        // and vm_addon_snippets for durable agent delivery.
+        assert_eq!(tables.0, 78, "all migration tables");
 
         let enums: (i64,) = sqlx::query_as(
             "SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
@@ -155,8 +156,14 @@ mod tests {
         .expect("count enums");
         assert_eq!(enums.0, 26, "the v0.1 migration creates 26 enums");
 
-        // The resource supertype and the queue exist.
-        for table in ["resources", "resource_kinds", "operations", "jobs"] {
+        // The resource supertype and both queues exist.
+        for table in [
+            "resources",
+            "resource_kinds",
+            "operations",
+            "jobs",
+            "vm_addon_snippets",
+        ] {
             let row: Option<(i64,)> = sqlx::query_as(
                 "SELECT count(*) FROM information_schema.tables \
                  WHERE table_schema = 'public' AND table_name = $1",

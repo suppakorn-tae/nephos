@@ -1,6 +1,10 @@
 //! Exercises add-on admission, pinned status rows and provider rendering from VM create.
 
-use nephos_prov_vm::cloudinit::{CloudInitInput, addon_vendor_data_for_vm};
+use nephos_core::addon::Scripts;
+use nephos_proto::ADDON_SNIPPET_MAX_BYTES;
+use nephos_prov_vm::cloudinit::{
+    CloudInitAddon, CloudInitInput, addon_vendor_data, addon_vendor_data_for_vm,
+};
 
 use super::*;
 
@@ -92,7 +96,7 @@ async fn create_vm_pins_pending_addons_and_renders_dependencies_first() {
         .execute(pool)
         .await
         .unwrap();
-    let data = addon_vendor_data_for_vm(pool, id, &cloud_init_input())
+    let data = addon_vendor_data_for_vm(pool, id, false)
         .await
         .unwrap()
         .unwrap();
@@ -123,6 +127,105 @@ async fn create_vm_pins_pending_addons_and_renders_dependencies_first() {
         "{}",
         patch.text
     );
+}
+
+#[tokio::test]
+async fn create_vm_enforces_rendered_addon_vendor_data_byte_limit() {
+    let Some(server) = TestServer::start_real().await else {
+        return;
+    };
+    let (_user, token) = signed_in(&server, "tae", false).await;
+    let project = project(&server, &token).await;
+    let pool = server.pool();
+    let world = seed_vm_world(pool, project).await;
+    let base = format!("/api/projects/{project}/vm");
+    let scripts = Scripts {
+        install: format!(": # {}", "é".repeat(2046)),
+        verify: Some(format!(": # {}", "é".repeat(2046))),
+    };
+    let mut last = Scripts {
+        verify: Some(format!(": # {}", "x".repeat(4092))),
+        ..scripts.clone()
+    };
+    let addons: Vec<_> = std::iter::repeat_n(&scripts, 15)
+        .chain([&last])
+        .map(|scripts| CloudInitAddon {
+            scripts,
+            version: "1.2.3",
+            run_as: "root",
+        })
+        .collect();
+    let oversized = addon_vendor_data(&cloud_init_input(), &addons)
+        .unwrap()
+        .unwrap();
+    assert!(oversized.len() > ADDON_SNIPPET_MAX_BYTES);
+    assert!(oversized.chars().count() < ADDON_SNIPPET_MAX_BYTES);
+
+    let mut ids = Vec::new();
+    for index in 0..16 {
+        let id = catalog_addon(pool, &format!("tool-{index:02}"), &[]).await;
+        set_catalog_scripts(pool, id, if index == 15 { &last } else { &scripts }).await;
+        ids.push(id);
+    }
+    let mut body = vm_body(&world);
+    body["spec"]["addons"] = json!(ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>());
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+            "select (select count(*) from resources), (select count(*) from virtual_machines),
+                    (select count(*) from vmids), (select count(*) from vm_addons),
+                    (select count(*) from operations), (select count(*) from jobs)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let before = counts().await;
+    let reply = post_json(&server, &base, body.clone(), Some(&token)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text
+    );
+    assert!(reply.text.contains("rendered add-on vendor data exceeds"));
+    assert_eq!(counts().await, before);
+
+    let verify = last.verify.as_mut().unwrap();
+    verify.truncate(verify.len() - (oversized.len() - ADDON_SNIPPET_MAX_BYTES + 1));
+    set_catalog_scripts(pool, ids[15], &last).await;
+
+    body["spec"]["tailscale"] = json!(true);
+    let reply = post_json(&server, &base, body.clone(), Some(&token)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text
+    );
+    assert!(reply.text.contains("rendered add-on vendor data exceeds"));
+    assert_eq!(counts().await, before);
+
+    body["spec"]["tailscale"] = json!(false);
+    let reply = post_json(&server, &base, body, Some(&token)).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text);
+    let id = uuid_of(&reply.json(), "resource_id");
+    let data = addon_vendor_data_for_vm(pool, id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.len(), ADDON_SNIPPET_MAX_BYTES - 1);
+}
+
+async fn set_catalog_scripts(pool: &PgPool, addon: Uuid, scripts: &Scripts) {
+    sqlx::query(
+        "update addons set manifest = jsonb_set(manifest::jsonb, '{scripts,debian}', $2)::text
+         where id = $1",
+    )
+    .bind(addon)
+    .bind(sqlx::types::Json(scripts))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -195,9 +298,7 @@ async fn create_vm_with_empty_or_absent_addons_has_no_vendor_data_or_status_rows
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text);
         let id = uuid_of(&reply.json(), "resource_id");
         assert_eq!(
-            addon_vendor_data_for_vm(pool, id, &cloud_init_input())
-                .await
-                .unwrap(),
+            addon_vendor_data_for_vm(pool, id, false).await.unwrap(),
             None
         );
     }

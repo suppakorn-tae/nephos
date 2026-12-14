@@ -10882,7 +10882,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The spec is refused. Invalid add-on selections include unknown or disabled IDs, unavailable versions, missing dependencies and dependency cycles. */
+            /** @description The spec is refused. Invalid add-on selections include unknown or disabled IDs, unavailable versions, missing dependencies, dependency cycles and selections whose rendered vendor data exceeds 128 KiB. */
             422: {
                 headers: {
                     [name: string]: unknown;

@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nephos_proto::{AddonSnippet, ConfigSection, DesiredHostConfig};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
@@ -138,20 +138,25 @@ impl SnippetDirectory {
                 path: storage_config.to_owned(),
                 source,
             })?;
-        let root = storage_path(&config)?;
-        let path = root.join("snippets");
+        let (root, subdir) = storage_paths(&config)?;
+        let path = root.join(subdir);
         let writable_error = |source: Errno| SnippetError::NotWritable {
             path: path.clone(),
             source: source.into(),
         };
-        let root = open(root, DIRECTORY, Mode::empty()).map_err(writable_error)?;
-        if create
-            && let Err(error) = mkdirat(&root, "snippets", Mode::from_raw_mode(0o755))
-            && error != Errno::EXIST
-        {
-            return Err(writable_error(error));
+        let mut dir = open(root, DIRECTORY, Mode::empty()).map_err(writable_error)?;
+        // Resolve each component against a pinned directory to keep nested
+        // overrides beneath the storage root even if a path is swapped.
+        for component in subdir.components() {
+            let name = component.as_os_str();
+            if create
+                && let Err(error) = mkdirat(&dir, name, Mode::from_raw_mode(0o755))
+                && error != Errno::EXIST
+            {
+                return Err(writable_error(error));
+            }
+            dir = openat(dir, name, DIRECTORY, Mode::empty()).map_err(writable_error)?;
         }
-        let dir = openat(root, "snippets", DIRECTORY, Mode::empty()).map_err(writable_error)?;
         Ok(Self {
             path,
             dir: File::from(dir),
@@ -216,7 +221,7 @@ fn verified_filename(snippet: &AddonSnippet) -> Result<&str, SnippetError> {
     Ok(filename)
 }
 
-fn storage_path(config: &str) -> Result<&Path, SnippetError> {
+fn storage_paths(config: &str) -> Result<(&Path, &Path), SnippetError> {
     let mut lines = config.lines().filter(|line| {
         let trimmed = line.trim();
         !trimmed.is_empty() && !trimmed.starts_with('#')
@@ -233,11 +238,21 @@ fn storage_path(config: &str) -> Result<&Path, SnippetError> {
 
     let mut path = None;
     let mut snippets = false;
+    let mut subdir = Path::new("snippets");
     for line in lines.take_while(|line| line.starts_with(char::is_whitespace)) {
         if let Some((key, value)) = line.trim().split_once(char::is_whitespace) {
             match key {
                 "path" => path = Some(Path::new(value.trim())),
                 "content" => snippets = value.split(',').any(|ty| ty.trim() == "snippets"),
+                "content-dirs" => {
+                    if let Some((_, value)) = value.rsplit(',').find_map(|mapping| {
+                        mapping
+                            .split_once('=')
+                            .filter(|(ty, _)| ty.trim() == "snippets")
+                    }) {
+                        subdir = Path::new(value.trim());
+                    }
+                }
                 _ => {}
             }
         }
@@ -245,11 +260,23 @@ fn storage_path(config: &str) -> Result<&Path, SnippetError> {
     if !snippets {
         return Err(SnippetError::NoSnippetsContent);
     }
-    path.filter(|path| path.is_absolute())
+    let path = path
+        .filter(|path| path.is_absolute())
         .ok_or_else(|| SnippetError::NotWritable {
             path: path.unwrap_or_else(|| Path::new("<unset>")).to_owned(),
             source: io::Error::other("storage must have an absolute path"),
-        })
+        })?;
+    if subdir.as_os_str().is_empty()
+        || subdir
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(SnippetError::NotWritable {
+            path: subdir.to_owned(),
+            source: io::Error::other("snippets override must be relative to the storage root"),
+        });
+    }
+    Ok((path, subdir))
 }
 
 #[cfg(test)]

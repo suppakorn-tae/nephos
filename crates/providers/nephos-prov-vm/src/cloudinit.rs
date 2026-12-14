@@ -34,10 +34,17 @@ pub fn addon_vendor_data(
     input: &CloudInitInput,
     addons: &[CloudInitAddon<'_>],
 ) -> serde_json::Result<Option<String>> {
+    render_addon_vendor_data(input.install_tailscale, addons)
+}
+
+fn render_addon_vendor_data(
+    install_tailscale: bool,
+    addons: &[CloudInitAddon<'_>],
+) -> serde_json::Result<Option<String>> {
     if addons.is_empty() {
         return Ok(None);
     }
-    let mut data = if input.install_tailscale {
+    let mut data = if install_tailscale {
         include_str!("tailscale-vendor.yaml").to_owned()
     } else {
         "#cloud-config\nruncmd:\n".to_owned()

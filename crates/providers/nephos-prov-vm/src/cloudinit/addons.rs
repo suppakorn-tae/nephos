@@ -3,38 +3,40 @@
 use nephos_core::addon::Scripts;
 use nephos_proto::AddonSnippet;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, types::Json};
+use sqlx::{PgExecutor, PgPool, types::Json};
 use uuid::Uuid;
 
-use super::{CloudInitAddon, CloudInitInput, TAILSCALE_STORAGE, addon_vendor_data};
+use super::{CloudInitAddon, TAILSCALE_STORAGE, render_addon_vendor_data};
 use crate::error::{Error, Result};
 
 /// Renders this VM's pinned scripts in dependency order, including Tailscale
 /// when requested. Earlier VMs without a create-time plan return no snippet.
-pub async fn addon_vendor_data_for_vm(
-    pool: &PgPool,
+pub async fn addon_vendor_data_for_vm<'db>(
+    db: impl PgExecutor<'db>,
     vm_id: Uuid,
-    input: &CloudInitInput,
+    install_tailscale: bool,
 ) -> Result<Option<String>> {
-    let rows: Vec<(Json<Scripts>, String, bool)> = sqlx::query_as(
+    let rows: Vec<(Json<Scripts>, String, String)> = sqlx::query_as(
         "select v.install_scripts, v.version,
-                a.builtin and a.name in ('nodejs', 'python', 'rust')
+                case when a.builtin and a.name in ('nodejs', 'python', 'rust')
+                     then m.login_user else 'root' end
          from vm_addons v join addons a on a.id = v.addon_id
+         join virtual_machines m on m.id = v.vm_id
          where v.vm_id = $1 and v.install_order is not null
          order by v.install_order",
     )
     .bind(vm_id)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     let addons = rows
         .iter()
-        .map(|(scripts, version, per_user)| CloudInitAddon {
+        .map(|(scripts, version, run_as)| CloudInitAddon {
             scripts,
             version,
-            run_as: if *per_user { &input.login_user } else { "root" },
+            run_as,
         })
         .collect::<Vec<_>>();
-    Ok(addon_vendor_data(input, &addons)?)
+    Ok(render_addon_vendor_data(install_tailscale, &addons)?)
 }
 
 pub(crate) fn addon_vendor_snippet(vm_id: Uuid, content: String) -> (String, AddonSnippet) {
