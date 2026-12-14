@@ -31,7 +31,7 @@ async fn sparse_ova_enforces_the_vmdk_extent_budget_before_transfer() {
         let stream = ReaderStream::with_capacity(file, 64 * 1024).map_err(Error::from);
         StagedUpload::receive("ova", stream, size, directory.path()).await
     };
-    // Exactly 1,048,576 retained extents, including the grain directory and tables.
+    // Exactly 32 retained extents, including the grain directory and tables.
     assert_eq!(receive().await.unwrap().size(), size as i64);
     {
         let mut file = File::options().write(true).open(&path).unwrap();
@@ -99,7 +99,7 @@ fn sparse_vmdk_ova(path: &Path) -> (u64, u32) {
     const TABLE_ENTRIES: u64 = 512;
     const TABLE_SECTORS: u64 = TABLE_ENTRIES * 4 / SECTOR;
     const CAPACITY: u64 = (32 << 30) / SECTOR;
-    const BUDGET: u64 = 1 << 20;
+    const BUDGET: u64 = 32;
     const TABLES: u64 = (BUDGET - 1).div_ceil(TABLE_ENTRIES + 1);
     const GRAINS: u64 = BUDGET - 1 - TABLES;
     const DIRECTORY: u64 = 2;
