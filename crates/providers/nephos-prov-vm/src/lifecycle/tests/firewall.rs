@@ -634,6 +634,15 @@ async fn a_replay_after_the_grace_period_converges_with_a_late_create() {
 
 #[tokio::test]
 async fn first_attachment_waits_for_the_groups_rules_to_be_published() {
+    attach_after_rule_publication(true).await;
+}
+
+#[tokio::test]
+async fn first_attachment_backfills_the_marker_only_after_rules_are_published() {
+    attach_after_rule_publication(false).await;
+}
+
+async fn attach_after_rule_publication(marked: bool) {
     let Some((_test, db)) = test_db().await else {
         assert!(std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
         return;
@@ -641,6 +650,13 @@ async fn first_attachment_waits_for_the_groups_rules_to_be_published() {
     let pool = db.pool();
     let (row, mut resource) = ready_vm(pool).await;
     let group = seed_group(pool, row.spec.project_id.as_uuid(), "nghalfbuilt").await;
+    let allocated = format!("ng{:016x}", group.as_u128() as u64);
+    sqlx::query("update security_groups set pve_group = $2 where id = $1")
+        .bind(group)
+        .bind(&allocated)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query(
         "insert into security_group_rules (security_group_id, position, direction, action, protocol)
          values ($1, 0, 'in', 'accept', 'tcp'), ($1, 1, 'in', 'drop', 'any')",
@@ -651,18 +667,19 @@ async fn first_attachment_waits_for_the_groups_rules_to_be_published() {
     .unwrap();
     attach_ids(pool, row.id, &[group]).await;
     let (f, addr) = FakePve::start().await;
-    let mut firewall = MockFirewall::new(
-        &row,
-        json!([{"group": "nghalfbuilt", "comment": format!("nephos-uid-{group}")}]),
-    );
+    let marker = format!("nephos-uid-{group}");
+    let mut entry = json!({"group": allocated, "digest": "group-digest"});
+    if marked {
+        entry["comment"] = json!(marker);
+    }
+    let mut firewall = MockFirewall::new(&row, json!([entry]));
     firewall.config["net0"] = json!(format!(
         "virtio={},bridge=nxsub1,firewall=1",
         row.status.mac_address.to_ascii_uppercase()
     ));
     serve_ready_vm(&f, &row, firewall);
     let ctx = VmCtx::new(pool.clone(), client_for(addr));
-    // The group is marked but its rules are not published yet: the first
-    // attachment must wait instead of enabling the guest firewall.
+    // Incomplete rules must neither enable the guest firewall nor stamp the group.
     let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
     match &outcome {
         Outcome::Wait(reason, _) => assert!(
@@ -671,7 +688,11 @@ async fn first_attachment_waits_for_the_groups_rules_to_be_published() {
         ),
         other => panic!("{other:?}"),
     }
-    assert_eq!(f.mutation_count(), 0);
+    assert_eq!(
+        f.mutation_count(),
+        0,
+        "attachment mutated Proxmox while waiting"
+    );
     // Publication completes; the attachment proceeds.
     f.publish_group_rules(vec![
         json!({"type": "in", "action": "ACCEPT", "enable": 1, "pos": 0, "comment": "nephos:sg-in-0"}),
@@ -681,7 +702,18 @@ async fn first_attachment_waits_for_the_groups_rules_to_be_published() {
     assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
     assert_eq!(
         actions(&ctx, row.status.vmid).await,
-        ["DROP", "nghalfbuilt", "ACCEPT"]
+        ["DROP", allocated.as_str(), "ACCEPT"]
+    );
+    let groups = ctx.pve.list_security_groups().await.unwrap();
+    assert_eq!(groups[0].comment.as_deref(), Some(marker.as_str()));
+    let outcome = VmProvider.reconcile(&ctx, &mut resource).await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    assert_eq!(
+        f.mutations()
+            .iter()
+            .filter(|r| r.method == Method::POST && r.path == "/cluster/firewall/groups")
+            .count(),
+        usize::from(!marked)
     );
 }
 
