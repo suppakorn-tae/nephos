@@ -2,6 +2,7 @@
 
 mod format;
 mod ovf;
+mod save;
 mod source;
 mod test_boot;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use test_boot::{resume_test_boot, test_template};
 use transfer::{TransferSource, download_source, eligible_node};
 use upload::{StoredUpload, upload_checksum};
 
+pub use save::{SaveError, SaveRequest};
 pub use source::{MAX_SOURCE_BYTES, Source, configured_origin};
 pub use upload::StagedUpload;
 
@@ -42,7 +44,8 @@ pub fn build_id(key: &str) -> Option<Uuid> {
 pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query(
         "update image_builds set test_result = 'failed', tested_at = now()
-                 where id = $1 and (import_url is not null or import_upload_format is not null)
+                 where id = $1 and (import_url is not null or import_upload_format is not null
+                     or (reason = 'saved_vm' and template_vmid is null))
                    and test_result = 'pending'
                    and import_test_vmid is null
                    and (import_download_node is null or nas_volid is not null)",
@@ -54,9 +57,10 @@ pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, s
         return Ok(true);
     }
     sqlx::query_scalar(
-        "select not exists (select 1 from image_builds where id = $1 and test_result = 'pending'
-             and (import_test_vmid is not null
-                  or (import_download_node is not null and nas_volid is null)))",
+        "select not exists (select 1 from image_builds where id = $1 and (
+              (reason = 'saved_vm' and template_vmid is not null and test_result in ('pending', 'failed'))
+              or (test_result = 'pending' and (import_test_vmid is not null
+                   or (import_download_node is not null and nas_volid is null)))))",
     )
     .bind(build)
     .fetch_one(conn)
@@ -66,6 +70,8 @@ pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, s
 /// Why an image import could not continue.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("saving a VM image: {0}")]
+    Save(#[from] SaveError),
     #[error("database: {0}")]
     Sql(#[from] sqlx::Error),
     #[error("the image test boot was interrupted")]
@@ -178,6 +184,10 @@ impl ImportWorker {
             .bind(format!("{JOB_TYPE}:{build}"))
             .execute(&mut *tx)
             .await?;
+        if self.run_saved(pool, build).await? {
+            tx.commit().await?;
+            return Ok(());
+        }
         let row = sqlx::query_as::<_, PendingImport>(
             "select b.import_url, b.import_upload_format, b.import_upload_oid, b.size_bytes,
                     b.checksum, b.nas_volid from image_builds b

@@ -1,0 +1,460 @@
+//! Exercise save admission, guest cleanup and recovery against a mock Proxmox.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::testutil::{fresh_db, mock_pve, seed_build, seed_release};
+
+const SOURCE: u32 = 10001;
+const TASK: &str = "UPID:node-1:1:1:1:task:10001:nephos@pve!test:";
+
+#[derive(Clone)]
+struct Guest {
+    config: Value,
+    running: bool,
+}
+
+#[derive(Default)]
+struct MockState {
+    guests: BTreeMap<u32, Guest>,
+    calls: Vec<(u32, String, String)>,
+    fail_clean: bool,
+    fail_delete_once: bool,
+    lose_clone_response: bool,
+    reject_test_boot: bool,
+}
+
+async fn fixture() -> (
+    nephos_store::TestDatabase,
+    nephos_store::Database,
+    SaveRequest,
+) {
+    let (db, connection) = fresh_db().await.expect("test database");
+    let pool = connection.pool();
+    let source_image = seed_build(
+        pool,
+        seed_release(pool, "ubuntu-source").await,
+        &Default::default(),
+    )
+    .await;
+    let project: Uuid =
+        sqlx::query_scalar("insert into projects(name) values ('images') returning id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let release = sqlx::query_scalar(
+        "insert into image_releases(project_id, distro, release, display_name, offered)
+         values ($1, 'custom', 'saved', 'Saved', true) returning id",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let source = sqlx::query_scalar(
+        "with vpc_r as (
+            insert into resources(project_id, kind, name) values ($1, 'vpc', 'vpc') returning id
+         ), vpc as (
+            insert into vpcs(id, vrf_vni, sdn_zone) select id, 1, 'zone1' from vpc_r returning id
+         ), subnet_r as (
+            insert into resources(project_id, kind, name) values ($1, 'subnet', 'subnet') returning id
+         ), subnet as (
+            insert into subnets(id, vpc_id, cidr, vni, vnet_id)
+              select subnet_r.id, vpc.id, '10.10.40.0/24', 101, 'nxsub1' from subnet_r, vpc returning id
+         ), vm_r as (
+            insert into resources(project_id, kind, name) values ($1, 'vm', 'source') returning id
+         ), storage as (
+            insert into storage_classes(name) values ('fast') returning id
+         ), vmid as (
+            insert into vmids(vmid, purpose) values (10001, 'vm') returning vmid
+         )
+         insert into virtual_machines(id, vmid, subnet_id, image_build_id, boot_storage_class_id,
+               vcpu, memory_mib, boot_disk_gib, mac_address, login_user, power_state, desired_power)
+         select vm_r.id, vmid.vmid, subnet.id, $2, storage.id, 1, 512, 8,
+                '02:00:00:00:00:01', 'ubuntu', 'stopped', 'stopped'
+         from vm_r, vmid, subnet, storage returning id",
+    ).bind(project).bind(source_image).fetch_one(pool).await.unwrap();
+    (
+        db,
+        connection,
+        SaveRequest {
+            project,
+            release,
+            source,
+            build: Uuid::now_v7(),
+        },
+    )
+}
+
+async fn worker(
+    req: &SaveRequest,
+    owned: bool,
+    running: bool,
+) -> (ImportWorker, Arc<Mutex<MockState>>) {
+    let source = Guest {
+        config: json!({
+            "name": "source", "tags": if owned { "nephos-managed" } else { "foreign" },
+            "description": format!("nephos-uid-{}", req.source),
+            "boot": "order=scsi0", "scsi0": "local:vm-10001-disk-0",
+            "ide2": "local:vm-10001-cloudinit,media=cdrom",
+            "net0": "virtio=02:00:00:00:00:01,bridge=nxsub1", "ciuser": "ubuntu",
+            "ipconfig0": "ip=10.10.40.2/24", "sshkeys": "source-key",
+        }),
+        running,
+    };
+    let state = Arc::new(Mutex::new(MockState {
+        guests: BTreeMap::from([(SOURCE, source)]),
+        ..Default::default()
+    }));
+    let pve = mock_pve(Router::new().fallback(proxmox).with_state(state.clone())).await;
+    (
+        ImportWorker {
+            pve: pve.with_write_quorum(),
+            origin: None,
+            storage: "nas".into(),
+            directory: None,
+        },
+        state,
+    )
+}
+
+async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 8192).await.unwrap();
+    let form = String::from_utf8(body.to_vec()).unwrap();
+    let query = parts.uri.query().unwrap_or_default();
+    let path: Vec<_> = parts
+        .uri
+        .path()
+        .trim_start_matches("/api2/json/")
+        .split('/')
+        .collect();
+    let mut state = state.lock().unwrap();
+    let data = match path.as_slice() {
+        ["pools", "nephos"] => {
+            let members: Vec<_> = state
+                .guests
+                .keys()
+                .map(|id| json!({"type": "qemu", "vmid": id, "node": "node-1"}))
+                .collect();
+            json!({"members": members})
+        }
+        ["cluster", "status"] => json!([{"type": "cluster", "name": "cluster", "quorate": 1}]),
+        ["cluster", "nextid"] => json!(query.strip_prefix("vmid=").unwrap()),
+        ["nodes", "node-1", "tasks"] => json!([]),
+        ["nodes", "node-1", "tasks", _, "status"] => {
+            json!({"status": "stopped", "exitstatus": "OK"})
+        }
+        ["nodes", "node-1", "qemu", id, operation @ ..] => {
+            let vmid: u32 = id.parse().unwrap();
+            let method = parts.method;
+            if method != Method::GET {
+                state.calls.push((vmid, operation.join("/"), form.clone()));
+            }
+            match (method, operation) {
+                (Method::GET, ["config"]) => state.guests[&vmid].config.clone(),
+                (Method::GET, ["status", "current"]) => {
+                    json!({"status": if state.guests[&vmid].running { "running" } else { "stopped" }})
+                }
+                (Method::POST, ["clone"]) => {
+                    let mut guest = state.guests[&vmid].clone();
+                    assert!(!guest.running);
+                    let fields =
+                        reqwest::Url::parse(&format!("http://example.com/?{form}")).unwrap();
+                    let fields: BTreeMap<_, _> = fields.query_pairs().into_owned().collect();
+                    let new_id: u32 = fields["newid"].parse().unwrap();
+                    let config = guest.config.as_object_mut().unwrap();
+                    config.remove("template");
+                    config.insert("name".into(), json!(fields["name"]));
+                    if let Some(description) = fields.get("description") {
+                        assert_eq!(fields["full"], "1");
+                        assert_eq!(fields["pool"], "nephos");
+                        assert_eq!(fields["storage"], "nas");
+                        config.insert("description".into(), json!(description));
+                    }
+                    assert!(state.guests.insert(new_id, guest).is_none());
+                    if state.lose_clone_response {
+                        state.lose_clone_response = false;
+                        return Json(json!({"data": null})).into_response();
+                    }
+                    json!(TASK)
+                }
+                (Method::PUT, ["config"]) => {
+                    let fields =
+                        reqwest::Url::parse(&format!("http://example.com/?{form}")).unwrap();
+                    let config = state
+                        .guests
+                        .get_mut(&vmid)
+                        .unwrap()
+                        .config
+                        .as_object_mut()
+                        .unwrap();
+                    for (key, value) in fields.query_pairs() {
+                        if key == "delete" {
+                            for key in value.split(',') {
+                                assert!(config.remove(key).is_some());
+                            }
+                        } else {
+                            config.insert(key.into_owned(), json!(value));
+                        }
+                    }
+                    Value::Null
+                }
+                (Method::POST, ["status", "start"]) => {
+                    let guest = state.guests.get_mut(&vmid).unwrap();
+                    assert!(guest.config.get("net0").is_none());
+                    assert!(guest.config.get("sshkeys").is_none());
+                    guest.running = true;
+                    json!(TASK)
+                }
+                (Method::POST, ["status", "shutdown" | "stop"]) => {
+                    state.guests.get_mut(&vmid).unwrap().running = false;
+                    json!(TASK)
+                }
+                (Method::POST, ["agent", "ping"]) => Value::Null,
+                (Method::POST, ["agent", "exec"]) => {
+                    let pid = if form.contains("machine-id") { 1 } else { 2 };
+                    json!({"pid": pid})
+                }
+                (Method::GET, ["agent", "exec-status"]) => {
+                    let failed = query == "pid=1" && state.fail_clean;
+                    json!({"exited": true, "exitcode": i32::from(failed), "out-data": "status: done"})
+                }
+                (Method::POST, ["termproxy" | "vncproxy"]) if state.reject_test_boot => {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                (Method::POST, ["termproxy"]) => {
+                    json!({"ticket": "ticket", "port": "5900", "user": "user"})
+                }
+                (Method::POST, ["template"]) => {
+                    let guest = state.guests.get_mut(&vmid).unwrap();
+                    assert!(!guest.running);
+                    guest.config["template"] = json!(1);
+                    json!(TASK)
+                }
+                (Method::DELETE, []) => {
+                    assert_eq!(query, "destroy-unreferenced-disks=1");
+                    if state.fail_delete_once {
+                        state.fail_delete_once = false;
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    assert!(state.guests.remove(&vmid).is_some());
+                    json!(TASK)
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    Json(json!({"data": data})).into_response()
+}
+
+async fn assert_save(pool: &PgPool, request: &SaveRequest, expected: &str) {
+    let (result, allocated, no_volume, test_vmid, source, reason): (
+        String,
+        Option<i32>,
+        bool,
+        Option<i32>,
+        Uuid,
+        String,
+    ) = sqlx::query_as(
+        "select test_result::text, template_vmid, nas_volid is null, import_test_vmid,
+                from_vm_id, reason::text from image_builds where id = $1",
+    )
+    .bind(request.build)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(result, expected);
+    assert_eq!(reason, "saved_vm");
+    assert_eq!(source, request.source);
+    assert!(no_volume);
+    assert!(test_vmid.is_none());
+    assert_eq!(allocated.is_some(), expected != "failed");
+
+    let held = sqlx::query_scalar::<_, i32>("select vmid from vmids order by vmid")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    let mut expected: Vec<_> = allocated.into_iter().chain([SOURCE as i32]).collect();
+    expected.sort_unstable();
+    assert_eq!(held, expected);
+}
+
+#[tokio::test]
+async fn stopped_owned_vm_produces_one_clean_template_even_after_a_lost_clone_response() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    state.lock().unwrap().lose_clone_response = true;
+    for _ in 0..2 {
+        assert_eq!(worker.queue_save(pool, &req).await.unwrap(), req.build);
+    }
+    let jobs: Vec<String> =
+        sqlx::query_scalar("select dedupe_key from jobs where job_type = 'image_import'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs, [format!("image_import:{}", req.build)]);
+    assert!(worker.run(pool, req.build).await.is_err());
+    worker.run(pool, req.build).await.unwrap();
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "full").await;
+    let state = state.lock().unwrap();
+    assert_eq!(state.guests.len(), 2);
+    assert!(state.guests[&SOURCE].config.get("net0").is_some());
+    let calls = &state.calls;
+    let timeline: Vec<_> = calls
+        .iter()
+        .map(|(id, step, _)| (*id, step.as_str()))
+        .collect();
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|&&(vmid, _)| vmid == SOURCE)
+            .collect::<Vec<_>>(),
+        [&(SOURCE, "clone")]
+    );
+    let clone = calls
+        .iter()
+        .find(|(_, step, _)| step == "template")
+        .unwrap()
+        .0;
+    let steps: Vec<_> = calls
+        .iter()
+        .filter(|(id, _, _)| *id == clone)
+        .map(|(_, step, _)| step.as_str())
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "config",
+            "status/start",
+            "agent/ping",
+            "agent/exec",
+            "agent/exec",
+            "agent/exec",
+            "status/shutdown",
+            "template",
+            "clone"
+        ]
+    );
+    assert!(calls.iter().any(|(_, step, form)| step == "agent/exec"
+        && form.contains(
+            "command=cloud-init&command=clean&command=--logs&command=--machine-id&command=--seed"
+        )));
+    assert!(
+        calls
+            .iter()
+            .any(|(id, step, _)| *id != clone && step.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn admission_refuses_foreign_and_live_running_vms_without_mutation() {
+    let (_test, db, req) = fixture().await;
+    for (owned, running) in [(false, false), (true, true)] {
+        let (worker, state) = worker(&req, owned, running).await;
+        let error = worker.queue_save(db.pool(), &req).await.unwrap_err();
+        assert!(matches!(
+            (owned, error),
+            (false, SaveError::NotFound) | (true, SaveError::NotStopped)
+        ));
+        assert!(state.lock().unwrap().calls.is_empty());
+    }
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "select exists(select 1 from jobs) or exists(select 1 from image_builds where reason = 'saved_vm')"
+    ).fetch_one(db.pool()).await.unwrap());
+}
+
+#[tokio::test]
+async fn failed_guest_cleanup_retries_deletion_and_releases_the_clone_reservation() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    {
+        let mut state = state.lock().unwrap();
+        state.fail_clean = true;
+        state.fail_delete_once = true;
+    }
+    worker.queue_save(pool, &req).await.unwrap();
+    assert!(worker.run(pool, req.build).await.is_err());
+    worker.run(pool, req.build).await.unwrap();
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "failed").await;
+    let state = state.lock().unwrap();
+    assert_eq!(state.guests.keys().copied().collect::<Vec<_>>(), [SOURCE]);
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(_, step, _)| step == "clone")
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(_, step, _)| step.is_empty())
+            .count(),
+        2
+    );
+    assert!(!state.calls.iter().any(|(_, step, _)| step == "template"));
+}
+
+#[tokio::test]
+async fn failed_test_boot_removes_both_the_template_and_the_test_clone() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    state.lock().unwrap().reject_test_boot = true;
+    worker.queue_save(pool, &req).await.unwrap();
+    worker.run(pool, req.build).await.unwrap();
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "failed").await;
+    let state = state.lock().unwrap();
+    assert_eq!(state.guests.keys().copied().collect::<Vec<_>>(), [SOURCE]);
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(_, step, _)| step == "template")
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(_, step, _)| step.is_empty())
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn worker_rechecks_power_after_admission_before_allocating_or_cloning() {
+    let (_test, db, req) = fixture().await;
+    let pool = db.pool();
+    let (worker, state) = worker(&req, true, false).await;
+    worker.queue_save(pool, &req).await.unwrap();
+    state
+        .lock()
+        .unwrap()
+        .guests
+        .get_mut(&SOURCE)
+        .unwrap()
+        .running = true;
+    worker.run(pool, req.build).await.unwrap();
+    assert_save(pool, &req, "failed").await;
+    assert!(state.lock().unwrap().calls.is_empty());
+}

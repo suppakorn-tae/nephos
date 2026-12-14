@@ -838,3 +838,21 @@ conditions above) before those PRs merge; this PR does not claim them. The
 change also touches the stored-connection constructor, the client transport and
 error definitions, and the import test-boot and snapshot-restore workers, so
 its Touches list is wider than the issue's.
+
+### Saving a stopped Virtual Machine as an image (#785)
+
+The provider admits a source and destination in the same project and uses the
+existing image import job. The existing `from_vm_id` column records the source.
+The provider entry point takes an authorized project, an existing custom image
+release, and a stable build ID. A caller can map a missing or unowned source
+to the standard 404 error body and a source that needs to stop to the standard
+409 error body. Exposing the operation over HTTP is outside this issue's touches.
+
+A full clone holds the copy at its reserved template VMID. The worker clears
+its network and cloud-init configuration before allowing it to boot, runs
+`cloud-init clean --logs --machine-id --seed` in the isolated guest, and uses a
+separate disposable test clone after template conversion. Admission refuses
+additional disks and host devices because the save operation captures a single
+managed boot disk. A failed save destroys its verified clone and releases its
+reservation after deletion. The source disk is read for the clone and remains
+attached to the original Virtual Machine.
