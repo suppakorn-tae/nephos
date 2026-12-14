@@ -94,14 +94,11 @@ async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<
         // The stored row is live (the query above filters deleting groups) and
         // derives the group name: it is the allocation evidence that lets the
         // client claim an empty legacy group at the allocated name.
-        if !pve
-            .verify_security_group_owner(&group, id, OwnershipEvidence::new(id, &group))
-            .await?
-        {
+        let evidence = OwnershipEvidence::new(id, &group);
+        if !pve.owns_security_group(&group, id, evidence).await? {
             return Err(Error::SecurityGroupNotProvisioned);
         }
-        // The first attachment must not enable the guest firewall on a
-        // half-built group: require the stored rules to be published.
+        // Require the stored rules before backfilling the marker or attaching.
         let stored: i64 = sqlx::query_scalar(
             "select count(*) from security_group_rules where security_group_id = $1",
         )
@@ -109,6 +106,12 @@ async fn apply(ctx: &VmCtx, row: &VmRow, groups: Vec<(Uuid, String)>) -> Result<
         .fetch_one(&ctx.pool)
         .await?;
         if (pve.group_rules(&group).await?.len()) < stored as usize {
+            return Err(Error::SecurityGroupNotProvisioned);
+        }
+        if !pve
+            .verify_security_group_owner(&group, id, evidence)
+            .await?
+        {
             return Err(Error::SecurityGroupNotProvisioned);
         }
         desired.push((
