@@ -768,6 +768,19 @@ fn test_worker(pve: PveClient, directory: &std::path::Path) -> ImportWorker {
     }
 }
 
+impl ImportWorker {
+    pub(crate) async fn with_downloaded_test_image(
+        pool: &PgPool,
+        directory: &std::path::Path,
+        mock: impl AsyncFnOnce(Uuid, usize) -> PveClient,
+    ) -> (Self, Uuid) {
+        seed_hosts(pool).await;
+        let build = seed_downloaded(pool, directory).await;
+        let pve = mock(build, qcow2_fixture().len()).await;
+        (test_worker(pve, directory), build)
+    }
+}
+
 async fn build_label(pool: &PgPool, build: Uuid) -> String {
     sqlx::query_scalar("select test_result::text from image_builds where id = $1")
         .bind(build)
