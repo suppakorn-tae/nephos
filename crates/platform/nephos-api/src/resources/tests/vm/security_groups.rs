@@ -347,3 +347,34 @@ async fn group_delete_fails_closed_when_the_reference_scan_cannot_run() {
             .unwrap();
     assert!(!recorded);
 }
+
+#[tokio::test]
+async fn group_delete_fails_closed_when_the_proxmox_name_is_missing() {
+    let Some((server, token, project)) = setup().await else {
+        return;
+    };
+    let id = group(&server, &token, project, "a").await;
+    // The Proxmox name is NOT NULL on the subtype, so leave only the resource row.
+    let removed = sqlx::query("delete from security_groups where id = $1")
+        .bind(id)
+        .execute(server.pool())
+        .await
+        .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+
+    let group_path = format!("/api/projects/{project}/secgroup/{id}");
+    let refused = delete_json(&server, &group_path, Some(&token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+
+    let (deleting_at_is_null, delete_operations): (bool, i64) = sqlx::query_as(
+        "select deleting_at is null,
+                (select count(*) from operations where resource_id = $1 and action = 'delete')
+         from resources where id = $1",
+    )
+    .bind(id)
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    assert!(deleting_at_is_null);
+    assert_eq!(delete_operations, 0);
+}
