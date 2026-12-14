@@ -4536,7 +4536,7 @@ export interface operations {
                     "application/json": components["schemas"]["AddonView"];
                 };
             };
-            /** @description Invalid id, JSON, catalog fields, or manifest replacement */
+            /** @description Invalid id, JSON, catalog fields, or manifest replacement. Enabling without a successful scratch install of the current manifest also returns this error. */
             400: {
                 headers: {
                     [name: string]: unknown;

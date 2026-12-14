@@ -73,6 +73,14 @@ impl Server {
             .to_owned()
     }
 
+    async fn record_scratch_install_success(&self, id: uuid::Uuid) {
+        sqlx::query("UPDATE addons SET tested_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -104,8 +112,10 @@ impl Server {
     ) -> Value {
         let response = self.send(method, path, cookie, body).await;
         let actual = response.status();
+        let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
         let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(content_type.unwrap(), "application/json");
         serde_json::from_slice(&bytes).unwrap()
     }
 }
@@ -179,6 +189,17 @@ async fn admin_adds_edits_disables_and_reenables_a_custom_addon() {
             StatusCode::FORBIDDEN,
         )
         .await;
+    let mut pre_enabled = custom();
+    pre_enabled["enabled"] = json!(true);
+    server
+        .json(
+            Method::POST,
+            ADMIN,
+            Some(&admin),
+            &pre_enabled.to_string(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
     let created = server
         .json(
             Method::POST,
@@ -204,28 +225,88 @@ async fn admin_adds_edits_disables_and_reenables_a_custom_addon() {
         )
         .await;
 
-    let path = format!("{ADMIN}/{}", created["id"].as_str().unwrap());
+    let id: uuid::Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+    let path = format!("{ADMIN}/{id}");
+    let enable = r#"{"enabled":true}"#;
+    let scratch_required =
+        json!({"error": "the current manifest must pass a scratch install before enabling"});
+    assert_eq!(
+        server
+            .json(
+                Method::PATCH,
+                &path,
+                Some(&admin),
+                enable,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+        scratch_required
+    );
+    server.record_scratch_install_success(id).await;
+
     let mut replacement = custom()["manifest"].clone();
     replacement["version"]["static"]["versions"][0]["version"] = json!("3.0");
-    let edit = json!({"title": "Updated tool", "description": "Changed", "enabled": true, "manifest": replacement}).to_string();
+    let mut edit = json!({"title": "Updated tool", "description": "Changed", "enabled": true, "manifest": replacement});
     server
         .json(
             Method::PATCH,
             &path,
             Some(&member),
-            &edit,
+            &edit.to_string(),
             StatusCode::FORBIDDEN,
         )
         .await;
-    let edited = server
-        .json(Method::PATCH, &path, Some(&admin), &edit, StatusCode::OK)
+    assert_eq!(
+        server
+            .json(
+                Method::PATCH,
+                &path,
+                Some(&admin),
+                &edit.to_string(),
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+        scratch_required
+    );
+    let after_rejection = server
+        .json(Method::GET, CATALOG, Some(&admin), "", StatusCode::OK)
         .await;
+    assert_eq!(after_rejection, json!([created]));
+
+    edit.as_object_mut().unwrap().remove("enabled");
+    let edited = server
+        .json(
+            Method::PATCH,
+            &path,
+            Some(&admin),
+            &edit.to_string(),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(edited["enabled"], false);
     assert_eq!(edited["title"], "Updated tool");
     assert_eq!(edited["description"], "Changed");
     assert_eq!(
         edited["versions"],
         json!([{"tag":"3.0","version":"3.0"},{"tag":"stable","version":"3.0"}])
     );
+    assert_eq!(
+        server
+            .json(
+                Method::PATCH,
+                &path,
+                Some(&admin),
+                enable,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+        scratch_required
+    );
+    server.record_scratch_install_success(id).await;
+    let enabled = server
+        .json(Method::PATCH, &path, Some(&admin), enable, StatusCode::OK)
+        .await;
+    assert_eq!(enabled["enabled"], true);
     let visible = server
         .json(Method::GET, CATALOG, Some(&member), "", StatusCode::OK)
         .await;
@@ -266,15 +347,39 @@ async fn admin_adds_edits_disables_and_reenables_a_custom_addon() {
     assert_eq!(admin_list[0]["enabled"], false);
     assert_eq!(admin_list[0]["title"], "Updated tool");
     let reenabled = server
-        .json(
-            Method::PATCH,
-            &path,
-            Some(&admin),
-            r#"{"enabled":true}"#,
-            StatusCode::OK,
-        )
+        .json(Method::PATCH, &path, Some(&admin), enable, StatusCode::OK)
         .await;
     assert_eq!(reenabled["enabled"], true);
+}
+
+#[tokio::test]
+async fn invalid_addon_id_returns_json_after_authorization() {
+    let Some(server) = Server::start().await else {
+        return;
+    };
+    let path = format!("{ADMIN}/%FF");
+    let member = server.sign_in("reader", false).await;
+    let admin = server.sign_in("writer", true).await;
+    for (cookie, status, error) in [
+        (None, StatusCode::UNAUTHORIZED, "sign in to use this API"),
+        (
+            Some(member.as_str()),
+            StatusCode::FORBIDDEN,
+            "only an administrator can do this",
+        ),
+        (
+            Some(admin.as_str()),
+            StatusCode::BAD_REQUEST,
+            "invalid add-on id",
+        ),
+    ] {
+        assert_eq!(
+            server
+                .json(Method::PATCH, &path, cookie, "{}", status)
+                .await,
+            json!({"error": error})
+        );
+    }
 }
 
 #[tokio::test]

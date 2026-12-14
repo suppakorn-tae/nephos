@@ -94,13 +94,13 @@ pub(super) async fn edit(
         }
     }
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE addons SET
              title_override = CASE WHEN builtin THEN coalesce($2, title_override) ELSE title_override END,
              display_name = CASE WHEN builtin THEN display_name ELSE coalesce($2, display_name) END,
              description = coalesce($3, description),
              enabled = coalesce($4, enabled)
-         WHERE id = $1",
+         WHERE id = $1 AND ($4 IS DISTINCT FROM true OR tested_at IS NOT NULL)",
     )
     .bind(id)
     .bind(input.title)
@@ -108,6 +108,11 @@ pub(super) async fn edit(
     .bind(input.enabled)
     .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AddonError::Invalid(
+            "the current manifest must pass a scratch install before enabling".into(),
+        ));
+    }
     let view = read_one(&mut tx, id).await?;
     tx.commit().await?;
     Ok(view)

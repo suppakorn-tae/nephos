@@ -1,6 +1,7 @@
 //! Signed-in catalog reads and administrator writes for add-on manifests.
 
-use axum::extract::{Path, State, rejection::JsonRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -143,7 +144,7 @@ pub(crate) async fn create_addon(
     request_body = EditAddon,
     responses(
         (status = 200, description = "Add-on updated. Set enabled to false to disable, or true to enable.", body = AddonView),
-        (status = 400, description = "Invalid id, JSON, catalog fields, or manifest replacement", body = ErrorView),
+        (status = 400, description = "Invalid id, JSON, catalog fields, or manifest replacement. Enabling without a successful scratch install of the current manifest also returns this error.", body = ErrorView),
         (status = 401, description = "Not signed in", body = ErrorView),
         (status = 403, description = "Not an administrator", body = ErrorView),
         (status = 404, description = "No add-on has this id", body = ErrorView),
@@ -152,11 +153,11 @@ pub(crate) async fn create_addon(
 pub(crate) async fn edit_addon(
     State(state): State<AppState>,
     caller: Caller,
-    Path(id): Path<String>,
+    path: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<EditAddon>, JsonRejection>,
 ) -> Result<Json<AddonView>, AddonError> {
     caller.require_admin()?;
-    let id = Uuid::parse_str(&id).map_err(|_| AddonError::Invalid("invalid add-on id".into()))?;
+    let Path(id) = path.map_err(|_| AddonError::Invalid("invalid add-on id".into()))?;
     let Json(input) = body.map_err(|e| AddonError::Invalid(e.body_text()))?;
     if let Some(title) = &input.title {
         validate_title(title)?;
