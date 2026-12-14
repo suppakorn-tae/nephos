@@ -7949,7 +7949,7 @@
           "resources"
         ],
         "summary": "`DELETE /api/projects/{id}/{kind}/{resource_id}` request deletion; answers `202`.",
-        "description": "The engine deletes owned children first (ARC-08). Asking twice returns\nthe first delete operation.",
+        "description": "The engine deletes owned children first (ARC-08). Asking twice returns\nthe first delete operation.\nA security group delete returns `409` while references remain or when\nthe live reference scan is unavailable. The error message distinguishes\nthe two cases.",
         "operationId": "delete_resource",
         "parameters": [
           {
@@ -8014,7 +8014,7 @@
             }
           },
           "409": {
-            "description": "The project is being deleted or the security group is attached",
+            "description": "The project is being deleted, the security group still has references, or the security group reference scan is unavailable",
             "content": {
               "application/json": {
                 "schema": {

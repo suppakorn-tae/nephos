@@ -1834,6 +1834,9 @@ export interface paths {
          * `DELETE /api/projects/{id}/{kind}/{resource_id}` request deletion; answers `202`.
          * @description The engine deletes owned children first (ARC-08). Asking twice returns
          *     the first delete operation.
+         *     A security group delete returns `409` while references remain or when
+         *     the live reference scan is unavailable. The error message distinguishes
+         *     the two cases.
          */
         delete: operations["delete_resource"];
         options?: never;
@@ -10660,7 +10663,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The project is being deleted or the security group is attached */
+            /** @description The project is being deleted, the security group still has references, or the security group reference scan is unavailable */
             409: {
                 headers: {
                     [name: string]: unknown;

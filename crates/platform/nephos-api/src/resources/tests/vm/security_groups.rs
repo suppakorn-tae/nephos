@@ -264,17 +264,13 @@ async fn group_delete_conflicts_while_another_project_holds_a_live_reference() {
     .await
     .unwrap();
     let group_path = format!("/api/projects/{own}/secgroup/{a}");
-    // The live reference in the other project keeps the documented 409 ...
     let refused = delete_json(&server, &group_path, Some(&token)).await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
-    // ... and the deletion is not recorded.
-    let recorded: bool =
-        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
-            .bind(a)
-            .fetch_one(server.pool())
-            .await
-            .unwrap();
-    assert!(!recorded);
+    assert_eq!(
+        refused.json(),
+        json!({"error": "detach the security group from all Virtual Machines first"})
+    );
+    assert_delete_not_recorded(&server, a).await;
     // Once the live reference is gone, the delete proceeds.
     sqlx::query("delete from virtual_machines where vmid = 10000")
         .execute(server.pool())
@@ -285,7 +281,7 @@ async fn group_delete_conflicts_while_another_project_holds_a_live_reference() {
 }
 
 #[tokio::test]
-async fn group_delete_fails_closed_when_the_reference_scan_cannot_run() {
+async fn group_delete_fails_closed_when_the_scanner_is_missing() {
     // No scanner installed: with no Proxmox connection the route cannot
     // positively establish that nothing references the group, so it refuses
     // with the documented 409 and records no deletion.
@@ -305,20 +301,11 @@ async fn group_delete_fails_closed_when_the_reference_scan_cannot_run() {
     let (_, token) = signed_in(&server, "group-owner", false).await;
     let own = project(&server, &token).await;
     let a = group(&server, &token, own, "a").await;
-    let group_path = format!("/api/projects/{own}/secgroup/{a}");
-    let refused = delete_json(&server, &group_path, Some(&token)).await;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
-    // The deletion is not recorded.
-    let recorded: bool =
-        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
-            .bind(a)
-            .fetch_one(server.pool())
-            .await
-            .unwrap();
-    assert!(!recorded);
+    assert_scan_unavailable(&server, &token, own, a).await;
+}
 
-    // A scan that errors refuses the same way: an unrunnable scan cannot
-    // establish that nothing references the group.
+#[tokio::test]
+async fn group_delete_fails_closed_when_the_reference_scan_errors() {
     let server = TestServer::start_with_state(|state| {
         let pool = state.db().pool().clone();
         state
@@ -330,22 +317,14 @@ async fn group_delete_fails_closed_when_the_reference_scan_cannot_run() {
             .with_secgroup_refs(Arc::new(FailingSecGroupRefs))
     })
     .await;
+    assert!(server.is_some() || std::env::var_os("NEPHOS_TEST_ADMIN_URL").is_none());
     let Some(server) = server else {
         return;
     };
     let (_, token) = signed_in(&server, "group-owner", false).await;
     let own = project(&server, &token).await;
     let a = group(&server, &token, own, "a").await;
-    let group_path = format!("/api/projects/{own}/secgroup/{a}");
-    let refused = delete_json(&server, &group_path, Some(&token)).await;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
-    let recorded: bool =
-        sqlx::query_scalar("select deleting_at is not null from resources where id = $1")
-            .bind(a)
-            .fetch_one(server.pool())
-            .await
-            .unwrap();
-    assert!(!recorded);
+    assert_scan_unavailable(&server, &token, own, a).await;
 }
 
 #[tokio::test]
@@ -362,10 +341,21 @@ async fn group_delete_fails_closed_when_the_proxmox_name_is_missing() {
         .unwrap();
     assert_eq!(removed.rows_affected(), 1);
 
-    let group_path = format!("/api/projects/{project}/secgroup/{id}");
-    let refused = delete_json(&server, &group_path, Some(&token)).await;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert_scan_unavailable(&server, &token, project, id).await;
+}
 
+async fn assert_scan_unavailable(server: &TestServer, token: &str, project: Uuid, id: Uuid) {
+    let group_path = format!("/api/projects/{project}/secgroup/{id}");
+    let refused = delete_json(server, &group_path, Some(token)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert_eq!(
+        refused.json(),
+        json!({"error": "the security group reference scan is unavailable"})
+    );
+    assert_delete_not_recorded(server, id).await;
+}
+
+async fn assert_delete_not_recorded(server: &TestServer, id: Uuid) {
     let (deleting_at_is_null, delete_operations): (bool, i64) = sqlx::query_as(
         "select deleting_at is null,
                 (select count(*) from operations where resource_id = $1 and action = 'delete')

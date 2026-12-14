@@ -275,6 +275,9 @@ pub async fn update_resource(
 ///
 /// The engine deletes owned children first (ARC-08). Asking twice returns
 /// the first delete operation.
+/// A security group delete returns `409` while references remain or when
+/// the live reference scan is unavailable. The error message distinguishes
+/// the two cases.
 #[utoipa::path(
     delete,
     path = "/api/projects/{id}/{kind}/{resource_id}",
@@ -288,7 +291,7 @@ pub async fn update_resource(
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 403, description = "Viewers cannot delete", body = ErrorView),
         (status = 404, description = "Not a member, unknown kind or resource", body = ErrorView),
-        (status = 409, description = "The project is being deleted or the security group is attached", body = ErrorView),
+        (status = 409, description = "The project is being deleted, the security group still has references, or the security group reference scan is unavailable", body = ErrorView),
     )
 )]
 pub async fn delete_resource(
@@ -332,44 +335,38 @@ pub async fn delete_resource(
             Error::Conflict("detach the security group from all Virtual Machines first").into(),
         );
     }
-    // A recorded deletion must be completable: an operator-created live rule
-    // on any managed Virtual Machine, in any project, has no association and
-    // no removal checkpoint, so refuse the delete while anything still
-    // references the group live instead of recording a deletion the group
-    // worker could never finish. The route records the deletion only when the
-    // scan positively establishes that nothing references the group: an
-    // absent scanner source, a group without its Proxmox name, or a failed
-    // scan cannot establish that, so they refuse with the documented 409 too
-    // and leave `deleting_at` unset.
+    // Operator-created rules can reference the group from any managed Virtual
+    // Machine without an association or removal checkpoint. Require a clean
+    // scan before recording the deletion.
     if kind == "secgroup" {
+        const SCAN_UNAVAILABLE: Error =
+            Error::Conflict("the security group reference scan is unavailable");
         let group: Option<String> =
             sqlx::query_scalar("select pve_group from security_groups where id = $1")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let refused = match (group, state.secgroup_refs_source().await) {
-            (Some(group), Some(scanner)) => {
-                let vmids: Vec<i32> = sqlx::query_scalar("select vmid from virtual_machines")
-                    .fetch_all(&mut *tx)
-                    .await?;
-                let vmids: Vec<u32> = vmids
-                    .iter()
-                    .filter_map(|vmid| u32::try_from(*vmid).ok())
-                    .collect();
-                match scanner.live_references(&vmids, &group).await {
-                    Ok(references) => !references.is_empty(),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "live security-group reference scan failed; refusing the delete"
-                        );
-                        true
-                    }
-                }
-            }
-            _ => true,
+        let (Some(group), Some(scanner)) = (group, state.secgroup_refs_source().await) else {
+            return Err(SCAN_UNAVAILABLE.into());
         };
-        if refused {
+        let vmids: Vec<i32> = sqlx::query_scalar("select vmid from virtual_machines")
+            .fetch_all(&mut *tx)
+            .await?;
+        let vmids: Vec<u32> = vmids
+            .iter()
+            .filter_map(|vmid| u32::try_from(*vmid).ok())
+            .collect();
+        let references = scanner
+            .live_references(&vmids, &group)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    "live security-group reference scan failed; refusing the delete"
+                );
+                SCAN_UNAVAILABLE
+            })?;
+        if !references.is_empty() {
             return Err(Error::Conflict(
                 "detach the security group from all Virtual Machines first",
             )
