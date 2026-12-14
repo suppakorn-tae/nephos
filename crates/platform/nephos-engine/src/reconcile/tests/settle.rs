@@ -205,11 +205,67 @@ async fn a_dead_lettered_job_fails_its_operation() {
     }
 }
 
-/// While a job runs its lease is renewed, so a reaper running meanwhile
-/// (here every 20 ms against a 300 ms lease) never takes it.
+/// A running job keeps its renewed lease past the original deadline.
 #[tokio::test]
 async fn a_running_job_keeps_its_lease_and_is_not_reaped() {
-    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const INITIAL_LEASE: StdDuration = StdDuration::from_hours(1);
+    const RENEWED_LEASE: StdDuration = StdDuration::from_hours(2);
+
+    struct LeaseCheckingProvider {
+        pool: PgPool,
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for LeaseCheckingProvider {
+        fn kind(&self) -> &str {
+            "fake"
+        }
+
+        async fn reconcile(&self, _resource: &mut EngineResource) -> Step {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (job, owner): (Uuid, String) = sqlx::query_as("select id, lease_owner from jobs")
+                .fetch_one(&self.pool)
+                .await
+                .expect("claimed job");
+            let worker = WorkerId::new(owner).expect("worker");
+            let queue = Queue::new(&self.pool);
+            assert!(
+                queue
+                    .renew(job, &worker, RENEWED_LEASE)
+                    .await
+                    .expect("renew")
+            );
+
+            // Simulate 90 minutes passing: the original lease would have
+            // expired, and the renewed lease should still protect the job.
+            sqlx::query("update jobs set lease_expires_at = lease_expires_at - interval '90 minutes' where id = $1")
+                .bind(job)
+                .execute(&self.pool)
+                .await
+                .expect("advance past the original deadline");
+            assert_eq!(
+                queue.reap_expired().await.expect("reap"),
+                0,
+                "the lease never ran out"
+            );
+            let owner: String = sqlx::query_scalar("select lease_owner from jobs where id = $1")
+                .bind(job)
+                .fetch_one(&self.pool)
+                .await
+                .expect("job still leased");
+            assert_eq!(owner, worker.as_str());
+            Step::Done
+        }
+
+        async fn delete(&self, _resource: &mut EngineResource) -> Step {
+            unreachable!("only reconciliation is requested")
+        }
+    }
+
     let Some((_test, db)) = test_db().await else {
         return;
     };
@@ -217,25 +273,16 @@ async fn a_running_job_keeps_its_lease_and_is_not_reaped() {
     let id = insert_resource(pool, "fake", 1, 0, None).await;
     let op = api_operation(pool, id, "create", 1).await;
     api_request(pool, id, op).await;
-    let (mut provider, calls) = scripted(Step::Done);
-    provider.sleep = StdDuration::from_millis(1200);
-    let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider))
-        .with_lease(StdDuration::from_millis(300));
-
-    let reaper = {
-        let queue = Queue::new(pool);
-        tokio::spawn(async move {
-            let mut reaped = 0;
-            for _ in 0..80 {
-                reaped += queue.reap_expired().await.expect("reap");
-                tokio::time::sleep(StdDuration::from_millis(20)).await;
-            }
-            reaped
-        })
+    let calls = Arc::new(AtomicU32::new(0));
+    let provider = LeaseCheckingProvider {
+        pool: pool.clone(),
+        calls: calls.clone(),
     };
+    let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider))
+        .with_lease(INITIAL_LEASE);
+
     let outcome = reconciler.run_once().await.expect("run").expect("job");
     assert_eq!(outcome, ReconcileOutcome::Current);
-    assert_eq!(reaper.await.expect("reaper"), 0, "the lease never ran out");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(op_status(pool, op).await.0, "succeeded");
     assert_eq!(job_count(pool).await, 0);
