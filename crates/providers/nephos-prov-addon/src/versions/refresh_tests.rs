@@ -26,6 +26,14 @@ const NODE_TRUNCATED: &[u8] = br#"[
     {"version":"v22.9.0","lts":"Jod","files":["linux-x64"]}
 ]"#;
 
+/// The full Node fixture with the newest LTS release withdrawn.
+const NODE_LTS_WITHDRAWN: &[u8] = br#"[
+    {"version":"v23.0.0","lts":false,"files":["linux-x64"]},
+    {"version":"v22.9.0","lts":"Jod","files":["linux-x64"]},
+    {"version":"v24.0.0","lts":false,"files":["win-x64"]},
+    {"version":"v25.0.0-rc.1","lts":false,"files":["linux-x64"]}
+]"#;
+
 #[tokio::test]
 async fn truncated_node_index_keeps_cached_rows_and_aliases() {
     let Some((_test, db)) = fresh_database().await else {
@@ -79,6 +87,41 @@ async fn complete_node_withdrawal_keeps_rows_and_aliases() {
     for attempt in 0..2 {
         age_cache(pool, "nodejs").await;
         refresh(pool, node(), async |_| Ok(NODE_WITHDRAWN.to_vec()))
+            .await
+            .unwrap();
+        let rows: Vec<_> = snapshot(pool)
+            .await
+            .into_iter()
+            .filter(|(name, _, _, _)| name == "nodejs")
+            .map(|(_, tag, version, _)| (tag, version))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("22.10.0".to_owned(), "22.10.0".to_owned()),
+                ("22.9.0".to_owned(), "22.9.0".to_owned()),
+                ("23.0.0".to_owned(), "23.0.0".to_owned()),
+                ("LTS".to_owned(), "22.10.0".to_owned()),
+                ("latest".to_owned(), "23.0.0".to_owned()),
+            ],
+            "attempt {attempt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn complete_node_lts_withdrawal_keeps_row_and_alias() {
+    let Some((_test, db)) = fresh_database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed_builtins(pool).await.unwrap();
+    refresh(pool, node(), node_fixture).await.unwrap();
+    // Absence from the Node index is not proof of withdrawal. Each refresh
+    // must commit while retaining the cached LTS row and its alias.
+    for attempt in 0..2 {
+        age_cache(pool, "nodejs").await;
+        refresh(pool, node(), async |_| Ok(NODE_LTS_WITHDRAWN.to_vec()))
             .await
             .unwrap();
         let rows: Vec<_> = snapshot(pool)
