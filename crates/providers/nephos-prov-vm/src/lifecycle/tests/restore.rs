@@ -9,6 +9,16 @@ const DISKS: &str = "/nodes/node-1/storage/local-lvm/content";
 const CLONE: &str = "/nodes/node-1/qemu/10002/clone";
 const CLONE_TASK: &str = "UPID:node-1:0003A2F1:00F4B5C2:6750A1B3:qmclone:10002:nephos@pve!panel:";
 
+fn recovery_client(addr: SocketAddr) -> pve_client::PveClient {
+    let mut config =
+        pve_client::Config::new(&format!("http://{addr}"), "nephos@pve!panel", "secret")
+            .unwrap()
+            .with_recovery_token("recovery@pve!cleanup", "recovery-secret")
+            .unwrap();
+    config.task_poll_interval = Duration::from_millis(5);
+    pve_client::PveClient::new(config).unwrap()
+}
+
 async fn seed_restore(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     let (dest, _) = seed_vm(pool).await;
     let source = Uuid::now_v7();
@@ -253,7 +263,7 @@ async fn lost_clone_reply_recovers_a_failed_task_and_releases_after_disk_cleanup
     source_pve(&f, source);
     active_tasks(&f, 10001, json!([]));
     f.on_status("POST", CLONE, 200, Value::Null);
-    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let ctx = VmCtx::new(db.pool().clone(), recovery_client(addr));
     let mut r = stopped_resource(dest);
 
     assert!(matches!(
@@ -307,8 +317,9 @@ async fn lost_clone_reply_recovers_a_failed_task_and_releases_after_disk_cleanup
     assert_eq!(checkpoint, clone);
 
     let disk = "local-lvm:vm-10001-disk-0";
-    let delete_task =
-        format!("UPID:{NODE}:0003A2F3:00F4B5C2:{time:X}:imgdel:10001@local-lvm:nephos@pve!panel:");
+    let delete_task = format!(
+        "UPID:{NODE}:0003A2F3:00F4B5C2:{time:X}:imgdel:10001@local-lvm:recovery@pve!cleanup:"
+    );
     f.on_seq(
         "GET",
         DISKS,
@@ -362,7 +373,7 @@ async fn expired_clone_retries_failed_disk_cleanup_before_releasing() {
     source_pve(&f, source);
     active_tasks(&f, 10001, json!([]));
     f.on_status("POST", CLONE, 200, Value::Null);
-    let ctx = VmCtx::new(db.pool().clone(), client_for(addr));
+    let ctx = VmCtx::new(db.pool().clone(), recovery_client(addr));
     let mut r = stopped_resource(dest);
     for _ in 0..2 {
         assert!(matches!(
@@ -374,9 +385,10 @@ async fn expired_clone_retries_failed_disk_cleanup_before_releasing() {
         .bind(dest).execute(db.pool()).await.unwrap();
     let disk = "local-lvm:vm-10001-disk-0";
     let disk_path = format!("{DISKS}/{disk}");
-    let failed = "UPID:node-1:0003A2F3:00F4B5C2:6750A1B3:imgdel:10001@local-lvm:nephos@pve!panel:";
+    let failed =
+        "UPID:node-1:0003A2F3:00F4B5C2:6750A1B3:imgdel:10001@local-lvm:recovery@pve!cleanup:";
     let succeeded =
-        "UPID:node-1:0003A2F4:00F4B5C2:6750A1B3:imgdel:10001@local-lvm:nephos@pve!panel:";
+        "UPID:node-1:0003A2F4:00F4B5C2:6750A1B3:imgdel:10001@local-lvm:recovery@pve!cleanup:";
     let present = json!([{"vmid":10001,"volid":disk,"content":"images"}]);
     f.on_seq("GET", DISKS, vec![present.clone(), present, json!([])])
         .on("GET", "/cluster/resources", json!([]))
