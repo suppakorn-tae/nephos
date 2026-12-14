@@ -1,5 +1,6 @@
 //! Project imports persist test-boot failures with the existing provider fakes.
 mod oversize;
+mod recovery;
 mod regressions;
 mod uploads;
 
@@ -764,7 +765,6 @@ async fn served_source(
         &origin,
     )
     .unwrap();
-    // Exercise the real HTTP reader without using an external origin.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     source.url = Url::parse(&format!(
         "http://{}/image.{extension}",

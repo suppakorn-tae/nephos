@@ -67,26 +67,28 @@ pub enum Error {
     BadVmid(i32),
 }
 
-/// The result type of the test boot.
+/// Result of a test boot.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The result type of one Proxmox call on [`VmOps`].
 pub type OpsResult<T> = std::result::Result<T, PveError>;
 
-/// The Proxmox side of one test boot, as the guarded client offers it
-/// (ARC-01). One method per call the flow needs; [`PveOps`] is the real
-/// implementation and the unit tests script a fake one.
-///
-/// All of them follow `pve-client`'s retry-safe contract: the mutating calls
-/// (`clone_vm`, `start_vm`, `stop_vm`, `delete_vm`) return `None` instead of
-/// a task when there is nothing left to do, so running a step twice gives
-/// the same result (ARC-03).
+/// Guarded Proxmox operations for a test boot (ARC-01).
 #[async_trait::async_trait]
 pub trait VmOps: Send + Sync {
     /// Clone the template to `req.new_vmid` (full clone, Nephos pool).
     async fn clone_vm(&self, req: &CloneRequest) -> OpsResult<Option<Upid>>;
     /// Check for a test clone once any tasks from an earlier attempt have settled.
     async fn recover_clone(&self, template: u32, vmid: u32, name: &str) -> OpsResult<bool>;
+    /// Reclaim a stranded test clone once its original submission has settled.
+    /// Returns false when this implementation has no recovery backend.
+    async fn reclaim_stranded_clone(
+        &self,
+        _req: &TestBootRequest,
+        _timeout: Duration,
+    ) -> OpsResult<bool> {
+        Ok(false)
+    }
     /// Wait for a Proxmox task to leave `running`.
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()>;
     /// Apply config keys; setting the same values twice is a no-op.

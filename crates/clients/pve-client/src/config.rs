@@ -68,6 +68,7 @@ pub struct Config {
     /// Delay between task status polls.
     pub task_poll_interval: Duration,
     pub(crate) require_write_quorum: bool,
+    pub(crate) recovery: Option<(String, Secret)>,
 }
 
 impl Config {
@@ -103,7 +104,43 @@ impl Config {
             request_timeout: Duration::from_secs(30),
             task_poll_interval: Duration::from_secs(1),
             require_write_quorum: false,
+            recovery: None,
         })
+    }
+    /// Configure a separate token for guarded lifecycle cleanup.
+    pub fn with_recovery_token(
+        mut self,
+        token_id: impl Into<String>,
+        token_secret: impl Into<String>,
+    ) -> Result<Self> {
+        let token_id = token_id.into();
+        let token_secret = token_secret.into();
+        if !valid_token_id(&token_id) || token_id == self.token_id {
+            return Err(Error::Config(
+                "recovery token must have its own user@realm!name ID".into(),
+            ));
+        }
+        if token_secret.is_empty() {
+            return Err(Error::Config("recovery token secret is empty".into()));
+        }
+        self.recovery = Some((token_id, Secret::new(token_secret)));
+        Ok(self)
+    }
+
+    /// Load a recovery token from the worker environment. Both variables must
+    /// be present when enabling recovery.
+    pub fn with_recovery_from_env(self) -> Result<Self> {
+        use std::env::VarError::NotPresent;
+        match (
+            std::env::var("NEPHOS_PVE_RECOVERY_TOKEN_ID"),
+            std::env::var("NEPHOS_PVE_RECOVERY_TOKEN_SECRET"),
+        ) {
+            (Err(NotPresent), Err(NotPresent)) => Ok(self),
+            (Ok(id), Ok(secret)) => self.with_recovery_token(id, secret),
+            _ => Err(Error::Config(
+                "set both NEPHOS_PVE_RECOVERY_TOKEN_ID and NEPHOS_PVE_RECOVERY_TOKEN_SECRET".into(),
+            )),
+        }
     }
 }
 

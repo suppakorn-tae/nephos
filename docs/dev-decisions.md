@@ -744,3 +744,43 @@ add-ons of one VM:
 - **Order.** Picks are sent in the order chosen; the server resolves the dependency order.
 - **422.** A 422 while add-ons are picked renders on the add-on step (`role="alert"`) instead of a toast, because the response names no field. With no add-on picked, a 422 stays a toast. The error clears when the selection changes.
 - **Categories.** The group comes from `manifest.category`; entries without a manifest fall under "Other". If `GET /api/addons` fails, the step is hidden and create still works.
+
+## Recovery credential for stranded Proxmox clones (#911)
+
+Create a dedicated API token under Datacenter → Permissions → API Tokens with
+privilege separation enabled. Assign the service user and its token a role with
+`VM.Allocate` and `VM.Config.Disk` on the VM paths eligible for recovery, and
+`Datastore.AllocateSpace` on the destination storage paths. Grant `Datastore.Audit`
+on those storage paths, `Sys.Audit` on `/` for quorum checks and on the participating
+nodes for active-task checks, and propagated `VM.Audit` on `/vms` for the disk reference scan. The
+reference scan requires visibility of all VM and container configs, including
+guests outside the Nephos pool, with no per-guest audit exclusions. The primary
+token needs its existing task-audit permissions to poll snapshot disk cleanup
+tasks. Set `NEPHOS_PVE_RECOVERY_TOKEN_ID` and
+`NEPHOS_PVE_RECOVERY_TOKEN_SECRET` in the worker's secret environment and restart
+the worker. An incomplete pair or invalid authorization header fails client
+initialization. Normal CRUD still uses the pool-scoped credential.
+
+Recovery requires the allocated VMID and destination node, a quiescent clone,
+the Nephos management tag, the exact build-specific name, and the inherited
+source ownership marker. The source must pass the normal pool guard. A clone
+interrupted before PVE assigned its pool may be reclaimed. A guest in a
+different pool is refused. Snapshot guest recovery checks the stored restore
+identity in the clone description. Snapshot disk cleanup requires an empty guest
+VMID, matching storage and disk identity, and a cluster-wide current and
+pending disk reference scan.
+
+If recovery is unavailable, a project import settles as failed and the worker
+logs `RecoveryUnavailable` with the build ID, node, and VMID. The checkpoint and
+VMID stay reserved for an operator. A stale lock reports `RecoveryBlocked`.
+Proxmox checks for the literal `root@pam` identity on the QEMU destroy
+`skiplock` option. Even a token issued to that account has a distinct identity.
+An operator must confirm the clone task has stopped and clear a stale lock as
+`root@pam` in Proxmox before completing guarded cleanup. An operator should
+verify the guest and disks are gone before releasing the retained reservation.
+
+The implementation also touches the stored-connection constructor for
+deployment wiring, the client transport and error definitions, and the import
+test-boot and snapshot-restore workers for guarded cleanup and terminal settlement. The save and catalog-copy
+workers are in parked PRs #907 and #910. Their cleanup paths need to adopt the
+recovery API once those workers land.

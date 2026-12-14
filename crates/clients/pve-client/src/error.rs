@@ -108,6 +108,24 @@ pub enum Error {
         /// The lock Proxmox reports (`create`, `backup`, ...).
         lock: String,
     },
+    /// The optional recovery credential was not configured.
+    #[error("RecoveryUnavailable: configure the Proxmox recovery token for {node} VMID {vmid}")]
+    RecoveryUnavailable {
+        /// Node hosting the stranded guest or disk.
+        node: String,
+        /// Retained VMID reservation.
+        vmid: u32,
+    },
+    /// Recovery requires a Proxmox operator to intervene.
+    #[error("RecoveryBlocked: {node} VMID {vmid}: {reason}")]
+    RecoveryBlocked {
+        /// Node hosting the stranded guest.
+        node: String,
+        /// Retained VMID reservation.
+        vmid: u32,
+        /// Reason automatic recovery was refused.
+        reason: &'static str,
+    },
     /// A guarded write was paused because the cluster has lost quorum.
     #[error("the cluster is read-only")]
     ReadOnly,

@@ -59,11 +59,30 @@ impl RestoreAttempt {
                 .await?)
     }
 
+    pub(crate) async fn reclaim_guest(
+        &self,
+        ctx: &VmCtx,
+        target: u32,
+        destination: Uuid,
+    ) -> Result<Option<Upid>> {
+        ctx.pve
+            .reclaim_snapshot_clone(&self.node, self.source_vmid()?, target, destination)
+            .await
+            .map_err(recovery_error)
+    }
+
     pub(crate) async fn free_disk(&self, ctx: &VmCtx, target: u32) -> Result<Option<Upid>> {
-        Ok(ctx
-            .pve
+        ctx.pve
             .free_snapshot_clone_disk(&self.node, &self.storage, target)
-            .await?)
+            .await
+            .map_err(recovery_error)
+    }
+}
+
+fn recovery_error(error: pve_client::Error) -> Error {
+    match error {
+        pve_client::Error::Locked { vmid, .. } => Error::ActiveDeleteTask(vmid),
+        error => error.into(),
     }
 }
 
@@ -78,6 +97,15 @@ impl VmProvider {
     ) -> Result<Outcome> {
         if let Some(vm) = ctx.pve.find_snapshot_clone(row.status.vmid, row.id).await? {
             if vm.config.contains_key("lock") {
+                if let Some(attempt) = RestoreAttempt::load(&ctx.pool, row.id).await?
+                    && !attempt.may_still_be_running(ctx, now).await?
+                    && !ctx
+                        .pve
+                        .node_has_active_vm_mutations(&vm.node, vm.vmid)
+                        .await?
+                {
+                    return Err(Error::SnapshotRestore("the snapshot clone remained locked"));
+                }
                 return Ok(wait("the snapshot clone is still locked", TASK_WAIT_AFTER));
             }
             row::set_task_upid(&ctx.pool, row.id, None).await?;
@@ -92,6 +120,15 @@ impl VmProvider {
             }
             match ctx.pve.wait_task(&Upid::parse(upid)?, TASK_WAIT).await {
                 Ok(()) => {
+                    if let Some(attempt) = RestoreAttempt::load(&ctx.pool, row.id).await?
+                        && !attempt.may_still_be_running(ctx, now).await?
+                        && ctx.pve.vmid_occupancy(row.status.vmid).await?
+                            == pve_client::VmidOccupancy::Occupied
+                    {
+                        return Err(Error::SnapshotRestore(
+                            "the finished snapshot clone is outside the pool",
+                        ));
+                    }
                     return Ok(wait(
                         "the snapshot clone is not visible in the pool",
                         VISIBLE_POLL,

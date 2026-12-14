@@ -35,7 +35,7 @@ pub async fn connect_pve(pool: &PgPool, secrets: &SecretStore) -> Result<PveClie
         .map_err(|e| Error::Secret(e.to_string()))?;
     let secret = String::from_utf8(secret.expose().to_vec())
         .map_err(|_| Error::Secret("token is not UTF-8".to_owned()))?;
-    let mut cfg = Config::new(&api_url, token_id, secret)?;
+    let mut cfg = Config::new(&api_url, token_id, secret)?.with_recovery_from_env()?;
     if let Some(fingerprint) = tls {
         cfg.trust = TlsTrust::Fingerprint(fingerprint);
     }
