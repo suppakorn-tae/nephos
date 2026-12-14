@@ -508,6 +508,20 @@ async fn a_legacy_empty_group_with_a_live_row_is_adopted_and_deleted() {
 }
 
 #[tokio::test]
+async fn a_legacy_empty_group_with_a_live_row_is_deleted_without_a_marker() {
+    let db = TestDatabase::new().await.unwrap();
+    let (ctx, pve, project) = fixture(&db).await;
+    let (id, name) = group(&ctx, project, "owner").await;
+    pve.lock().unwrap().groups.insert(name.clone(), Vec::new());
+
+    ctx.remove(id).await.unwrap();
+
+    let state = pve.lock().unwrap();
+    assert!(!state.groups.contains_key(&name));
+    assert_eq!(state.writes, [("DELETE".into(), format!("groups/{name}"))]);
+}
+
+#[tokio::test]
 async fn an_empty_group_at_the_allocated_name_without_a_live_row_is_refused() {
     let db = TestDatabase::new().await.unwrap();
     let (ctx, pve, _project) = fixture(&db).await;
