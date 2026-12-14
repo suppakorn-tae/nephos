@@ -417,7 +417,10 @@ fn detached_pair_stays_withdrawn_when_a_journalless_apply_fails() {
                 .to_string()
                 .contains("config test rejected")
         );
+        lab.operations();
         lab.event("pool-a", "MASTER").unwrap();
+        let ops = lab.operations();
+        assert!(ops.is_empty(), "the retry hook mutated routing: {ops:?}");
         assert_ingress(&lab, "172.16.4.11", false);
         assert_ingress(&lab, "172.16.4.12", true);
     }
