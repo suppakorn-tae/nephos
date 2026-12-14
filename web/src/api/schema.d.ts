@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/api/addons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_addons"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/address-map": {
         parameters: {
             query?: never;
@@ -19,6 +35,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/admin/addons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_addon"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/addons/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["edit_addon"];
         trace?: never;
     };
     "/api/admin/adoptions": {
@@ -2030,6 +2078,21 @@ export interface components {
             /** @description The public key in OpenSSH format (for example `ssh-ed25519 AAAA...`). */
             public_key: string;
         };
+        AddonView: {
+            builtin: boolean;
+            default_tag: string;
+            description: string;
+            devices: string[];
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            manifest?: components["schemas"]["Manifest"] | null;
+            name: string;
+            requires: components["schemas"]["Require"][];
+            title: string;
+            /** @description Exact versions and aliases from the local cache. */
+            versions: components["schemas"]["CachedVersion"][];
+        };
         /** @description One row of the address map: the third octet and its state (NET-10). */
         AddressMapEntry: {
             /**
@@ -2223,6 +2286,10 @@ export interface components {
             /** @description The test result. */
             test_result: string;
         };
+        CachedVersion: {
+            tag: string;
+            version: string;
+        };
         /** @description An untagged QEMU member of the Nephos Proxmox pool. */
         CandidateView: {
             /** Format: int32 */
@@ -2304,6 +2371,12 @@ export interface components {
          * @enum {string}
          */
         ConsoleKind: "serial" | "graphical";
+        CreateAddon: {
+            description?: string;
+            /** @description A custom manifest with a static version list. */
+            manifest: components["schemas"]["Manifest"];
+            title: string;
+        };
         /** @description Body of `POST /api/admin/connections/cloudflare`. */
         CreateCloudflareConnectionRequest: {
             /** @description The Cloudflare account id the token belongs to. */
@@ -2655,6 +2728,12 @@ export interface components {
             /** @description The repairs applied to findings, newest first. */
             repairs: components["schemas"]["DriftRepairView"][];
         };
+        EditAddon: {
+            description?: string | null;
+            enabled?: boolean | null;
+            manifest?: components["schemas"]["Manifest"] | null;
+            title?: string | null;
+        };
         EnrolTotpRequest: {
             /** @description The password in use now. */
             password: string;
@@ -2976,6 +3055,42 @@ export interface components {
             password: string;
             /** @description The username; case and surrounding spaces do not matter. */
             username: string;
+        };
+        /**
+         * @description One add-on manifest: the file prov-addon loads for every add-on in its
+         *     catalog (ADD-01). Unknown fields are rejected, required fields are
+         *     enforced by serde, and every field is validated semantically by
+         *     [`Manifest::from_json`], so a malformed manifest never reaches prov-addon.
+         */
+        Manifest: {
+            /**
+             * @description Category the dashboard groups add-ons by, e.g. `language`, `runtime`,
+             *     `driver`, `tool`.
+             */
+            category: string;
+            /** @description Devices the host must provide, e.g. `gpu`, `kvm`. */
+            devices?: components["schemas"]["String"][];
+            /** @description Icon the dashboard shows next to the add-on, if any. */
+            icon?: string | null;
+            /**
+             * @description Short name users pick and providers install, e.g. `go`, `nodejs`,
+             *     `python`, `rust`, `docker`, `nvidia-cuda`.
+             */
+            name: string;
+            /**
+             * @description Add-ons this one needs; prov-addon installs requirements first
+             *     (ADD-05).
+             */
+            requires?: components["schemas"]["Require"][];
+            /**
+             * @description Install and verify scripts, keyed by distro family
+             *     (`debian`, `ubuntu`, `rocky`, …). At least one distro is required.
+             */
+            scripts?: {
+                [key: string]: components["schemas"]["Scripts"];
+            };
+            /** @description Where versions come from: a pinned list or an upstream URL (ADD-04). */
+            version: components["schemas"]["VersionSource"];
         };
         /** @description A project member as the API returns it. */
         MemberView: {
@@ -3411,6 +3526,13 @@ export interface components {
             inbound?: components["schemas"]["RuleView"][];
             outbound?: components["schemas"]["RuleView"][];
         };
+        /** @description An add-on this one needs; prov-addon installs requirements first (ADD-05). */
+        Require: {
+            /** @description The required add-on's `name`. */
+            addon: string;
+            /** @description Version constraint, if any, e.g. `>= 3.11`. */
+            version?: string | null;
+        };
         /** @description Answer of `POST /api/admin/users/{id}/password`. */
         ResetPasswordResponse: {
             /**
@@ -3549,6 +3671,16 @@ export interface components {
             peer?: string | null;
             ports?: string | null;
             protocol: components["schemas"]["ProtocolView"];
+        };
+        /** @description The scripts prov-addon runs for one distro family (ADD-01). */
+        Scripts: {
+            /** @description The install script (cloud-init / guest agent), required. */
+            install: string;
+            /**
+             * @description The verify script, optional; when absent the add-on is assumed ready
+             *     once install finishes.
+             */
+            verify?: string | null;
         };
         /** @description Body of `POST /api/admin/shapes/default`. */
         SetDefaultShapeRequest: {
@@ -3773,6 +3905,7 @@ export interface components {
             /** @description The class name (`fast`, `bulk`, ...). */
             name: string;
         };
+        String: string;
         /** @description The /24 slots of the VPC range. */
         SubnetSlots: {
             /**
@@ -4073,6 +4206,36 @@ export interface components {
             /** @description Unique, lower-case username. */
             username: string;
         };
+        /** @description One listed version with its tag, shown as `version · tag`. */
+        Version: {
+            /**
+             * @description Whether this is the default the user gets when picking the add-on;
+             *     exactly one entry of a `static` source is preferred.
+             */
+            preferred?: boolean;
+            /** @description The tag shown next to it, e.g. `LTS`, `latest`, `stable`. */
+            tag: string;
+            /** @description The version, e.g. `24.11.1`. */
+            version: string;
+        };
+        /** @description Where the add-on's versions come from (ADD-04). */
+        VersionSource: {
+            /**
+             * @description A pinned list: version + tag, exactly one preferred (the default the
+             *     user gets when picking the add-on).
+             */
+            static: {
+                versions: components["schemas"]["Version"][];
+            };
+        } | {
+            /**
+             * @description Fetch the list from this URL; prov-addon caches it (no toolchain code
+             *     in core).
+             */
+            upstream: {
+                url: string;
+            };
+        };
         /** @description Live Virtual Machines by power state. */
         VmCounts: {
             /**
@@ -4218,6 +4381,35 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_addons: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalog with locally cached versions. Disabled entries and full manifests are visible to administrators only. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddonView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
     address_map: {
         parameters: {
             query?: {
@@ -4250,6 +4442,129 @@ export interface operations {
             };
             /** @description Not signed in */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    create_addon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAddon"];
+            };
+        };
+        responses: {
+            /** @description Custom add-on created disabled */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddonView"];
+                };
+            };
+            /** @description Invalid JSON, manifest, or catalog fields */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description An add-on already uses this name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    edit_addon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The add-on's catalog id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditAddon"];
+            };
+        };
+        responses: {
+            /** @description Add-on updated. Set enabled to false to disable, or true to enable. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddonView"];
+                };
+            };
+            /** @description Invalid id, JSON, catalog fields, or manifest replacement. Enabling without a successful scratch install of the current manifest also returns this error. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not an administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No add-on has this id */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

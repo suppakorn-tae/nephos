@@ -10,6 +10,39 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/addons": {
+      "get": {
+        "tags": [
+          "addons"
+        ],
+        "operationId": "list_addons",
+        "responses": {
+          "200": {
+            "description": "Catalog with locally cached versions. Disabled entries and full manifests are visible to administrators only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AddonView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/address-map": {
       "get": {
         "tags": [
@@ -54,6 +87,158 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/addons": {
+      "post": {
+        "tags": [
+          "addons"
+        ],
+        "operationId": "create_addon",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAddon"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Custom add-on created disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddonView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON, manifest, or catalog fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An add-on already uses this name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/addons/{id}": {
+      "patch": {
+        "tags": [
+          "addons"
+        ],
+        "operationId": "edit_addon",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The add-on's catalog id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditAddon"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Add-on updated. Set enabled to false to disable, or true to enable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddonView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid id, JSON, catalog fields, or manifest replacement. Enabling without a successful scratch install of the current manifest also returns this error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No add-on has this id",
             "content": {
               "application/json": {
                 "schema": {
@@ -8790,6 +8975,75 @@
           }
         }
       },
+      "AddonView": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "title",
+          "description",
+          "enabled",
+          "builtin",
+          "requires",
+          "devices",
+          "default_tag",
+          "versions"
+        ],
+        "properties": {
+          "builtin": {
+            "type": "boolean"
+          },
+          "default_tag": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "manifest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Manifest",
+                "description": "Manifest for editing, returned only to administrators."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Require"
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CachedVersion"
+            },
+            "description": "Exact versions and aliases from the local cache."
+          }
+        }
+      },
       "AddressMapEntry": {
         "type": "object",
         "description": "One row of the address map: the third octet and its state (NET-10).",
@@ -9165,6 +9419,21 @@
           }
         }
       },
+      "CachedVersion": {
+        "type": "object",
+        "required": [
+          "tag",
+          "version"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
       "CandidateView": {
         "type": "object",
         "description": "An untagged QEMU member of the Nephos Proxmox pool.",
@@ -9371,6 +9640,26 @@
           "serial",
           "graphical"
         ]
+      },
+      "CreateAddon": {
+        "type": "object",
+        "required": [
+          "title",
+          "manifest"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/Manifest",
+            "description": "A custom manifest with a static version list."
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "CreateCloudflareConnectionRequest": {
         "type": "object",
@@ -10073,6 +10362,41 @@
           }
         }
       },
+      "EditAddon": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "manifest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Manifest",
+                "description": "Replacement for a custom manifest, keeping its original name."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "EnrolTotpRequest": {
         "type": "object",
         "required": [
@@ -10734,6 +11058,61 @@
             "description": "The username; case and surrounding spaces do not matter."
           }
         }
+      },
+      "Manifest": {
+        "type": "object",
+        "description": "One add-on manifest: the file prov-addon loads for every add-on in its\ncatalog (ADD-01). Unknown fields are rejected, required fields are\nenforced by serde, and every field is validated semantically by\n[`Manifest::from_json`], so a malformed manifest never reaches prov-addon.",
+        "required": [
+          "name",
+          "category",
+          "version"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Category the dashboard groups add-ons by, e.g. `language`, `runtime`,\n`driver`, `tool`."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/String"
+            },
+            "description": "Devices the host must provide, e.g. `gpu`, `kvm`."
+          },
+          "icon": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Icon the dashboard shows next to the add-on, if any."
+          },
+          "name": {
+            "type": "string",
+            "description": "Short name users pick and providers install, e.g. `go`, `nodejs`,\n`python`, `rust`, `docker`, `nvidia-cuda`."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Require"
+            },
+            "description": "Add-ons this one needs; prov-addon installs requirements first\n(ADD-05)."
+          },
+          "scripts": {
+            "type": "object",
+            "description": "Install and verify scripts, keyed by distro family\n(`debian`, `ubuntu`, `rocky`, …). At least one distro is required.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Scripts"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "$ref": "#/components/schemas/VersionSource",
+            "description": "Where versions come from: a pinned list or an upstream URL (ADD-04)."
+          }
+        },
+        "additionalProperties": false
       },
       "MemberView": {
         "type": "object",
@@ -11539,6 +11918,27 @@
           }
         }
       },
+      "Require": {
+        "type": "object",
+        "description": "An add-on this one needs; prov-addon installs requirements first (ADD-05).",
+        "required": [
+          "addon"
+        ],
+        "properties": {
+          "addon": {
+            "type": "string",
+            "description": "The required add-on's `name`."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version constraint, if any, e.g. `>= 3.11`."
+          }
+        },
+        "additionalProperties": false
+      },
       "ResetPasswordResponse": {
         "type": "object",
         "description": "Answer of `POST /api/admin/users/{id}/password`.",
@@ -11804,6 +12204,27 @@
             "$ref": "#/components/schemas/ProtocolView"
           }
         }
+      },
+      "Scripts": {
+        "type": "object",
+        "description": "The scripts prov-addon runs for one distro family (ADD-01).",
+        "required": [
+          "install"
+        ],
+        "properties": {
+          "install": {
+            "type": "string",
+            "description": "The install script (cloud-init / guest agent), required."
+          },
+          "verify": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The verify script, optional; when absent the add-on is assumed ready\nonce install finishes."
+          }
+        },
+        "additionalProperties": false
       },
       "SetDefaultShapeRequest": {
         "type": "object",
@@ -12267,6 +12688,9 @@
             "description": "The class name (`fast`, `bulk`, ...)."
           }
         }
+      },
+      "String": {
+        "type": "string"
       },
       "SubnetSlots": {
         "type": "object",
@@ -12922,6 +13346,79 @@
             "description": "Unique, lower-case username."
           }
         }
+      },
+      "Version": {
+        "type": "object",
+        "description": "One listed version with its tag, shown as `version · tag`.",
+        "required": [
+          "version",
+          "tag"
+        ],
+        "properties": {
+          "preferred": {
+            "type": "boolean",
+            "description": "Whether this is the default the user gets when picking the add-on;\nexactly one entry of a `static` source is preferred."
+          },
+          "tag": {
+            "type": "string",
+            "description": "The tag shown next to it, e.g. `LTS`, `latest`, `stable`."
+          },
+          "version": {
+            "type": "string",
+            "description": "The version, e.g. `24.11.1`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VersionSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A pinned list: version + tag, exactly one preferred (the default the\nuser gets when picking the add-on).",
+            "required": [
+              "static"
+            ],
+            "properties": {
+              "static": {
+                "type": "object",
+                "description": "A pinned list: version + tag, exactly one preferred (the default the\nuser gets when picking the add-on).",
+                "required": [
+                  "versions"
+                ],
+                "properties": {
+                  "versions": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Version"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fetch the list from this URL; prov-addon caches it (no toolchain code\nin core).",
+            "required": [
+              "upstream"
+            ],
+            "properties": {
+              "upstream": {
+                "type": "object",
+                "description": "Fetch the list from this URL; prov-addon caches it (no toolchain code\nin core).",
+                "required": [
+                  "url"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "Where the add-on's versions come from (ADD-04)."
       },
       "VmCounts": {
         "type": "object",

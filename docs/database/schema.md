@@ -1374,6 +1374,8 @@ Toolchain catalog; behaviour is in the YAML manifest, not in code (ADD-01..05).
 | `id` | `uuid` |  | PK | `uuidv7()` | UUIDv7 |
 | `name` | `text` |  | U |  | go, node, rust |
 | `display_name` | `text` |  |  |  |  |
+| `description` | `text` |  |  | `''` | Catalog description |
+| `title_override` | `text` | yes |  |  | Administrator title for a built-in add-on, preserved when reseeding |
 | `manifest` | `text` |  |  |  | YAML source |
 | `builtin` | `boolean` |  |  | `false` |  |
 | `enabled` | `boolean` |  |  | `false` | after test install (ADD-03) |

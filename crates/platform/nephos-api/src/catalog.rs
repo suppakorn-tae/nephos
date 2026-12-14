@@ -7,6 +7,8 @@
 //! - `GET /api/projects/{id}/subnets`: the project's subnets with their VPC and CIDR
 //!   (project members; others get `404`).
 
+pub(crate) mod addons;
+
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -82,6 +84,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(STORAGE_CLASSES_PATH, get(list_storage_classes))
         .route(HOSTS_PATH, get(list_hosts))
         .route(SUBNETS_PATH, get(list_subnets))
+        .merge(addons::router())
         .layer(axum::middleware::from_fn_with_state(state, resolve_caller))
 }
 
