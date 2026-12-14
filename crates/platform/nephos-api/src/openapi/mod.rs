@@ -5,6 +5,7 @@
 
 use utoipa::{Modify, OpenApi};
 
+mod addons;
 mod admin;
 mod auth;
 mod catalog;
@@ -39,6 +40,7 @@ impl Modify for MergeDomains {
         document.merge(projects::ProjectsApi::openapi());
         document.merge(images::ImagesApi::openapi());
         document.merge(catalog::CatalogApi::openapi());
+        document.merge(addons::AddonsApi::openapi());
         document.merge(resources::ResourcesApi::openapi());
         document.merge(admin::AdminApi::openapi());
         document.merge(connections::ConnectionsApi::openapi());
