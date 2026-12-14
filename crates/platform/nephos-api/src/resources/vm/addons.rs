@@ -52,13 +52,21 @@ pub(super) fn refused(error: Error) -> SpecError {
     }
 }
 
-/// Renders the pinned rows before commit, while a refusal can still roll back admission.
-pub(in crate::resources) async fn validate_vendor_data(
+/// Pins the renderer inputs and checks their byte size before admission commits.
+pub(in crate::resources) async fn pin_and_validate_vendor_data(
     conn: &mut PgConnection,
     vm_id: Uuid,
     install_tailscale: bool,
 ) -> Result<(), SpecError> {
-    let data = addon_vendor_data_for_vm(conn, vm_id, install_tailscale)
+    sqlx::query(
+        "update virtual_machines
+         set addon_install_tailscale = $2, addon_install_login_user = login_user where id = $1",
+    )
+    .bind(vm_id)
+    .bind(install_tailscale)
+    .execute(&mut *conn)
+    .await?;
+    let data = addon_vendor_data_for_vm(conn, vm_id)
         .await
         .map_err(|error| match error {
             nephos_prov_vm::Error::Db(error) => SpecError::Database(error),

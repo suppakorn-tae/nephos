@@ -17,14 +17,16 @@ impl VmProvider {
         vm: &Vm,
         now: OffsetDateTime,
     ) -> Result<Outcome> {
-        let input = self.cloud_init_input(ctx, r, row).await?;
         let addon_vendor = if row.restore_snapshot_id.is_none() {
-            addon_vendor_data_for_vm(&ctx.pool, row.id, input.install_tailscale)
+            addon_vendor_data_for_vm(&ctx.pool, row.id)
                 .await?
                 .map(|data| addon_vendor_snippet(row.id, data))
         } else {
             None
         };
+        let input = self
+            .cloud_init_input(ctx, r, row, addon_vendor.is_some())
+            .await?;
         let update = if row.restore_snapshot_id.is_some() {
             crate::cloudinit::restore_cloud_init_update(&input, vm)
         } else if let Some((volume, snippet)) = &addon_vendor {
@@ -129,6 +131,7 @@ impl VmProvider {
         ctx: &VmCtx,
         r: &Resource<VmSpec, VmStatus>,
         row: &VmRow,
+        has_addon_plan: bool,
     ) -> Result<CloudInitInput> {
         let (vpc_id, cidr_text): (Uuid, String) =
             sqlx::query_as("select vpc_id, cidr::text from subnets where id = $1")
@@ -153,22 +156,25 @@ impl VmProvider {
         .bind(r.id.as_uuid())
         .fetch_all(&ctx.pool)
         .await?;
-        let password_hash: Option<String> = sqlx::query_scalar(
-            "select case when password_login then password_hash end \
-                 from virtual_machines where id = $1",
+        let (login_user, password_hash): (String, Option<String>) = sqlx::query_as(
+            "select case when $2 then coalesce(addon_install_login_user, login_user) else login_user end,
+                    case when password_login then password_hash end
+             from virtual_machines where id = $1",
         )
-        .bind(r.id.as_uuid())
+        .bind(row.id)
+        .bind(has_addon_plan)
         .fetch_one(&ctx.pool)
         .await?;
-        let install_tailscale = sqlx::query_scalar(
-            "select exists (select 1 from tailscale_nodes t join resources r on r.id = t.id
-             where t.vm_id = $1 and t.node_type = 'machine' and r.deleting_at is null)",
-        )
-        .bind(r.id.as_uuid())
-        .fetch_one(&ctx.pool)
-        .await?;
+        let install_tailscale = !has_addon_plan
+            && sqlx::query_scalar(
+                "select exists (select 1 from tailscale_nodes t join resources r on r.id = t.id
+                 where t.vm_id = $1 and t.node_type = 'machine' and r.deleting_at is null)",
+            )
+            .bind(row.id)
+            .fetch_one(&ctx.pool)
+            .await?;
         Ok(CloudInitInput {
-            login_user: row.spec.login_user.clone(),
+            login_user,
             ssh_keys,
             password_hash: password_hash.map(PasswordHash),
             hostname: r.name.clone(),

@@ -95,7 +95,7 @@ pub async fn create_resource(
             .as_array()
             .is_some_and(|items| !items.is_empty())
     {
-        crate::resources::vm::validate_vendor_data(&mut tx, id, add_tailscale).await?;
+        crate::resources::vm::pin_and_validate_vendor_data(&mut tx, id, add_tailscale).await?;
     }
     let operation_id = insert_operation(&mut tx, &member, &resource, "create", 1).await?;
     enqueue_reconcile(&mut tx, id, operation_id).await?;

@@ -969,6 +969,8 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `mac_address` | `macaddr` |  | U |  | chosen before create |
 | `private_ip` | `inet` | yes | U |  | DHCP reservation (AD-06) |
 | `login_user` | `text` |  |  |  | image default (KEY-01) |
+| `addon_install_tailscale` | `boolean` |  |  | `false` | Tailscale opt-in pinned with the create-time add-on plan |
+| `addon_install_login_user` | `text` | yes |  |  | Login user pinned for per-user add-on scripts at create |
 | `password_login` | `boolean` |  |  | `false` | KEY-04; the password is never stored, its hash is (`password_hash`) |
 | `password_hash` | `text` | yes |  |  | SHA-512 crypt hash for cloud-init `cipassword` (KEY-04); the password is never stored; its hash is. Cleared when `password_login` is turned off |
 | `package_upgrade` | `boolean` |  |  | `true` | IMG-13 |

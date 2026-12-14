@@ -9,17 +9,17 @@ use uuid::Uuid;
 use super::{CloudInitAddon, TAILSCALE_STORAGE, render_addon_vendor_data};
 use crate::error::{Error, Result};
 
-/// Renders this VM's pinned scripts in dependency order, including Tailscale
-/// when requested. Earlier VMs without a create-time plan return no snippet.
+/// Renders this VM's pinned scripts and Tailscale opt-in in dependency order.
+/// VMs without a create-time plan return no snippet.
 pub async fn addon_vendor_data_for_vm<'db>(
     db: impl PgExecutor<'db>,
     vm_id: Uuid,
-    install_tailscale: bool,
 ) -> Result<Option<String>> {
-    let rows: Vec<(Json<Scripts>, String, String)> = sqlx::query_as(
+    let rows: Vec<(Json<Scripts>, String, String, bool)> = sqlx::query_as(
         "select v.install_scripts, v.version,
                 case when a.builtin and a.name in ('nodejs', 'python', 'rust')
-                     then m.login_user else 'root' end
+                     then m.addon_install_login_user else 'root' end,
+                m.addon_install_tailscale
          from vm_addons v join addons a on a.id = v.addon_id
          join virtual_machines m on m.id = v.vm_id
          where v.vm_id = $1 and v.install_order is not null
@@ -28,15 +28,18 @@ pub async fn addon_vendor_data_for_vm<'db>(
     .bind(vm_id)
     .fetch_all(db)
     .await?;
+    let Some((_, _, _, install_tailscale)) = rows.first() else {
+        return Ok(None);
+    };
     let addons = rows
         .iter()
-        .map(|(scripts, version, run_as)| CloudInitAddon {
+        .map(|(scripts, version, run_as, _)| CloudInitAddon {
             scripts,
             version,
             run_as,
         })
         .collect::<Vec<_>>();
-    Ok(render_addon_vendor_data(install_tailscale, &addons)?)
+    Ok(render_addon_vendor_data(*install_tailscale, &addons)?)
 }
 
 pub(crate) fn addon_vendor_snippet(vm_id: Uuid, content: String) -> (String, AddonSnippet) {
