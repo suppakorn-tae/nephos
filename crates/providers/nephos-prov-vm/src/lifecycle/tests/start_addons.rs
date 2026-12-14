@@ -4,7 +4,7 @@ use nephos_core::condition::ConditionType;
 
 use super::*;
 use crate::cloudinit::{
-    CloudInitAddon, CloudInitInput, addon_vendor_data, addon_vendor_volume, cloud_init,
+    CloudInitAddon, CloudInitInput, addon_vendor_data, addon_vendor_snippet, cloud_init,
 };
 
 #[tokio::test]
@@ -73,7 +73,36 @@ async fn create_cloud_init_waits_for_the_addon_snippet_then_attaches_it_once() {
     )
     .unwrap()
     .unwrap();
-    let volume = addon_vendor_volume(id, &data);
+    let (volume, snippet) = addon_vendor_snippet(id, data);
+    let pending: (Uuid, String, String, String) = sqlx::query_as(
+        "select host_id, volid, content, checksum from vm_addon_snippets where vm_id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let host = row.status.host_id.unwrap();
+    assert_eq!(
+        pending,
+        (host, snippet.volid, snippet.content, snippet.checksum)
+    );
+    let revision = || {
+        sqlx::query_scalar::<_, i64>("select config_version from hosts where id = $1")
+            .bind(host)
+            .fetch_one(pool)
+    };
+    let staged_revision = revision().await.unwrap();
+    assert!(staged_revision > 0);
+    assert!(matches!(
+        VmProvider
+            .step_cloud_init(&ctx, &mut resource, &mut row, &vm, now())
+            .await
+            .unwrap(),
+        Outcome::Wait(..)
+    ));
+    assert_eq!(revision().await.unwrap(), staged_revision);
+    assert!(fake.mutations().is_empty());
+
     fake.on("GET", content, json!([{"volid": volume}]));
     VmProvider
         .step_cloud_init(&ctx, &mut resource, &mut row, &vm, now())
@@ -86,6 +115,14 @@ async fn create_cloud_init_waits_for_the_addon_snippet_then_attaches_it_once() {
         "cicustom=vendor%3Dnephos-snippets%3Asnippets%2F{filename}"
     )));
     assert!(writes[0].body.contains("ciuser=ubuntu"));
+    let pending: i64 =
+        sqlx::query_scalar("select count(*) from vm_addon_snippets where vm_id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
+    assert_eq!(revision().await.unwrap(), staged_revision + 1);
 
     vm.config.extend(
         cloud_init(&input)

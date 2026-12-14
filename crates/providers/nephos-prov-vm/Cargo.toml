@@ -15,6 +15,7 @@ contract = []
 [dependencies]
 # Workspace crates
 nephos-core = { workspace = true }
+nephos-proto = { workspace = true }
 nephos-store = { workspace = true }
 nephos-sched = { workspace = true }
 nephos-ipam = { workspace = true }

@@ -29,6 +29,12 @@ pub enum Error {
     /// The ordered scripts could not be rendered as cloud-init.
     #[error("cannot render add-on cloud-init: {0}")]
     AddonCloudInit(#[from] serde_json::Error),
+    /// Rendered vendor data exceeds the agent protocol's limits.
+    #[error("cannot stage add-on cloud-init: {0}")]
+    AddonSnippet(#[source] nephos_proto::ProtocolError),
+    /// The node that owns the guest has no known host agent.
+    #[error("cannot stage add-on cloud-init: Proxmox node {0} is not a registered host")]
+    AddonSnippetHost(String),
     /// A database query failed.
     #[error("database: {0}")]
     Db(#[from] sqlx::Error),

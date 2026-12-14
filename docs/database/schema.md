@@ -853,6 +853,7 @@ Proxmox nodes with capacity settings and agent state (CAP-01/02, AD-03).
 | `memory_limit_mib` | `integer` | yes |  |  | Nephos memory limit in MiB; NULL = host memory minus 4 GiB (CAP-02) |
 | `agent_version` | `text` | yes |  |  | Last reported agent version; NULL until the agent reports (UPD-01) |
 | `agent_vpc_firewall` | `boolean` | no | `false` | The enrolled agent reports support for protocol 1.1 VPC firewall snapshots (#722) |
+| `agent_addon_snippets` | `boolean` | no | `false` | The enrolled agent reports support for protocol 1.3 snippet staging (#777) |
 
 - **PK** `(id)`
 - **Unique** `(name)`
@@ -1457,6 +1458,22 @@ Add-ons installed on a VM with the exact version (ADD-04, ADD-06, ADD-10).
 
 
 ## Engine, audit and alerts
+
+### `vm_addon_snippets`
+
+Pending cloud-init vendor snippets for VM creates. Staging changes bump the
+host config revision. The provider removes the request after attaching the
+snippet through Proxmox.
+
+| Column | Type | Null | Key | Notes |
+|---|---|---|---|---|
+| `vm_id` | `uuid` | no | PK → virtual_machines | Cascades on delete |
+| `host_id` | `uuid` | no | FK → hosts | Cascades on delete |
+| `volid` | `text` | no | | Flat agent volume ID |
+| `content` | `text` | no | | Up to 128 KiB of vendor data |
+| `checksum` | `text` | no | | Hexadecimal SHA-256 |
+
+- **Index** `(host_id, vm_id)` — bounded delivery per host
 
 ### `operations`
 

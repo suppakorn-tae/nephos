@@ -9,7 +9,13 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
             (*reason).to_owned(),
             Some("check the install-only Tailscale vendor snippet on the VM host".to_owned()),
         ),
-        Error::AddonCloudInitConflict | Error::AddonCloudInit(_) => (e.to_string(), None),
+        Error::AddonCloudInitConflict | Error::AddonCloudInit(_) | Error::AddonSnippet(_) => {
+            (e.to_string(), None)
+        }
+        Error::AddonSnippetHost(_) => (
+            e.to_string(),
+            Some("ask an administrator to register and enroll the Proxmox host".to_owned()),
+        ),
         Error::Placement(nephos_sched::PlacementError::NoCapacity(reasons)) => {
             let detail = reasons
                 .iter()

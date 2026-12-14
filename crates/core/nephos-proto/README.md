@@ -60,7 +60,7 @@ report (which is fine — it uses the parts it knows).
 
 ## Protocol version and the compatibility rule
 
-`PROTOCOL_VERSION` is what this build implements — currently **1.2**.
+`PROTOCOL_VERSION` is what this build implements — currently **1.3**.
 `ProtocolVersion` is a `major.minor` pair, and **every message carries
 `protocol_version`** in the same envelope shape (`{"major": 1, "minor": 0}`) in
 every version. That fixed envelope is what makes rule 1 and rule 4 possible.

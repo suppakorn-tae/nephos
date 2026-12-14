@@ -14,7 +14,7 @@
 //! use nephos_proto::{decode, peek_protocol_version, AgentReport, PROTOCOL_VERSION};
 //!
 //! let body = br#"{
-//!   "protocol_version": { "major": 1, "minor": 2 },
+//!   "protocol_version": { "major": 1, "minor": 3 },
 //!   "host_id": "01936f8a-0000-7000-8000-000000000001",
 //!   "agent_version": "0.0.0",
 //!   "applied_version": 7,

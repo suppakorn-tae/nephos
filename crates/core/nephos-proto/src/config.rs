@@ -11,8 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ProtocolError, Result};
 use crate::version::{Compatibility, PAIR_ROUTING_VERSION, ProtocolVersion};
 
+mod addons;
 mod firewall;
 mod snat;
+pub use addons::{
+    ADDON_SNIPPET_MAX_BYTES, ADDON_SNIPPET_MAX_COUNT, ADDON_SNIPPET_TOTAL_BYTES, AddonSnippet,
+};
 pub use firewall::{FirewallAction, FirewallProtocol, VpcFirewall, VpcFirewallRule};
 pub use snat::EgressSnat;
 
@@ -55,6 +59,9 @@ pub struct DesiredHostConfig {
     /// An empty array clears the table. Protocol 1.0 omits this section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpc_firewalls: Option<Vec<VpcFirewall>>,
+    /// Pending vendor snippets to stage, supported since protocol 1.3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addon_snippets: Vec<AddonSnippet>,
     /// Agent release to install when an update is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_release: Option<AgentRelease>,
@@ -75,6 +82,7 @@ impl DesiredHostConfig {
     /// Checks protocol and section invariants before a config is sent or applied.
     pub fn validate(&self) -> Result<()> {
         self.validate_vpc_firewalls()?;
+        self.validate_addon_snippets()?;
         for rule in &self.nat_rules {
             if PAIR_ROUTING_VERSION.is_newer_than(self.protocol_version)
                 && matches!(rule, NatRule::OneToOne(pair) if pair.routing.is_some())

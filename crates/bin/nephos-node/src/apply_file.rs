@@ -6,12 +6,12 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 use nephos_proto::{ConfigSection, DesiredHostConfig};
 
-use crate::dataplane::{DataPlane, DataPlaneError, SECTIONS, apply_plan, render, section_name};
+use crate::dataplane::{DataPlane, DataPlaneError, apply_plan, render, section_name, sections};
 
 /// What one apply-file run did.
 #[derive(Debug)]
 pub struct ApplyFileOutcome {
-    /// The sections whose text differed and applied cleanly, in [`SECTIONS`] order.
+    /// The sections whose text differed and applied cleanly, in plan order.
     pub changed: Vec<ConfigSection>,
     /// The sections that failed, with the error their apply returned.
     pub errors: Vec<(ConfigSection, DataPlaneError)>,
@@ -41,7 +41,7 @@ pub fn command(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<()> {
 
 /// Reads `path` as a [`DesiredHostConfig`], validates it, then plans and applies
 /// it through `dataplane` exactly as one cycle does: every section in
-/// [`SECTIONS`] order is rendered, compared with `current`, and the sections
+/// plan order is rendered, compared with `current`, and the sections
 /// that differ are applied. No panel is contacted and no enrolment is needed.
 pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileOutcome> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -51,7 +51,7 @@ pub fn run(path: &Path, dataplane: &impl DataPlane) -> anyhow::Result<ApplyFileO
     config.validate()?;
 
     let mut plan = Vec::new();
-    for section in SECTIONS {
+    for section in sections(&config) {
         let wanted = render(&config, section)?;
         if dataplane.current(section, &config)?.as_deref() != Some(wanted.as_str()) {
             plan.push(section);

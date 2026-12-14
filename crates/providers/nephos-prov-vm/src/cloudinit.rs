@@ -15,7 +15,7 @@ use pve_client::{Vm, VmConfigUpdate};
 mod addons;
 
 pub use addons::addon_vendor_data_for_vm;
-pub(crate) use addons::addon_vendor_volume;
+pub(crate) use addons::{addon_vendor_snippet, clear_addon_snippet, queue_addon_snippet};
 
 pub(crate) const TAILSCALE_STORAGE: &str = "nephos-snippets";
 pub(crate) const TAILSCALE_VOLUME: &str = "nephos-snippets:snippets/tailscale-vendor.yaml";

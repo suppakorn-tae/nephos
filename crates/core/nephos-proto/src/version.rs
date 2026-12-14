@@ -75,7 +75,7 @@
 //! use nephos_proto::{Compatibility, ProtocolVersion, PROTOCOL_VERSION};
 //!
 //! // The latest supported version.
-//! assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 2));
+//! assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 3));
 //!
 //! // The same major, an older minor: fully understood.
 //! assert_eq!(
@@ -103,11 +103,14 @@ pub const VPC_FIREWALL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 1);
 /// First protocol version that supports pool routing for a 1:1 NAT pair.
 pub const PAIR_ROUTING_VERSION: ProtocolVersion = ProtocolVersion::new(1, 2);
 
+/// First protocol version that stages VM add-on snippets on the host.
+pub const ADDON_SNIPPETS_VERSION: ProtocolVersion = ProtocolVersion::new(1, 3);
+
 /// The protocol version this build implements. Bump [`ProtocolVersion::minor`]
 /// only for changes rule 2 allows (optional fields, report-side enum values);
 /// bump [`ProtocolVersion::major`] for anything a receiver cannot ignore. See
 /// the module docs and `README.md`.
-pub const PROTOCOL_VERSION: ProtocolVersion = PAIR_ROUTING_VERSION;
+pub const PROTOCOL_VERSION: ProtocolVersion = ADDON_SNIPPETS_VERSION;
 
 /// A wire-format version, `major.minor`.
 ///
@@ -247,7 +250,7 @@ mod tests {
     fn unknown_is_not_a_real_version() {
         assert_eq!(ProtocolVersion::UNKNOWN, ProtocolVersion::new(0, 0));
         assert!(ProtocolVersion::UNKNOWN.accepts(PROTOCOL_VERSION).is_err());
-        assert_eq!(PROTOCOL_VERSION.to_string(), "1.2");
+        assert_eq!(PROTOCOL_VERSION.to_string(), "1.3");
         assert_eq!(ProtocolVersion::default(), PROTOCOL_VERSION);
     }
 }
