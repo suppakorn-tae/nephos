@@ -495,6 +495,43 @@ before configuring it or cleaning it up. A replacement lease also checks for
 in-flight tasks before cleaning up, marking the interrupted build failed and
 releasing the VMID.
 
+## Project image uploads (#784)
+
+The upload route takes the project image name and format in the query and streams
+the binary body into an anonymous temporary file. It shares the URL import's
+32 GiB ceiling, format checks and test-boot job. The project and image
+name identify the submission. A retry with the same format and digest returns
+the existing build. QCOW2 validation caps its cluster-reference maps, including
+for QCOW2 disks inside OVAs. Images that exceed the budget fail format validation.
+The API rechecks the credential and effective project role
+in the build transaction after streaming and before admitting the build.
+
+The build stores the format and a private PostgreSQL large object reference while
+pending. The bytes, build and existing import job commit together, so separate
+API and worker processes can use the same database and a replacement worker can
+resume. PostgreSQL unlinks the upload in the transaction that settles or deletes
+the build. The API and worker use the same database role to access the private
+large objects. In a split deployment, upgrade workers before enabling the new
+API so every worker recognizes upload jobs. After a successful test boot the
+image lives on the configured shared image storage.
+
+Set `NEPHOS_IMAGE_UPLOAD_STAGING_BYTES` to the logical byte budget reserved for
+pending upload objects. Allow separate PostgreSQL disk space for large-object
+overhead and WAL. Use the same budget on every API instance. An absent or
+invalid budget disables uploads. Each API instance stages one request at a time
+and rejects competing requests before reading their bodies. Receipt and
+database admission each have a ten-minute deadline. Upload staging preserves
+temporary space for one image at the configured ceiling in addition to the
+worker's normal 512 MiB reserve.
+A database transaction lock serializes budget reservations across instances.
+A full budget or a concurrent reservation returns `409` and can be retried.
+Project locks are acquired after copying bytes so membership changes and
+deletion can proceed during the copy.
+
+The API state loads the upload budget alongside the existing URL origin.
+Project authorization accepts a transaction executor so admission can recheck
+effective membership on the same connection that holds the project lock.
+
 ## SDN zone drift (#880)
 
 Compare the ownership-filtered running Proxmox zone configuration against the VPC allocation and the provider's zone specification. Compare node membership as sets and check optional EVPN settings against the provider's defaults. Proxmox generates the anycast MAC and Nephos has no stored baseline for it. Compare VPC state before and after the Proxmox reads to suppress findings during lifecycle transitions. A ready zone becomes eligible again when a delete operation fails. Missing findings require visibility at the exact zone ACL path, and partial rows establish presence only. A failed listing yields no zone findings, and zone findings never enter repair. #811 already checks Virtual Machine membership in the Nephos pool through its ownership filter.

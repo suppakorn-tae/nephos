@@ -109,7 +109,7 @@ pub struct AppState {
     /// the backup routes then connect through the configured Proxmox
     /// connection, and answer `503` when there is none.
     vm_backups: Option<Arc<dyn nephos_prov_vm::VmBackups>>,
-    image_import_origin: Option<reqwest::Url>,
+    image_import: images::ImportSettings,
     /// Live security-group reference scanner (#725 delete contract): the
     /// Proxmox client the stored connection builds, or a test fake. `None`
     /// until a test installs one; with no connection the delete route fails
@@ -164,7 +164,7 @@ impl AppState {
             vm_snapshots: None,
             backup_job: None,
             vm_backups: None,
-            image_import_origin: nephos_prov_image::import::configured_origin(),
+            image_import: images::ImportSettings::configured(),
             secgroup_refs: None,
         }
     }

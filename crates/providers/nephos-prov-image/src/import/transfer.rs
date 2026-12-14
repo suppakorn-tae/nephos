@@ -8,6 +8,32 @@ use crate::download::{ImageOps, record_download};
 
 use super::*;
 
+#[async_trait::async_trait]
+pub(super) trait TransferSource: Sync {
+    fn filename(&self, build: Uuid) -> String;
+    fn checksum(&self) -> &crate::download::Checksum;
+    async fn stage(&self, pool: &PgPool) -> Result<(tokio::fs::File, u64), Error>;
+}
+
+#[async_trait::async_trait]
+impl TransferSource for Source {
+    fn filename(&self, build: Uuid) -> String {
+        self.filename(build)
+    }
+
+    fn checksum(&self) -> &crate::download::Checksum {
+        &self.checksum
+    }
+
+    async fn stage(&self, _pool: &PgPool) -> Result<(tokio::fs::File, u64), Error> {
+        self.stage().await
+    }
+}
+
+pub(super) fn filename(build: Uuid, format: &str) -> String {
+    format!("nephos-{build}.{format}")
+}
+
 pub(super) async fn eligible_node(
     pool: &PgPool,
     images: &dyn ImageOps,
@@ -35,7 +61,7 @@ pub(super) async fn download_source(
     pool: &PgPool,
     images: &dyn ImageOps,
     build: Uuid,
-    source: &Source,
+    source: &dyn TransferSource,
     configured_storage: &str,
     directory: Option<&Path>,
 ) -> Result<(String, String), Error> {
@@ -51,7 +77,7 @@ pub(super) async fn download_source(
     let (node, storage, size) = if let Some(target) = target {
         target
     } else {
-        staged = Some(source.stage().await?);
+        staged = Some(source.stage(pool).await?);
         let node = eligible_node(pool, images, configured_storage, None).await?;
         (node, configured_storage.to_owned(), None)
     };
@@ -62,7 +88,7 @@ pub(super) async fn download_source(
     } else {
         let (file, size) = match staged {
             Some(staged) => staged,
-            None => source.stage().await?,
+            None => source.stage(pool).await?,
         };
         // The target records successful validation and survives a worker crash
         // before Proxmox returns the task ID.
@@ -91,7 +117,7 @@ pub(super) async fn download_source(
         node: node.clone(),
         storage: storage.clone(),
         filename: source.filename(build),
-        checksum: source.checksum.clone(),
+        checksum: source.checksum().clone(),
         size,
     };
     let transfer = if fresh && let Some(file) = staged.take() {
@@ -116,7 +142,7 @@ pub(super) async fn download_source(
                     if let Some(result) = staged.take() {
                         break Some(upload(images, &image, result?).await?);
                     }
-                    staged = Some(match source.stage().await {
+                    staged = Some(match source.stage(pool).await {
                         Ok((file, size)) if size == image.size => Ok(file),
                         Ok(_) | Err(Error::InvalidSource) => Err(Error::TransferMissing),
                         Err(error) => return Err(error),

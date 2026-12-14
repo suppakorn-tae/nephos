@@ -576,7 +576,7 @@ async fn changed_origin_waits_for_transfer_recovery_and_settles_a_missing_transf
         .route("/api2/json/nodes/example-online/storage/nas/content", get(async || Json(json!({"data": []})))))
         .await;
     let mut worker = test_worker(pve, directory.path());
-    worker.origin = Url::parse("https://other.example.com").unwrap();
+    worker.origin = Some(Url::parse("https://other.example.com").unwrap());
     assert!(matches!(
         worker.run(pool, build).await,
         Err(Error::CopyPending)
@@ -762,7 +762,7 @@ async fn seed_hosts(pool: &PgPool) {
 fn test_worker(pve: PveClient, directory: &std::path::Path) -> ImportWorker {
     ImportWorker {
         pve: pve.with_write_quorum(),
-        origin: Url::parse("https://example.com").unwrap(),
+        origin: Some(Url::parse("https://example.com").unwrap()),
         storage: "nas".into(),
         directory: Some(directory.to_owned()),
     }

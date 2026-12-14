@@ -7,16 +7,37 @@
 //! are readable by any signed-in caller.
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use crate::AppState;
 use crate::auth::resolve_caller;
 
 mod handlers;
 pub(crate) mod project;
+pub(crate) mod upload;
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone)]
+pub(crate) struct ImportSettings {
+    origin: Option<reqwest::Url>,
+    upload_budget: Option<i64>,
+    upload_slot: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl ImportSettings {
+    pub(crate) fn configured() -> Self {
+        Self {
+            origin: nephos_prov_image::import::configured_origin(),
+            upload_budget: std::env::var("NEPHOS_IMAGE_UPLOAD_STAGING_BYTES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|bytes| *bytes > 0),
+            upload_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
 
 pub use handlers::{
     __path_create_source, __path_delete_source, __path_get_source, __path_list_builds,
@@ -55,6 +76,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(project::list_project_images).post(project::import_project_image),
         )
         .route(project::PROJECT_IMAGE, get(project::get_project_image))
+        .route(
+            upload::PROJECT_IMAGE_UPLOAD,
+            post(upload::upload_project_image),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             resolve_caller,
