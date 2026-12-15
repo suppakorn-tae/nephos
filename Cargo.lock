@@ -2203,6 +2203,7 @@ dependencies = [
  "minisign-verify",
  "nephos-core",
  "nephos-ipam",
+ "nephos-prov-addon",
  "nephos-prov-image",
  "nephos-store",
  "pve-client",
