@@ -25,6 +25,11 @@ vi.mock('./vm-metrics-api', () => ({
   }),
 }));
 
+// The add-ons card is tested in vm-addons.test.tsx; here it stays empty.
+vi.mock('./vm-addons-api', () => ({
+  createVmAddonsApi: () => ({ addons: vi.fn(async () => ({ data: [], error: null })) }),
+}));
+
 const operation = (over: Partial<OperationView> = {}): OperationView => ({
   id: 'op-1',
   resource_kind: 'vm',

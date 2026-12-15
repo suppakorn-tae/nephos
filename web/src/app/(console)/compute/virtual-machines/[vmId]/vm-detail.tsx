@@ -38,6 +38,7 @@ import { SnapshotsSection } from '../../../storage/snapshots/snapshots-section';
 import { MakePublic } from './make-public';
 import { TailscaleButton } from './tailscale';
 import { ResizePanel } from './resize-panel';
+import { VmAddons } from './vm-addons';
 import { VmMetricsPanel } from './vm-metrics-panel';
 
 const defaultApi = createVmApi();
@@ -324,6 +325,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
       {vm && !gone ? (
         <>
           <Overview vm={vm} />
+          <VmAddons key={`addons:${projectId}:${vmId}`} projectId={projectId} vmId={vmId} />
           <VmMetricsPanel projectId={projectId} vmId={vmId} />
           {projectId && vm.project_id === projectId && vm.id === vmId && !error ? (
             <PublicIps key={`public-ips:${projectId}:${vmId}`} projectId={projectId} machineId={vmId}
