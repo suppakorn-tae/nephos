@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::guard::valid_name;
+use crate::types::TaskStatus;
 
 /// A Proxmox task ID: `UPID:<node>:<pid>:<pstart>:<starttime>:<type>:<id>:<user>:`.
 ///
@@ -60,6 +61,25 @@ impl fmt::Display for Upid {
 }
 
 impl crate::PveClient {
+    /// Current state of a task, or `Error::TaskMissing` if its record is gone.
+    pub async fn task_status(&self, upid: &Upid) -> Result<TaskStatus> {
+        match self
+            .get(
+                &["nodes", upid.node(), "tasks", upid.as_str(), "status"],
+                &[],
+            )
+            .await
+        {
+            Err(Error::Api {
+                status: 400,
+                message,
+            }) if message.contains(r#""upid":"no such task""#) => Err(Error::TaskMissing {
+                upid: upid.to_string(),
+            }),
+            result => result,
+        }
+    }
+
     /// Check whether Proxmox reports active tasks for a managed-range VMID
     /// on the given node.
     pub async fn node_has_active_tasks(&self, node: &str, vmid: u32) -> Result<bool> {

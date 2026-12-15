@@ -1,5 +1,6 @@
 //! Full clones of guarded Nephos guests, including stopped image sources.
 
+use std::future::Future;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -23,6 +24,53 @@ impl PveClient {
             return Ok(None);
         }
         self.submit_full_clone(req, &source, None).await
+    }
+
+    /// Run guarded reads and validate a full clone before preparing its POST.
+    /// Returns `None` for an existing destination. Poll the returned future
+    /// only after persisting the submission intent when recovery depends on it.
+    pub async fn prepare_vm_clone<'a>(
+        &'a self,
+        req: &CloneRequest,
+    ) -> Result<Option<impl Future<Output = Result<Upid>> + Send + use<'a>>> {
+        self.config.guard.check_vmid(req.new_vmid)?;
+        let source = self.require_vm(req.source_vmid).await?;
+        if self.find_vm(req.new_vmid).await?.is_some() {
+            return Ok(None);
+        }
+        let mut form = vec![
+            ("newid", req.new_vmid.to_string()),
+            ("full", "1".into()),
+            ("pool", self.config.guard.pool().to_owned()),
+        ];
+        if let Some(name) = &req.name {
+            form.push(("name", name.clone()));
+        }
+        for (key, value) in [("target", &req.target_node), ("storage", &req.storage)] {
+            if let Some(v) = value {
+                if !valid_name(v) {
+                    return Err(Error::Config(format!("invalid {key} `{v}`")));
+                }
+                form.push((key, v.clone()));
+            }
+        }
+        Ok(Some(async move {
+            let upid = self
+                .send(
+                    Method::POST,
+                    &[
+                        "nodes",
+                        &source.node,
+                        "qemu",
+                        &source.vmid.to_string(),
+                        "clone",
+                    ],
+                    &[],
+                    &form,
+                )
+                .await?;
+            upid_from(&upid)
+        }))
     }
 
     async fn submit_full_clone(

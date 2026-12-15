@@ -149,15 +149,16 @@ impl PveClient {
 }
 
 fn api_message(status: StatusCode, body: &str) -> String {
-    let from_json = serde_json::from_str::<Value>(body).ok().and_then(|v| {
-        let msg = v.get("message")?.as_str()?.to_owned();
+    let reason = status.canonical_reason().unwrap_or("error");
+    let from_json = serde_json::from_str::<Value>(body).ok().map(|v| {
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or(reason);
         let errors = v.get("errors").map(Value::to_string);
-        Some(match errors {
+        match errors {
             Some(e) if e != "null" => format!("{msg} {e}"),
-            _ => msg,
-        })
+            _ => msg.to_owned(),
+        }
     });
-    from_json.unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned())
+    from_json.unwrap_or_else(|| reason.to_owned())
 }
 
 fn http_client(config: &Config, token_id: &str, token_secret: &str) -> Result<reqwest::Client> {

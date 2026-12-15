@@ -7,19 +7,17 @@
 //!   VM, with the default release of each source marked (signed-in callers).
 //! - `GET /api/images/sources/{id}/releases` — every release of a source
 //!   (administrators).
-//! - `GET /api/images/builds` — tested image builds (signed-in callers).
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use nephos_prov_image::sources::store;
-use nephos_prov_image::sources::{CreateSource, ImageRelease, Source, UpdateSource};
+use nephos_prov_image::sources::{CreateSource, Source, UpdateSource};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
-use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::families::FamilyView;
 use crate::AppState;
 use crate::auth::{Caller, Error};
 
@@ -31,8 +29,6 @@ pub const SOURCE_PATH: &str = "/api/images/sources/{id}";
 pub const SOURCE_RELEASES_PATH: &str = "/api/images/sources/{id}/releases";
 /// Path of `GET /api/images/families`.
 pub const FAMILIES_PATH: &str = "/api/images/families";
-/// Path of `GET /api/images/builds`.
-pub const BUILDS_PATH: &str = "/api/images/builds";
 
 /// An image source as the API returns it.
 #[derive(Debug, Serialize, ToSchema)]
@@ -145,106 +141,7 @@ pub struct UpdateSourceRequest {
     pub enabled: Option<bool>,
 }
 
-/// An image release (a family) as the API returns it.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct FamilyView {
-    /// Permanent id (UUIDv7, AD-09).
-    pub id: Uuid,
-    /// The source the release belongs to.
-    pub source_id: Uuid,
-    /// The distro (`ubuntu`, `debian`, `rocky`, ...).
-    pub distro: String,
-    /// The release version (`26.04`, `24.04`, ...).
-    pub release: String,
-    /// The distro codename, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codename: Option<String>,
-    /// Human-readable name (`Ubuntu 26.04 LTS`, ...).
-    pub display_name: String,
-    /// Standard support end date, if known.
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub eol_standard: Option<OffsetDateTime>,
-    /// Whether the release is offered for Create VM.
-    pub offered: bool,
-    /// Whether this is the default release of its source.
-    pub is_default: bool,
-    /// The default login user for images built from this release.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub login_user: Option<String>,
-    /// The logo key the picker shows: the distro name, lower-case (`ubuntu`, `debian`, ...).
-    pub logo: String,
-}
-
-impl TryFrom<(ImageRelease, bool)> for FamilyView {
-    type Error = Error;
-
-    fn try_from((release, is_default): (ImageRelease, bool)) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: release.id,
-            source_id: release
-                .source_id
-                .ok_or(Error::Internal("image release has no source".to_string()))?,
-            distro: release.distro.clone(),
-            release: release.release,
-            codename: release.codename,
-            display_name: release.display_name,
-            eol_standard: release.eol_standard.map(|d| d.midnight().assume_utc()),
-            offered: release.offered,
-            is_default,
-            login_user: release.login_user,
-            logo: release.distro,
-        })
-    }
-}
-
-/// A tested image build as the API returns it.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct BuildView {
-    /// Permanent id (UUIDv7, AD-09).
-    pub id: Uuid,
-    /// The release the build belongs to.
-    pub release_id: Uuid,
-    /// The build serial.
-    pub serial: String,
-    /// Why the build was pulled.
-    pub reason: String,
-    /// The test result.
-    pub test_result: String,
-    /// When the build was pulled, in UTC.
-    #[serde(with = "time::serde::rfc3339")]
-    pub pulled_at: OffsetDateTime,
-    /// What will not work in a VM made from this build (IMG-09): empty for a
-    /// full build, a list of plain-words notes for a basic one. Show them
-    /// before the user creates the VM.
-    pub limitations: Vec<String>,
-}
-
-/// What a basic build (boots, console only) cannot do (IMG-09).
-fn limitations_for(test_result: &str) -> Vec<String> {
-    if test_result != "basic" {
-        return Vec::new();
-    }
-    [
-        "Cloud-init was not confirmed to work: the login user, SSH keys and password may not be set.",
-        "The guest agent was not confirmed to work: the IP address, graceful shutdown and password changes may not work.",
-        "Use the serial or graphical console to log in.",
-    ]
-    .map(str::to_owned)
-    .to_vec()
-}
-
-#[derive(FromRow)]
-struct BuildRow {
-    id: Uuid,
-    release_id: Uuid,
-    serial: String,
-    reason: String,
-    test_result: String,
-    pulled_at: OffsetDateTime,
-}
-
-fn source_error(error: store::Error) -> Error {
+pub(super) fn source_error(error: store::Error) -> Error {
     match error {
         store::Error::NotFound => Error::NotFound,
         store::Error::NameTaken(_) => Error::Conflict("the source name is already taken"),
@@ -487,93 +384,8 @@ pub async fn list_source_releases(
         .into_iter()
         .map(|r| {
             let is_default = default_release_id == Some(r.id);
-            TryInto::<FamilyView>::try_into((r, is_default))
+            FamilyView::from((r, is_default))
         })
-        .collect::<Result<_, Error>>()?;
+        .collect();
     Ok(Json(views))
-}
-
-/// `GET /api/images/families` — offered releases for Create VM, grouped by
-/// source, with the default release of each source marked (signed-in callers).
-#[utoipa::path(
-    get,
-    path = "/api/images/families",
-    tag = "images",
-    responses(
-        (status = 200, description = "The offered image families", body = Vec<FamilyView>),
-        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
-    )
-)]
-pub async fn list_families(
-    State(state): State<AppState>,
-    _caller: Caller,
-) -> Result<Json<Vec<FamilyView>>, Error> {
-    let pool = state.db().pool();
-    let sources = store::list_sources(pool, true)
-        .await
-        .map_err(source_error)?;
-    let mut families: Vec<FamilyView> = Vec::new();
-    for source in sources {
-        let default_release_id = source.default_release_id;
-        let releases = store::list_releases_for_source(pool, source.id)
-            .await
-            .map_err(source_error)?;
-        for release in releases.into_iter().filter(|r| r.offered) {
-            let is_default = default_release_id == Some(release.id);
-            families.push(TryInto::<FamilyView>::try_into((release, is_default))?);
-        }
-    }
-    families.sort_by_key(|f| f.release.clone());
-    Ok(Json(families))
-}
-
-/// `GET /api/images/builds` — tested image builds (signed-in callers).
-#[utoipa::path(
-    get,
-    path = "/api/images/builds",
-    tag = "images",
-    responses(
-        (status = 200, description = "The image builds", body = Vec<BuildView>),
-        (status = 401, description = "Not signed in", body = crate::auth::ErrorView),
-    )
-)]
-pub async fn list_builds(
-    State(state): State<AppState>,
-    _caller: Caller,
-) -> Result<Json<Vec<BuildView>>, Error> {
-    let pool = state.db().pool();
-    let rows: Vec<BuildRow> = sqlx::query_as(
-        "select b.id, b.release_id, b.serial, b.reason::text, b.test_result::text, b.pulled_at \
-         from image_builds b join image_releases r on b.release_id = r.id \
-         where b.removed_at is null and r.project_id is null \
-         order by pulled_at desc",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| Error::Internal(e.to_string()))?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| BuildView {
-                id: r.id,
-                release_id: r.release_id,
-                serial: r.serial.clone(),
-                reason: r.reason.clone(),
-                limitations: limitations_for(&r.test_result),
-                test_result: r.test_result.clone(),
-                pulled_at: r.pulled_at,
-            })
-            .collect(),
-    ))
-}
-
-#[cfg(test)]
-mod limitation_tests {
-    use super::limitations_for;
-
-    #[test]
-    fn only_basic_builds_carry_limitations() {
-        assert!(limitations_for("full").is_empty());
-        assert!(limitations_for("failed").is_empty());
-        assert!(!limitations_for("basic").is_empty());
-    }
 }

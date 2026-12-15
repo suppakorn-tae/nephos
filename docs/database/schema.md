@@ -1295,6 +1295,7 @@ Tested template versions; a VM pins one (IMG-09/10/20).
 | `reason` | `build_reason` |  |  |  | why it was pulled |
 | `test_result` | `test_result` |  |  | `'pending'` |  |
 | `packages` | `jsonb` | yes |  |  | package list from test boot |
+| `catalog_copy` | `jsonb` | yes |  |  | copy provenance and pending clone checkpoint, with no foreign key to the source |
 | `security_pull_plan` | `jsonb` | yes |  |  | image filename and proven fixes until the fix rows commit |
 | `checksum` | `text` | yes |  |  |  |
 | `import_url` | `text` | yes |  |  | trusted HTTPS URL for a project import |

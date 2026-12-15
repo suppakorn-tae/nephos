@@ -8555,6 +8555,109 @@
         }
       }
     },
+    "/api/projects/{project_id}/images/builds/{build_id}/copy-to-catalog": {
+      "post": {
+        "tags": [
+          "images"
+        ],
+        "summary": "Queues a full copy of a tested project image under a shared catalog name.",
+        "operationId": "copy_project_image",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Source project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "build_id",
+            "in": "path",
+            "description": "Source image build ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopyImageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Copy accepted or already submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid copy request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator access required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project image build not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Build is unavailable or the catalog name is in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{project_id}/images/upload": {
       "post": {
         "tags": [
@@ -9707,6 +9810,19 @@
           "graphical"
         ]
       },
+      "CopyImageRequest": {
+        "type": "object",
+        "description": "Destination of a copy into the shared catalog.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Unique shared catalog name (lower-case letters, digits and dashes)."
+          }
+        }
+      },
       "CreateAddon": {
         "type": "object",
         "required": [
@@ -10513,7 +10629,6 @@
         "description": "An image release (a family) as the API returns it.",
         "required": [
           "id",
-          "source_id",
           "distro",
           "release",
           "display_name",
@@ -10574,9 +10689,12 @@
             "description": "The release version (`26.04`, `24.04`, ...)."
           },
           "source_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "uuid",
-            "description": "The source the release belongs to."
+            "description": "The upstream source, if the release tracks one."
           }
         }
       },
@@ -11615,7 +11733,7 @@
       },
       "ProjectImage": {
         "type": "object",
-        "description": "A named image owned by a project, with the status of its imported build.",
+        "description": "A named image and the current status of its build.",
         "required": [
           "id",
           "name",
@@ -11635,7 +11753,7 @@
           },
           "name": {
             "type": "string",
-            "description": "Project-unique name."
+            "description": "Name within the project or shared catalog."
           },
           "test_result": {
             "type": "string",

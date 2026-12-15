@@ -17,12 +17,12 @@ use crate::auth::{Caller, Credential, Error, project_member};
 pub(super) const PROJECT_IMAGES: &str = "/api/projects/{project_id}/images";
 pub(super) const PROJECT_IMAGE: &str = "/api/projects/{project_id}/images/{image_id}";
 
-/// A named image owned by a project, with the status of its imported build.
+/// A named image and the current status of its build.
 #[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
 pub struct ProjectImage {
     /// Image family ID.
     pub id: Uuid,
-    /// Project-unique name.
+    /// Name within the project or shared catalog.
     pub name: String,
     /// Supply this ID when creating a Virtual Machine from a tested build.
     pub build_id: Uuid,

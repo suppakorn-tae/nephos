@@ -161,8 +161,7 @@ pub(crate) async fn poll_checkpoint(
 }
 
 pub(crate) fn missing_task(error: &PveError) -> bool {
-    matches!(error, PveError::Api { status: 400, message }
-        if message.contains(r#""upid":"no such task""#))
+    matches!(error, PveError::TaskMissing { .. })
 }
 
 pub(crate) async fn send_power(

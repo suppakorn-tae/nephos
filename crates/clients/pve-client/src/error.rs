@@ -153,6 +153,12 @@ pub enum Error {
     /// A string is not a valid task ID (UPID).
     #[error("invalid task ID: {0}")]
     InvalidUpid(String),
+    /// Proxmox no longer has a record of this task.
+    #[error("task {upid} has no record")]
+    TaskMissing {
+        /// The task.
+        upid: String,
+    },
     /// A Proxmox task finished with an error.
     #[error("task {upid} failed: {exit_status}")]
     TaskFailed {

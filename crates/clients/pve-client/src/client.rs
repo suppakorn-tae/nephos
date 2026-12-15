@@ -20,7 +20,7 @@ use crate::guard::{Guard, parse_tags, valid_name, valid_tag};
 use crate::task::Upid;
 use crate::types::{
     ClusterNode, ClusterStatus, ClusterStatusEntry, NodeInfo, Pool, PowerState, ResourceEntry,
-    RrdConsolidation, RrdPoint, RrdTimeframe, TaskStatus, Version, Vm, VmStatus, VmSummary,
+    RrdConsolidation, RrdPoint, RrdTimeframe, Version, Vm, VmStatus, VmSummary,
 };
 
 /// A change to a VM's config. Keys are Proxmox config keys (`cores`, `memory`,
@@ -444,15 +444,6 @@ impl PveClient {
     }
 
     // ---- tasks -------------------------------------------------------------
-
-    /// Current state of a task.
-    pub async fn task_status(&self, upid: &Upid) -> Result<TaskStatus> {
-        self.get(
-            &["nodes", upid.node(), "tasks", upid.as_str(), "status"],
-            &[],
-        )
-        .await
-    }
 
     /// Wait until the task stops. `Ok` for exit status `OK` or `WARNINGS`.
     /// On timeout the task keeps running; wait on the same UPID again.
