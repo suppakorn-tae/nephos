@@ -7,6 +7,7 @@ use nephos_proto::{ADDON_SNIPPETS_VERSION, ApplyOutcome};
 use super::*;
 use crate::cycle::{Agent, CycleOutcome};
 use crate::dataplane::{FileDataPlane, testutil};
+use crate::host::FakeHost;
 use crate::state::StateDir;
 use crate::tests::FakePanel;
 
@@ -23,7 +24,7 @@ fn fixture(
     root: &Path,
     storage_config: &str,
     snippets: Vec<AddonSnippet>,
-) -> Agent<FakePanel, AddonSnippetPlane<FileDataPlane>> {
+) -> Agent<FakePanel, AddonSnippetPlane<FileDataPlane>, FakeHost> {
     let config_path = root.join("storage.cfg");
     fs::write(&config_path, storage_config).unwrap();
     let state = StateDir::new(root.join("agent"));
@@ -35,6 +36,7 @@ fn fixture(
     Agent {
         panel: FakePanel::serving(Some(serde_json::to_vec(&config).unwrap())),
         dataplane: AddonSnippetPlane::new(FileDataPlane::new(state.rendered_dir()), config_path),
+        host: FakeHost::new([]),
         state,
     }
 }

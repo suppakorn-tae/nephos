@@ -2,6 +2,10 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-15 — ARP probes in the node cycle (#731)
+
+- The cycle probes every `arp_probes` target once per cycle, in the config's order (`interval_seconds` is the server's pacing, not an agent timer), and reports only completed outcomes: a reply is `conflict: true` (with the answering MAC as `answered_by` when it parses), a quiet address is `conflict: false`. A probe that errored is logged with its `ip_id`, address and interface and stays out of the report — an error is never a "free" result; repeated failures surface through the logs and the missing result, so the server never sees a conflict-free answer and keeps the address withheld. The refusal path never probes: nothing was applied. The wire type is unchanged (no error field).
+
 ## 2026-12-15 — Hairpin rules for pseudo-public addresses (#730)
 
 - **Derived, not configured.** `nephos-node` renders hairpin rules for every 1:1 pair and every VPC that a `nat_rules` entry names (a pair or a subnet SNAT). The VPC's bridges come from the same `ip -j -d link show` snapshot the pair resolver already takes, so no new host call. A VPC the rules do not name, or whose bridges are unknown, gets no rule: nothing matches it, so it stays closed. This is the fail-closed reading of "every VPC" (IP-07); an unrelated Proxmox SDN zone is never opened.
