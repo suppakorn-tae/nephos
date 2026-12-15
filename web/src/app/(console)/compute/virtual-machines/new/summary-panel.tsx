@@ -4,6 +4,7 @@
 'use client';
 
 import { Button } from '@/components/ui/button';
+import { resolvedVersion } from './addon-model';
 import type { ShapeView } from './create-vm-api';
 import {
   deviceFor,
@@ -84,6 +85,19 @@ export function SummaryPanel({
         <Row label="Subnet" value={subnetLabel(data, form)} />
         {/* The device row appears only when a device is picked (DEV-03). */}
         {device ? <Row label="Device" value={device.name} /> : null}
+        {/* Add-ons in the order picked, with the version that will be installed (ADD-02). */}
+        {form.addons.map((pick) => {
+          const addon = data.addons.find((a) => a.id === pick.id);
+          if (!addon) return null;
+          const version = resolvedVersion(addon, pick);
+          return (
+            <Row
+              key={pick.id}
+              label="Add-on"
+              value={version ? `${addon.title} ${version}` : addon.title}
+            />
+          );
+        })}
       </dl>
       {eolDate ? (
         <p className="text-sm text-fg-secondary">

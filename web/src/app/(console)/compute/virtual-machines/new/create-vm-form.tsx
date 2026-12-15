@@ -20,6 +20,7 @@ import {
   type CreateVmData,
   type CreateVmForm as CreateVmFormState,
 } from './create-vm-model';
+import { AddonSection } from './addon-section';
 import { AdvancedSection } from './advanced-section';
 import { DeviceSection } from './device-section';
 import { ImageSection } from './image-section';
@@ -55,7 +56,7 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
     if (!projectId) return;
     const seq = ++loadSeq.current;
     setStatus('loading');
-    const [shapes, families, builds, subnets, hostList, deviceList, keyList] = await Promise.all([
+    const [shapes, families, builds, subnets, hostList, deviceList, keyList, addonList] = await Promise.all([
       api.shapes(),
       api.families(),
       api.builds(),
@@ -63,6 +64,7 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       api.hosts(),
       api.devices(projectId),
       api.savedKeys(),
+      api.addons(),
     ]);
     if (seq !== loadSeq.current) return;
     if (shapes.error || families.error || builds.error || subnets.error) {
@@ -76,6 +78,8 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       builds: builds.data,
       subnets: subnets.data,
       devices: deviceList.error ? [] : deviceList.data,
+      // A failed catalog read only hides the optional add-on step.
+      addons: addonList.error ? [] : addonList.data,
     };
     setData(loaded);
     setHosts(hostList.error ? [] : hostList.data);
@@ -159,6 +163,13 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
           />
           <ShapeSection data={data} form={form} onChange={setForm} />
           <ImageSection data={data} form={form} onChange={setForm} />
+          <AddonSection
+            data={data}
+            form={form}
+            onChange={setForm}
+            error={errors.addons}
+            clearError={() => clearError('addons')}
+          />
           <NetworkSection data={data} form={form} onChange={setForm} />
           {/* The device pick places the Virtual Machine on the device's host,
               which needs the host pin; the pin is admin-only (VM-10, #190), so

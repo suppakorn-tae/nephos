@@ -12,6 +12,7 @@ export type HostView = components['schemas']['HostView'];
 export type DeviceView = components['schemas']['DeviceView'];
 export type SshKeyView = components['schemas']['SshKeyView'];
 export type GenerateSshKeyResponse = components['schemas']['GenerateSshKeyResponse'];
+export type AddonView = components['schemas']['AddonView'];
 export type WriteResourceRequest = components['schemas']['WriteResourceRequest'];
 
 export interface ApiError {
@@ -34,6 +35,8 @@ export interface CreateVmApi {
   /** The devices the project may use for its Virtual Machines (DEV-03). */
   devices(projectId: string): Promise<ApiResult<DeviceView[]>>;
   savedKeys(): Promise<ApiResult<SshKeyView[]>>;
+  /** The enabled add-on catalog the picker offers (ADD-02). */
+  addons(): Promise<ApiResult<AddonView[]>>;
   /** The private key comes back once (KEY-02); it is never logged or stored. */
   generateKey(): Promise<ApiResult<GenerateSshKeyResponse>>;
   create(
@@ -116,6 +119,11 @@ export function createCreateVmApi(client = createNephosClient({ baseUrl: '' })):
         return data
           ? ok(data)
           : failure(response.status, error, 'The saved keys could not be loaded.');
+      }),
+    addons: () =>
+      guard(async () => {
+        const { data, error, response } = await client.GET('/api/addons');
+        return data ? ok(data) : failure(response.status, error, 'The add-ons could not be loaded.');
       }),
     generateKey: () =>
       guard(async () => {

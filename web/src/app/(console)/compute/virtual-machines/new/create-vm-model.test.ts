@@ -182,6 +182,7 @@ const DATA: CreateVmData = {
   builds: BUILDS,
   subnets: SUBNETS,
   devices: DEVICES,
+  addons: [],
 };
 
 describe('create-vm-model', () => {

@@ -1,6 +1,7 @@
 // Pure model for Create Virtual Machine: form defaults, build picking and the create request body.
 
 import type {
+  AddonView,
   BuildView,
   DeviceView,
   FamilyView,
@@ -9,6 +10,12 @@ import type {
   SubnetView,
   WriteResourceRequest,
 } from './create-vm-api';
+
+/** One picked add-on; a null `version` takes the catalog default. */
+export interface AddonPick {
+  id: string;
+  version: string | null;
+}
 
 /** How the login is done: a generated pair (KEY-02), saved profile keys (KEY-03) or pasted keys (KEY-01). */
 export type LoginMode = 'generate' | 'saved' | 'upload';
@@ -35,6 +42,8 @@ export interface CreateVmForm {
   pinnedHostId: string | null;
   /** A DeviceView id; a picked device places the VM on the device's host (DEV-03). */
   deviceId: string | null;
+  /** The picked add-ons in the order the person chose them (ADD-02). */
+  addons: AddonPick[];
 }
 
 /** Everything the form needs, loaded once (VM-01, VM-02, IMG-17, IMG-19, DEV-03). */
@@ -44,6 +53,8 @@ export interface CreateVmData {
   builds: BuildView[];
   subnets: SubnetView[];
   devices: DeviceView[];
+  /** The enabled add-on catalog; empty hides the add-on step. */
+  addons: AddonView[];
 }
 
 /** Compare the UTC calendar date sent by the API with the user's local day. */
@@ -108,6 +119,7 @@ export function defaultsFrom(data: CreateVmData): CreateVmForm {
     cpuType: 'x86-64-v3',
     pinnedHostId: null,
     deviceId: null,
+    addons: [],
   };
 }
 
@@ -222,6 +234,14 @@ export function toCreateBody(
   const device = deviceFor(data, form);
   if (device) spec.pinned_host_id = device.host_id;
   else if (form.pinnedHostId !== null) spec.pinned_host_id = form.pinnedHostId;
+
+  // No picks, no `addons` key (ADD-02); the order is the person's, the server
+  // resolves the dependency order.
+  if (form.addons.length > 0) {
+    spec.addons = form.addons.map((pick) =>
+      pick.version === null ? { id: pick.id } : { id: pick.id, version: pick.version },
+    );
+  }
 
   // An empty name is generated server-side.
   return form.name ? { name: form.name, spec } : { spec };
