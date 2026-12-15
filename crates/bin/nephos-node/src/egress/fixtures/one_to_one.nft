@@ -21,6 +21,7 @@ table inet nephos {
     }
     chain guard {
         type filter hook forward priority 0;
+        meta mark & 0x40000000 == 0x40000000 ct status != dnat counter drop
         oifname "vmbr0.40" meta mark & 0x40000000 == 0x40000000 counter drop
         iifname "vrf_labz" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat meta mark & 0x40000000 == 0x40000000 oifname { "labv", "vrfbr_labz" } counter accept
         iifname "vrf_labz" ip daddr 172.16.4.10 ct zone 4000 ct status dnat oifname { "labv", "vrfbr_labz" } rt classid & 0x0000ffff == 4000 meta mark & 0x40000000 == 0x40000000 counter accept

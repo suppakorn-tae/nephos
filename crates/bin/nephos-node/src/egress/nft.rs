@@ -81,13 +81,7 @@ pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairErr
     let mut out = String::new();
     out.push_str("destroy table inet nephos\n");
     out.push_str("table inet nephos {\n");
-    pair_chain(
-        &mut out,
-        &pairs,
-        "zone",
-        "filter hook prerouting priority -300",
-        |pair| zone(pair, &hairpin),
-    );
+    zone_chain(&mut out, &pairs, &hairpin);
     pair_chain(
         &mut out,
         &pairs,
@@ -172,6 +166,26 @@ fn pair_chain(
     out.push_str("    }\n");
 }
 
+fn zone_chain(out: &mut String, pairs: &[Pair<'_>], hairpin: &Hairpin) {
+    if pairs.is_empty() {
+        return;
+    }
+    out.push_str("    chain zone {\n        type filter hook prerouting priority -300;\n");
+    for pair in pairs {
+        out.push_str(&zone(pair, hairpin));
+    }
+    // Every hairpin line must come after every pair's own lines. A pair's guest
+    // line carries the return mark (`RETURN_MARK`), so it also matches hairpin
+    // traffic from another VPC and, when it came later, would overwrite the
+    // zone the hairpin line set — and `pre` then DNATs in the wrong zone. The
+    // hairpin lines of different pairs match different `ip daddr`s, so their
+    // order among themselves does not matter; only that they are last.
+    for pair in pairs {
+        out.push_str(&hairpin.zone(pair));
+    }
+    out.push_str("    }\n");
+}
+
 fn zone(pair: &Pair<'_>, hairpin: &Hairpin) -> String {
     let OneToOneNat {
         public_address,
@@ -187,8 +201,7 @@ fn zone(pair: &Pair<'_>, hairpin: &Hairpin) -> String {
         iifname {public_interface:?} ip daddr {public_address} ct zone set {vrf_id}
         iifname {ingress} ip saddr {private_address} meta mark set meta mark | {RETURN_MARK}
         iifname {ingress} ip saddr {private_address} fib daddr . mark oifname {public_interface:?} ct zone set {vrf_id}
-{}",
-        hairpin.zone(pair)
+"
     )
 }
 

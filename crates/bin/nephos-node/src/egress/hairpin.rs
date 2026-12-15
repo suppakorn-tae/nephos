@@ -156,7 +156,18 @@ impl Hairpin {
     /// hairpin traffic first. Without the managed destination realm on the
     /// route, hairpin traffic is dropped.
     pub fn guard(&self, pairs: &[Pair<'_>]) -> String {
+        // No pair, no hairpin mark: the whole guard body stays empty.
+        if pairs.is_empty() {
+            return String::new();
+        }
         let mut out = String::new();
+        // Every marked flow is expected to be DNAT'd (`pre` takes the same tuple
+        // from the same bridges), so a marked packet that is not DNAT'd can only
+        // be one this host must not forward at all. Dropping it here catches it
+        // on any uplink, not only the pair's own `public_interface`.
+        out.push_str(&format!(
+            "        meta mark & {HAIRPIN_MARK} == {HAIRPIN_MARK} ct status != dnat counter drop\n"
+        ));
         let uplinks: BTreeSet<_> = pairs
             .iter()
             .map(|pair| pair.rule.public_interface.as_str())
