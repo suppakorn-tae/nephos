@@ -15,6 +15,7 @@ const MARKER: &str = "nephos-create-token=0190e0a0-0000-7000-8000-000000000001";
 const GUEST: &str = "/nodes/node-1/qemu/10002";
 const TARGET_CONFIG: &str = "/nodes/node-1/qemu/10002/config";
 const TASK: &str = "UPID:node-1:00000001:00000001:00000001:qmdestroy:10002:recovery@pve!cleanup:";
+const PERMISSIONS: &str = "/access/permissions";
 const RECOVERY_AUTH: &str = "PVEAPIToken=recovery@pve!cleanup=recovery-secret";
 
 async fn stranded() -> Fake {
@@ -48,6 +49,7 @@ async fn stranded() -> Fake {
             "errors": {"vmid": "VM 10002 already exists"}
         }),
     );
+    fake.on("GET", PERMISSIONS, json!({"/pool": {"Pool.Audit": 1}}));
     fake.on(
         "GET",
         "/cluster/resources",
@@ -143,10 +145,13 @@ async fn missing_credentials_locks_and_different_reservations_fail_closed() {
             "name":NAME,"tags":pve_client::DEFAULT_TAG,"description":MARKER,"lock":"clone"
         }),
     );
-    assert!(matches!(
-        reclaim(&client).await,
-        Err(Error::RecoveryBlocked { vmid: TARGET, .. })
-    ));
+    let blocked = reclaim(&client).await.unwrap_err();
+    assert!(
+        matches!(blocked, Error::OperatorLockRequired { ref node, vmid: TARGET, ref lock }
+            if node == "node-1" && lock == "clone"),
+        "{blocked}"
+    );
+    assert!(blocked.to_string().contains("node-1 VMID 10002"));
     f.on(
         "GET",
         "/cluster/resources",
@@ -183,4 +188,33 @@ async fn snapshot_clone_recovery_requires_the_exact_restore_marker() {
         .unwrap();
     assert_eq!(task.unwrap().as_str(), TASK);
     assert_eq!(f.mutations()[0].auth, RECOVERY_AUTH);
+}
+
+#[tokio::test]
+async fn a_missing_pool_field_needs_complete_pool_visibility() {
+    let f = stranded().await;
+    let client = f.recovery_client();
+    f.on("DELETE", GUEST, json!(TASK));
+    // The inventory is ACL-filtered: a guest in a pool the token cannot audit
+    // arrives without its `pool`. That must not read as unpooled.
+    for permissions in [
+        json!({}),
+        json!({"/pool": {}}),
+        json!({"/pool": {"Pool.Audit": 0}}),
+    ] {
+        f.on("GET", PERMISSIONS, permissions);
+        assert!(matches!(reclaim(&client).await, Err(Error::Guard(_))));
+        assert!(f.mutations().is_empty());
+    }
+    f.on_status("GET", PERMISSIONS, 500, json!({"data": null}));
+    assert!(reclaim(&client).await.is_err());
+    assert!(f.mutations().is_empty());
+    f.on("GET", PERMISSIONS, json!({"/pool": {"Pool.Audit": 1}}));
+    f.on(
+        "GET",
+        &format!("/nodes/node-1/tasks/{TASK}/status"),
+        json!({"status":"stopped","exitstatus":"OK"}),
+    );
+    reclaim(&client).await.unwrap();
+    assert_eq!(f.mutations().len(), 1);
 }

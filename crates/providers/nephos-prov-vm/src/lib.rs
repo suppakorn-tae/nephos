@@ -52,7 +52,7 @@ pub use cloudinit::{
     CloudInitInput, PasswordHash, cloud_init, cloud_init_applied, cloud_init_update,
 };
 pub use configure::{ConfigureInput, configure_diff};
-pub use connect::{AdoptionReader, connect_pve};
+pub use connect::{AdoptionReader, connect_pve, connect_pve_with_recovery};
 pub use error::{Error, Result};
 pub use gateway_bump::VmAddressReservation;
 pub(crate) use lifecycle::sync_power_state;
@@ -109,13 +109,15 @@ impl VmCtx {
         &self.pool
     }
 
-    /// Builds the context from the `proxmox_connections` row and the secrets
-    /// store (DB-09).
+    /// Builds the worker context (DB-09), including the optional recovery token.
     pub async fn connect(
         pool: &PgPool,
         secrets: &nephos_store::secrets::SecretStore,
     ) -> Result<Self> {
-        Ok(Self::new(pool.clone(), connect_pve(pool, secrets).await?))
+        Ok(Self::new(
+            pool.clone(),
+            connect_pve_with_recovery(pool, secrets).await?,
+        ))
     }
 }
 

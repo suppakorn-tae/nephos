@@ -80,14 +80,17 @@ pub trait VmOps: Send + Sync {
     async fn clone_vm(&self, req: &CloneRequest) -> OpsResult<Option<Upid>>;
     /// Check for a test clone once any tasks from an earlier attempt have settled.
     async fn recover_clone(&self, template: u32, vmid: u32, name: &str) -> OpsResult<bool>;
-    /// Reclaim a stranded test clone once its original submission has settled.
-    /// Returns false when this implementation has no recovery backend.
+    /// Reclaim a stranded clone once its submission settled; false without a recovery backend.
     async fn reclaim_stranded_clone(
         &self,
         _req: &TestBootRequest,
         _timeout: Duration,
     ) -> OpsResult<bool> {
         Ok(false)
+    }
+    /// Start freeing a disk left at a reserved VMID; `None` once verified gone.
+    async fn free_clone_disk(&self, _: &str, _: &str, _: u32) -> OpsResult<Option<Upid>> {
+        Ok(None)
     }
     /// Wait for a Proxmox task to leave `running`.
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()>;
@@ -218,12 +221,9 @@ impl<'a> TestBoot<'a> {
         Self { pool, ops, config }
     }
 
-    /// The job over the build `build_id`: test its template exactly once.
-    ///
-    /// A build that already carries a label is returned unchanged (one test
-    /// boot per build, IMG-09). Otherwise the VMID is allocated from the
-    /// database, [`Self::run_steps`] boots and cleans the test VM, and the
-    /// label lands on `image_builds` before the VMID is released.
+    /// The job over build `build_id`: test its template exactly once. A labelled
+    /// build is returned unchanged (IMG-09); otherwise [`Self::run_steps`] boots
+    /// and cleans the test VM and the label lands before the VMID is released.
     pub async fn run(&self, build_id: Uuid) -> Result<Outcome> {
         let build = builds_store::get_build_for_testing(self.pool, build_id).await?;
         if build.test_result != TestResult::Pending {

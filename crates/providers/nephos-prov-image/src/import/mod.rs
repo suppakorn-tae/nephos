@@ -328,8 +328,9 @@ async fn settle_error(conn: &mut PgConnection, build: Uuid, error: Error) -> Res
             return Err(Error::ReadOnly);
         }
         Error::TestBoot(BootError::Pve(
-            ref
-            recovery @ (PveError::RecoveryUnavailable { .. } | PveError::RecoveryBlocked { .. }),
+            ref recovery @ (PveError::RecoveryUnavailable { .. }
+            | PveError::RecoveryBlocked { .. }
+            | PveError::OperatorLockRequired { .. }),
         )) => {
             sqlx::query(
                 "update image_builds set test_result = 'failed', tested_at = now()

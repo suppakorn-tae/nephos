@@ -4,6 +4,8 @@
 
 #[path = "snapshot/recovery.rs"]
 mod recovery;
+#[path = "snapshot/recovery_disk.rs"]
+mod recovery_disk;
 mod transport;
 
 use std::collections::BTreeMap;

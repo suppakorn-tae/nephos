@@ -20,7 +20,18 @@ type ProxmoxConnectionRow = (
 
 /// The `PveClient` for the configured Proxmox connection, with its guard
 /// (pool, managed tag, VMID floor) and TLS trust. `Error::NoProxmoxConnection` when none is set up.
+/// It never reads the recovery token, so a broken recovery pair cannot affect read-only callers.
 pub async fn connect_pve(pool: &PgPool, secrets: &SecretStore) -> Result<PveClient> {
+    connect(pool, secrets, false).await
+}
+
+/// [`connect_pve`] plus the optional recovery token from the worker's environment.
+/// Only the worker opts in; an incomplete or invalid pair is an error here.
+pub async fn connect_pve_with_recovery(pool: &PgPool, secrets: &SecretStore) -> Result<PveClient> {
+    connect(pool, secrets, true).await
+}
+
+async fn connect(pool: &PgPool, secrets: &SecretStore, recovery: bool) -> Result<PveClient> {
     let row: Option<ProxmoxConnectionRow> = sqlx::query_as(
         "select api_url, token_id, token_secret_id, tls_fingerprint, pool, managed_tag, \
                  vmid_min from proxmox_connections order by id limit 1",
@@ -35,7 +46,10 @@ pub async fn connect_pve(pool: &PgPool, secrets: &SecretStore) -> Result<PveClie
         .map_err(|e| Error::Secret(e.to_string()))?;
     let secret = String::from_utf8(secret.expose().to_vec())
         .map_err(|_| Error::Secret("token is not UTF-8".to_owned()))?;
-    let mut cfg = Config::new(&api_url, token_id, secret)?.with_recovery_from_env()?;
+    let mut cfg = Config::new(&api_url, token_id, secret)?;
+    if recovery {
+        cfg = cfg.with_recovery_from_env()?;
+    }
     if let Some(fingerprint) = tls {
         cfg.trust = TlsTrust::Fingerprint(fingerprint);
     }
@@ -157,5 +171,59 @@ mod tests {
         assert_eq!(client.guard().pool(), "nephos");
         assert_eq!(client.guard().tag(), "nephos-managed");
         assert_eq!(client.guard().min_vmid(), 20_000);
+    }
+
+    const CHILD: &str = "NEPHOS_TEST_RECOVERY_PAIR_CHILD";
+
+    /// Runs only inside the child process of the test below, which sets one half
+    /// of the recovery pair (the test crate forbids `unsafe` env mutation).
+    #[tokio::test]
+    async fn recovery_pair_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let Some((_test, db)) = fresh().await else {
+            panic!("the child needs the test database");
+        };
+        let pool = db.pool();
+        let secrets = secrets();
+        let secret_id = secrets.put(pool, "pve_token", b"secret").await.unwrap();
+        sqlx::query(
+            "insert into proxmox_connections (api_url, token_id, token_secret_id, \
+             pool, managed_tag, vmid_min) values ('http://127.0.0.1:8006', 'nephos@pve!panel', $1, \
+             'nephos', 'nephos-managed', 20000)",
+        )
+        .bind(secret_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+        connect_pve(pool, &secrets)
+            .await
+            .expect("read-only connect");
+        let error = connect_pve_with_recovery(pool, &secrets).await.unwrap_err();
+        assert!(matches!(error, Error::Pve(pve_client::Error::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_recovery_pair_only_breaks_the_worker_connection() {
+        if std::env::var_os(CHILD).is_some() || fresh().await.is_none() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "connect::tests::recovery_pair_child",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("NEPHOS_PVE_RECOVERY_TOKEN_ID", "recovery@pve!cleanup")
+            .env_remove("NEPHOS_PVE_RECOVERY_TOKEN_SECRET")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
     }
 }

@@ -149,7 +149,8 @@ pub(crate) fn retry_cleanup(error: &Error) -> Option<Outcome> {
     if let Error::SnapshotRestoreCleanup(cleanup) = error
         && let Error::Pve(
             recovery @ (pve_client::Error::RecoveryUnavailable { .. }
-            | pve_client::Error::RecoveryBlocked { .. }),
+            | pve_client::Error::RecoveryBlocked { .. }
+            | pve_client::Error::OperatorLockRequired { .. }),
         ) = cleanup.as_ref()
     {
         return Some(Outcome::Failed(nephos_core::provider::UserError::new(

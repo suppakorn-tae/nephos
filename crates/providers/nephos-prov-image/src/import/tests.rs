@@ -17,8 +17,8 @@ async fn seed_project_build(pool: &PgPool, volume: Option<&str>) -> Uuid {
         "with p as (insert into projects (name) values ('images') returning id),
          r as (insert into image_releases (project_id, distro, release, display_name)
                select id, 'custom', 'custom-image', 'Custom image' from p returning id)
-         insert into image_builds (release_id, serial, reason, nas_volid, import_url)
-         select id, '1', 'manual', $1, 'https://example.com/image.qcow2' from r
+         insert into image_builds (release_id, serial, reason, nas_volid, import_url, import_download_node, import_download_storage)
+         select id, '1', 'manual', $1, 'https://example.com/image.qcow2', case when $1::text is not null then 'node-1' end, case when $1::text is not null then 'nas' end from r
          returning id",
     )
     .bind(volume)

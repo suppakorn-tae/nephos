@@ -113,6 +113,26 @@ impl VmOps for PveOps {
         Ok(true)
     }
 
+    async fn free_clone_disk(
+        &self,
+        node: &str,
+        storage: &str,
+        vmid: u32,
+    ) -> OpsResult<Option<Upid>> {
+        let freed = self
+            .client
+            .free_snapshot_clone_disk(node, storage, vmid)
+            .await;
+        freed.map_err(|error| match error {
+            PveError::Guard(_) => PveError::RecoveryBlocked {
+                node: node.to_owned(),
+                vmid,
+                reason: "a disk at the reserved VMID is not verifiably this build's",
+            },
+            error => error,
+        })
+    }
+
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()> {
         self.client.wait_task(upid, timeout).await
     }
