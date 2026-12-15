@@ -21,8 +21,6 @@ pub(crate) fn valid_interface(interface: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
 }
 
-// The node cycle starts using these types and functions in #731.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum ProbeOutcome {
     Replied { mac: Option<String> },
@@ -42,7 +40,6 @@ pub(crate) enum ProbeError {
 
 impl ProbeOutcome {
     /// The wire type represents completed probes only. Preserve errors for the caller.
-    #[allow(dead_code)] // Used by the node cycle in #731.
     pub(crate) fn into_report(self, target: &ArpProbeTarget) -> Result<ArpProbeResult, ProbeError> {
         let (conflict, answered_by) = match self {
             Self::Replied { mac } => (true, mac),
@@ -59,7 +56,6 @@ impl ProbeOutcome {
     }
 }
 
-#[allow(dead_code)] // Used by the node cycle in #731.
 pub(crate) fn probe_address(host: &dyn Host, interface: &str, address: Ipv4Addr) -> ProbeOutcome {
     if !valid_interface(interface) {
         return ProbeOutcome::Error {

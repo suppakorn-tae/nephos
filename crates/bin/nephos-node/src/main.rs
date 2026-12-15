@@ -30,6 +30,7 @@ use crate::egress::plane::EgressPlane;
 use crate::egress::routes::RoutePlane;
 use crate::enrol::EnrolParams;
 use crate::gateway::{GatewayPlane, RealPct};
+use crate::host::RealHost;
 use crate::keepalived::KeepalivedPlane;
 use crate::panel::HttpPanel;
 use crate::state::StateDir;
@@ -174,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
             let agent = Agent {
                 panel: HttpPanel::new(&enrolled.panel_url, &identity, &ca)?,
                 dataplane: data_plane(state.rendered_dir()),
+                host: RealHost,
                 state,
             };
             if dry_run {

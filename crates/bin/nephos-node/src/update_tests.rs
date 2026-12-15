@@ -11,6 +11,7 @@ use tokio::process::Command;
 use super::*;
 use crate::cycle::{Agent, CycleOutcome};
 use crate::dataplane::FileDataPlane;
+use crate::host::FakeHost;
 use crate::panel::{CONFIG_PATH, HttpPanel};
 use crate::state::StateDir;
 use crate::tests::{FakePanel, config_json};
@@ -78,6 +79,7 @@ async fn cycle_reports_update_failure_without_applying_config() {
     let agent = Agent {
         panel: FakePanel::serving(Some(config(&release))),
         dataplane: FileDataPlane::new(state.rendered_dir()),
+        host: FakeHost::new([]),
         state,
     };
 

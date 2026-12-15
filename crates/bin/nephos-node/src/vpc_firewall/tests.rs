@@ -121,6 +121,7 @@ async fn explicit_empty_replaces_previous_table_with_empty_table() {
             inner: FileDataPlane::new(state.rendered_dir()),
             host: FakeHost::new([ok(RULESET), ok(""), ok(EMPTY)]),
         },
+        host: FakeHost::new([]),
         state,
     };
     assert!(matches!(
@@ -161,6 +162,7 @@ async fn firewall_snapshot_missing_or_null_is_rejected_without_advancing_revisio
                 inner: FileDataPlane::new(state.rendered_dir()),
                 host: FakeHost::new([]),
             },
+            host: FakeHost::new([]),
             state,
         };
         assert_eq!(

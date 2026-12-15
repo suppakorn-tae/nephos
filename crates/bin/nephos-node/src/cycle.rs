@@ -3,12 +3,14 @@
 use std::time::Duration;
 
 use nephos_proto::{
-    AgentReport, ApplyMessage, ApplyOutcome, ConfigSection, DesiredHostConfig, PROTOCOL_VERSION,
-    Severity,
+    AgentReport, ApplyMessage, ApplyOutcome, ArpProbeResult, ConfigSection, DesiredHostConfig,
+    PROTOCOL_VERSION, Severity,
 };
 use tracing::{info, warn};
 
+use crate::arp_probe::{ProbeOutcome, probe_address};
 use crate::dataplane::{DataPlane, apply_plan, render, section_name, sections};
+use crate::host::{Host, RealHost};
 use crate::keepalived::{STATE_DIR, state::read_states};
 use crate::panel::Panel;
 use crate::state::{StateDir, StateError};
@@ -40,17 +42,19 @@ pub enum CycleOutcome {
     Rejected,
 }
 
-/// The agent: a panel, a data plane and a state directory.
-pub struct Agent<P, D> {
+/// The agent: a panel, a data plane, a host and a state directory.
+pub struct Agent<P, D, H = RealHost> {
     /// How to reach the panel.
     pub panel: P,
     /// What touches the machine.
     pub dataplane: D,
+    /// The host the ARP probes run on (IP-06).
+    pub host: H,
     /// Where the last config lives.
     pub state: StateDir,
 }
 
-impl<P: Panel, D: DataPlane> Agent<P, D> {
+impl<P: Panel, D: DataPlane, H: Host> Agent<P, D, H> {
     /// Pulls the desired config, applies what differs, and reports.
     ///
     /// A panel outage is not an error: the cycle returns
@@ -189,7 +193,7 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
             refused_version: None,
             messages,
             keepalived: read_states(STATE_DIR.as_ref()),
-            arp_probes: Vec::new(),
+            arp_probes: arp_probes(&self.host, &config),
             gateways: Vec::new(),
             applied_addon_snippets: self.dataplane.applied_addon_snippets(&config),
         };
@@ -222,6 +226,8 @@ impl<P: Panel, D: DataPlane> Agent<P, D> {
                 message: detail,
             }],
             keepalived: Vec::new(),
+            // Nothing was applied, so nothing is probed: the refusal path
+            // never reports ARP probe results.
             arp_probes: Vec::new(),
             gateways: Vec::new(),
             applied_addon_snippets: Vec::new(),
@@ -255,6 +261,38 @@ pub fn print_plan(plan: &[PlannedChange]) {
     for change in plan {
         println!("would update {}", section_name(change.section));
     }
+}
+
+/// Probes every requested address once, in the config's order (IP-06).
+///
+/// Only completed outcomes reach the report: a reply is a conflict (carrying
+/// the answering MAC when it parses), a quiet address is conflict-free. A
+/// probe that errored is logged and left out, so the server never sees a
+/// conflict-free answer for an address nobody answered; the next cycle probes
+/// it again. The config's `interval_seconds` is the server's pacing, not a
+/// timer the cycle runs.
+fn arp_probes(host: &dyn Host, config: &DesiredHostConfig) -> Vec<ArpProbeResult> {
+    config
+        .arp_probes
+        .iter()
+        .filter_map(|target| {
+            match probe_address(host, &target.interface, target.address) {
+                ProbeOutcome::Error { kind } => {
+                    warn!(
+                        ip_id = %target.ip_id,
+                        address = %target.address,
+                        interface = %target.interface,
+                        %kind,
+                        "arp probe did not complete; the target stays out of the report"
+                    );
+                    None
+                }
+                // Completed probes always map: `into_report` only rejects the
+                // `Error` variant handled above.
+                outcome => outcome.into_report(target).ok(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

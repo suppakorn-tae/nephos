@@ -11,7 +11,7 @@ use crate::cycle::{Agent, CycleOutcome};
 use crate::dataplane::{FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, Host, HostCall, HostError};
 use crate::state::StateDir;
-use crate::tests::{FakePanel, HOST};
+use crate::tests::{FakePanel, HOST, silent_host};
 
 const WRITE_SCRIPT: &str = "cat > /etc/dnsmasq.d/.nephos.conf.tmp";
 
@@ -449,6 +449,7 @@ async fn one_bad_gateway_does_not_stop_the_cycle_or_the_report() {
             FileDataPlane::new(dir.path().join("rendered")),
             FakePct::with_managed(&[10_500, 10_501]),
         ),
+        host: silent_host(),
         state: StateDir::new(dir.path().to_owned()),
     };
     std::fs::create_dir_all(dir.path().join("rendered")).unwrap();
