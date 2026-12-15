@@ -515,3 +515,189 @@ async fn repeated_install_request_reuses_the_same_job() {
         .expect("count");
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+async fn viewer_cannot_install_add_ons() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (member, _token) = server.user("member").await;
+    let (viewer, viewer_token) = server.user("viewer").await;
+    let (project, vm) = server.project_with_vm(member).await;
+    // Add the viewer to the project.
+    sqlx::query(
+        "insert into project_members (project_id, user_id, role) values ($1, $2, 'viewer'::project_role)",
+    )
+    .bind(project)
+    .bind(viewer)
+    .execute(server.pool())
+    .await
+    .expect("add viewer");
+    server.seed_full_build(vm).await;
+    let addon = server.catalog_addon("install-go", "1.25.9", "latest").await;
+
+    let path = format!("/api/projects/{project}/vm/{vm}/addons");
+    let (status, body) = server
+        .post(
+            &path,
+            Some(&viewer_token),
+            json!({"addons": [{"id": addon}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{}", body);
+
+    // No job or row was created.
+    let job_count: i64 = sqlx::query_scalar("select count(*) from jobs where dedupe_key = $1")
+        .bind(format!("vm_addon_install:{vm}"))
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(job_count, 0);
+    let row_count: i64 = sqlx::query_scalar("select count(*) from vm_addons where vm_id = $1")
+        .bind(vm)
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(row_count, 0);
+}
+
+#[tokio::test]
+async fn different_add_on_on_completed_agent_row_inserts_new_row() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (member, token) = server.user("member").await;
+    let (project, vm) = server.project_with_vm(member).await;
+    server.seed_full_build(vm).await;
+    let addon_a = server.catalog_addon("install-go", "1.25.9", "latest").await;
+    let addon_b = server
+        .catalog_addon("install-rust", "1.72.0", "stable")
+        .await;
+
+    let path = format!("/api/projects/{project}/vm/{vm}/addons");
+    let (status1, body1) = server
+        .post(&path, Some(&token), json!({"addons": [{"id": addon_a}]}))
+        .await;
+    assert_eq!(status1, StatusCode::ACCEPTED, "{}", body1);
+    let job_id1 = body1["job_id"].as_str().expect("job id").to_owned();
+    let _unused1 = &job_id1;
+
+    // Mark the first row as completed (installed).
+    sqlx::query("update vm_addons set status = 'installed', finished_at = now() where vm_id = $1")
+        .bind(vm)
+        .execute(server.pool())
+        .await
+        .expect("mark installed");
+
+    // A second POST with a different add-on inserts a new row and queues a new job.
+    let (status2, body2) = server
+        .post(&path, Some(&token), json!({"addons": [{"id": addon_b}]}))
+        .await;
+    assert_eq!(status2, StatusCode::ACCEPTED, "{}", body2);
+    let job_id2 = body2["job_id"].as_str().expect("job id").to_owned();
+
+    // A job id is always returned (the existing job if still queued, or a new one).
+    assert!(!job_id2.is_empty());
+
+    // Both rows exist now.
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "select addon_id, status::text, delivery from vm_addons where vm_id = $1 order by addon_id",
+    )
+    .bind(vm)
+    .fetch_all(server.pool())
+    .await
+    .expect("vm_addons rows");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|(aid, status, delivery)| {
+        *aid == addon_a && status == "installed" && delivery == "agent"
+    }));
+    assert!(rows.iter().any(|(aid, status, delivery)| {
+        *aid == addon_b && status == "pending" && delivery == "agent"
+    }));
+}
+
+#[tokio::test]
+async fn repeat_pending_selection_no_duplicate_rows_or_job() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (member, token) = server.user("member").await;
+    let (project, vm) = server.project_with_vm(member).await;
+    server.seed_full_build(vm).await;
+    let addon = server.catalog_addon("install-go", "1.25.9", "latest").await;
+
+    let path = format!("/api/projects/{project}/vm/{vm}/addons");
+    let (status1, body1) = server
+        .post(&path, Some(&token), json!({"addons": [{"id": addon}]}))
+        .await;
+    assert_eq!(status1, StatusCode::ACCEPTED, "{}", body1);
+    let job_id1 = body1["job_id"].as_str().expect("job id").to_owned();
+
+    // A second request with the same pending selection returns the same job id,
+    // with no duplicate rows and no second job.
+    let (status2, body2) = server
+        .post(&path, Some(&token), json!({"addons": [{"id": addon}]}))
+        .await;
+    assert_eq!(status2, StatusCode::ACCEPTED, "{}", body2);
+    let job_id2 = body2["job_id"].as_str().expect("job id").to_owned();
+    assert_eq!(job_id1, job_id2);
+
+    let row_count: i64 = sqlx::query_scalar("select count(*) from vm_addons where vm_id = $1")
+        .bind(vm)
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(row_count, 1);
+    let job_count: i64 = sqlx::query_scalar("select count(*) from jobs where dedupe_key = $1")
+        .bind(format!("vm_addon_install:{vm}"))
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(job_count, 1);
+}
+
+#[tokio::test]
+async fn unknown_add_on_on_vm_with_existing_agent_row_is_422() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let (member, token) = server.user("member").await;
+    let (project, vm) = server.project_with_vm(member).await;
+    server.seed_full_build(vm).await;
+    let addon_a = server.catalog_addon("install-go", "1.25.9", "latest").await;
+
+    let path = format!("/api/projects/{project}/vm/{vm}/addons");
+    let (status1, _) = server
+        .post(&path, Some(&token), json!({"addons": [{"id": addon_a}]}))
+        .await;
+    assert_eq!(status1, StatusCode::ACCEPTED, "first POST must be accepted");
+
+    // A POST with an unknown add-on on the same VM is still 422.
+    let (status2, body2) = server
+        .post(
+            &path,
+            Some(&token),
+            json!({"addons": [{"id": Uuid::now_v7()}]}),
+        )
+        .await;
+    assert_eq!(status2, StatusCode::UNPROCESSABLE_ENTITY, "{}", body2);
+    assert!(
+        body2["error"].as_str().unwrap().contains("unknown add-on"),
+        "{}",
+        body2
+    );
+
+    // No new row or job was created by the failed request.
+    let row_count: i64 = sqlx::query_scalar("select count(*) from vm_addons where vm_id = $1")
+        .bind(vm)
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(row_count, 1);
+    let job_count: i64 = sqlx::query_scalar("select count(*) from jobs where dedupe_key = $1")
+        .bind(format!("vm_addon_install:{vm}"))
+        .fetch_one(server.pool())
+        .await
+        .expect("count");
+    assert_eq!(job_count, 1);
+}

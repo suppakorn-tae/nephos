@@ -161,8 +161,10 @@ pub async fn install_vm_addons(
     Json(body): Json<InstallAddonsRequest>,
 ) -> Result<Response, Error> {
     let pool = state.db().pool();
-    // A non-member receives the same 404 as an unknown project (ACC-01).
-    project_member(pool, &caller, project).await?;
+    // A non-member receives the same 404 as an unknown project (ACC-01); a
+    // viewer receives 403 (write is member-or-owner only).
+    let member = project_member(pool, &caller, project).await?;
+    member.require_write()?;
     // The VM must exist in this project.
     let known: bool = sqlx::query_scalar(
         "select exists (select from virtual_machines v join resources r on r.id = v.id \
@@ -215,35 +217,100 @@ pub async fn install_vm_addons(
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
-    // If agent delivery rows already exist for this VM, do not insert duplicates.
-    let existing: Option<Uuid> = sqlx::query_scalar(
-        "select vm_id from vm_addons where vm_id = $1 and delivery = 'agent' limit 1",
+    // Planner validation: same rules as VM create-time add-ons. Always run,
+    // even when agent rows already exist, so a changed selection still gets 422.
+    let addon_plan = plan(&mut tx, image_build_id, Some(selections_json))
+        .await
+        .map_err(|e| match e {
+            SpecError::Invalid { reason, hint } => {
+                Error::Unprocessable(format!("{reason}; {}", hint.as_deref().unwrap_or("")))
+            }
+            SpecError::Database(e) => Error::Internal(e.to_string()),
+            SpecError::Conflict(m) => Error::Conflict(m),
+            SpecError::Forbidden => Error::Forbidden,
+        })?;
+    let addon_plan =
+        addon_plan.ok_or_else(|| Error::Unprocessable("no add-ons selected".to_owned()))?;
+
+    // Dedupe only when the exact same selection already exists as pending or
+    // installing agent rows: then 202 with the existing job id, no duplicate rows.
+    let existing_rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "select addon_id, version, status::text from vm_addons where vm_id = $1 and delivery = 'agent'",
     )
     .bind(vm)
-    .fetch_optional(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| Error::Internal(e.to_string()))?;
-    if existing.is_none() {
-        // Planner validation: same rules as VM create-time add-ons.
-        let addon_plan = plan(&mut tx, image_build_id, Some(selections_json))
-            .await
-            .map_err(|e| match e {
-                SpecError::Invalid { reason, hint } => {
-                    Error::Unprocessable(format!("{reason}; {}", hint.as_deref().unwrap_or("")))
-                }
-                SpecError::Database(e) => Error::Internal(e.to_string()),
-                SpecError::Conflict(m) => Error::Conflict(m),
-                SpecError::Forbidden => Error::Forbidden,
-            })?;
-        let addon_plan =
-            addon_plan.ok_or_else(|| Error::Unprocessable("no add-ons selected".to_owned()))?;
-        addon_plan
-            .record_agent_pending(&mut tx, vm)
-            .await
-            .map_err(|e| match e {
-                nephos_prov_addon::install::Error::Database(e) => Error::Internal(e.to_string()),
-                other => Error::Unprocessable(other.to_string()),
-            })?;
+
+    let already_pending = addon_plan.installs().len() == existing_rows.len()
+        && addon_plan.installs().iter().all(|install| {
+            existing_rows.iter().any(|(aid, version, status)| {
+                *aid == install.selection.addon_id
+                    && version == &install.selection.version
+                    && (status == "pending" || status == "installing")
+            })
+        });
+
+    if !already_pending {
+        // Insert or reset the requested rows as agent-delivery pending.
+        // Add-ons already present (e.g. completed or failed) are reset to
+        // pending so the job installs them again. install_order continues
+        // after the highest existing order on the VM so the unique
+        // (vm_id, install_order) constraint is not violated.
+        let max_order: Option<i32> = sqlx::query_scalar(
+            "select coalesce(max(install_order), 0) from vm_addons where vm_id = $1",
+        )
+        .bind(vm)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?;
+        let ids: Vec<_> = addon_plan
+            .installs()
+            .iter()
+            .map(|i| i.selection.addon_id)
+            .collect();
+        let versions: Vec<_> = addon_plan
+            .installs()
+            .iter()
+            .map(|i| i.selection.version.as_str())
+            .collect();
+        let tags: Vec<_> = addon_plan
+            .installs()
+            .iter()
+            .map(|i| i.selection.tag.as_str())
+            .collect();
+        let scripts: Vec<_> = addon_plan
+            .installs()
+            .iter()
+            .map(|i| sqlx::types::Json(&i.scripts))
+            .collect();
+        sqlx::query(
+            "INSERT INTO vm_addons
+                (vm_id, addon_id, version, tag, status, delivery, install_order, install_scripts)
+             SELECT $1, id, version, tag, 'pending'::addon_status, 'agent',
+                    $2 + ordinality, scripts
+             FROM unnest($3::uuid[], $4::text[], $5::text[], $6::jsonb[])
+                WITH ORDINALITY AS s(id, version, tag, scripts)
+             ON CONFLICT (vm_id, addon_id) DO UPDATE SET
+                version = excluded.version,
+                tag = excluded.tag,
+                status = 'pending'::addon_status,
+                delivery = 'agent',
+                install_order = excluded.install_order,
+                install_scripts = excluded.install_scripts,
+                started_at = null, finished_at = null,
+                error = null, exit_code = null,
+                agent_pid = null, agent_stage = null",
+        )
+        .bind(vm)
+        .bind(max_order)
+        .bind(ids)
+        .bind(versions)
+        .bind(tags)
+        .bind(scripts)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?;
     }
     // Enqueue (or reuse) the add-on install job. The dedupe key is per VM, so
     // a repeated request while a job is running returns the existing job.
