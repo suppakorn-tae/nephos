@@ -856,3 +856,29 @@ additional disks and host devices because the save operation captures a single
 managed boot disk. A failed save destroys its verified clone and releases its
 reservation after deletion. The source disk is read for the clone and remains
 attached to the original Virtual Machine.
+
+The save clones from a build-owned snapshot taken while the source was stopped,
+so a source started in Proxmox afterwards is never cloned live. Cleanup of a
+failed save uses the scoped recovery credential from #911: `reclaim_image_clone`
+(the build's exact `nephos-saved-<build>` name and `nephos-create-token`
+description) destroys the clone, then `free_snapshot_clone_disk` reaps owned
+disks, and only then is the VMID released. The reserved node and storage are
+the checkpointed ones. A source that no longer exists cannot verify the clone,
+so the build keeps the reservation as a `RecoveryBlocked` condition. A disk
+whose name is a template base disk is refused as ambiguous ownership for the
+same reason. These two cases are fail-closed.
+
+Deleting the build-owned snapshot can fail in storage after Proxmox sets the
+`snapshot-delete` lock on the source; every later delete is then rejected at
+that lock, and only `root@pam` can clear it. Retrying cannot help, so the build
+settles instead. `delete_image_source_snapshot` returns
+`OperatorLockRequired { node, vmid, lock }` for a `snapshot-delete` lock found
+with no active task, and `Locked` (retried) for any other lock. The worker logs
+the build ID, node and VMID, leaves the build `failed` (what the panel shows),
+and keeps the VMID reservation and the snapshot. Nothing retries on its own.
+The operator runs `qm unlock <vmid>` on the node as `root@pam`. The next run of
+the same build then deletes the snapshot, reaps the disks and releases the
+VMID once. The same settling applies to `RecoveryUnavailable`: set the recovery
+token in the worker's environment, then rerun the build. Deployment note: the
+worker needs `NEPHOS_PVE_RECOVERY_TOKEN_ID` and `NEPHOS_PVE_RECOVERY_TOKEN_SECRET`
+for save cleanup to run at all.

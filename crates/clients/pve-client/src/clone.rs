@@ -183,6 +183,19 @@ impl PveClient {
         if snapshot.find(self, &source).await?.is_none() {
             return Ok(None);
         }
+        if let Some(lock) = source.config_str("lock") {
+            // A deletion that failed in storage leaves `snapshot-delete` behind
+            // and Proxmox rejects every further delete at that lock. Only
+            // root@pam can clear it, so the scoped credential cannot retry past it.
+            if lock == "snapshot-delete" {
+                return Err(Error::OperatorLockRequired {
+                    node: source.node,
+                    vmid,
+                    lock,
+                });
+            }
+            return Err(Error::Locked { vmid, lock });
+        }
         let upid = self
             .send(
                 Method::DELETE,

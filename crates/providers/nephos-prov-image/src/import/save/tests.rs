@@ -13,7 +13,7 @@ use axum::{
 use serde_json::{Value, json};
 
 use super::*;
-use crate::testutil::{fresh_db, mock_pve, seed_build, seed_release};
+use crate::testutil::{fresh_db, mock_pve_recovery, seed_build, seed_release};
 
 const SOURCE: u32 = 10001;
 const TASK: &str = "UPID:node-1:1:1:1:task:10001:nephos@pve!test:";
@@ -45,6 +45,8 @@ struct MockState {
     fail_clone_with_disk: bool,
     fail_disk_delete_once: bool,
     storage_disks: BTreeMap<String, u32>,
+    lock_source_after_clone: bool,
+    source_lock: Option<&'static str>,
 }
 
 async fn fixture() -> (
@@ -128,7 +130,7 @@ async fn worker(
         guests: BTreeMap::from([(SOURCE, source)]),
         ..Default::default()
     }));
-    let pve = mock_pve(
+    let pve = mock_pve_recovery(
         Router::new()
             .route(
                 "/api2/json/nodes/node-1/storage/nas/content/{volid}",
@@ -196,9 +198,23 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                 .map(|id| { json!({"type": "qemu", "vmid": id, "node": "node-1"}) })
                 .collect::<Vec<_>>()
         ),
-        ["cluster", "nextid"] => json!(query.strip_prefix("vmid=").unwrap()),
+        ["cluster", "nextid"] => {
+            let id: u32 = query.strip_prefix("vmid=").unwrap().parse().unwrap();
+            if state.guests.contains_key(&id) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "data": null, "message": "Parameter verification failed.",
+                        "errors": {"vmid": format!("VM {id} already exists")}
+                    })),
+                )
+                    .into_response();
+            }
+            json!(id.to_string())
+        }
         ["access", "permissions"] => json!({
-            "/storage/nas": {"Datastore.Allocate": 1}, "/vms": {"VM.Audit": 1}
+            "/storage/nas": {"Datastore.Allocate": 1}, "/vms": {"VM.Audit": 1},
+            "/pool": {"Pool.Audit": 1}
         }),
         ["nodes", "node-1", "storage", "nas", "content"] => {
             json!(
@@ -232,7 +248,11 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
             match (method, operation) {
                 (Method::GET, ["config"]) => {
                     state.source_config_reads += usize::from(vmid == SOURCE);
-                    state.guests[&vmid].config.clone()
+                    let mut config = state.guests[&vmid].config.clone();
+                    if let Some(lock) = state.source_lock.filter(|_| vmid == SOURCE) {
+                        config["lock"] = json!(lock);
+                    }
+                    config
                 }
                 (Method::GET, ["status", "current"]) => {
                     json!({"status": if state.guests[&vmid].running { "running" } else { "stopped" }})
@@ -266,6 +286,7 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                 }
                 (Method::DELETE, ["snapshot", name]) => {
                     assert_eq!(vmid, SOURCE);
+                    assert!(state.source_lock.is_none(), "deleted past a lock");
                     assert!(state.snapshots.remove(*name).is_some());
                     json!(TASK)
                 }
@@ -307,6 +328,9 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                         }
                     }
                     assert!(state.guests.insert(new_id, guest).is_none());
+                    if state.lock_source_after_clone {
+                        state.source_lock = Some("snapshot-delete");
+                    }
                     if let Some(status) = state.lose_clone_response.take() {
                         return (status, Json(json!({"data": null}))).into_response();
                     }
@@ -370,7 +394,7 @@ async fn proxmox(State(state): State<Arc<Mutex<MockState>>>, request: Request) -
                     json!(TASK)
                 }
                 (Method::DELETE, []) => {
-                    assert_eq!(query, "destroy-unreferenced-disks=1");
+                    assert!(query.is_empty() || query == "destroy-unreferenced-disks=1");
                     if state.fail_delete_once {
                         state.fail_delete_once = false;
                         return StatusCode::BAD_REQUEST.into_response();
@@ -425,6 +449,8 @@ async fn assert_save(pool: &PgPool, request: &SaveRequest, expected: &str) {
     expected.sort_unstable();
     assert_eq!(held, expected);
 }
+
+mod lock;
 
 #[tokio::test]
 async fn stopped_owned_vm_produces_one_clean_template_even_after_a_lost_clone_response() {
@@ -762,7 +788,7 @@ async fn failed_clone_keeps_vmid_reserved_until_orphan_disks_are_removed() {
     );
 }
 
-async fn age_clone_checkpoint(pool: &PgPool, build: Uuid) {
+pub(super) async fn age_clone_checkpoint(pool: &PgPool, build: Uuid) {
     sqlx::query("update image_builds set template_create_token = uuidv7(interval '-3 minutes') where id = $1")
         .bind(build).execute(pool).await.unwrap();
 }

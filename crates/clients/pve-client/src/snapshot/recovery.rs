@@ -75,6 +75,25 @@ impl PveClient {
             .await
     }
 
+    /// Reap the destination of a settled saved-image clone, identified by its
+    /// build-specific description and name. The caller must retain the
+    /// reservation, stop the guest, and wait for the returned task.
+    pub async fn reclaim_image_clone(
+        &self,
+        node: &str,
+        source: u32,
+        vmid: u32,
+        build: uuid::Uuid,
+    ) -> Result<Option<Upid>> {
+        self.guard().check_vmid(vmid)?;
+        let source = self.require_vm(source).await?;
+        let recovery = self.require_recovery(node, vmid)?;
+        let description = format!("nephos-create-token={build}");
+        let name = format!("nephos-saved-{build}");
+        self.reap_clone(&recovery, node, &source, vmid, &description, Some(&name))
+            .await
+    }
+
     async fn reap_clone(
         &self,
         recovery: &Self,
