@@ -10,7 +10,7 @@ use crate::egress::pairs::safe_name;
 use crate::host::Host;
 
 use super::super::{FIRST_TABLE, PairPolicy, Pool, Target};
-use super::{Entry, Inventory, Kind, PROTOCOL, RETURN_MARK};
+use super::{Entry, HAIRPIN_MARK, Inventory, Kind, PROTOCOL, RETURN_MARK};
 
 impl Inventory {
     pub(in crate::keepalived::pair_policy) fn recover(
@@ -25,12 +25,13 @@ impl Inventory {
             .iter()
             .flat_map(|policy| policy.rules().into_iter().chain(policy.routes()))
             .collect();
-        // Retire unclaimed ingress first, before removing any return paths.
+        // Retire unclaimed entry paths (ingress and hairpin) first, before
+        // removing any return paths.
         let (ingress, remaining): (Vec<_>, Vec<_>) = rules
             .iter()
             .chain(&routes)
             .filter(|entry| !owned.contains(entry))
-            .partition(|entry| entry.key["priority"] == 800);
+            .partition(|entry| entry.key["priority"] == 800 || entry.key["priority"] == 840);
         let mut errors: Vec<_> = ingress
             .into_iter()
             .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from))
@@ -160,6 +161,17 @@ fn rule(row: &Value) -> Option<Entry> {
             let (dev, guest) = (device(row, "iif")?, address(row, "dst")?);
             format!("pref 801 iif {dev} to {guest}/32 prohibit")
         }
+        840 if row["fwmark"] == HAIRPIN_MARK
+            && row["fwmask"] == HAIRPIN_MARK
+            && row["suppress_prefixlen"] == 0 =>
+        {
+            let guest = address(row, "dst")?;
+            let realm: u32 = row["flow_to"].as_str()?.parse().ok()?;
+            let table = table(row)?;
+            format!(
+                "pref 840 fwmark {HAIRPIN_MARK}/{HAIRPIN_MARK} to {guest}/32 lookup {table} suppress_prefixlength 0 realms {realm}"
+            )
+        }
         860 if row["fwmark"] == RETURN_MARK && row["fwmask"] == RETURN_MARK => {
             let guest = address(row, "src")?;
             let realm: u32 = row["flow_to"].as_str()?.parse().ok()?;
@@ -176,6 +188,7 @@ fn rule(row: &Value) -> Option<Entry> {
     let fields = match priority {
         800 => 8,
         801 => 6,
+        840 => 9,
         _ => 7,
     };
     if key.len() != fields
