@@ -24,6 +24,7 @@ use nephos_engine::maintenance::{VMID_REAP_INTERVAL, run_vmid_reaper};
 use nephos_engine::operations::Registry;
 use nephos_engine::operations::adapter::TypedProvider;
 use nephos_engine::sdn_applier::SdnApplier;
+use nephos_prov_addon::agent_install::InstallWorker;
 use nephos_prov_gateway::{GatewayCtx, GatewayProvider};
 use nephos_prov_subnet::{Ctx as SubnetCtx, SubnetProvider};
 use nephos_prov_vm::VmCtx;
@@ -266,6 +267,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         .await
         .context("build the guarded Proxmox client (proxmox_connections)")?;
     let pve = vm_ctx.pve.clone();
+    let install_pve = pve.clone();
     let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
     let gate = ClusterGate::new();
     gate.set_quorate(false);
@@ -315,11 +317,13 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         nephos_prov_vpc::zone_spec,
         DRIFT_INTERVAL,
     ));
+    let install_worker = Some(InstallWorker::new(pool.clone(), install_pve));
     Ok(Engine::new(
         pool,
         registry,
         gate,
         nephos_prov_image::import::ImportWorker::configured(pve),
+        install_worker,
     ))
 }
 /// The default VPC /16 subnets are allocated from (NET-02).

@@ -13,6 +13,7 @@ hex = "0.4"
 minisign-verify = "0.3.2"
 nephos-core = { workspace = true }
 nephos-ipam = { workspace = true }
+nephos-prov-addon = { workspace = true }
 nephos-prov-image = { workspace = true }
 nephos-store = { workspace = true }
 pve-client = { workspace = true }

@@ -97,6 +97,7 @@ pub struct Reconciler {
     queue: Queue,
     registry: Registry,
     image_import: Option<nephos_prov_image::import::ImportWorker>,
+    install: Option<nephos_prov_addon::agent_install::InstallWorker>,
     /// Pauses provider steps while Proxmox has no quorum (NFR-06).
     gate: Option<ClusterGate>,
     /// How long a claimed job is leased; renewed at a third of it while it runs.
@@ -116,6 +117,7 @@ impl Reconciler {
             queue,
             registry,
             image_import: None,
+            install: None,
             gate: None,
             lease: LEASE,
         }
@@ -136,6 +138,16 @@ impl Reconciler {
     #[must_use]
     pub fn with_gate(mut self, gate: ClusterGate) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// Installs the worker for add-on installs on running VMs.
+    #[must_use]
+    pub fn with_install_worker(
+        mut self,
+        worker: Option<nephos_prov_addon::agent_install::InstallWorker>,
+    ) -> Self {
+        self.install = worker;
         self
     }
 
@@ -208,6 +220,9 @@ impl Reconciler {
         if job.job_type == nephos_prov_image::import::JOB_TYPE {
             return self.run_image_import(&job, &worker).await.map(Some);
         }
+        if job.job_type == nephos_prov_addon::agent_install::JOB_TYPE {
+            return self.run_addon_install(&job, &worker).await.map(Some);
+        }
         let Some(resource_id) = job.resource_id else {
             let err = Error::ResourceNotFound(job.id.to_string());
             // The queue fails the job's operation too once the budget is spent.
@@ -245,6 +260,58 @@ impl Reconciler {
             }
         }
     }
+
+    /// Runs one add-on install job: installs pending add-ons on a running VM
+    /// through the guest agent. `Busy` from the per-VM lease means "retry
+    /// later", not a failure — the job is put back and runs again.
+    pub(super) async fn run_addon_install(
+        &self,
+        job: &Job,
+        worker: &WorkerId,
+    ) -> Result<ReconcileOutcome> {
+        let Some(vm_id) = addon_vm_id(&job.dedupe_key) else {
+            self.queue.complete(job.id, worker).await?;
+            return Ok(ReconcileOutcome::Current);
+        };
+        let Some(install) = &self.install else {
+            self.queue.complete(job.id, worker).await?;
+            return Ok(ReconcileOutcome::Current);
+        };
+        let result = self
+            .with_heartbeat(job, worker, async {
+                let _report = install.run(vm_id).await.map_err(Error::AddonInstall)?;
+                Ok(())
+            })
+            .await;
+        match result {
+            Ok(()) => {
+                self.queue.complete(job.id, worker).await?;
+                Ok(ReconcileOutcome::Current)
+            }
+            Err(Error::AddonInstall(nephos_prov_addon::agent_install::Error::Busy(_))) => {
+                // Busy is "retry later", not a failure: put the job back so it
+                // runs again once the lease is free.
+                let run_after = self.put_back(job.id, worker, RETRY_AFTER).await?;
+                Ok(ReconcileOutcome::Waiting { run_after })
+            }
+            Err(error) => {
+                self.put_back(job.id, worker, StdDuration::from_secs(60))
+                    .await?;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// How long to wait before retrying a Busy add-on install job.
+const RETRY_AFTER: StdDuration = StdDuration::from_secs(10);
+
+/// Extracts the VM id from an add-on install dedupe key (`vm_addon_install:{uuid}`).
+fn addon_vm_id(key: &str) -> Option<Uuid> {
+    let (kind, id) = key.split_once(':')?;
+    (kind == nephos_prov_addon::agent_install::JOB_TYPE)
+        .then_some(())
+        .and_then(|()| Uuid::parse_str(id).ok())
 }
 
 pub use sql::{request_delete, request_reconcile};
