@@ -25,7 +25,7 @@ pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, s
               (reason = 'saved_vm' and template_vmid is not null and test_result in ('pending', 'failed'))
               or (test_result = 'pending' and ((catalog_copy is not null and template_vmid is not null)
                    or import_test_vmid is not null
-                   or (import_download_node is not null and nas_volid is null))))))",
+                   or (import_download_node is not null and nas_volid is null)))))",
     )
     .bind(build)
     .fetch_one(conn)
