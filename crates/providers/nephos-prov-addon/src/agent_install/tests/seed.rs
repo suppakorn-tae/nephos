@@ -69,8 +69,8 @@ pub(super) async fn seed(pool: &PgPool, power: &str, plan: &[Planned]) -> (Uuid,
         .await
         .expect("insert add-on");
         sqlx::query(
-            "insert into vm_addons (vm_id, addon_id, version, tag, install_order, install_scripts)
-             values ($1, $2, $3, 'stable', $4, $5)",
+            "insert into vm_addons (vm_id, addon_id, version, tag, install_order, install_scripts, delivery)
+             values ($1, $2, $3, 'stable', $4, $5, 'agent')",
         )
         .bind(vm)
         .bind(id)
@@ -184,6 +184,8 @@ type Answers = VecDeque<Result<GuestOutput, GuestError>>;
 #[derive(Default)]
 pub(super) struct ScriptedGuest {
     pub calls: Mutex<Vec<Vec<String>>>,
+    /// The `resume` PID of each call, in call order.
+    pub resumes: Mutex<Vec<Option<u64>>>,
     /// Answers by script text: first match wins; no match is a success.
     pub rules: Mutex<Vec<(String, Answers)>>,
     pub gate: Option<std::sync::Arc<Notify>>,
@@ -220,8 +222,14 @@ pub(super) fn exit(code: i32, stderr: &str) -> Result<GuestOutput, GuestError> {
 }
 
 impl Guest for ScriptedGuest {
-    async fn run(&self, command: Vec<String>, _: Duration) -> Result<GuestOutput, GuestError> {
+    async fn run(
+        &self,
+        command: Vec<String>,
+        _: Duration,
+        resume: Option<u64>,
+    ) -> Result<GuestOutput, GuestError> {
         let script = command.last().cloned().unwrap_or_default();
+        self.resumes.lock().expect("resumes").push(resume);
         self.calls.lock().expect("calls").push(command);
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(now, Ordering::SeqCst);

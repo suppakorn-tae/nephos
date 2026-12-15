@@ -7,7 +7,11 @@
 //! `installing` by a crashed run is stale and the next run starts it again.
 //! A failed add-on rolls nothing back and its dependents are not started. A
 //! command that did not finish (timeout, lost agent) stops the whole run,
-//! because it may still be running in the guest.
+//! because it may still be running in the guest; its agent PID is stored, so
+//! the retry waits on that command instead of starting it again.
+//!
+//! Add-ons planned at VM create (`delivery = 'cloud_init'`) were installed by
+//! cloud-init at first boot. They are only verified here, never installed again.
 
 mod guest;
 mod store;
@@ -195,23 +199,46 @@ async fn install_one(
 ) -> Result<(Outcome, Option<String>), Error> {
     store::mark_running(pool, vm_id, row.addon_id).await?;
     info!(%vm_id, addon = %row.name, version = %row.version, "installing add-on");
-    let stages = [
-        ("install", Some(&row.scripts.0.install)),
-        ("verify", row.scripts.0.verify.as_ref()),
-    ];
-    for (stage, script) in stages {
+    // Cloud-init already ran an add-on planned at create. Running its install
+    // script again could repeat side effects, so only its verify script runs.
+    let cloud_init = row.delivery == "cloud_init";
+    let verify = row.scripts.0.verify.as_ref();
+    if cloud_init && verify.is_none() {
+        let error = "delivered by cloud-init and has no verify script to confirm it".to_owned();
+        store::mark_failed(pool, vm_id, row.addon_id, None, &error, None).await?;
+        return Ok((
+            Outcome::Failed {
+                exit_code: None,
+                error,
+            },
+            None,
+        ));
+    }
+    // A saved `verify` stage means install already exited 0 on an earlier run.
+    let install = (!cloud_init && row.agent_stage.as_deref() != Some("verify"))
+        .then_some(&row.scripts.0.install);
+    for (stage, script) in [("install", install), ("verify", verify)] {
         let Some(script) = script else { continue };
         let command = command(&row.run_as, &row.version, script);
-        let (exit_code, error, abort) = match guest.run(command, options.script_timeout).await {
+        let resume = row
+            .agent_pid
+            .filter(|_| row.agent_stage.as_deref() == Some(stage))
+            .and_then(|pid| u64::try_from(pid).ok());
+        let run = guest.run(command, options.script_timeout, resume).await;
+        let (exit_code, error, abort, saved) = match run {
             Ok(output) if output.success() => continue,
-            Ok(output) => (output.exit_code, describe(stage, &output), None),
+            Ok(output) => (output.exit_code, describe(stage, &output), None, None),
             Err(error) => {
                 let message = format!("{stage}: {error}");
-                (None, message.clone(), Some(message))
+                let saved = error
+                    .pid()
+                    .and_then(|pid| i64::try_from(pid).ok())
+                    .map(|pid| (pid, stage));
+                (None, message.clone(), Some(message), saved)
             }
         };
         warn!(%vm_id, addon = %row.name, stage, ?exit_code, "add-on failed");
-        store::mark_failed(pool, vm_id, row.addon_id, exit_code, &error).await?;
+        store::mark_failed(pool, vm_id, row.addon_id, exit_code, &error, saved).await?;
         return Ok((Outcome::Failed { exit_code, error }, abort));
     }
     store::mark_installed(pool, vm_id, row.addon_id).await?;

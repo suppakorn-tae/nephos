@@ -28,27 +28,45 @@ impl GuestOutput {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GuestError {
     /// The guest agent is not configured, not running, or stopped answering.
-    #[error("guest agent unavailable: {0}")]
-    Unavailable(String),
+    #[error("guest agent unavailable: {message}")]
+    Unavailable {
+        message: String,
+        /// The agent PID when the command had already started.
+        pid: Option<u64>,
+    },
     /// The command was still running when the time limit passed.
-    #[error("timed out after {0} s")]
-    Timeout(u64),
+    #[error("timed out after {secs} s")]
+    Timeout { secs: u64, pid: u64 },
     /// The command was still running after the poll budget.
-    #[error("did not exit after {0} polls")]
-    NeverExits(u32),
+    #[error("did not exit after {polls} polls")]
+    NeverExits { polls: u32, pid: u64 },
     /// Any other client error, such as a guard refusal.
     #[error("{0}")]
     Other(String),
 }
 
+impl GuestError {
+    /// The agent PID of a command that started but did not finish: wait on it
+    /// again instead of starting the command a second time.
+    pub fn pid(&self) -> Option<u64> {
+        match self {
+            Self::Unavailable { pid, .. } => *pid,
+            Self::Timeout { pid, .. } | Self::NeverExits { pid, .. } => Some(*pid),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// Runs one command to completion inside one guest.
 pub trait Guest: Send + Sync {
     /// Run `command` (program plus arguments, no shell quoting) and wait up to
-    /// `timeout` for it to exit.
+    /// `timeout` for it to exit. With `resume` (the PID of an earlier command
+    /// that did not finish) it only waits on that command and starts nothing.
     fn run(
         &self,
         command: Vec<String>,
         timeout: Duration,
+        resume: Option<u64>,
     ) -> impl Future<Output = Result<GuestOutput, GuestError>> + Send;
 }
 
@@ -70,26 +88,33 @@ impl Guest for PveGuest<'_> {
         &self,
         command: Vec<String>,
         timeout: Duration,
+        resume: Option<u64>,
     ) -> Result<GuestOutput, GuestError> {
         let options = AgentRunOptions {
             timeout,
             ..AgentRunOptions::default()
         };
-        match self
-            .client
-            .agent_run(self.vmid, &AgentExec::new(command), &options)
-            .await
-        {
+        let result = match resume {
+            Some(pid) => self.client.agent_wait(self.vmid, pid, &options).await,
+            None => {
+                self.client
+                    .agent_run(self.vmid, &AgentExec::new(command), &options)
+                    .await
+            }
+        };
+        match result {
             Ok(outcome) => Ok(GuestOutput {
                 exit_code: outcome.exit_code,
                 signal: outcome.signal,
                 stderr: outcome.stderr,
             }),
-            Err(AgentRunError::Unavailable { message, .. }) => {
-                Err(GuestError::Unavailable(message))
+            Err(AgentRunError::Unavailable { message, pid, .. }) => {
+                Err(GuestError::Unavailable { message, pid })
             }
-            Err(AgentRunError::Timeout { secs, .. }) => Err(GuestError::Timeout(secs)),
-            Err(AgentRunError::NeverExits { polls, .. }) => Err(GuestError::NeverExits(polls)),
+            Err(AgentRunError::Timeout { secs, pid, .. }) => Err(GuestError::Timeout { secs, pid }),
+            Err(AgentRunError::NeverExits { polls, pid, .. }) => {
+                Err(GuestError::NeverExits { polls, pid })
+            }
             Err(AgentRunError::Pve(error)) => Err(GuestError::Other(error.to_string())),
         }
     }

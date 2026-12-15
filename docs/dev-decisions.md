@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-15 — Reconcile create-time add-on rows (#926)
+
+- **Origin marker.** Migration `0041_vm_addon_delivery.sql` (0041 was free on main at push time; the parked #907/#910 drafts must renumber) adds `vm_addons.delivery` (`cloud_init` default, or `agent`). Every existing row and every row `record_pending` writes is `cloud_init`: cloud-init ran its scripts at first boot but left the row `pending`.
+- **Verify-only.** `install_on_running_vm` never runs the install script of a `cloud_init` row. It runs the verify script only: pass marks the row `installed` (so dependents unblock and later runs skip it), fail marks it `failed` and the next run verifies again, still without installing. The verify scripts are read checks, so repeating them is safe. Fail-closed: a `cloud_init` row with no verify script cannot be confirmed and is marked `failed` ("no verify script"). To really reinstall such a row, an operator or a future reset action sets `delivery = 'agent'` explicitly. A future "add on a running VM" path inserts rows with `delivery = 'agent'`.
+- **Resume by PID.** Migration 0041 also adds `agent_pid` and `agent_stage` (`install` or `verify`), set together or both null. A `Timeout`, `NeverExits` or `Unavailable` that carries the guest PID stores them on the failed row. The next run waits on that PID with `agent_wait` (`Guest::run` takes `resume: Option<u64>`) instead of starting the script again; a stored `verify` stage also skips the install stage, which had already exited 0. Starting or finishing a stage clears both. If Proxmox no longer knows the PID (guest rebooted, agent restarted), the wait fails as a plain error, the PID is dropped and the next retry starts the stage again, since the process is gone.
+
 ## 2026-12-14 — Create-time add-on integration (#777)
 
 - The add-on provider validates exact version and tag selections against the enabled catalog and records them as pending within the VM create transaction. Validation refuses missing requirements and cycles. Replaying a selection preserves its observed status.
@@ -729,7 +735,8 @@ add-ons of one VM:
   agent call is guarded by `pve-client` (ISO-01/02).
 - **Not done here.** There is no API route or engine job that calls the
   installer yet, and the create-time path still leaves its rows `pending`
-  after cloud-init has run the scripts. Both belong to the panel issues (#781).
+  after cloud-init has run the scripts. The route/job belongs to the panel
+  issues (#781); the leftover rows are reconciled by #926.
 
 ## Admin add-on catalog UI (#782)
 
