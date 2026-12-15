@@ -1630,7 +1630,15 @@ export interface paths {
          */
         get: operations["list_vm_addons"];
         put?: never;
-        post?: never;
+        /**
+         * `POST /api/projects/{id}/vm/{vm}/addons` installs add-ons on a running
+         *     Virtual Machine through the QEMU guest agent. Project members only; the
+         *     new rows carry `delivery = 'agent'` and an engine job runs
+         *     `install_on_running_vm`. A repeated request while a job for the VM is
+         *     running reuses the per-VM lease: the job is already queued, so the answer
+         *     is 202 with that job's id, not an error.
+         */
+        post: operations["install_vm_addons"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3050,6 +3058,19 @@ export interface components {
             /** @description Direct HTTPS URL with a qcow2, raw, img or OVA extension, free of credentials, query and fragment. */
             url: string;
         };
+        /** @description The body of `POST /api/projects/{id}/vm/{vm}/addons`. */
+        InstallAddonsRequest: {
+            /** @description The add-ons to install. */
+            addons: components["schemas"]["VmAddonInstall"][];
+        };
+        /** @description The response body of `POST /api/projects/{id}/vm/{vm}/addons`. */
+        InstallAddonsView: {
+            /**
+             * Format: uuid
+             * @description The id of the queued add-on install job.
+             */
+            job_id: string;
+        };
         /** @description A pseudo-public IP pool with its current usage and allocatable capacity. */
         IpPoolView: {
             enabled: boolean;
@@ -4277,6 +4298,16 @@ export interface components {
             upstream: {
                 url: string;
             };
+        };
+        /** @description One add-on to install on a running Virtual Machine. */
+        VmAddonInstall: {
+            /**
+             * Format: uuid
+             * @description The add-on's catalog ID.
+             */
+            id: string;
+            /** @description An exact version from the cached list. Omit to use the cached default. */
+            version?: string | null;
         };
         /** @description An add-on requested when creating a project Virtual Machine. */
         VmAddonSelection: {
@@ -9850,6 +9881,71 @@ export interface operations {
             };
             /** @description Not a member, or no such Virtual Machine in the project */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    install_vm_addons: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InstallAddonsRequest"];
+            };
+        };
+        responses: {
+            /** @description Add-on install accepted; watch the job */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstallAddonsView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The Virtual Machine is not running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The add-on selection is refused */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

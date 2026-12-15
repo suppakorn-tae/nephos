@@ -9,7 +9,8 @@ use utoipa::OpenApi;
         addons::list_addons,
         addons::create_addon,
         addons::edit_addon,
-        crate::resources::vm_addons::list_vm_addons
+        crate::resources::vm_addons::list_vm_addons,
+        crate::resources::vm_addons::install_vm_addons
     ),
     components(schemas(
         addons::AddonView,
@@ -17,6 +18,8 @@ use utoipa::OpenApi;
         addons::CreateAddon,
         addons::EditAddon,
         crate::resources::vm_addons::VmAddonView,
+        crate::resources::vm_addons::InstallAddonsView,
+        crate::resources::vm_addons::VmAddonInstall,
         nephos_core::addon::Manifest,
         nephos_core::addon::Require,
         nephos_core::addon::Scripts,
