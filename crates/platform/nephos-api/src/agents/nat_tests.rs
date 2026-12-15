@@ -272,9 +272,15 @@ async fn a_conflict_free_report_publishes_the_pair_and_the_vip() {
         .as_array()
         .expect("instances array");
     assert_eq!(instances.len(), 1, "{config}");
+    // `nat-` plus the id's UUIDv7 random tail (bytes 12..16 as eight hex
+    // digits), `docs/dev-decisions.md`.
+    let pool_tail = world.pool.as_bytes();
     assert_eq!(
         instances[0]["name"],
-        format!("nat-{}", &world.pool.simple().to_string()[..8])
+        format!(
+            "nat-{:02x}{:02x}{:02x}{:02x}",
+            pool_tail[12], pool_tail[13], pool_tail[14], pool_tail[15]
+        )
     );
     assert_eq!(instances[0]["interface"], "vmbr0.40");
     assert_eq!(instances[0]["virtual_addresses"], json!(["10.10.1.101"]));

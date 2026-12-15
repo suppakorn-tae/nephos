@@ -80,8 +80,9 @@ pub fn pairs(rows: &[AddressRow]) -> Result<Vec<OneToOneNat>, Error> {
 /// publishable address (NET-12): the pool's uplink carries the pool's
 /// pseudo-public addresses and the VRRP master holds them, so the pair
 /// policy follows the VIP. Both exit nodes derive the same instances, names
-/// and ids from the pool id; only the priority differs, derived from the
-/// host's `exit_priority` (lower exit priority, higher VRRP priority).
+/// and ids from the pool id's UUIDv7 random tail (not its timestamp, which
+/// nearby pools share); only the priority differs, derived from the host's
+/// `exit_priority` (lower exit priority, higher VRRP priority).
 pub fn instances(
     rows: &[AddressRow],
     exit_priority: i16,
@@ -186,14 +187,22 @@ fn routable_subnets(row: &AddressRow, private: Ipv4Addr) -> Result<Vec<Ipv4Addr>
 
 /// The keepalived instance name of one pool: stable across hosts because it
 /// comes from the pool id alone (IP-01, NET-12).
+///
+/// The suffix is the last four bytes of the id — the random tail of a UUIDv7
+/// (RFC 9562 puts the 48-bit millisecond timestamp in bytes 0..6 and the
+/// randomness in bytes 8..16). Reading the tail instead of the leading bytes
+/// keeps pools created close together apart: their timestamps, not their
+/// tails, are what look alike.
 fn instance_name(pool_id: Uuid) -> String {
-    let simple = pool_id.simple().to_string();
-    format!("nat-{}", &simple[..8])
+    let bytes = pool_id.as_bytes();
+    let tail = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    format!("nat-{tail:08x}")
 }
 
-/// The VRRP id of one pool: deterministic from the pool id, in 1..=255.
+/// The VRRP id of one pool: deterministic from the pool id's random tail, in
+/// 1..=255.
 fn vrrp_id(pool_id: Uuid) -> u8 {
-    // The byte is 0..=255, so `byte % 255` is 0..=254 and the sum stays in
-    // 1..=255 without overflowing u8.
-    1 + (pool_id.as_bytes()[0] % 255)
+    let bytes = pool_id.as_bytes();
+    // `% 255` is 0..=254, so the sum stays in 1..=255 without overflowing u8.
+    1 + (u16::from_be_bytes([bytes[8], bytes[9]]) % 255) as u8
 }
