@@ -2,16 +2,19 @@
 //! guard (ISO-01/02): the VMID range first, then a fresh read of pool
 //! membership and tags, and only then the real request.
 
+#[path = "snapshot/recovery.rs"]
+mod recovery;
+#[path = "snapshot/recovery_disk.rs"]
+mod recovery_disk;
 mod transport;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, redirect};
+use reqwest::Method;
 use serde_json::Value;
 
-use crate::config::{Config, TlsTrust, parse_fingerprint, pinned_tls_config};
+use crate::config::Config;
 use crate::error::{Error, GuardViolation, Result};
 use crate::guard::{Guard, parse_tags, valid_name, valid_tag};
 use crate::task::Upid;
@@ -66,50 +69,12 @@ pub struct CloneRequest {
 #[derive(Debug, Clone)]
 pub struct PveClient {
     http: reqwest::Client,
+    recovery_http: Option<reqwest::Client>,
     /// Base URL, token, TLS trust, guard rules and timings.
     pub(crate) config: Config,
 }
 
 impl PveClient {
-    /// Build a client. Nothing is sent yet.
-    pub fn new(config: Config) -> Result<Self> {
-        let mut auth = HeaderValue::from_str(&format!(
-            "PVEAPIToken={}={}",
-            config.token_id,
-            config.token_secret.expose()
-        ))
-        .map_err(|_| Error::Config("token contains invalid characters".into()))?;
-        auth.set_sensitive(true);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(AUTHORIZATION, auth);
-
-        let mut builder = reqwest::Client::builder()
-            .default_headers(headers)
-            .timeout(config.request_timeout)
-            .user_agent("nephos-pve-client")
-            // never send the token to another host
-            .redirect(redirect::Policy::none())
-            // never route the token through a proxy from the environment
-            .no_proxy();
-        match &config.trust {
-            TlsTrust::System => {}
-            TlsTrust::CaPem(pem) => {
-                let certs = reqwest::Certificate::from_pem_bundle(pem)
-                    .map_err(|e| Error::Config(format!("CA certificate: {e}")))?;
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-            TlsTrust::Fingerprint(fp) => {
-                builder = builder.use_preconfigured_tls(pinned_tls_config(parse_fingerprint(fp)?)?);
-            }
-        }
-        Ok(Self {
-            http: builder.build()?,
-            config,
-        })
-    }
-
     /// The guard rules in force.
     pub fn guard(&self) -> &Guard {
         &self.config.guard

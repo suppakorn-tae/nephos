@@ -17,6 +17,8 @@ struct TestCheckpoint {
     submission_settled: bool,
     distro: String,
     active: bool,
+    node: Option<String>,
+    storage: Option<String>,
 }
 
 pub(super) async fn resume_test_boot(
@@ -28,7 +30,8 @@ pub(super) async fn resume_test_boot(
     let checkpoint = sqlx::query_as::<_, TestCheckpoint>(
         "select b.import_test_vmid as vmid, b.template_vmid as template,
                 b.import_test_started_at < now() - interval '2 minutes' as submission_settled,
-                r.distro, p.deleting_at is null as active
+                r.distro, p.deleting_at is null as active,
+                b.import_download_node as node, b.import_download_storage as storage
          from image_builds b join image_releases r on r.id = b.release_id
          join projects p on p.id = r.project_id
          where b.id = $1 and b.import_test_started_at is not null and b.test_result = 'pending'",
@@ -42,6 +45,8 @@ pub(super) async fn resume_test_boot(
         submission_settled,
         distro,
         active,
+        node,
+        storage,
     }) = checkpoint
     else {
         return Ok(false);
@@ -57,6 +62,7 @@ pub(super) async fn resume_test_boot(
             name: test_vm_name(build, target),
             distro,
         };
+        let place = (node.as_deref(), storage.as_deref());
         match vms.recover_clone(template, target, &req.name).await {
             Ok(true) if active => {
                 let outcome = TestBoot::run_clone(vms, config, &req).await?;
@@ -65,12 +71,92 @@ pub(super) async fn resume_test_boot(
             }
             Ok(true) => TestBoot::cleanup(vms, config, &req).await?,
             Ok(false) if !submission_settled => return Err(Error::CleanupPending),
-            Ok(false) | Err(PveError::Guard(pve_client::GuardViolation::NotOwned { .. })) => {}
+            Ok(false) => {}
+            Err(error @ PveError::Locked { .. }) if matches!(&error, PveError::Locked { lock, .. } if lock == "clone") =>
+            {
+                if !submission_settled
+                    || !reclaim_stranded(pool, vms, config, build, place, &req).await?
+                {
+                    return Err(testboot::Error::from(error).into());
+                }
+                return Ok(true);
+            }
+            Err(PveError::Guard(pve_client::GuardViolation::NotOwned { .. })) => {
+                if !submission_settled {
+                    return Err(Error::CleanupPending);
+                }
+                if reclaim_stranded(pool, vms, config, build, place, &req).await? {
+                    return Ok(true);
+                }
+            }
             Err(error) => return Err(testboot::Error::from(error).into()),
         }
+        reap_disks(vms, config, place, target).await?;
         finish_test(pool, build, vmid, TestResult::Failed, None).await?;
     }
     Err(Error::InterruptedTestBoot)
+}
+
+async fn reclaim_stranded(
+    pool: &PgPool,
+    vms: &dyn VmOps,
+    config: &TestBootConfig,
+    build: Uuid,
+    place: (Option<&str>, Option<&str>),
+    req: &TestBootRequest,
+) -> Result<bool, Error> {
+    let vmid = i32::try_from(req.vmid).map_err(|_| testboot::Error::BadVmid(-1))?;
+    let mut tx = pool.begin().await?;
+    let reserved: Option<bool> = sqlx::query_scalar(
+        "select true from image_builds b join vmids v on v.vmid = b.import_test_vmid
+         where b.id = $1 and b.import_test_vmid = $2 and b.template_vmid = $3
+           and b.test_result = 'pending' and v.purpose = 'vm'
+         for update of b, v",
+    )
+    .bind(build)
+    .bind(vmid)
+    .bind(i32::try_from(req.template_vmid).map_err(|_| testboot::Error::BadVmid(vmid))?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if reserved != Some(true) {
+        return Err(Error::CleanupPending);
+    }
+    let reclaimed = vms
+        .reclaim_stranded_clone(req, config.task_timeout)
+        .await
+        .map_err(testboot::Error::from)?;
+    if reclaimed {
+        reap_disks(vms, config, place, req.vmid).await?;
+        finish_test_in(&mut tx, build, vmid, TestResult::Failed, None).await?;
+    }
+    tx.commit().await?;
+    Ok(reclaimed)
+}
+
+/// Free every disk the reserved VMID still holds on the checkpointed node and storage.
+/// A reservation is released only once none is left, even when the guest is already gone.
+async fn reap_disks(
+    vms: &dyn VmOps,
+    config: &TestBootConfig,
+    (node, storage): (Option<&str>, Option<&str>),
+    vmid: u32,
+) -> Result<(), Error> {
+    let (Some(node), Some(storage)) = (node, storage) else {
+        return Err(Error::CleanupPending);
+    };
+    for _ in 0..8 {
+        let Some(task) = vms
+            .free_clone_disk(node, storage, vmid)
+            .await
+            .map_err(testboot::Error::from)?
+        else {
+            return Ok(());
+        };
+        vms.wait_task(&task, config.task_timeout)
+            .await
+            .map_err(testboot::Error::from)?;
+    }
+    Err(Error::CleanupPending)
 }
 
 pub(super) async fn test_template(
@@ -170,6 +256,18 @@ async fn finish_test(
     packages: Option<Value>,
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
+    finish_test_in(&mut tx, build, vmid, label, packages).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn finish_test_in(
+    conn: &mut PgConnection,
+    build: Uuid,
+    vmid: i32,
+    label: TestResult,
+    packages: Option<Value>,
+) -> Result<(), Error> {
     let result = sqlx::query(
         "update image_builds set test_result = $3, tested_at = now(),
                 packages = $4, import_test_vmid = null
@@ -179,11 +277,10 @@ async fn finish_test(
     .bind(vmid)
     .bind(label)
     .bind(packages)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if result.rows_affected() == 1 {
-        release_vmid_in(&mut tx, vmid).await?;
+        release_vmid_in(conn, vmid).await?;
     }
-    tx.commit().await?;
     Ok(())
 }

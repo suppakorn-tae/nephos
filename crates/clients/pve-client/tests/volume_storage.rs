@@ -260,6 +260,7 @@ async fn refuses_unverified_owner_and_shared_storage_without_mutation() {
 async fn snapshot_clone_cleanup_cannot_free_a_disk_referenced_on_another_node() {
     let f = storage().await;
     existing(&f);
+    f.on("GET", "/nodes/node-1/tasks", json!([]));
     f.on(
         "GET",
         RESOURCES,
@@ -271,7 +272,7 @@ async fn snapshot_clone_cleanup_cannot_free_a_disk_referenced_on_another_node() 
         json!({"scsi0":VOLID}),
     );
     let error = f
-        .client()
+        .recovery_client()
         .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
         .await
         .unwrap_err();
@@ -279,4 +280,87 @@ async fn snapshot_clone_cleanup_cannot_free_a_disk_referenced_on_another_node() 
         matches!(error, Error::Guard(ref guard) if guard.to_string().contains("references the disk"))
     );
     assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn orphaned_snapshot_disk_is_reaped_with_the_recovery_token() {
+    let f = storage().await;
+    existing(&f);
+    f.on("GET", "/nodes/node-1/tasks", json!([]));
+    f.on("DELETE", &format!("{CONTENT}/{VOLID}"), json!(UPID));
+    assert!(matches!(
+        f.client()
+            .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+            .await,
+        Err(Error::RecoveryUnavailable { vmid: 10001, .. })
+    ));
+    let client = f.recovery_client();
+    assert!(
+        client
+            .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    f.on("GET", CONTENT, json!([]));
+    assert!(
+        client
+            .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].auth,
+        "PVEAPIToken=recovery@pve!cleanup=recovery-secret"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_delete_reply_waits_for_the_exact_disk_task() {
+    const TASKS: &str = "/nodes/node-1/tasks?source=active&typefilter=imgdel&limit=100";
+    let task = |storage: &str, user: &str| {
+        format!("UPID:node-1:0003A2F3:00F4B5C2:6750A1B3:imgdel:10001@{storage}:{user}:")
+    };
+    let f = storage().await;
+    existing(&f);
+    f.on("GET", "/nodes/node-1/tasks", json!([]));
+    f.on("GET", TASKS, json!([]));
+    f.on_status("DELETE", &format!("{CONTENT}/{VOLID}"), 500, json!({}));
+    let client = f.recovery_client();
+    assert!(
+        client
+            .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.mutations().len(), 1);
+
+    // The task runs under `<vmid>@<storage>`, so the bare VMID filter never lists it.
+    let running = task("local-lvm", "recovery@pve!cleanup");
+    f.on("GET", TASKS, json!([{"upid": running}]));
+    let found = client
+        .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+        .await
+        .unwrap();
+    assert_eq!(found.unwrap().as_str(), running);
+    assert_eq!(f.mutations().len(), 1, "a second delete must not start");
+
+    // A task for another storage or credential is not ours to adopt or repeat.
+    for other in [
+        task("other", "recovery@pve!cleanup"),
+        task("local-lvm", "nephos@pve!panel"),
+    ] {
+        f.on("GET", TASKS, json!([{"upid": other}]));
+        let result = client
+            .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+            .await;
+        assert_eq!(
+            matches!(result, Err(Error::Locked { .. })),
+            other.contains("nephos@pve"),
+            "{other}"
+        );
+    }
 }

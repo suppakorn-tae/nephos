@@ -68,6 +68,9 @@ impl VmOps for PveOps {
                         lock: "active task".into(),
                     });
                 }
+                if let Some(lock) = vm.config_str("lock") {
+                    return Err(PveError::Locked { vmid, lock });
+                }
                 Ok(true)
             }
             None if self.client.vmid_occupancy(vmid).await? == VmidOccupancy::Free => Ok(false),
@@ -78,6 +81,56 @@ impl VmOps for PveOps {
             }
             .into()),
         }
+    }
+
+    async fn reclaim_stranded_clone(
+        &self,
+        req: &TestBootRequest,
+        timeout: Duration,
+    ) -> OpsResult<bool> {
+        let source = self
+            .client
+            .find_vm(req.template_vmid)
+            .await?
+            .ok_or_else(|| PveError::Config("cannot locate the test clone's template".into()))?;
+        self.client
+            .reclaim_clone(
+                &source.node,
+                req.template_vmid,
+                req.vmid,
+                &req.name,
+                timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                PveError::Guard(_) => PveError::RecoveryBlocked {
+                    node: source.node,
+                    vmid: req.vmid,
+                    reason: "the stranded guest does not match the build's reservation",
+                },
+                error => error,
+            })?;
+        Ok(true)
+    }
+
+    async fn free_clone_disk(
+        &self,
+        node: &str,
+        storage: &str,
+        vmid: u32,
+    ) -> OpsResult<Option<Upid>> {
+        let freed = self
+            .client
+            .free_snapshot_clone_disk(node, storage, vmid)
+            .await;
+        freed.map_err(|error| match error {
+            PveError::Guard(_) => PveError::RecoveryBlocked {
+                node: node.to_owned(),
+                vmid,
+                reason: "a disk at the reserved VMID is not verifiably this build's",
+            },
+            error => error,
+        })
     }
 
     async fn wait_task(&self, upid: &Upid, timeout: Duration) -> OpsResult<()> {

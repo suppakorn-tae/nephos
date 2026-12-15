@@ -1,5 +1,6 @@
 //! Project imports persist test-boot failures with the existing provider fakes.
 mod oversize;
+mod recovery;
 mod regressions;
 mod uploads;
 
@@ -16,8 +17,8 @@ async fn seed_project_build(pool: &PgPool, volume: Option<&str>) -> Uuid {
         "with p as (insert into projects (name) values ('images') returning id),
          r as (insert into image_releases (project_id, distro, release, display_name)
                select id, 'custom', 'custom-image', 'Custom image' from p returning id)
-         insert into image_builds (release_id, serial, reason, nas_volid, import_url)
-         select id, '1', 'manual', $1, 'https://example.com/image.qcow2' from r
+         insert into image_builds (release_id, serial, reason, nas_volid, import_url, import_download_node, import_download_storage)
+         select id, '1', 'manual', $1, 'https://example.com/image.qcow2', case when $1::text is not null then 'node-1' end, case when $1::text is not null then 'nas' end from r
          returning id",
     )
     .bind(volume)
@@ -764,7 +765,6 @@ async fn served_source(
         &origin,
     )
     .unwrap();
-    // Exercise the real HTTP reader without using an external origin.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     source.url = Url::parse(&format!(
         "http://{}/image.{extension}",

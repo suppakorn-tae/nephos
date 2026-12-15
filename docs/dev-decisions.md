@@ -744,3 +744,84 @@ add-ons of one VM:
 - **Order.** Picks are sent in the order chosen; the server resolves the dependency order.
 - **422.** A 422 while add-ons are picked renders on the add-on step (`role="alert"`) instead of a toast, because the response names no field. With no add-on picked, a 422 stays a toast. The error clears when the selection changes.
 - **Categories.** The group comes from `manifest.category`; entries without a manifest fall under "Other". If `GET /api/addons` fails, the step is hidden and create still works.
+
+## Recovery credential for stranded Proxmox clones (#911)
+
+Create a dedicated API token under Datacenter → Permissions → API Tokens with
+privilege separation enabled. Assign the service user and its token a role with
+`VM.Allocate` and `VM.Config.Disk` on the VM paths eligible for recovery, and
+`Datastore.AllocateSpace` plus `Datastore.Allocate` on the destination storage
+paths. `Datastore.Allocate` is what Proxmox checks on the storage content
+DELETE that removes an orphan image. Grant `Datastore.Audit` on those storage
+paths, `Sys.Audit` on `/` for quorum checks and on the participating nodes for
+active-task checks, propagated `VM.Audit` on `/vms` for the disk reference
+scan, and propagated `Pool.Audit` on `/pool`. The reference scan requires
+visibility of all VM and container configs, including guests outside the Nephos
+pool, with no per-guest audit exclusions. Proxmox omits a guest's pool from the
+cluster inventory when the token lacks `Pool.Audit` on it, so recovery reads
+the token's own permissions first and refuses to treat a missing pool as
+"unpooled" unless `Pool.Audit` is granted and propagated on `/pool`. The
+primary token needs its existing task-audit permissions to poll snapshot disk
+cleanup tasks. Set `NEPHOS_PVE_RECOVERY_TOKEN_ID` and
+`NEPHOS_PVE_RECOVERY_TOKEN_SECRET` in the worker's secret environment and
+restart the worker. Only the worker reads them (`VmCtx::connect` uses
+`connect_pve_with_recovery`). The API-side readers (`connect_pve`: metrics,
+guest, adoption, snapshots, backups) ignore the variables, so an incomplete
+pair cannot break read-only calls; in the worker it fails client initialization,
+as does an invalid authorization header. Normal CRUD still uses the pool-scoped
+credential.
+
+Recovery requires the allocated VMID and destination node, a quiescent clone,
+the Nephos management tag, the exact build-specific name, and the inherited
+source ownership marker. The source must pass the normal pool guard. A clone
+interrupted before PVE assigned its pool may be reclaimed once pool visibility
+is verified. A guest in a different pool is refused. Snapshot guest recovery
+checks the stored restore identity in the clone description. Disk cleanup
+requires an empty guest VMID, matching storage and disk identity, and a
+cluster-wide current and pending disk reference scan.
+
+Proxmox indexes a disk delete task as `imgdel` under `<vmid>@<storage>`, so the
+`vmid` task filter never lists it. Before submitting a delete, recovery lists
+active `imgdel` tasks and adopts the one with the exact `<vmid>@<storage>` and
+the recovery token as its user. A lost DELETE reply therefore waits for the
+running task instead of starting a second one. An active task for the same disk
+under another user is reported as locked and retried later.
+
+A project image build never releases its test VMID while the guest or a disk
+is left. Whether the guest was reclaimed, was already absent on a retry, or
+never came into being, the worker verifies the reserved VMID on the build's
+checkpointed `import_download_node` and `import_download_storage`, reaps what
+it finds through the recovery token, waits for each task, and only then
+releases the VMID. A build with no checkpointed placement keeps its
+reservation.
+
+The scoped token cannot clear a stale `clone` or snapshot lock. Proxmox accepts
+`skiplock` on QEMU destroy only for the literal `root@pam` identity, and even a
+token issued to that account is a distinct identity. A lock is therefore an
+operator condition, not a retry loop: `OperatorLockRequired` carries the node,
+the VMID and the lock. A project import settles as failed and logs it with the
+build ID, node and VMID; the failed build is what the panel shows. A snapshot
+restore fails with the same text as its failure reason in the panel. In both
+cases the VMID reservation stays. The operator confirms the clone task has
+stopped, runs `qm unlock <vmid>` on the node as `root@pam`, removes the guest
+and its disks, and releases the retained reservation: for an import, clear
+`import_test_vmid` on the failed build and delete its `vmids` row in one
+transaction. Nothing re-checks a lock on its own. If the owner later grants a
+`root@pam` recovery credential, the condition becomes automatic without
+changing this contract.
+
+If recovery is unavailable, a project import settles as failed and the worker
+logs `RecoveryUnavailable` with the build ID, node, and VMID. The checkpoint
+and VMID stay reserved for an operator, who verifies the guest and disks are
+gone before releasing them as above. `RecoveryBlocked` is kept for a guest or
+disk that does not match the build's reservation.
+
+Scope of #911. This change ships the credential, the guarded guest and disk
+recovery API, and its use by the project image import test clone and the
+snapshot-restore worker. The save-as-image and catalog-copy workers are not on
+`main`: they are in parked PRs #907 and #910. Their cleanup paths must call
+`reclaim_clone` and `free_snapshot_clone_disk` (and settle into the operator
+conditions above) before those PRs merge; this PR does not claim them. The
+change also touches the stored-connection constructor, the client transport and
+error definitions, and the import test-boot and snapshot-restore workers, so
+its Touches list is wider than the issue's.

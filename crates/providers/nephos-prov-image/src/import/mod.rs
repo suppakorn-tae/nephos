@@ -213,7 +213,14 @@ impl ImportWorker {
                 }
                 settle_error(&mut tx, build, error).await?;
             }
-        } else if !mark_failed(&mut tx, build).await? {
+        } else if !mark_failed(&mut tx, build).await?
+            && sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from image_builds where id = $1 and test_result = 'pending')",
+            )
+            .bind(build)
+            .fetch_one(&mut *tx)
+            .await?
+        {
             return Err(Error::CleanupPending);
         }
         tx.commit().await?;
@@ -319,6 +326,21 @@ async fn settle_error(conn: &mut PgConnection, build: Uuid, error: Error) -> Res
         ))
         | Error::TestBoot(BootError::Pve(PveError::ReadOnly | PveError::QuorumUnavailable(_))) => {
             return Err(Error::ReadOnly);
+        }
+        Error::TestBoot(BootError::Pve(
+            ref recovery @ (PveError::RecoveryUnavailable { .. }
+            | PveError::RecoveryBlocked { .. }
+            | PveError::OperatorLockRequired { .. }),
+        )) => {
+            sqlx::query(
+                "update image_builds set test_result = 'failed', tested_at = now()
+                 where id = $1 and test_result = 'pending' and import_test_vmid is not null",
+            )
+            .bind(build)
+            .execute(&mut *conn)
+            .await?;
+            tracing::warn!(build_id = %build, reason = %recovery, "project image recovery requires operator action");
+            return Ok(());
         }
         Error::Sql(_)
         | Error::TestVmid(_)

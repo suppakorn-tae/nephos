@@ -110,6 +110,14 @@ impl Fake {
         PveClient::new(cfg).unwrap()
     }
 
+    pub fn recovery_client(&self) -> PveClient {
+        let cfg = Config::new(&self.url, "nephos@pve!panel", SECRET)
+            .unwrap()
+            .with_recovery_token("recovery@pve!cleanup", "recovery-secret")
+            .unwrap();
+        PveClient::new(cfg).unwrap()
+    }
+
     /// Answer `method path` with `data` wrapped like Proxmox does.
     pub fn on(&self, method: &str, path: &str, data: Value) -> &Self {
         self.on_status(method, path, 200, json!({ "data": data }))

@@ -150,9 +150,20 @@ impl VmProvider {
                     guest.is_some(),
                 )
                 .await?;
-                if guest.is_some()
-                    && let Some(upid) = ctx.pve.delete_vm(guest_vmid).await?
-                {
+                let destroy = match (guest, &attempt) {
+                    (Some(guest), Some(attempt)) if guest.config.contains_key("lock") => {
+                        attempt.reclaim_guest(ctx, guest_vmid, id).await?
+                    }
+                    (Some(_), _) => ctx.pve.delete_vm(guest_vmid).await?,
+                    (None, Some(attempt))
+                        if ctx.pve.vmid_occupancy(guest_vmid).await?
+                            == pve_client::VmidOccupancy::Occupied =>
+                    {
+                        attempt.reclaim_guest(ctx, guest_vmid, id).await?
+                    }
+                    (None, _) => None,
+                };
+                if let Some(upid) = destroy {
                     if task_kind(upid.as_str()) != Some("qmdestroy") {
                         return Err(pve_client::Error::InvalidUpid(upid.to_string()).into());
                     }

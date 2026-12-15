@@ -10,6 +10,8 @@
 //! whether the ID is in use across the cluster.
 //! [`PveClient::list_adoption_candidates`] reads QEMU members of the configured
 //! pool that lack the management tag, regardless of their source VMID.
+//! [`PveClient::reclaim_clone`] uses a separate optional recovery token for a
+//! reserved clone with a verified source marker and no foreign pool membership.
 //!
 //! Steps are safe to retry (ARC-03): `start`, `stop`, `shutdown`, `delete`,
 //! `clone`, `create_vm`, `create_lxc`, `download_url` and `make_template` return `None`
