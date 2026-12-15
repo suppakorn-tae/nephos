@@ -12,6 +12,26 @@ vi.mock('next/navigation', () => ({
   useParams: () => ({ vmId: 'vm-1' }),
 }));
 
+// Mock the API module so the real openapi-fetch client (which needs a base URL)
+// is never instantiated in jsdom. The mock functions are accessed through the
+// first call result of the mocked createVmAddonsApi.
+vi.mock('./vm-addons-api', () => ({
+  createVmAddonsApi: vi.fn(() => ({
+    addons: vi.fn(async (_projectId: string, _vmId: string) => ({ data: [], error: null } as ApiResult<VmAddonView[]>)),
+    catalog: vi.fn(async () => ({ data: [], error: null } as ApiResult<AddonView[]>)),
+    install: vi.fn(async (_projectId: string, _vmId: string, _body: { addons: Array<{ id: string; version?: string | null }> }) => ({ data: { job_id: 'job-1' }, error: null } as ApiResult<{ job_id: string }>)),
+  })),
+}));
+
+import { createVmAddonsApi } from './vm-addons-api';
+
+// The mocked createVmAddonsApi is called at module scope of vm-addons.tsx
+// (const defaultApi = createVmAddonsApi()), so its first call result holds
+// the mock functions used by the component.
+const addonsMock = vi.mocked(createVmAddonsApi).mock.results[0]!.value.addons;
+const catalogMock = vi.mocked(createVmAddonsApi).mock.results[0]!.value.catalog;
+const installMock = vi.mocked(createVmAddonsApi).mock.results[0]!.value.install;
+
 vi.setConfig({ testTimeout: 20_000 });
 
 const addon = (over: Partial<VmAddonView> = {}): VmAddonView => ({
@@ -23,13 +43,10 @@ const addon = (over: Partial<VmAddonView> = {}): VmAddonView => ({
   ...over,
 });
 
-function setup(api: Partial<AddonsApi> = {}) {
-  const addonsMock = vi.fn(async (_projectId: string, _vmId: string) => ({ data: [], error: null } as ApiResult<VmAddonView[]>));
-  const catalogMock = vi.fn(async () => ({ data: [], error: null } as ApiResult<AddonView[]>));
-  const installMock = vi.fn(async (_projectId: string, _vmId: string, _body: { addons: Array<{ id: string; version?: string | null }> }) => ({ data: { job_id: 'job-1' }, error: null } as ApiResult<{ job_id: string }>));
-  if (api.addons) addonsMock.mockImplementation(api.addons);
-  if (api.catalog) catalogMock.mockImplementation(api.catalog);
-  if (api.install) installMock.mockImplementation(api.install);
+function setup(apiOverrides: Partial<AddonsApi> = {}) {
+  if (apiOverrides.addons) addonsMock.mockImplementation(apiOverrides.addons);
+  if (apiOverrides.catalog) catalogMock.mockImplementation(apiOverrides.catalog);
+  if (apiOverrides.install) installMock.mockImplementation(apiOverrides.install);
   const fullApi: AddonsApi = { addons: addonsMock, catalog: catalogMock, install: installMock };
   const view = render(
     <Providers>
@@ -121,8 +138,8 @@ describe('VmAddons', () => {
     expect(screen.getAllByText(/available$/)).toHaveLength(1);
   });
 
-  it('opens the install dialog and calls the API on install', async () => {
-    const { install: installMock, catalog: catalogMock } = setup({
+  it('opens the install dialog, posts the install, and refreshes the card', async () => {
+    setup({
       addons: async () => ({ data: [], error: null }),
       catalog: async () => ({ data: [catalogAddon], error: null }),
       install: async () => ({ data: { job_id: 'job-1' }, error: null }),
@@ -150,6 +167,9 @@ describe('VmAddons', () => {
         addons: [{ id: 'addon-1', version: '1.23.4' }],
       }),
     );
+
+    // After install, the card refreshes (addons is called again).
+    await waitFor(() => expect(addonsMock).toHaveBeenCalledTimes(2));
   });
 
   it('shows an error when the install fails', async () => {
