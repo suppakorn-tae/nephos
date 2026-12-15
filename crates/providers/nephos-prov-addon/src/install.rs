@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nephos_core::addon::{Manifest, ManifestError, Scripts, VersionSource};
 use semver::VersionReq;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgExecutor, PgPool, types::Json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// An add-on requested when creating a project Virtual Machine.
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VmAddonSelection {
     /// The add-on's catalog ID.
@@ -201,6 +201,50 @@ impl Plan {
             .execute(conn)
             .await?;
         }
+        Ok(())
+    }
+
+    /// Records a validated selection for agent delivery on a running VM.
+    /// Unlike `record_pending`, rows are inserted with `delivery = 'agent'`
+    /// and no replay check: the engine's per-VM lease serializes runs.
+    pub async fn record_agent_pending(
+        &self,
+        conn: &mut PgConnection,
+        vm_id: Uuid,
+    ) -> Result<(), Error> {
+        if self.installs().is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = self
+            .installs()
+            .iter()
+            .map(|i| i.selection.addon_id)
+            .collect();
+        let versions: Vec<_> = self
+            .installs()
+            .iter()
+            .map(|i| i.selection.version.as_str())
+            .collect();
+        let tags: Vec<_> = self
+            .installs()
+            .iter()
+            .map(|i| i.selection.tag.as_str())
+            .collect();
+        let scripts: Vec<_> = self.installs().iter().map(|i| Json(&i.scripts)).collect();
+        sqlx::query(
+            "INSERT INTO vm_addons
+                (vm_id, addon_id, version, tag, status, delivery, install_order, install_scripts)
+             SELECT $1, id, version, tag, 'pending'::addon_status, 'agent', ordinality, scripts
+             FROM unnest($2::uuid[], $3::text[], $4::text[], $5::jsonb[])
+                WITH ORDINALITY AS s(id, version, tag, scripts)",
+        )
+        .bind(vm_id)
+        .bind(ids)
+        .bind(versions)
+        .bind(tags)
+        .bind(scripts)
+        .execute(conn)
+        .await?;
         Ok(())
     }
 }

@@ -22,12 +22,46 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use nephos_core::addon::{Manifest, ManifestError};
+use pve_client::PveClient;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 pub use guest::{Guest, GuestError, GuestOutput, PveGuest};
 use sqlx::PgPool;
 use store::{Lease, Row};
+
+/// Job type and dedupe-key prefix for installing add-ons on a running VM.
+pub const JOB_TYPE: &str = "vm_addon_install";
+
+/// Dedupe key for one VM's add-on install job.
+pub fn job_key(vm_id: Uuid) -> String {
+    format!("{JOB_TYPE}:{vm_id}")
+}
+
+/// Runs `install_on_running_vm` for one VM, resolving its vmid from the
+/// database and running commands through the guarded Proxmox client.
+pub struct InstallWorker {
+    pool: PgPool,
+    pve: PveClient,
+}
+
+impl InstallWorker {
+    pub fn new(pool: PgPool, pve: PveClient) -> Self {
+        Self { pool, pve }
+    }
+
+    pub async fn run(&self, vm_id: Uuid) -> Result<Report, Error> {
+        let vmid: Option<i32> =
+            sqlx::query_scalar("select vmid from virtual_machines where id = $1")
+                .bind(vm_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let vmid = u32::try_from(vmid.ok_or(Error::UnknownVm(vm_id))?)
+            .map_err(|_| Error::UnknownVm(vm_id))?;
+        let guest = PveGuest::new(&self.pve, vmid);
+        install_on_running_vm(&self.pool, &guest, vm_id, &Options::default()).await
+    }
+}
 
 /// Longest stored stderr tail, in bytes.
 const TAIL_BYTES: usize = 2000;
