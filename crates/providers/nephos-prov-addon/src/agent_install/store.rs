@@ -76,6 +76,11 @@ pub(super) struct Row {
     pub(super) status: String,
     pub(super) scripts: Json<Scripts>,
     pub(super) run_as: String,
+    /// `cloud_init` (planned at create) or `agent`.
+    pub(super) delivery: String,
+    /// Agent PID and stage of a command that did not finish last time.
+    pub(super) agent_pid: Option<i64>,
+    pub(super) agent_stage: Option<String>,
 }
 
 pub(super) async fn load_plan(pool: &PgPool, vm_id: Uuid) -> Result<Vec<Row>, Error> {
@@ -86,7 +91,8 @@ pub(super) async fn load_plan(pool: &PgPool, vm_id: Uuid) -> Result<Vec<Row>, Er
                 v.install_scripts as scripts,
                 case when a.builtin and a.name in ('nodejs', 'python', 'rust')
                      then coalesce(m.addon_install_login_user, m.login_user)
-                     else 'root' end as run_as
+                     else 'root' end as run_as,
+                v.delivery, v.agent_pid, v.agent_stage
          from vm_addons v
          join addons a on a.id = v.addon_id
          join virtual_machines m on m.id = v.vm_id
@@ -103,7 +109,8 @@ pub(super) async fn mark_running(pool: &PgPool, vm_id: Uuid, addon_id: Uuid) -> 
     let done = sqlx::query(
         "update vm_addons
          set status = 'installing', started_at = now(), finished_at = null,
-             error = null, exit_code = null
+             error = null, exit_code = null,
+             agent_pid = null, agent_stage = null
          where vm_id = $1 and addon_id = $2 and status <> 'installed'",
     )
     .bind(vm_id)
@@ -121,7 +128,8 @@ pub(super) async fn mark_installed(
     addon_id: Uuid,
 ) -> Result<(), Error> {
     sqlx::query(
-        "update vm_addons set status = 'installed', finished_at = now()
+        "update vm_addons set status = 'installed', finished_at = now(),
+             agent_pid = null, agent_stage = null
          where vm_id = $1 and addon_id = $2 and status = 'installing'",
     )
     .bind(vm_id)
@@ -137,16 +145,20 @@ pub(super) async fn mark_failed(
     addon_id: Uuid,
     exit_code: Option<i32>,
     error: &str,
+    resume: Option<(i64, &str)>,
 ) -> Result<(), Error> {
     sqlx::query(
         "update vm_addons
-         set status = 'failed', finished_at = now(), exit_code = $3, error = $4
+         set status = 'failed', finished_at = now(), exit_code = $3, error = $4,
+             agent_pid = $5, agent_stage = $6
          where vm_id = $1 and addon_id = $2 and status = 'installing'",
     )
     .bind(vm_id)
     .bind(addon_id)
     .bind(exit_code)
     .bind(error)
+    .bind(resume.map(|(pid, _)| pid))
+    .bind(resume.map(|(_, stage)| stage))
     .execute(pool)
     .await?;
     Ok(())

@@ -1,6 +1,7 @@
 //! Mock-guest tests for installing add-ons on a running VM: order, status
 //! flow, retry, failure reporting, verify failures and the per-VM lease.
 
+mod reconcile;
 mod seed;
 
 use std::sync::Arc;
@@ -213,8 +214,11 @@ async fn a_stale_installing_row_is_started_again() {
 #[tokio::test]
 async fn a_command_that_did_not_finish_fails_the_add_on_and_stops_the_run() {
     for error in [
-        GuestError::Unavailable("QEMU guest agent is not running".into()),
-        GuestError::Timeout(1800),
+        GuestError::Unavailable {
+            message: "QEMU guest agent is not running".into(),
+            pid: None,
+        },
+        GuestError::Timeout { secs: 1800, pid: 7 },
     ] {
         let Some((_t, db)) = db().await else { return };
         let plan = [planned("a", &[]), planned("b", &[])];
