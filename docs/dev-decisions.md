@@ -736,3 +736,11 @@ add-ons of one VM:
 - **Test state is not in the API.** `AddonView` has no `tested_at`, so the UI cannot read whether a manifest passed its scratch test. The UI marks an add-on **Untested** (and disables Enable) from the moment this session creates it or replaces its manifest. For an add-on loaded from the API it cannot know, so Enable stays pressable and the API remains the authority: its 400 (no passed scratch test) is shown inline. The Untested mark is lost on reload.
 - **Admin list.** There is no `GET /api/admin/addons`; the table reads `GET /api/addons`, which returns disabled entries and full manifests to administrators. Category and source come from the manifest, so built-ins without a manifest show "Not shown" and "Built-in".
 - **Manifest edits.** The manifest is sent only when changed; a title or description edit never clears the tested state. The name (id) is fixed after creation and the icon is carried over unchanged.
+
+## Add-on picker on Create Virtual Machine (#780)
+
+- **Version values.** Tag buttons (any cached row whose tag differs from its version, such as `latest`, `LTS`, `stable`) and the exact-version list both send the exact cached version, since `spec.addons[].version` takes an exact version only. No pick omits `version`, so the catalog default applies; the summary shows that default as the resolved version.
+- **Requires.** `Require.addon` is an add-on `name`. A requirement is missing until an add-on with that name is picked. "Add all required" adds only the missing ones the catalog offers, in requirement order, and only when pressed. A requirement the catalog does not offer is named as unavailable; the API stays the authority (create is not blocked client-side).
+- **Order.** Picks are sent in the order chosen; the server resolves the dependency order.
+- **422.** A 422 while add-ons are picked renders on the add-on step (`role="alert"`) instead of a toast, because the response names no field. With no add-on picked, a 422 stays a toast. The error clears when the selection changes.
+- **Categories.** The group comes from `manifest.category`; entries without a manifest fall under "Other". If `GET /api/addons` fails, the step is hidden and create still works.

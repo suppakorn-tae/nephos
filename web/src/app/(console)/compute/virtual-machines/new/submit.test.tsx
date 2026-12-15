@@ -117,6 +117,7 @@ function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
     hosts: vi.fn(async () => ({ data: [], error: null })),
     devices: vi.fn(async () => ({ data: [], error: null })),
     savedKeys: vi.fn(async () => ({ data: [], error: null })),
+    addons: vi.fn(async () => ({ data: [], error: null })),
     generateKey: vi.fn(async () => ({ data: KEY, error: null })),
     create: vi.fn(async () => ({ data: { resourceId: 'vm-9', operationId: null }, error: null })),
     ...over,

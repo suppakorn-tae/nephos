@@ -30,9 +30,11 @@ export interface CreateVmErrors {
   name: string | null;
   password: string | null;
   keys: string | null;
+  /** The admission 422 for the picked add-ons, shown on the add-on step. */
+  addons: string | null;
 }
 
-export const NO_ERRORS: CreateVmErrors = { name: null, password: null, keys: null };
+export const NO_ERRORS: CreateVmErrors = { name: null, password: null, keys: null, addons: null };
 
 /** The pasted text as key lines: trimmed, empty lines dropped (KEY-01). */
 export function parsePastedKeys(text: string): string[] {
@@ -138,6 +140,7 @@ export function useCreateVm({
   async function submit() {
     if (submitting || !data || !form || !projectId) return;
     const found = validate(form);
+    // A new attempt starts with a clean add-on error; the API answers it again.
     setErrors(found);
     if (found.name !== null || found.password !== null || found.keys !== null) return;
 
@@ -156,6 +159,13 @@ export function useCreateVm({
     setSubmitting(false);
     if (result.error) {
       // The generated key dies with the failed attempt: it is never shown (KEY-02).
+      if (result.error.status === 422 && form.addons.length > 0) {
+        // Admission refusals for the add-ons render on the step, not as a toast;
+        // the form state survives for the retry.
+        const message = result.error.message;
+        setErrors((current) => ({ ...current, addons: message }));
+        return;
+      }
       toast.error('The Virtual Machine could not be created', result.error.message);
       if (result.error.status === 409) {
         setErrors((current) => ({ ...current, name: 'That name is taken in this project.' }));
