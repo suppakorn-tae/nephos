@@ -376,5 +376,10 @@ realm `4000`.
   golden tests for the mixed fixture, pair removal, and unchanged subnet-only
   output. [#732](https://github.com/suppakorn-tae/nephos/issues/732) owns the
   nested-lab proof of the routed packet path and failover once the pair policy
-  is implemented. Hairpin traffic from another VPC is covered by
-  [#730](https://github.com/suppakorn-tae/nephos/issues/730).
+  is implemented. Hairpin traffic from any VPC is rendered by
+  [#730](https://github.com/suppakorn-tae/nephos/issues/730): per pair and VPC,
+  a `zone` line (flow mark `0x40000000`, the target's zone), a `pre` DNAT line
+  and `guard` accepts that require the pair's realm; `post` source-translates
+  marked flows to the public address. The routing rules that carry hairpin
+  packets between VRFs are not part of that issue, so until they exist the
+  guard drops hairpin traffic. See `docs/dev-decisions.md`.
