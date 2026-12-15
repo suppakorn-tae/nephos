@@ -712,3 +712,9 @@ add-ons of one VM:
 - **Not done here.** There is no API route or engine job that calls the
   installer yet, and the create-time path still leaves its rows `pending`
   after cloud-init has run the scripts. Both belong to the panel issues (#781).
+
+## Admin add-on catalog UI (#782)
+
+- **Test state is not in the API.** `AddonView` has no `tested_at`, so the UI cannot read whether a manifest passed its scratch test. The UI marks an add-on **Untested** (and disables Enable) from the moment this session creates it or replaces its manifest. For an add-on loaded from the API it cannot know, so Enable stays pressable and the API remains the authority: its 400 (no passed scratch test) is shown inline. The Untested mark is lost on reload.
+- **Admin list.** There is no `GET /api/admin/addons`; the table reads `GET /api/addons`, which returns disabled entries and full manifests to administrators. Category and source come from the manifest, so built-ins without a manifest show "Not shown" and "Built-in".
+- **Manifest edits.** The manifest is sent only when changed; a title or description edit never clears the tested state. The name (id) is fixed after creation and the icon is carried over unchanged.
