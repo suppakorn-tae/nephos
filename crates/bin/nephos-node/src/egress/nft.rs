@@ -51,6 +51,10 @@ fn guarded_set() -> String {
 ///   guards.
 /// - Only 1:1 NAT flows use conntrack zones. Their guards require the
 ///   routing realm installed by the pair policy (#894).
+/// - Every pair also gets one reply-direction exception for its guest, last in
+///   the pair's guard block and ahead of the per-SNAT private-range drops, so
+///   the reply of a 1:1 NAT flow survives on the exit node that did not DNAT it
+///   (#941). No pair, no exception.
 /// - Hairpin (IP-07) is derived, not configured: every pair gets zone, DNAT,
 ///   input-guard and forward rules for every VPC the rules name (see
 ///   [`super::hairpin`]), and a source translation in `post`.
@@ -257,6 +261,22 @@ fn local_guard(pair: &Pair<'_>) -> String {
     )
 }
 
+/// The pair's forward rules, in order: the pool-side accepts and drops, the
+/// reply accept/drop pair that needs the zone the VIP owner assigned, the
+/// uplink restriction, and last the 1:1 NAT reply exception (#941).
+///
+/// The last rule is the exception the non-VIP exit node needs. Its replies to
+/// the pair's guest are `ct state established` — the exit node that owns the
+/// VIP DNAT'd the flow and put it in the zone, so on the *other* node the pair's
+/// own reply accept (which requires `ct status dnat`) can never fire, and the
+/// SYN-ACK would fall into the per-SNAT private-range drop below the pair rules
+/// (lab run 49650057147: 115 packets / 6900 bytes dropped there). Allowing
+/// `established,related` in the **reply** direction only re-admits the return
+/// leg of a flow conntrack already knows: a guest that starts a new connection
+/// into a guarded range still sends an original-direction packet, which no rule
+/// here accepts, so it stays dropped and the connection never opens. It is the
+/// last rule so every pair drop above still wins, and it renders only for a pair
+/// that exists — a config without one keeps the reference's text byte for byte.
 fn guard(pair: &Pair<'_>) -> String {
     let OneToOneNat {
         private_address,
@@ -282,6 +302,7 @@ fn guard(pair: &Pair<'_>) -> String {
         iifname {vrf:?} oifname {public_interface:?} ip saddr {private_address} ct zone {vrf_id} ct direction reply ct status dnat counter accept
         iifname {vrf:?} ip saddr {private_address} ct zone {vrf_id} ct direction reply ct status dnat counter drop
         iifname {vrf:?} ip saddr {private_address} oifname != {allowed} counter drop
+        ip saddr {private_address} ct state established,related ct direction reply counter accept
 "
     )
 }

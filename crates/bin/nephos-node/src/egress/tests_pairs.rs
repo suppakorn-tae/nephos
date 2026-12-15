@@ -88,6 +88,119 @@ fn mixed_batch_matches_golden_and_removal_restores_subnet_output() {
     );
 }
 
+/// The trimmed rules of the `guard` chain, without its header and brace.
+fn guard_chain(text: &str) -> Vec<&str> {
+    let header = "    chain guard {";
+    text.lines()
+        .skip_while(|line| *line != header)
+        .skip(1)
+        .map(str::trim)
+        .take_while(|line| *line != "}")
+        .collect()
+}
+
+/// The 1:1 NAT reply exception (#941): the reply of a mapped guest must survive
+/// on an exit node that never DNAT'd the flow, where the pair's own reply accept
+/// cannot fire because it requires `ct status dnat`. It sits last in the pair's
+/// block — every drop that must still win comes first — and ahead of the
+/// per-SNAT private-range drop that ate the SYN-ACKs in lab run 49650057147.
+#[test]
+fn the_mapped_guests_reply_is_accepted_on_a_node_that_never_dnat_ed_it() {
+    let subnet = snat(1001, "172.16.4.0", "vrf_labz", "vmbr0.40", "10.10.40.10");
+    let rules = [subnet, NatRule::OneToOne(pair())];
+    let rendered = render_nft(&rules, &FakeHost::new(discovery())).unwrap();
+    let guard = guard_chain(&rendered);
+    let exception =
+        "ip saddr 172.16.4.10 ct state established,related ct direction reply counter accept";
+    let index = guard
+        .iter()
+        .position(|line| *line == exception)
+        .expect("no 1:1 NAT reply exception in the guard chain");
+    // The per-SNAT private-range drop is what dropped the reply on node-2.
+    let drop = guard
+        .iter()
+        .position(|line| {
+            line.starts_with("ip saddr 172.16.4.0/24 ip daddr {") && line.ends_with("counter drop")
+        })
+        .expect("no per-SNAT private-range drop in the guard chain");
+    assert!(
+        index < drop,
+        "the exception must precede the private-range drop: {index} >= {drop}"
+    );
+    // The VIP owner's own path is unchanged: its realm-checked reply accept and
+    // every pair drop still come first, so they decide on that node.
+    for earlier in [
+        r#"iifname "vrf_labz" oifname "vmbr0.40" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat counter accept"#,
+        r#"iifname "vrf_labz" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat counter drop"#,
+        r#"iifname "vrf_labz" ip saddr 172.16.4.10 oifname != { "labv", "vmbr0.40", "vrf_labz", "vrfbr_labz" } counter drop"#,
+    ] {
+        let at = guard
+            .iter()
+            .position(|line| *line == earlier)
+            .unwrap_or_else(|| panic!("missing pair rule {earlier}"));
+        assert!(at < index, "{earlier} must stay ahead of the exception");
+    }
+}
+
+/// Fail-closed: the exception admits the return leg of a flow conntrack already
+/// knows, and nothing else. A new connection from the VPC into a guarded range —
+/// whether from the guest itself or from another host of its subnet — is still
+/// an original-direction packet that no rule accepts, so the private-range drop
+/// decides it.
+#[test]
+fn the_reply_exception_admits_replies_only() {
+    let subnet = snat(1001, "172.16.4.0", "vrf_labz", "vmbr0.40", "10.10.40.10");
+    let rules = [subnet, NatRule::OneToOne(pair())];
+    let text = render_nft(&rules, &FakeHost::new(discovery())).unwrap();
+    let guard = guard_chain(&text);
+    let exceptions: Vec<&&str> = guard
+        .iter()
+        .filter(|line| line.starts_with("ip saddr 172.16.4.10 "))
+        .filter(|line| line.ends_with("counter accept"))
+        .collect();
+    assert_eq!(exceptions.len(), 1, "{guard:?}");
+    let exception = exceptions[0];
+    // Replies and their related errors only — never a new flow, and only in the
+    // reply direction, so a guest cannot open anything from its own address.
+    assert!(exception.contains("ct state established,related"));
+    assert!(exception.contains("ct direction reply"));
+    assert!(!exception.contains("ct state new"));
+    assert!(!exception.contains("ct state any"));
+    // Scoped to the guest's own /32: another host of the same subnet — the one
+    // the per-SNAT drop guards — keeps no exception at all.
+    assert!(!text.contains("ip saddr 172.16.4.0/24 ct state established,related"));
+    assert!(!text.contains("ip saddr 172.16.4.11 ct state established,related"));
+    // And the block itself is still there, after the exception.
+    assert!(
+        guard
+            .iter()
+            .any(|line| line.starts_with("ip saddr 172.16.4.0/24 ip daddr {")
+                && line.ends_with("counter drop"))
+    );
+}
+
+/// No pair, no exception: a subnet-only config keeps `docs/egress-reference.md`'s
+/// guard byte for byte, so the run that proved it still describes this text.
+#[test]
+fn a_config_without_a_pair_keeps_the_reference_guard_unchanged() {
+    let subnet = snat(1001, "172.16.4.0", "vrf_labz", "vmbr1.98", "198.51.100.10");
+    let rendered = render_subnets(&[subnet]);
+    let (destroy, table) = rendered.split_once('\n').expect("rendered text");
+    assert_eq!(destroy, "destroy table inet nephos");
+    assert_eq!(
+        table,
+        include_str!("fixtures/one_subnet.nft"),
+        "a config without a pair must stay byte-identical"
+    );
+    assert!(!table.contains("ct state established,related"));
+    // The exception needs a pair, not a subnet: one pair and no subnet SNAT
+    // still renders it, for that pair's guest only.
+    let paired = render_nft(&[NatRule::OneToOne(pair())], &FakeHost::new(discovery())).unwrap();
+    assert!(paired.contains(
+        "ip saddr 172.16.4.10 ct state established,related ct direction reply counter accept"
+    ));
+}
+
 #[test]
 fn pair_only_rules_are_sorted_and_share_one_vrf_lookup() {
     let first = pair();

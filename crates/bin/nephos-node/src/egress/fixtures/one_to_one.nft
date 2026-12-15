@@ -34,6 +34,7 @@ table inet nephos {
         iifname "vrf_labz" oifname "vmbr0.40" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat counter accept
         iifname "vrf_labz" ip saddr 172.16.4.10 ct zone 4000 ct direction reply ct status dnat counter drop
         iifname "vrf_labz" ip saddr 172.16.4.10 oifname != { "labv", "vmbr0.40", "vrf_labz", "vrfbr_labz" } counter drop
+        ip saddr 172.16.4.10 ct state established,related ct direction reply counter accept
         ip daddr 172.16.4.0/24 accept
         iifname "vrf_labz" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
         ip saddr 172.16.4.0/24 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
