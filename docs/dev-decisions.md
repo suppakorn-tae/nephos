@@ -571,6 +571,24 @@ nothing newer appeared in the feed was unsound in both directions: an index
 truncated to 22.9.0 deleted the cached 22.10.0 and 23.0.0 rows and rolled the
 aliases back, while a genuinely complete index that withdrew 22.10.0 but still
 offered 23.0.0 failed every refresh with AliasRollback.
+
+## Add-on newer-version notes (#779)
+
+`nephos_prov_addon::newer_version(db, addon_id, &installed)` is a pure comparison
+over the cached `addon_versions` rows, with no HTTP. The target is the `latest`
+alias, else the highest exact cached version. Prereleases and rows that are not
+semver are ignored. The note is set only when the target is strictly greater than
+the installed version, so an installed version equal to or newer than the cache,
+an unknown add-on and an empty cache all give `None`, not an error.
+
+main had no read of a VM's add-ons, so the smallest additive read was added:
+`GET /api/projects/{id}/vm/{vm}/addons` (new `resources::vm_addons` module, documented in
+`openapi/addons.rs`, route in `resources`) lists id, name, pinned version, status and `newer_version`
+(always present, `null` when there is no note). It is a separate route and does
+not change the generic resource detail or any write path. Access matches the other
+VM sub-reads: a non-member or a VM outside the project is `404`. A pinned version
+that is not valid semver is never flagged (fail closed).
+
 ## 1:1 NAT runtime routing (#894)
 
 Each `OneToOneNat` snapshot supplies `routing.pool_subnet` and

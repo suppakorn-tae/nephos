@@ -27,6 +27,7 @@ mod subnet;
 mod subnet_parse;
 mod tsnode;
 pub(crate) mod vm;
+pub(crate) mod vm_addons;
 mod volume;
 mod vpc;
 pub(crate) mod vpc_firewall;
@@ -74,6 +75,7 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .patch(handlers::update_resource)
                 .delete(handlers::delete_resource),
         )
+        .route(vm_addons::VM_ADDONS_PATH, get(vm_addons::list_vm_addons))
         .route(vpc_read::LIST_PATH, get(vpc_read::list_vpcs))
         .route(vpc_read::DETAIL_PATH, get(vpc_read::get_vpc))
         .route(handlers::OPERATION_PATH, get(handlers::get_operation))

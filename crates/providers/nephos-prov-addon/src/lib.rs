@@ -2,7 +2,10 @@
 
 pub mod agent_install;
 pub mod install;
+pub mod newer;
 pub mod versions;
+
+pub use newer::newer_version;
 
 use nephos_core::addon::{Manifest, ManifestError};
 use sqlx::PgPool;

@@ -1617,6 +1617,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vm/{vm}/addons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/projects/{id}/vm/{vm}/addons` the add-ons of one Virtual
+         *     Machine, by name, each with a note when a newer version is cached.
+         */
+        get: operations["list_vm_addons"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vm/{vm}/backups": {
         parameters: {
             query?: never;
@@ -4245,6 +4265,25 @@ export interface components {
             id: string;
             /** @description An exact version from the cached list. Omit to use the cached default. */
             version?: string | null;
+        };
+        /** @description One add-on on a Virtual Machine. */
+        VmAddonView: {
+            /**
+             * Format: uuid
+             * @description The add-on's id.
+             */
+            id: string;
+            /** @description The add-on's catalog name, e.g. `go`. */
+            name: string;
+            /**
+             * @description The newest cached stable version when it is newer than `version`;
+             *     `null` when up to date or when nothing newer is cached.
+             */
+            newer_version?: string | null;
+            /** @description `pending`, `installing`, `installed` or `failed`. */
+            status: string;
+            /** @description The version pinned at install time. */
+            version: string;
         };
         /** @description Live Virtual Machines by power state. */
         VmCounts: {
@@ -9745,6 +9784,49 @@ export interface operations {
                 };
             };
             /** @description Project is unavailable or the caller is not a member */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_vm_addons: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The add-ons, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmAddonView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
             404: {
                 headers: {
                     [name: string]: unknown;
