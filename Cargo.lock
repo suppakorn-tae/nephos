@@ -2274,6 +2274,7 @@ dependencies = [
  "flate2",
  "nephos-core",
  "nephos-store",
+ "pve-client",
  "reqwest 0.13.5",
  "semver",
  "serde",

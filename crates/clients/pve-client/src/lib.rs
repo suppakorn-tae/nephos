@@ -18,6 +18,8 @@
 //! retry-safe set: [`PveClient::agent_exec`] starts a command in the guest, so
 //! a caller that retries must checkpoint the returned agent PID and poll
 //! [`PveClient::agent_exec_status`] with it instead of re-submitting.
+//! [`PveClient::agent_run`] wraps both (start, then wait) and has the same
+//! limit; [`PveClient::agent_wait`] resumes from a stored PID.
 //!
 //! Besides VMs the client covers storage content and image import (IMG-06,
 //! [`PveClient::download_url`]), LXC containers for the VPC gateway (NET-11),
@@ -57,6 +59,7 @@ pub use adoption::{
 };
 pub use agent::{
     AgentExec, AgentExecStatus, AgentFilesystem, AgentInterface, AgentIpAddress, AgentOsInfo,
+    AgentOutcome, AgentRunError, AgentRunOptions,
 };
 pub use backup::{BackupEntry, BackupJob, RestoreRequest, VzdumpNowRequest};
 pub use client::{CloneRequest, PveClient, VmConfigUpdate};

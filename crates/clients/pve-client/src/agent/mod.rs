@@ -8,6 +8,10 @@
 use reqwest::Method;
 use serde::Deserialize;
 
+mod run;
+
+pub use run::{AgentOutcome, AgentRunError, AgentRunOptions};
+
 use crate::client::{GuestKind, PveClient};
 use crate::config::Secret;
 use crate::error::{Error, Result};

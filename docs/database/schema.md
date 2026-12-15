@@ -1450,6 +1450,7 @@ Add-ons installed on a VM with the exact version (ADD-04, ADD-06, ADD-10).
 | `error` | `text` | yes |  |  |  |
 | `install_order` | `integer` | yes | UQ |  | Dependency order within the VM, starting at 1 |
 | `install_scripts` | `jsonb` | yes |  |  | Install and verify scripts pinned at create for the image distro |
+| `exit_code` | `integer` | yes |  |  | Exit code of the install or verify script that failed on a running VM |
 
 - **PK** `(vm_id, addon_id)`
 - **Unique** `(vm_id, install_order)`

@@ -669,3 +669,46 @@ DROP could take effect before an operator ACCEPT. That would invert the round
 1 guarantee that operator decisions outrank group rules, so the order is
 unchanged and a layout test enforces it: operator rules first, group rules in
 the requested order, then the baseline.
+
+## Add-on install on a running Virtual Machine (#778)
+
+`pve-client` gains `agent_run` and `agent_wait` on top of the guarded
+`agent_exec` and `agent_exec_status`. A non-zero exit is an outcome, not an
+error. Three failures stay distinct (`AgentRunError`): the guest agent is not
+configured, not running or silent (`Unavailable`); the command was still running
+when the deadline passed (`Timeout`); the poll budget ran out first
+(`NeverExits`). `Timeout` and `NeverExits` carry the agent PID, so a caller waits
+again with `agent_wait` instead of starting the command twice. `agent_run` is
+still not retry-safe, like `agent_exec`.
+
+`nephos-prov-addon::agent_install::install_on_running_vm` runs the planned
+add-ons of one VM:
+
+- **Status names.** The issue says `pending -> running -> installed | failed`.
+  The existing `addon_status` enum already has `installing` for the running
+  state, so the stored value is `installing`; no enum change.
+- **Exit code.** Migration `0040_vm_addon_exit_code.sql` adds `vm_addons.exit_code`.
+  A failed row also stores `error` as `<stage> exited with code N: <stderr tail>`
+  (last 2000 bytes of stderr). Stage is `install` or `verify`. A failed verify
+  marks the add-on failed even when install exited 0.
+- **One lease per VM.** A session advisory lock on a dedicated connection. A run
+  that finds it taken returns `Busy` and changes nothing. A row left `installing`
+  by a crashed run is stale (the lease proves nobody is running) and starts again.
+- **Failure scope.** A failed script does not roll back installed add-ons. The
+  failed add-on's dependents are not started (reported `Blocked`, status left as
+  is); independent add-ons still run. When a command did not finish (agent
+  unavailable, timeout, never exits) the add-on is marked failed and the whole
+  run stops, because the script may still be running in the guest and a second
+  command would overlap it. The remaining add-ons keep their status and are
+  reported `NotRun`. Fail-closed: a stopped run is a failed run, and a retry
+  resumes from the first add-on that is not `installed`.
+- **Invocation.** The same shape as the create-time snippet: `runuser --user
+  <account> -- env NEPHOS_ADDON_VERSION=<pinned> bash -ec <script>`, sent as
+  separate argv items to the guest agent, so no shell parses the version. The
+  account rule (login user for the `nodejs`, `python` and `rust` built-ins,
+  root otherwise) is repeated in SQL next to the create-time rule.
+- **Refusals.** The VM must exist and be `running` in the database; the guest
+  agent call is guarded by `pve-client` (ISO-01/02).
+- **Not done here.** There is no API route or engine job that calls the
+  installer yet, and the create-time path still leaves its rows `pending`
+  after cloud-init has run the scripts. Both belong to the panel issues (#781).
