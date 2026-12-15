@@ -36,6 +36,7 @@ mod adoption;
 mod agent;
 mod backup;
 mod client;
+mod clone;
 mod config;
 mod console;
 mod create;

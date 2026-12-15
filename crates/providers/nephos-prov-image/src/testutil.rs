@@ -134,3 +134,16 @@ pub(crate) async fn mock_pve(router: axum::Router) -> pve_client::PveClient {
     )
     .unwrap()
 }
+
+/// Like [`mock_pve`], with a separate recovery token configured.
+pub(crate) async fn mock_pve_recovery(router: axum::Router) -> pve_client::PveClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let config =
+        pve_client::Config::new(&format!("http://{addr}"), "nephos@pve!test", "test-token")
+            .unwrap()
+            .with_recovery_token("recovery@pve!cleanup", "recovery-secret")
+            .unwrap();
+    pve_client::PveClient::new(config).unwrap()
+}

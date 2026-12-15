@@ -186,6 +186,15 @@ pub(super) async fn test_template(
     }
     tx.commit().await?;
     make_build_template(pool, images, shared, build).await?;
+    boot_template(pool, vms, config, build).await
+}
+
+pub(super) async fn boot_template(
+    pool: &PgPool,
+    vms: &dyn VmOps,
+    config: TestBootConfig,
+    build: Uuid,
+) -> Result<(), Error> {
     let row = get_build_for_testing(pool, build)
         .await
         .map_err(testboot::Error::from)?;

@@ -288,48 +288,6 @@ impl PveClient {
         .await
     }
 
-    /// Full-clone a Nephos VM or template into `new_vmid`, in the Nephos pool.
-    /// The clone inherits the source's tags. Returns the task to wait on, or
-    /// `None` when `new_vmid` already exists as a Nephos VM (retry-safe).
-    pub async fn clone_vm(&self, req: &CloneRequest) -> Result<Option<Upid>> {
-        self.config.guard.check_vmid(req.new_vmid)?;
-        let source = self.require_vm(req.source_vmid).await?;
-        if self.find_vm(req.new_vmid).await?.is_some() {
-            return Ok(None);
-        }
-        let mut form = vec![
-            ("newid", req.new_vmid.to_string()),
-            ("full", "1".into()),
-            ("pool", self.config.guard.pool().to_owned()),
-        ];
-        if let Some(name) = &req.name {
-            form.push(("name", name.clone()));
-        }
-        for (key, value) in [("target", &req.target_node), ("storage", &req.storage)] {
-            if let Some(v) = value {
-                if !valid_name(v) {
-                    return Err(Error::Config(format!("invalid {key} `{v}`")));
-                }
-                form.push((key, v.clone()));
-            }
-        }
-        let upid = self
-            .send(
-                Method::POST,
-                &[
-                    "nodes",
-                    &source.node,
-                    "qemu",
-                    &source.vmid.to_string(),
-                    "clone",
-                ],
-                &[],
-                &form,
-            )
-            .await?;
-        Ok(Some(upid_from(&upid)?))
-    }
-
     /// Change a VM's config. Refused when it would remove the Nephos tag.
     /// Setting the same values twice gives the same result.
     pub async fn set_vm_config(&self, vmid: u32, update: &VmConfigUpdate) -> Result<()> {

@@ -99,6 +99,12 @@ pub enum Error {
         /// The node returned by the guarded lookup.
         found: String,
     },
+    /// Saving an image requires the source VM to be stopped.
+    #[error("VM {vmid} must be stopped before saving it as an image")]
+    ImageSourceNotStopped {
+        /// The source VMID.
+        vmid: u32,
+    },
     /// The VM is locked (a task such as its create is still running on it).
     /// Nothing was changed; try again later.
     #[error("VM {vmid} is locked (`{lock}`); try again later")]
