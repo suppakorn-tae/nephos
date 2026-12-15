@@ -13,6 +13,16 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: vi.fn() }),
 }));
 
+// The Add-ons card (rendered by VmDetail) calls createVmAddonsApi() at module
+// scope; stub it so jsdom never hits a relative URL.
+vi.mock('../../compute/virtual-machines/[vmId]/vm-addons-api', () => ({
+  createVmAddonsApi: vi.fn(() => ({
+    addons: vi.fn(async () => ({ data: [], error: null })),
+    catalog: vi.fn(async () => ({ data: [], error: null })),
+    install: vi.fn(async () => ({ data: { job_id: 'job-1' }, error: null })),
+  })),
+}));
+
 afterEach(() => vi.unstubAllGlobals());
 
 const poolId = '0190a000-0000-7000-8000-000000000002';

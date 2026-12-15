@@ -12,7 +12,7 @@
 
 use axum::Router;
 use axum::middleware;
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use crate::AppState;
 
@@ -76,6 +76,10 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .delete(handlers::delete_resource),
         )
         .route(vm_addons::VM_ADDONS_PATH, get(vm_addons::list_vm_addons))
+        .route(
+            vm_addons::VM_ADDON_INSTALL_PATH,
+            post(vm_addons::install_vm_addons),
+        )
         .route(vpc_read::LIST_PATH, get(vpc_read::list_vpcs))
         .route(vpc_read::DETAIL_PATH, get(vpc_read::get_vpc))
         .route(handlers::OPERATION_PATH, get(handlers::get_operation))

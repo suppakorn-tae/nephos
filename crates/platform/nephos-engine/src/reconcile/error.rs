@@ -18,6 +18,9 @@ pub enum Error {
     /// A project finalize step failed.
     #[error("project: {0}")]
     Project(#[from] crate::project::Error),
+    /// An add-on install on a running VM failed.
+    #[error("add-on install: {0}")]
+    AddonInstall(#[from] nephos_prov_addon::agent_install::Error),
     /// No provider is registered for the resource's kind.
     #[error("no provider registered for kind {0:?}")]
     ProviderNotRegistered(String),

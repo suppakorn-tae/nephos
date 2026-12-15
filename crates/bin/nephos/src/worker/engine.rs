@@ -5,6 +5,7 @@ use nephos_engine::gate::ClusterGate;
 use nephos_engine::operations::Registry;
 use nephos_engine::queue::Queue;
 use nephos_engine::reconcile::{ReconcileOutcome, Reconciler};
+use nephos_prov_addon::agent_install::InstallWorker;
 use sqlx::PgPool;
 
 /// The engine the worker role runs: queue, reconciler (with the cluster
@@ -19,11 +20,13 @@ impl Engine {
         registry: Registry,
         gate: ClusterGate,
         image_import: Option<nephos_prov_image::import::ImportWorker>,
+        install_worker: Option<InstallWorker>,
     ) -> Self {
         let queue = Queue::new(&pool);
         let reconciler = Reconciler::new(pool, queue.clone(), registry)
             .with_gate(gate)
-            .with_image_import(image_import);
+            .with_image_import(image_import)
+            .with_install_worker(install_worker);
         Self { queue, reconciler }
     }
 

@@ -6535,6 +6535,97 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "addons"
+        ],
+        "summary": "`POST /api/projects/{id}/vm/{vm}/addons` installs add-ons on a running\nVirtual Machine through the QEMU guest agent. Project members only; the\nnew rows carry `delivery = 'agent'` and an engine job runs\n`install_on_running_vm`. A repeated request while a job for the VM is\nrunning reuses the per-VM lease: the job is already queued, so the answer\nis 202 with that job's id, not an error.",
+        "operationId": "install_vm_addons",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallAddonsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Add-on install accepted; watch the job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallAddonsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Virtual Machine is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The add-on selection is refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/projects/{id}/vm/{vm}/backups": {
@@ -11129,6 +11220,37 @@
           }
         }
       },
+      "InstallAddonsRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/projects/{id}/vm/{vm}/addons`.",
+        "required": [
+          "addons"
+        ],
+        "properties": {
+          "addons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VmAddonInstall"
+            },
+            "description": "The add-ons to install."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InstallAddonsView": {
+        "type": "object",
+        "description": "The response body of `POST /api/projects/{id}/vm/{vm}/addons`.",
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The id of the queued add-on install job."
+          }
+        }
+      },
       "IpPoolView": {
         "type": "object",
         "description": "A pseudo-public IP pool with its current usage and allocatable capacity.",
@@ -13603,6 +13725,28 @@
           }
         ],
         "description": "Where the add-on's versions come from (ADD-04)."
+      },
+      "VmAddonInstall": {
+        "type": "object",
+        "description": "One add-on to install on a running Virtual Machine.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The add-on's catalog ID."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An exact version from the cached list. Omit to use the cached default."
+          }
+        },
+        "additionalProperties": false
       },
       "VmAddonSelection": {
         "type": "object",

@@ -775,10 +775,36 @@ add-ons of one VM:
   root otherwise) is repeated in SQL next to the create-time rule.
 - **Refusals.** The VM must exist and be `running` in the database; the guest
   agent call is guarded by `pve-client` (ISO-01/02).
-- **Not done here.** There is no API route or engine job that calls the
-  installer yet, and the create-time path still leaves its rows `pending`
-  after cloud-init has run the scripts. The route/job belongs to the panel
-  issues (#781); the leftover rows are reconciled by #926.
+- **Done.** The panel route and engine job exist: issue #931 adds
+  `POST /api/projects/{id}/vm/{vm}/addons` with `delivery = 'agent'` rows and
+  a `vm_addon_install` job kind. The per-VM lease serializes runs: `Busy` is
+  "retry later", answered with 202 and the existing/queued job id.
+
+## Install add-ons on a running Virtual Machine (#931)
+
+- **Route.** `POST /api/projects/{id}/vm/{vm}/addons` body `[{id, version?}]`.
+  Member-only; non-member or unknown VM → 404; VM not running → 409.
+  Planner validation reuses the create-time rules (unknown add-on, disabled,
+  version not available, dependency cycle, already installed) → 422 with the
+  same reasons as create. On success it inserts `delivery = 'agent'` rows with
+  `status = 'pending'`, enqueues one `vm_addon_install` job (dedupe key per VM)
+  and answers `202` with the job id.
+- **Engine job.** `nephos-prov_addon::agent_install::InstallWorker` resolves
+  the VM's vmid and calls `install_on_running_vm` through `pve-client` (ARC-01).
+  `Busy` from the per-VM lease puts the job back with `run_after` — retry later,
+  not a failure. Every step is idempotent: `installed` add-ons are skipped,
+  failed/stale `installing` ones run again, and a command that did not finish is
+  resumed by PID.
+- **Busy / duplicate requests.** A repeated request while a job for the VM is
+  running reuses the per-VM lease: the job is already queued (one job per
+  dedupe key), so the answer is `202` with that job's id, not an error. Rows
+  are never duplicated: if agent-delivery rows already exist for the VM they are
+  reused; otherwise the planner inserts them once under the VM row lock.
+- **`delivery = 'agent'` choice.** Rows planned at VM create carry `delivery =
+  'cloud_init'` and are verified, never installed, by `install_on_running_vm`.
+  Only `delivery = 'agent'` rows are installed through the guest agent. This
+  keeps the create-time and panel paths independent and avoids repeating
+  cloud-init side effects.
 
 ## Admin add-on catalog UI (#782)
 
