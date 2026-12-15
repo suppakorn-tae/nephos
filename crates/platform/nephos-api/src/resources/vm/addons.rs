@@ -6,7 +6,8 @@ use nephos_prov_vm::cloudinit::addon_vendor_data_for_vm;
 
 use super::*;
 
-pub(super) async fn plan(
+/// Plans create-time add-on selections against the VM image and catalog.
+pub async fn plan(
     conn: &mut PgConnection,
     image_build: Uuid,
     selections: Option<Value>,

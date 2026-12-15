@@ -35,6 +35,9 @@ pub enum Error {
     /// checked out, so it does not tell strangers which accounts exist.
     #[error("this account is disabled; ask an administrator to enable it")]
     AccountDisabled,
+    /// The request is well-formed but cannot be processed (validation failure).
+    #[error("{0}")]
+    Unprocessable(String),
     /// The username breaks the rule of AUTH-07.
     #[error(
         "a username is 2-32 characters: a lower-case letter, then lower-case \
@@ -89,6 +92,7 @@ impl Error {
             }
             Self::TooManyAttempts { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::LastAdmin | Self::UsernameTaken(_) | Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::InvalidUsername | Self::WeakPassword { .. } => StatusCode::UNPROCESSABLE_ENTITY,
