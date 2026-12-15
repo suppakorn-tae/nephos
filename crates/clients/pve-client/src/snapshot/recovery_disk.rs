@@ -5,7 +5,9 @@ use serde::Deserialize;
 
 use super::recovery::valid_location;
 use crate::client::upid_from;
+use crate::guard::Guard;
 use crate::storage::valid_volume_id;
+use crate::types::ResourceEntry;
 use crate::volume_storage::VolumeOwner;
 use crate::{Error, PveClient, Result, Upid, VmidOccupancy};
 
@@ -172,4 +174,11 @@ impl PveClient {
         }
         Ok(disks)
     }
+}
+
+/// True when `vmid`'s guest is a member of the Nephos pool.
+pub(super) fn destination_in_pool(guests: &[ResourceEntry], vmid: u32, guard: &Guard) -> bool {
+    guests
+        .iter()
+        .any(|g| g.vm.vmid == Some(vmid) && guard.is_our_pool(g.vm.pool.as_deref()))
 }
