@@ -8,6 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+ipnet = { workspace = true }
+nephos-core = { workspace = true }
+nephos-proto = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

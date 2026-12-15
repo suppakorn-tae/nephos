@@ -2144,6 +2144,7 @@ dependencies = [
  "nephos-proto",
  "nephos-prov-addon",
  "nephos-prov-image",
+ "nephos-prov-ip",
  "nephos-prov-tsnode",
  "nephos-prov-vm",
  "nephos-prov-vpc",
@@ -2344,6 +2345,13 @@ dependencies = [
 [[package]]
 name = "nephos-prov-ip"
 version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "nephos-core",
+ "nephos-proto",
+ "thiserror 2.0.21",
+ "uuid",
+]
 
 [[package]]
 name = "nephos-prov-route"

@@ -10,7 +10,7 @@ use nephos_proto::{
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{AgentError, AgentHost, firewalls, gateways, release};
+use super::{AgentError, AgentHost, firewalls, gateways, nat, release};
 use crate::AppState;
 
 pub(super) async fn config(
@@ -26,9 +26,14 @@ pub(super) async fn config(
     sqlx::query("set transaction isolation level repeatable read read only")
         .execute(&mut *tx)
         .await?;
-    let (version, supports_firewall, supports_addons): (i64, bool, bool) = sqlx::query_as(
-        "select config_version, agent_vpc_firewall, agent_addon_snippets
-         from hosts where id = $1 and agent_cert_fingerprint = $2",
+    let (version, supports_firewall, supports_addons, exit_priority): (
+        i64,
+        bool,
+        bool,
+        Option<i16>,
+    ) = sqlx::query_as(
+        "select config_version, agent_vpc_firewall, agent_addon_snippets, exit_priority
+             from hosts where id = $1 and agent_cert_fingerprint = $2",
     )
     .bind(host_id)
     .bind(&fingerprint)
@@ -45,6 +50,9 @@ pub(super) async fn config(
     } else {
         Vec::new()
     };
+    // The 1:1 NAT sections come from the same snapshot (#734); a row that
+    // cannot be published fails the request instead of being dropped.
+    let nat_sections = nat::sections(&mut tx, exit_priority).await?;
     tx.commit().await?;
 
     let config = DesiredHostConfig {
@@ -57,11 +65,11 @@ pub(super) async fn config(
         },
         host_id: ResourceId::from_uuid(host_id),
         version: u64::try_from(version).unwrap_or_default(),
-        nat_rules: Vec::new(),
+        nat_rules: nat_sections.nat_rules,
         vrf_routes: Vec::new(),
-        keepalived_instances: Vec::new(),
+        keepalived_instances: nat_sections.keepalived_instances,
         gateways: gateways::gateways_for_host(&state, host_id).await?,
-        arp_probes: Vec::new(),
+        arp_probes: nat_sections.arp_probes,
         vpc_firewalls,
         addon_snippets,
         agent_release: release::for_host(pool, host_id).await?,
@@ -131,6 +139,9 @@ pub(super) async fn report(
     if updated.rows_affected() == 0 {
         return Err(AgentError::Unauthenticated);
     }
+    // A report is a fact, never a publication: the probe results only decide
+    // what the next config delivers (#734).
+    nat::record_probe_results(state.db().pool(), host_id, &report.arp_probes).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

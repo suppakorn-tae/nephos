@@ -153,6 +153,7 @@ mod delivery;
 mod firewalls;
 pub(crate) mod gateways;
 pub mod mtls;
+mod nat;
 mod release;
 
 pub use admin::{AgentTokenView, HostAgentView, create_token, list_hosts, reset_host};
@@ -282,6 +283,9 @@ mod tests;
 
 #[cfg(test)]
 mod gateways_tests;
+
+#[cfg(test)]
+mod nat_tests;
 
 #[cfg(test)]
 mod ca_tests;
