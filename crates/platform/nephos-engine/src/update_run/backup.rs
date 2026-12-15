@@ -1,6 +1,6 @@
 //! Database backup for an update run: `pg_dump -Fc`, the format of deploy/backup.sh.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Stdio;
 
 use serde_json::json;
@@ -22,19 +22,30 @@ pub(super) async fn take(config: &Config, run: Uuid) -> Result<Detail, Detail> {
     let archive = config
         .backup_dir
         .join(format!("nephos-preupdate-{run}.dump"));
-    let output = Command::new(&config.pg_dump)
-        .arg("-Fc")
-        .arg("-f")
-        .arg(&temporary)
-        .envs(connection_env(&config.database_url)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| fail("cannot run pg_dump", &e))?;
+    // Pre-create the temp file 0600 so pg_dump can never write it world-readable,
+    // even for the window between creation and the first chmod. pg_dump opens the
+    // path with fopen("wb"), which truncates an existing file and keeps its mode,
+    // so the file stays 0600 for the whole dump and is renamed into place only
+    // after the PGDMP header check.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(|e| fail("cannot create backup file", &e))?;
     let result = async {
+        let output = Command::new(&config.pg_dump)
+            .arg("-Fc")
+            .arg("-f")
+            .arg(&temporary)
+            .envs(connection_env(&config.database_url)?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| fail("cannot run pg_dump", &e))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Detail::new(format!(
@@ -53,9 +64,6 @@ pub(super) async fn take(config: &Config, run: Uuid) -> Result<Detail, Detail> {
         if head != MAGIC {
             return Err(Detail::new("backup file is not a pg_dump archive"));
         }
-        fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|e| fail("cannot protect backup", &e))?;
         fs::rename(&temporary, &archive)
             .await
             .map_err(|e| fail("cannot store backup", &e))?;

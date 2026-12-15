@@ -84,7 +84,7 @@ async fn fixture(dump: &str) -> Fixture {
     }
 }
 
-const GOOD_DUMP: &str = "printf '%s %s %s %s %s' \"$PGHOST\" \"$PGPORT\" \"$PGUSER\" \"$PGPASSWORD\" \"$PGDATABASE\" > \"$(dirname \"$0\")/env\"\nprintf PGDMPdata > \"$3\"";
+const GOOD_DUMP: &str = "if [ ! -e \"$3\" ]; then echo \"temp file missing\" >&2; exit 1; fi\nif [ \"$(stat -c %a \"$3\")\" != \"600\" ]; then echo \"temp file wrong mode\" >&2; exit 1; fi\nprintf '%s %s %s %s %s' \"$PGHOST\" \"$PGPORT\" \"$PGUSER\" \"$PGPASSWORD\" \"$PGDATABASE\" > \"$(dirname \"$0\")/env\"\nprintf PGDMPdata > \"$3\"";
 
 async fn host(pool: &PgPool, name: &str, seen: Option<OffsetDateTime>) {
     sqlx::query("INSERT INTO hosts (name, pve_node, cpu_threads, memory_mib, agent_seen_at) VALUES ($1, $1, 8, 8192, $2)")
@@ -197,7 +197,10 @@ async fn incompatible_targets_fail() {
 
 #[tokio::test]
 async fn failed_dump_leaves_no_file() {
-    for dump in ["echo boom >&2; exit 3", "printf junk > \"$3\""] {
+    for dump in [
+        "if [ ! -e \"$3\" ]; then echo \"temp file missing\" >&2; exit 1; fi\nif [ \"$(stat -c %a \"$3\")\" != \"600\" ]; then echo \"temp file wrong mode\" >&2; exit 1; fi\necho boom >&2; exit 3",
+        "if [ ! -e \"$3\" ]; then echo \"temp file missing\" >&2; exit 1; fi\nif [ \"$(stat -c %a \"$3\")\" != \"600\" ]; then echo \"temp file wrong mode\" >&2; exit 1; fi\nprintf junk > \"$3\"",
+    ] {
         let f = fixture(dump).await;
         host(f.db.pool(), "node-1", Some(OffsetDateTime::now_utc())).await;
         let run = start(f.db.pool(), &f.config, "1.1.0", f.user)
