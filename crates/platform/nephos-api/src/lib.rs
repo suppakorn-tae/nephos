@@ -32,6 +32,7 @@ pub mod secgroup_refs;
 pub mod sse;
 pub mod ssh_keys;
 mod stats;
+pub mod vm_addons;
 pub mod vm_guest;
 pub mod vm_metrics;
 
@@ -383,6 +384,7 @@ pub fn router(state: AppState) -> Router {
         .merge(adoptions::router(state.clone()))
         .merge(stats::router(state.clone()))
         .merge(vm_metrics::router(state.clone()))
+        .merge(vm_addons::router(state.clone()))
         .merge(vm_guest::router(state.clone()))
         .merge(agents::router(state.clone()))
         .merge(connections::router(state.clone()))

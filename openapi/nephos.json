@@ -6471,6 +6471,72 @@
         }
       }
     },
+    "/api/projects/{id}/vm/{vm}/addons": {
+      "get": {
+        "tags": [
+          "addons"
+        ],
+        "summary": "`GET /api/projects/{id}/vm/{vm}/addons` the add-ons of one Virtual\nMachine, by name, each with a note when a newer version is cached.",
+        "operationId": "list_vm_addons",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The add-ons, by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VmAddonView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vm/{vm}/backups": {
       "get": {
         "tags": [
@@ -13441,6 +13507,42 @@
           }
         },
         "additionalProperties": false
+      },
+      "VmAddonView": {
+        "type": "object",
+        "description": "One add-on on a Virtual Machine.",
+        "required": [
+          "id",
+          "name",
+          "version",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The add-on's id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The add-on's catalog name, e.g. `go`."
+          },
+          "newer_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The newest cached stable version when it is newer than `version`;\n`null` when up to date or when nothing newer is cached."
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `installing`, `installed` or `failed`."
+          },
+          "version": {
+            "type": "string",
+            "description": "The version pinned at install time."
+          }
+        }
       },
       "VmCounts": {
         "type": "object",

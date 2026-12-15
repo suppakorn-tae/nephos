@@ -5,12 +5,18 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(addons::list_addons, addons::create_addon, addons::edit_addon),
+    paths(
+        addons::list_addons,
+        addons::create_addon,
+        addons::edit_addon,
+        crate::vm_addons::list_vm_addons
+    ),
     components(schemas(
         addons::AddonView,
         addons::CachedVersion,
         addons::CreateAddon,
         addons::EditAddon,
+        crate::vm_addons::VmAddonView,
         nephos_core::addon::Manifest,
         nephos_core::addon::Require,
         nephos_core::addon::Scripts,
