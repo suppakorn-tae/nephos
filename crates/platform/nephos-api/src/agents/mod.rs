@@ -285,6 +285,9 @@ mod tests;
 mod gateways_tests;
 
 #[cfg(test)]
+mod nat_tests;
+
+#[cfg(test)]
 mod ca_tests;
 
 #[cfg(test)]
