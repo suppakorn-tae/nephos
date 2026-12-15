@@ -4,6 +4,7 @@ use std::fs;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+mod hairpin;
 mod regressions;
 mod subnet;
 
@@ -290,6 +291,24 @@ fn rule(args: &[&str]) -> Value {
                 "fwmask":"0x80000000","table":table,"flow_to":realm,"protocol":protocol}),
         [
             "pref",
+            "840",
+            "fwmark",
+            "0x40000000/0x40000000",
+            "to",
+            guest,
+            "lookup",
+            table,
+            "suppress_prefixlength",
+            "0",
+            "realms",
+            realm,
+            "protocol",
+            protocol,
+        ] => {
+            json!({"priority":840,"src":"all","fwmark":"0x40000000","fwmask":"0x40000000","dst":guest.trim_end_matches("/32"),"table":table,"flow_to":realm,"suppress_prefixlen":0,"protocol":protocol})
+        }
+        [
+            "pref",
             "801",
             "iif",
             dev,
@@ -469,6 +488,7 @@ fn master_installs_ordered_policy_and_repeated_events_are_noops() {
             "rule add pref 860 from 172.16.4.11/32 fwmark 0x80000000/0x80000000 lookup 10401 realms 4000 protocol 242",
             "rule add pref 801 iif vmbr0.40 to 172.16.4.11/32 prohibit protocol 242",
             "rule add pref 800 iif vmbr0.40 to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242",
+            "rule add pref 840 fwmark 0x40000000/0x40000000 to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242",
         ]
     );
     lab.event("pool-a", "MASTER").unwrap();
@@ -560,7 +580,7 @@ fn changes_and_removal_while_master_keep_the_other_pair_and_shared_routes() {
     config.keepalived_instances.remove(0);
     lab.apply(&config);
     let removed = lab.operations();
-    assert_eq!(removed.len(), 3);
+    assert_eq!(removed.len(), 4);
     assert!(removed.iter().all(|op| op.contains("172.16.5.11/32")));
     assert_eq!(lab.host.0.lock().unwrap().routes.len(), 5);
     lab.event("pool-a", "MASTER").unwrap();
@@ -586,9 +606,9 @@ fn backup_and_fault_withdraw_only_the_affected_instance() {
         lab.event(instance, state).unwrap();
         let ops = lab.operations();
         assert!(ops[0].starts_with("rule del pref 800"));
-        assert!(ops[1].starts_with("rule del pref 801"));
-        assert!(ops[2].starts_with("rule del pref 860"));
-        assert_eq!(ops.len(), if state == "BACKUP" { 3 } else { 7 });
+        assert!(ops[1].starts_with("rule del pref 840"));
+        assert!(ops[2].starts_with("rule del pref 801"));
+        assert_eq!(ops.len(), if state == "BACKUP" { 4 } else { 8 });
         lab.event(instance, state).unwrap();
         assert!(lab.operations().is_empty());
     }
@@ -627,8 +647,10 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
             .collect::<Vec<_>>(),
         [
             "rule del pref 800",
+            "rule del pref 840",
             "rule add pref 860",
-            "rule add pref 800"
+            "rule add pref 800",
+            "rule add pref 840"
         ]
     );
     assert_eq!(lab.host.0.lock().unwrap().reloads, 1);
@@ -658,12 +680,9 @@ fn a_failed_return_lookup_never_enables_ingress() {
 
     lab.host.0.lock().unwrap().fail_return = false;
     lab.apply(&config());
-    assert!(
-        lab.operations()
-            .last()
-            .unwrap()
-            .starts_with("rule add pref 800")
-    );
+    let ops = lab.operations();
+    assert!(ops.iter().any(|op| op.starts_with("rule add pref 800")));
+    assert!(ops.last().unwrap().starts_with("rule add pref 840"));
 }
 
 #[test]
@@ -696,7 +715,7 @@ fn missing_and_ambiguous_topology_closes_an_existing_pair() {
             .contains("missing configured pool")
     );
     let ops = lab.operations();
-    assert_eq!(ops.len(), 7);
+    assert_eq!(ops.len(), 8);
     assert!(ops[0].starts_with("rule del pref 800"));
 }
 
@@ -742,7 +761,7 @@ fn missing_journal_recovers_shared_return_table_before_vip_loss() {
     lab.hold_vips(&[]);
     lab.apply(&config);
     let ops = lab.operations();
-    assert_eq!(ops.len(), 10);
+    assert_eq!(ops.len(), 12);
     assert!(ops[0].starts_with("rule del pref 800"));
     let kernel = lab.host.0.lock().unwrap();
     assert!(

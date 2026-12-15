@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::egress::pairs::PairError;
 use crate::host::{Host, run_ok};
 
-use super::{PairPolicy, RETURN_MARK};
+use super::{HAIRPIN_MARK, PairPolicy, RETURN_MARK};
 
 /// A routing protocol tag on both the rules and the routes, so a coincident
 /// preference or prefix owned by another process cannot match a deletion.
@@ -138,7 +138,13 @@ impl Entry {
 }
 
 impl PairPolicy {
-    pub(super) fn rules(&self) -> [Entry; 3] {
+    /// The four rules of one pair, in the order the journal has always
+    /// addressed them: reply (860), prohibit (801), ingress (800), hairpin
+    /// (840). The hairpin rule is appended last so every existing position
+    /// keeps its rule; `840` must stay below `860`, because a paired guest's
+    /// hairpin packet also carries the return mark and the reply rule would
+    /// otherwise swallow it into the pool table.
+    pub(super) fn rules(&self) -> [Entry; 4] {
         let Self {
             guest,
             realm,
@@ -170,6 +176,15 @@ impl PairPolicy {
                 ),
                 json!({"priority":800,"src":"all","iif":dev,"dst":guest,
                     "table":vrf_table.to_string(),"suppress_prefixlen":0,"flow_to":realm.to_string()}),
+            ),
+            Entry::new(
+                Kind::Rule,
+                format!(
+                    "pref 840 fwmark {HAIRPIN_MARK}/{HAIRPIN_MARK} to {guest}/32 lookup {vrf_table} suppress_prefixlength 0 realms {realm}"
+                ),
+                json!({"priority":840,"src":"all","fwmark":HAIRPIN_MARK,"fwmask":HAIRPIN_MARK,
+                    "dst":guest,"table":vrf_table.to_string(),"suppress_prefixlen":0,
+                    "flow_to":realm.to_string()}),
             ),
         ]
     }
@@ -235,8 +250,8 @@ impl Inventory {
         let managed: Vec<_> = installed
             .iter()
             .flat_map(|p| {
-                let [return_rule, _, _] = p.rules();
-                p.routes().into_iter().chain([return_rule])
+                let [return_rule, _, _, hairpin_rule] = p.rules();
+                p.routes().into_iter().chain([return_rule, hairpin_rule])
             })
             .collect();
         let mut blocked = self.vrfs.clone();

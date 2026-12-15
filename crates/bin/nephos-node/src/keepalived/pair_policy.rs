@@ -14,6 +14,7 @@ use nephos_proto::OneToOneRouting;
 use serde::{Deserialize, Serialize};
 
 use crate::dataplane::DataPlaneError;
+use crate::egress::hairpin::HAIRPIN_MARK;
 use crate::egress::pairs::{PairError, RETURN_MARK};
 use crate::host::Host;
 
@@ -65,12 +66,16 @@ impl PairPolicy {
     fn install(&self, host: &impl Host, live: &mut Inventory) -> Result<(), PairError> {
         if !self.complete(live) {
             let rules = self.rules();
+            // Close both entry paths (ingress and hairpin) before replacing
+            // anything; they reopen only once this host holds the VIP.
             live.remove(host, &rules[2])?;
+            live.remove(host, &rules[3])?;
             for entry in self.routes().iter().chain(&rules[..2]) {
                 live.add(host, entry)?;
             }
             if kernel::addresses(host)?.contains(&(self.pool.dev.clone(), self.vip)) {
                 live.add(host, &rules[2])?;
+                live.add(host, &rules[3])?;
             }
         }
         Ok(())
@@ -82,10 +87,12 @@ impl PairPolicy {
         live: &mut Inventory,
         shared: bool,
     ) -> Result<(), DataPlaneError> {
-        let [reply, prohibit, ingress] = self.rules();
-        // Keep the pair's remaining dependencies in place if ingress could not
-        // be withdrawn. Other pairs are still reconciled by the caller.
+        let [reply, prohibit, ingress, hairpin] = self.rules();
+        // Keep the pair's remaining dependencies in place if an entry path
+        // could not be withdrawn. Other pairs are still reconciled by the
+        // caller.
         live.remove(host, &ingress)?;
+        live.remove(host, &hairpin)?;
         policy_result(
             [prohibit, reply]
                 .into_iter()
