@@ -1,0 +1,188 @@
+//! Update run driver: starts a run in `preflight`, checks the cluster, then backs up the database.
+
+mod backup;
+mod preflight;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use nephos_store::updates::{UpdateRun, create_run, get_release, update_run};
+use serde_json::{Map, Value, json};
+use sqlx::{PgPool, postgres::PgAdvisoryLock};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// Run state while pre-flight and the backup are in progress or done.
+pub const STATE_PREFLIGHT: &str = "preflight";
+/// Run state after a failed step. The run is finished and changed nothing.
+pub const STATE_FAILED: &str = "failed";
+
+const LOCK_KEY: &str = "nephos:update-run";
+/// Step names in the order they run.
+const STEPS: [&str; 4] = ["hosts", "disk", "protocol", "backup"];
+
+/// Where a run reads its limits and writes its backup.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Panel data directory (`NEPHOS_DATA_DIR`); its free space is checked.
+    pub data_dir: PathBuf,
+    /// Directory that receives the database backup (`NEPHOS_BACKUP_DIR`).
+    pub backup_dir: PathBuf,
+    /// Least free space the data directory must have, in bytes.
+    pub min_free_bytes: u64,
+    /// Version of the running panel build.
+    pub current_version: String,
+    /// The `pg_dump` program (`NEPHOS_PG_DUMP`).
+    pub pg_dump: PathBuf,
+    /// PostgreSQL connection URL split into the `PG*` variables for `pg_dump`.
+    pub database_url: String,
+}
+
+impl Config {
+    /// Read the environment; a relative path is refused.
+    pub fn from_env(database_url: String) -> Result<Self, Error> {
+        let path = |name: &str, default: &str| {
+            let value =
+                std::env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from);
+            if value.is_absolute() {
+                Ok(value)
+            } else {
+                Err(Error::Config(format!("{name} must be absolute")))
+            }
+        };
+        Ok(Self {
+            data_dir: path("NEPHOS_DATA_DIR", "/var/lib/nephos")?,
+            backup_dir: path("NEPHOS_BACKUP_DIR", "/backups")?,
+            min_free_bytes: preflight::DEFAULT_MIN_FREE_BYTES,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            pg_dump: path("NEPHOS_PG_DUMP", "/usr/bin/pg_dump")?,
+            database_url,
+        })
+    }
+}
+
+/// A run could not be started or recorded. A failed pre-flight step is not an
+/// error: it ends the run in [`STATE_FAILED`] and the returned run says why.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("update configuration: {0}")]
+    Config(String),
+    #[error("release {0} is unknown or not verified")]
+    UnknownRelease(String),
+    #[error("update run {0} is already in progress")]
+    InProgress(Uuid),
+    #[error("update run {0} disappeared")]
+    Missing(Uuid),
+    #[error("update store: {0}")]
+    Store(#[from] nephos_store::Error),
+    #[error("update database: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+/// Start a run for a verified release and drive it through pre-flight and the
+/// backup. Only one unfinished run may exist. Returns the run as stored: still
+/// in `preflight` with every step passed, or `failed` with the reason in
+/// `steps.error`. Nothing is changed on a failure.
+pub async fn start(
+    pool: &PgPool,
+    config: &Config,
+    target_version: &str,
+    started_by: Uuid,
+) -> Result<UpdateRun, Error> {
+    let run = create(pool, target_version, started_by).await?;
+    let mut steps = initial_steps();
+    let mut last = run;
+    for name in STEPS {
+        let outcome = match name {
+            "hosts" => preflight::hosts(pool).await,
+            "disk" => preflight::disk(config),
+            "protocol" => preflight::protocol(config, target_version),
+            _ => backup::take(config, last.id).await,
+        };
+        match outcome {
+            Ok(done) => set_step(&mut steps, name, "passed", done),
+            Err(reason) => {
+                steps["error"] = json!(format!("{name}: {}", reason.detail));
+                set_step(&mut steps, name, "failed", reason);
+                let now = Some(OffsetDateTime::now_utc());
+                return write(pool, last.id, STATE_FAILED, &steps, now).await;
+            }
+        }
+        last = write(pool, last.id, STATE_PREFLIGHT, &steps, None).await?;
+    }
+    Ok(last)
+}
+
+/// What a step reports: a message and optional extra fields.
+#[derive(Debug, Clone)]
+pub(crate) struct Detail {
+    pub detail: String,
+    pub extra: Map<String, Value>,
+}
+
+impl Detail {
+    pub(crate) fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            extra: Map::new(),
+        }
+    }
+
+    pub(crate) fn with(mut self, key: &str, value: Value) -> Self {
+        self.extra.insert(key.to_owned(), value);
+        self
+    }
+}
+
+async fn create(pool: &PgPool, target: &str, started_by: Uuid) -> Result<UpdateRun, Error> {
+    let lock = PgAdvisoryLock::new(LOCK_KEY);
+    let mut guard = lock.acquire(pool.acquire().await?).await?;
+    let created = async {
+        let verified = get_release(&mut *guard, target)
+            .await?
+            .is_some_and(|release| release.verified_at.is_some());
+        if !verified {
+            return Err(Error::UnknownRelease(target.to_owned()));
+        }
+        let open: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM update_runs WHERE finished_at IS NULL LIMIT 1")
+                .fetch_optional(&mut *guard)
+                .await?;
+        if let Some(id) = open {
+            return Err(Error::InProgress(id));
+        }
+        Ok(create_run(pool, target, started_by, STATE_PREFLIGHT, &initial_steps()).await?)
+    }
+    .await;
+    // Release even on an error, so a refused start never holds the lock.
+    guard.release_now().await?;
+    created
+}
+
+fn initial_steps() -> Value {
+    let mut steps = Map::new();
+    for name in STEPS {
+        steps.insert(name.to_owned(), json!({"state": "pending"}));
+    }
+    Value::Object(steps)
+}
+
+fn set_step(steps: &mut Value, name: &str, state: &str, detail: Detail) {
+    let mut step = detail.extra;
+    step.insert("state".to_owned(), json!(state));
+    step.insert("detail".to_owned(), json!(detail.detail));
+    steps[name] = Value::Object(step);
+}
+
+async fn write(
+    pool: &PgPool,
+    id: Uuid,
+    state: &str,
+    steps: &Value,
+    finished_at: Option<OffsetDateTime>,
+) -> Result<UpdateRun, Error> {
+    update_run(pool, id, state, steps, finished_at)
+        .await?
+        .ok_or(Error::Missing(id))
+}

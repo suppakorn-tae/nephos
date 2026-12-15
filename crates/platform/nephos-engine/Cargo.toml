@@ -17,6 +17,7 @@ nephos-prov-image = { workspace = true }
 nephos-store = { workspace = true }
 pve-client = { workspace = true }
 reqwest = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
 semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

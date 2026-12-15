@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-15 — Update run start, pre-flight and backup (#696)
+
+- `update_run::start` creates a run in state `preflight` with `steps` as an object of `hosts`, `disk`, `protocol` and `backup`, each `{state, detail, ...}` (`pending`, `passed`, `failed`). Any failure ends the run as `failed` with `finished_at` set and `steps.error` naming the step; later steps stay `pending`, so nothing is backed up or changed. Success leaves the run in `preflight` with every step `passed` and the archive path in `steps.backup.path`; the agents step (#697) moves it on. One unfinished run at a time (advisory lock); an unverified or unknown target is refused before a run exists.
+- Fail-closed choices: a host counts as reporting when `agent_seen_at` is within the gateway heartbeat window (300 s), enrolled or not; no hosts at all fails. Free disk is `statvfs` on `NEPHOS_DATA_DIR` against a 2 GiB minimum. Releases carry no protocol field, so compatibility is SemVer: the target must be newer than the running panel and share its major (a major bump needs both ends at once, so it is a manual update).
+- The backup runs `pg_dump -Fc` (the format of `deploy/backup.sh`) into `NEPHOS_BACKUP_DIR` (default `/backups`) as `nephos-preupdate-<run id>.dump`, mode 0600, renamed into place only after the `PGDMP` header check. The name is outside `backup.sh`'s retention pattern, so it is never pruned. The connection URL is split into `PG*` variables because `pg_dump` does not read a URL from `PGDATABASE`; this keeps the password out of the arguments. Gap for the panel step (#698/#699): the panel image must ship `pg_dump` (`NEPHOS_PG_DUMP`, default `/usr/bin/pg_dump`) matching the server's major and mount the backup directory; until then the backup step fails closed.
+
 ## 2026-12-15 — Reconcile create-time add-on rows (#926)
 
 - **Origin marker.** Migration `0041_vm_addon_delivery.sql` (0041 was free on main at push time; the parked #907/#910 drafts must renumber) adds `vm_addons.delivery` (`cloud_init` default, or `agent`). Every existing row and every row `record_pending` writes is `cloud_init`: cloud-init ran its scripts at first boot but left the row `pending`.
