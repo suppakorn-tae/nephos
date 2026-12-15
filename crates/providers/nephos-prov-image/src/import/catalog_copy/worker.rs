@@ -83,7 +83,8 @@ pub(in crate::import) async fn run(
             Err(Error::Save(SaveError::Pve(
                 ref error @ (PveError::RecoveryUnavailable { .. }
                 | PveError::RecoveryBlocked { .. }
-                | PveError::OperatorLockRequired { .. }),
+                | PveError::OperatorLockRequired { .. }
+                | PveError::OperatorActionRequired { .. }),
             ))) => {
                 require_operator(pool, build).await?;
                 tracing::warn!(

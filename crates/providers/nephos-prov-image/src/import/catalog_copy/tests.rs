@@ -326,6 +326,7 @@ enum Mode {
     MissingCloneTask,
     CrashedClone,
     CrashedCloneLocked,
+    CrashedCloneOutOfPool,
     MissingConversionTask,
     DestroyWarning,
 }
@@ -384,7 +385,8 @@ async fn fake_worker(mode: Mode) -> (ImportWorker, Arc<Mutex<Fake>>) {
         // A clone that crashed before Proxmox finished it never joined the
         // pool and carries `lock: clone`; every other destination did.
         target_locked: mode == Mode::CrashedCloneLocked,
-        target_pool: (mode != Mode::CrashedCloneLocked).then_some("nephos"),
+        target_pool: (mode != Mode::CrashedCloneLocked && mode != Mode::CrashedCloneOutOfPool)
+            .then_some("nephos"),
         foreign_references_target: false,
         move_target_to_other_pool: false,
         deny_guest_delete: false,
@@ -485,7 +487,10 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
             let query = uri.query().unwrap();
             match fake.mode {
                 _ if query.contains("source=all") => json!([{"upid": fake.clone_task}]),
-                Mode::MissingCloneTask | Mode::CrashedClone | Mode::CrashedCloneLocked
+                Mode::MissingCloneTask
+                | Mode::CrashedClone
+                | Mode::CrashedCloneLocked
+                | Mode::CrashedCloneOutOfPool
                     if fake.mutation_active
                         && fake.clone_requests > 0
                         && query.contains(&format!("vmid={SOURCE}&")) =>
@@ -513,7 +518,10 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
                 ("qmdestroy", Mode::DestroyWarning) => "WARNINGS: 1",
                 (
                     "qmclone",
-                    Mode::MissingCloneTask | Mode::CrashedClone | Mode::CrashedCloneLocked,
+                    Mode::MissingCloneTask
+                    | Mode::CrashedClone
+                    | Mode::CrashedCloneLocked
+                    | Mode::CrashedCloneOutOfPool,
                 )
                 | ("qmtemplate", Mode::MissingConversionTask) => {
                     return (
@@ -595,6 +603,11 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
                 auth, PRIMARY_AUTH,
                 "a catalog guest is destroyed by the scoped token"
             );
+            // A guest outside the Nephos pool cannot be deleted by the scoped
+            // token: Proxmox returns 403. Pool-member guests can be destroyed.
+            if fake.target_pool != Some("nephos") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             // Proxmox accepts `skiplock` only from `root@pam`; a token is a
             // distinct identity even when it was issued to that account.
             if uri

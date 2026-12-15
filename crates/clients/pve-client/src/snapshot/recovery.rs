@@ -298,7 +298,6 @@ impl PveClient {
         let volids: Vec<_> = disks.iter().map(String::as_str).collect();
         self.check_disk_references(&owner, &volids, guests, None)
             .await?;
-
         // Refresh the cluster's ownership and the guest's config after scanning
         // references. A failed clone can leave a nameless config locked for clone.
         for id in [source, vmid] {
@@ -311,20 +310,15 @@ impl PveClient {
         }
         let guests = self.volume_guests().await?;
         let member = self.catalog_clone_member(&owner, &guests)?;
-        let vmid = vmid.to_string();
-        let path = ["nodes", node, "qemu", &vmid];
+        let path_vmid = vmid.to_string();
+        let path = ["nodes", node, "qemu", &path_vmid];
         for current in ["0", "1"] {
             let config: BTreeMap<String, Value> = self
                 .get(
-                    &["nodes", node, "qemu", &vmid, "config"],
+                    &["nodes", node, "qemu", &path_vmid, "config"],
                     &[("current", current.into())],
                 )
                 .await?;
-            // Proxmox applies a clone's `pool` only as the clone finishes, so a
-            // crash before that leaves a nameless guest outside the pool with
-            // `lock: clone` on it. Only root@pam may pass `skiplock`, and a
-            // scoped token has no permission on a guest outside its pool, so
-            // this credential can neither destroy nor unlock it.
             let clone_lock = config.get("lock").and_then(Value::as_str) == Some("clone");
             match config.get("name") {
                 Some(value) if value.as_str() == Some(name) => {}
@@ -354,8 +348,14 @@ impl PveClient {
                 return Err(owner.refuse("the catalog clone has an unexpected lock"));
             }
         }
-        // Proxmox can remove attached disks during destroy. Leave additional
-        // disks for the individually guarded storage cleanup.
+        if !super::recovery_disk::destination_in_pool(&guests, vmid, self.guard()) {
+            return Err(Error::OperatorActionRequired {
+                node: node.to_owned(),
+                vmid,
+                pool: self.guard().pool().to_owned(),
+            });
+        }
+        // Proxmox can remove attached disks during destroy.
         let task = self.send(Method::DELETE, &path, &[], &[]).await?;
         Ok(Some(upid_from(&task)?))
     }

@@ -144,6 +144,19 @@ pub enum Error {
         /// The lock Proxmox reports.
         lock: String,
     },
+    /// A stranded guest is outside the Nephos pool, so the scoped token
+    /// cannot destroy it; an operator must remove it.
+    #[error(
+        "OperatorActionRequired: {node} VMID {vmid} is outside pool `{pool}`; an operator must remove the stranded guest"
+    )]
+    OperatorActionRequired {
+        /// Node hosting the stranded guest.
+        node: String,
+        /// Retained VMID reservation.
+        vmid: u32,
+        /// The pool the guest should be in.
+        pool: String,
+    },
     /// A guarded write was paused because the cluster has lost quorum.
     #[error("the cluster is read-only")]
     ReadOnly,
