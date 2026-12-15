@@ -8,7 +8,8 @@ pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, s
     let updated = sqlx::query(
         "update image_builds set test_result = 'failed', tested_at = now()
                  where id = $1 and (import_url is not null or import_upload_format is not null
-                     or (reason = 'saved_vm' and template_vmid is null))
+                     or (reason = 'saved_vm' and template_vmid is null)
+                     or (catalog_copy is not null and template_vmid is null))
                    and test_result = 'pending'
                    and import_test_vmid is null
                    and (import_download_node is null or nas_volid is not null)",
@@ -22,8 +23,9 @@ pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, s
     sqlx::query_scalar(
         "select not exists (select 1 from image_builds where id = $1 and (
               (reason = 'saved_vm' and template_vmid is not null and test_result in ('pending', 'failed'))
-              or (test_result = 'pending' and (import_test_vmid is not null
-                   or (import_download_node is not null and nas_volid is null)))))",
+              or (test_result = 'pending' and ((catalog_copy is not null and template_vmid is not null)
+                   or import_test_vmid is not null
+                   or (import_download_node is not null and nas_volid is null))))))",
     )
     .bind(build)
     .fetch_one(conn)

@@ -47,7 +47,7 @@ pub struct SharedStorage {
     pub task_timeout: Duration,
 }
 
-fn to_vmid(vmid: i32) -> Result<u32> {
+pub(crate) fn to_vmid(vmid: i32) -> Result<u32> {
     u32::try_from(vmid).map_err(|_| Error::BadVmid(vmid))
 }
 

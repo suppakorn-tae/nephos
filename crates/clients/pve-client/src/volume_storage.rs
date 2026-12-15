@@ -134,10 +134,7 @@ impl PveClient {
         owner: &VolumeOwner,
     ) -> Result<Vec<ResourceEntry>> {
         self.guard().check_vmid(owner.vmid)?;
-        let mut guests: Vec<ResourceEntry> = self
-            .get(&["cluster", "resources"], &[("type", "vm".into())])
-            .await?;
-        guests.retain(|entry| matches!(entry.kind.as_str(), "qemu" | "lxc"));
+        let guests = self.volume_guests().await?;
         // The inventory is ACL-filtered. nextid also catches guests hidden from it.
         if guests.iter().any(|entry| entry.vm.vmid == Some(owner.vmid))
             || self.vmid_occupancy(owner.vmid).await? == VmidOccupancy::Occupied
@@ -147,20 +144,28 @@ impl PveClient {
         Ok(guests)
     }
 
+    pub(crate) async fn volume_guests(&self) -> Result<Vec<ResourceEntry>> {
+        let mut guests: Vec<ResourceEntry> = self
+            .get(&["cluster", "resources"], &[("type", "vm".into())])
+            .await?;
+        guests.retain(|entry| matches!(entry.kind.as_str(), "qemu" | "lxc"));
+        Ok(guests)
+    }
+
     pub(crate) async fn check_volume_references(
         &self,
         owner: &VolumeOwner,
         volid: &str,
         guests: Vec<ResourceEntry>,
     ) -> Result<()> {
-        self.check_disk_references(owner, volid, guests, Some(&owner.node))
+        self.check_disk_references(owner, &[volid], guests, Some(&owner.node))
             .await
     }
 
     pub(crate) async fn check_disk_references(
         &self,
         owner: &VolumeOwner,
-        volid: &str,
+        volids: &[&str],
         guests: Vec<ResourceEntry>,
         local_node: Option<&str>,
     ) -> Result<()> {
@@ -175,7 +180,7 @@ impl PveClient {
             return Err(owner.refuse("the reference scan requires propagated VM.Audit on /vms"));
         }
         // The only unguarded config reads here are for disk references. Guest
-        // configs stay inside the client and no guest can be changed by this path.
+        // configs stay inside the client.
         for guest in guests {
             let node = guest
                 .vm
@@ -198,7 +203,13 @@ impl PveClient {
                         .as_str()
                         .and_then(disk_source)
                         .ok_or_else(|| owner.refuse("a guest config has an invalid disk entry"))?;
-                    if source == volid {
+                    // File and RBD linked clones encode their base as a path prefix.
+                    if volids.iter().any(|volid| {
+                        source == *volid
+                            || source
+                                .strip_prefix(*volid)
+                                .is_some_and(|suffix| suffix.starts_with('/'))
+                    }) {
                         return Err(owner.refuse("a guest config references the disk"));
                     }
                 }

@@ -119,6 +119,18 @@ impl FakePve {
     }
 }
 
+fn task_error(task: &Upid, status: u16, message: &str) -> pve_client::Error {
+    if status == 400 && message.contains(r#""upid":"no such task""#) {
+        return pve_client::Error::TaskMissing {
+            upid: task.to_string(),
+        };
+    }
+    pve_client::Error::Api {
+        status,
+        message: message.into(),
+    }
+}
+
 fn task_end(task: &Upid, exit: Option<&str>) -> pve_client::Result<()> {
     match exit {
         None => Err(pve_client::Error::TaskTimeout {
@@ -174,10 +186,7 @@ impl GatewayPve for FakePve {
             }
             Call::PollError(node, status, message) => {
                 assert_eq!(*task, upid(node));
-                Err(pve_client::Error::Api {
-                    status,
-                    message: message.into(),
-                })
+                Err(task_error(task, status, message))
             }
             Call::Task(kind, exit) => {
                 assert_eq!(*task, ct_upid(kind));
@@ -189,10 +198,7 @@ impl GatewayPve for FakePve {
             }
             Call::TaskError(kind, status, message) => {
                 assert_eq!(*task, ct_upid(kind));
-                Err(pve_client::Error::Api {
-                    status,
-                    message: message.into(),
-                })
+                Err(task_error(task, status, message))
             }
             call => panic!("unexpected task wait, expected {call:?}"),
         }
@@ -211,10 +217,7 @@ impl GatewayPve for FakePve {
             }
             Call::TaskError("vzdestroy", status, message) => {
                 assert_eq!(task.as_str().split(':').nth(5), Some("vzdestroy"));
-                return Err(pve_client::Error::Api {
-                    status,
-                    message: message.into(),
-                });
+                return Err(task_error(task, status, message));
             }
             call => panic!("unexpected destroy task status, expected {call:?}"),
         };

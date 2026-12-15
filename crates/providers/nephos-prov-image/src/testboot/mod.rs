@@ -22,11 +22,11 @@ mod console;
 mod observe;
 mod pve;
 pub use pve::PveOps;
+pub(crate) use pve::create_token;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 use observe::{package_command, parse_package_line};
-
 use std::time::Duration;
 
 use serde_json::Value;

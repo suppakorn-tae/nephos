@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 
+mod copy;
 mod upload;
 
 #[tokio::test]

@@ -40,6 +40,12 @@ Decisions made after the design docs, newest first. Format: date — decision (w
 - Project VM create accepts an optional list of add-on IDs and exact versions. The admission transaction pins the cached default when omitted, snapshots the validated scripts in dependency order, and inserts pending rows. A cache refresh or manifest edit cannot change the scripts for an accepted create.
 - The VM provider renders the snapshot before boot. Node.js, Python and Rust run as the login user. Other scripts run as root. Tailscale opt-in uses the same vendor data when add-ons are selected. The VM provider waits for a staged snippet named with the VM UUID and a hash of its contents. Host-side staging and first-boot results are handled separately.
 
+## 2026-12-14 — Shared catalog copies (#787)
+
+- Administrators choose a unique shared catalog name and an exact tested project build. Repeating that request returns the destination build and its current status.
+- The destination build stores the copy identity and pending Proxmox submission checkpoints in the additive `catalog_copy` column. The existing image-import queue and lease resume work and retain the reservation until guarded cleanup finishes. The source identifiers are provenance without foreign keys, and the completed build uses the destination template and its own disks. Templates with external media or snippets fail before reservation because a full clone would retain those references. If template conversion started and its task result cannot be confirmed, the worker waits for Proxmox to settle and then cleans up the copy.
+- Standalone shared families omit `source_id` in the API. They appear once the destination template is ready, with no upstream source or update rule.
+
 ## 2026-12-13 — Agent self-update (#695)
 
 - After validating a fresh config for this host, the live cycle accepts only a release with higher SemVer precedence. The download must confirm the config digest in `X-Agent-SHA256`, match it byte for byte under SHA-256, and pass minisign verification with the built-in key and the workflow's signed release tag. An update failure is logged and reported through the existing config rejection report before any data-plane work. A same or older release is ignored and normal reconciliation proceeds.

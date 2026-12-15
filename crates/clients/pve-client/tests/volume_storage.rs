@@ -266,19 +266,31 @@ async fn snapshot_clone_cleanup_cannot_free_a_disk_referenced_on_another_node() 
         RESOURCES,
         json!([{"type":"qemu","node":"node-2","vmid":101}]),
     );
-    f.on(
-        "GET",
-        "/nodes/node-2/qemu/101/config",
-        json!({"scsi0":VOLID}),
-    );
-    let error = f
-        .recovery_client()
-        .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, Error::Guard(ref guard) if guard.to_string().contains("references the disk"))
-    );
+    let base = "local-lvm:base-10001-disk-0";
+    for (volid, reference) in [
+        (VOLID, VOLID),
+        (base, base),
+        (base, "local-lvm:base-10001-disk-0/vm-101-disk-0"),
+    ] {
+        f.on(
+            "GET",
+            CONTENT,
+            json!([{"vmid":10001,"volid":volid,"content":"images"}]),
+        );
+        f.on(
+            "GET",
+            "/nodes/node-2/qemu/101/config",
+            json!({"scsi0":reference}),
+        );
+        let error = f
+            .recovery_client()
+            .free_snapshot_clone_disk("node-1", "local-lvm", 10001)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Guard(ref guard) if guard.to_string().contains("references the disk"))
+        );
+    }
     assert!(f.mutations().is_empty());
 }
 

@@ -189,7 +189,7 @@ impl VmOps for PveOps {
     }
 }
 
-fn create_token(description: Option<&str>) -> Option<Uuid> {
+pub(crate) fn create_token(description: Option<&str>) -> Option<Uuid> {
     let description = description?.trim();
     // A few older templates used a bare UUID as the description.
     Uuid::parse_str(

@@ -1935,6 +1935,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/images/builds/{build_id}/copy-to-catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Queues a full copy of a tested project image under a shared catalog name. */
+        post: operations["copy_project_image"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/images/upload": {
         parameters: {
             query?: never;
@@ -2391,6 +2408,11 @@ export interface components {
          * @enum {string}
          */
         ConsoleKind: "serial" | "graphical";
+        /** @description Destination of a copy into the shared catalog. */
+        CopyImageRequest: {
+            /** @description Unique shared catalog name (lower-case letters, digits and dashes). */
+            name: string;
+        };
         CreateAddon: {
             description?: string;
             /** @description A custom manifest with a static version list. */
@@ -2802,9 +2824,9 @@ export interface components {
             release: string;
             /**
              * Format: uuid
-             * @description The source the release belongs to.
+             * @description The upstream source, if the release tracks one.
              */
-            source_id: string;
+            source_id?: string | null;
         };
         /** @description Answer of `POST /api/profile/ssh-keys/generate`. */
         GenerateSshKeyResponse: {
@@ -3364,7 +3386,7 @@ export interface components {
             /** @description Unique, lower-case username. */
             username: string;
         };
-        /** @description A named image owned by a project, with the status of its imported build. */
+        /** @description A named image and the current status of its build. */
         ProjectImage: {
             /**
              * Format: uuid
@@ -3376,7 +3398,7 @@ export interface components {
              * @description Image family ID.
              */
             id: string;
-            /** @description Project-unique name. */
+            /** @description Name within the project or shared catalog. */
             name: string;
             /** @description The test-boot result: pending, full, basic or failed. */
             test_result: string;
@@ -11280,6 +11302,80 @@ export interface operations {
                 };
             };
             /** @description Name already in use or project is deleting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    copy_project_image: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source project ID */
+                project_id: string;
+                /** @description Source image build ID */
+                build_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CopyImageRequest"];
+            };
+        };
+        responses: {
+            /** @description Copy accepted or already submitted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectImage"];
+                };
+            };
+            /** @description Invalid copy request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Administrator access required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Project image build not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Build is unavailable or the catalog name is in use */
             409: {
                 headers: {
                     [name: string]: unknown;

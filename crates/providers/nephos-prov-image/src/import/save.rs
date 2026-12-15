@@ -331,13 +331,3 @@ fn retry_save(error: &Error) -> bool {
             | Error::TestBoot(crate::testboot::Error::Pve(_))
     )
 }
-
-impl From<PveError> for Error {
-    fn from(error: PveError) -> Self {
-        match error {
-            PveError::ReadOnly | PveError::QuorumUnavailable(_) => Self::ReadOnly,
-            PveError::ImageSourceNotStopped { .. } => SaveError::NotStopped.into(),
-            error => SaveError::Pve(error).into(),
-        }
-    }
-}

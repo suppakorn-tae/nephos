@@ -24,15 +24,15 @@ impl PveClient {
     ) -> Result<()> {
         let owner = self.snapshot_clone_owner(node, storage, vmid)?;
         if self.vmid_occupancy(vmid).await? != VmidOccupancy::Free
-            || self.snapshot_clone_disk(&owner).await?.is_some()
+            || !self.snapshot_clone_disks(&owner).await?.is_empty()
         {
             return Err(owner.refuse("the clone target already holds a guest or disk"));
         }
         Ok(())
     }
 
-    /// Free one disk left by a failed snapshot clone. The caller must retain the original
-    /// VMID and storage reservation, establish that cloning stopped, and wait for the task.
+    /// Free one disk left by a failed clone or template conversion. The caller must
+    /// retain the VMID and storage reservation, establish inactivity, and wait for the task.
     pub async fn free_snapshot_clone_disk(
         &self,
         node: &str,
@@ -43,7 +43,7 @@ impl PveClient {
         if self.vmid_occupancy(vmid).await? != VmidOccupancy::Free {
             return Err(owner.refuse("the clone VMID is occupied"));
         }
-        let Some(volid) = self.snapshot_clone_disk(&owner).await? else {
+        let Some(volid) = self.snapshot_clone_disks(&owner).await?.into_iter().next() else {
             return Ok(None);
         };
         let recovery = self.require_recovery(node, vmid)?;
@@ -60,7 +60,7 @@ impl PveClient {
         let guests = recovery.check_volume_owner(&owner).await?;
         // Snapshot destinations can use shared storage. Check guests on every node.
         recovery
-            .check_disk_references(&owner, &volid, guests, None)
+            .check_disk_references(&owner, &[&volid], guests, None)
             .await?;
         let task = recovery
             .send(
@@ -113,7 +113,12 @@ impl PveClient {
         Ok(found)
     }
 
-    fn snapshot_clone_owner(&self, node: &str, storage: &str, vmid: u32) -> Result<VolumeOwner> {
+    pub(crate) fn snapshot_clone_owner(
+        &self,
+        node: &str,
+        storage: &str,
+        vmid: u32,
+    ) -> Result<VolumeOwner> {
         self.guard().check_vmid(vmid)?;
         if !valid_location(node) || !valid_location(storage) {
             return Err(Error::Config("invalid snapshot clone placement".into()));
@@ -125,22 +130,28 @@ impl PveClient {
         })
     }
 
-    async fn snapshot_clone_disk(&self, owner: &VolumeOwner) -> Result<Option<String>> {
+    pub(crate) async fn snapshot_clone_disks(&self, owner: &VolumeOwner) -> Result<Vec<String>> {
         let owner_dir = format!("{}/", owner.vmid);
         let stem = format!("vm-{}-", owner.vmid);
-        let mut disk = None;
+        let base_stem = format!("base-{}-", owner.vmid);
+        let disk_prefixes = [format!("{stem}disk-"), format!("{base_stem}disk-")];
+        let mut disks = Vec::new();
         for volume in self
             .storage_content(&owner.node, &owner.storage, None)
             .await?
         {
             let path = volume.volid.split_once(':').map_or("", |(_, path)| path);
             let file = path.rsplit('/').next().unwrap_or_default();
-            if volume.vmid != Some(owner.vmid) && !file.starts_with(&stem) {
+            if volume.vmid != Some(owner.vmid)
+                && !file.starts_with(&stem)
+                && !file.starts_with(&base_stem)
+            {
                 continue;
             }
             let basename = file.split_once('.').map_or(file, |(name, _)| name);
-            let indexed_disk = basename
-                .strip_prefix(&format!("{stem}disk-"))
+            let indexed_disk = disk_prefixes
+                .iter()
+                .find_map(|prefix| basename.strip_prefix(prefix.as_str()))
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if volume.vmid != Some(owner.vmid)
                 || volume
@@ -157,10 +168,8 @@ impl PveClient {
             {
                 return Err(owner.refuse("a disk at the reserved VMID has ambiguous ownership"));
             }
-            if disk.is_none() {
-                disk = Some(volume.volid);
-            }
+            disks.push(volume.volid);
         }
-        Ok(disk)
+        Ok(disks)
     }
 }

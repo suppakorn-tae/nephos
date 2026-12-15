@@ -1,5 +1,6 @@
-//! Project image jobs run the existing verified download, template and test boot.
+//! Image jobs build project imports and copy tested builds into the shared catalog.
 
+pub mod catalog_copy;
 mod failed;
 mod format;
 mod ovf;
@@ -30,10 +31,10 @@ pub use save::{SaveError, SaveRequest};
 pub use source::{MAX_SOURCE_BYTES, Source, configured_origin};
 pub use upload::StagedUpload;
 
-/// Queue type and dedupe-key prefix for a project image build.
+/// Queue type and dedupe-key prefix for a project build or catalog copy.
 pub const JOB_TYPE: &str = "image_import";
 
-/// Extracts the build ID from the project import's queue key.
+/// Extracts the build ID from an image job's queue key.
 pub fn build_id(key: &str) -> Option<Uuid> {
     let (kind, id) = key.split_once(':')?;
     if kind != JOB_TYPE {
@@ -85,6 +86,19 @@ pub enum Error {
     Download(#[from] crate::download::Error),
     #[error("test boot: {0}")]
     TestBoot(#[from] crate::testboot::Error),
+}
+
+impl From<PveError> for Error {
+    fn from(error: PveError) -> Self {
+        match error {
+            PveError::ReadOnly | PveError::QuorumUnavailable(_) => Self::ReadOnly,
+            PveError::ImageSourceNotStopped { .. } => SaveError::NotStopped.into(),
+            PveError::TaskFailed { .. } | PveError::TaskMissing { .. } => {
+                Self::Download(error.into())
+            }
+            error => SaveError::Pve(error).into(),
+        }
+    }
 }
 
 impl From<reqwest::Error> for Error {
@@ -159,6 +173,10 @@ impl ImportWorker {
             .bind(format!("{JOB_TYPE}:{build}"))
             .execute(&mut *tx)
             .await?;
+        if catalog_copy::run(pool, &self.pve, &self.storage, build).await? {
+            tx.commit().await?;
+            return Ok(());
+        }
         if self.run_saved(pool, build).await? {
             tx.commit().await?;
             return Ok(());
