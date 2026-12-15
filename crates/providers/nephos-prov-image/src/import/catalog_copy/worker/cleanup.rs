@@ -93,6 +93,20 @@ pub(super) async fn fail(pool: &PgPool, build: Uuid) -> Result<(), Error> {
     Ok(())
 }
 
+/// Fail a build whose destination only an operator can remove. The template
+/// VMID, its `vmids` row and the attempt stay, so the VMID is never reused while
+/// the stranded guest may still occupy it; a later run finds the build settled.
+pub(super) async fn require_operator(pool: &PgPool, build: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "update image_builds set test_result = 'failed', tested_at = now()
+         where id = $1 and test_result = 'pending'",
+    )
+    .bind(build)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn finish_failure(conn: &mut PgConnection, build: Uuid) -> Result<(), Error> {
     let released: Option<Option<i32>> = sqlx::query_scalar(
         "update image_builds set test_result = 'failed', tested_at = now(),

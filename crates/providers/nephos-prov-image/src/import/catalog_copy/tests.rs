@@ -11,11 +11,15 @@ use sqlx::{PgPool, Row};
 
 use super::*;
 use crate::import::{ImportWorker, mark_failed};
-use crate::testutil::{fresh_db, mock_pve};
+use crate::testutil::{fresh_db, mock_pve_recovery};
+
+mod crash;
 
 const SOURCE: u32 = 11500;
 const FOREIGN: u32 = 11501;
 const STORAGE: &str = "backup-nfs";
+const PRIMARY_AUTH: &str = "PVEAPIToken=nephos@pve!test=test-token";
+const RECOVERY_AUTH: &str = "PVEAPIToken=recovery@pve!cleanup=recovery-secret";
 
 #[tokio::test]
 async fn catalog_clone_survives_source_changes_and_deletion() {
@@ -200,108 +204,6 @@ async fn missing_clone_task_waits_for_inactivity_and_releases_the_vmid() {
 }
 
 #[tokio::test]
-async fn crashed_clone_reclaims_only_its_reserved_guest_and_disk() {
-    let Some((_test, db)) = fresh_db().await else {
-        return;
-    };
-    let pool = db.pool();
-    let (_, _, copy) = seed(pool, "manual").await;
-    let (worker, pve) = fake_worker(Mode::CrashedClone).await;
-
-    assert!(matches!(
-        worker.run(pool, copy.build_id).await,
-        Err(crate::import::Error::CopyPending)
-    ));
-    let target = pve.lock().unwrap().target;
-    assert_eq!(
-        copy_state(pool, copy.build_id).await,
-        ("pending".to_owned(), Some(target as i32), false, 2)
-    );
-    {
-        let mut fake = pve.lock().unwrap();
-        assert!(fake.target_exists && fake.target_disk);
-        assert!(fake.deleted_guests.is_empty());
-        fake.mutation_active = false;
-    }
-
-    worker.run(pool, copy.build_id).await.unwrap();
-    worker.run(pool, copy.build_id).await.unwrap();
-    assert_eq!(
-        copy_state(pool, copy.build_id).await,
-        ("failed".to_owned(), None, false, 1)
-    );
-    let fake = pve.lock().unwrap();
-    assert_eq!(fake.clone_requests, 1);
-    assert_eq!(fake.template_requests, 0);
-    assert_eq!(fake.deleted_guests, [target]);
-    assert_eq!(fake.removed_disks, 1);
-    assert!(!fake.target_exists && !fake.target_disk);
-    assert!(fake.source_exists);
-}
-
-#[tokio::test]
-async fn crashed_clone_keeps_its_reservation_when_cleanup_is_refused() {
-    let Some((_test, db)) = fresh_db().await else {
-        return;
-    };
-    let pool = db.pool();
-    let (_, _, copy) = seed(pool, "manual").await;
-    let (worker, pve) = fake_worker(Mode::CrashedClone).await;
-    assert!(worker.run(pool, copy.build_id).await.is_err());
-    let target = {
-        let mut fake = pve.lock().unwrap();
-        fake.mutation_active = false;
-        fake.foreign_references_target = true;
-        fake.target
-    };
-    let guarded = |result| {
-        assert!(matches!(
-            result,
-            Err(crate::import::Error::Download(crate::download::Error::Pve(
-                pve_client::Error::Guard(_)
-            )))
-        ));
-    };
-
-    guarded(worker.run(pool, copy.build_id).await);
-    {
-        let mut fake = pve.lock().unwrap();
-        fake.foreign_references_target = false;
-        // Report foreign ownership only after the reference scan begins.
-        fake.move_target_to_other_pool = true;
-    }
-    guarded(worker.run(pool, copy.build_id).await);
-    {
-        let mut fake = pve.lock().unwrap();
-        fake.target_pool = None;
-        fake.move_target_to_other_pool = false;
-        fake.deny_guest_delete = true;
-    }
-    assert!(matches!(
-        worker.run(pool, copy.build_id).await,
-        Err(crate::import::Error::Download(crate::download::Error::Pve(
-            pve_client::Error::Api { status: 403, .. }
-        )))
-    ));
-    assert_eq!(
-        copy_state(pool, copy.build_id).await,
-        ("pending".to_owned(), Some(target as i32), false, 2)
-    );
-
-    sqlx::query("update image_builds set template_vmid = null where id = $1")
-        .bind(copy.build_id)
-        .execute(pool)
-        .await
-        .unwrap();
-    pve.lock().unwrap().deny_guest_delete = false;
-    guarded(worker.run(pool, copy.build_id).await);
-    let fake = pve.lock().unwrap();
-    assert!(fake.deleted_guests.is_empty());
-    assert_eq!(fake.removed_disks, 0);
-    assert!(fake.target_exists && fake.target_disk);
-}
-
-#[tokio::test]
 async fn missing_conversion_task_waits_for_inactivity_and_releases_the_vmid() {
     missing_task_cleans_up(Mode::MissingConversionTask, 1).await;
 }
@@ -423,6 +325,7 @@ enum Mode {
     QuorumRefusal,
     MissingCloneTask,
     CrashedClone,
+    CrashedCloneLocked,
     MissingConversionTask,
     DestroyWarning,
 }
@@ -434,8 +337,10 @@ struct Fake {
     template_requests: u32,
     removed_disks: u32,
     deleted_guests: Vec<u32>,
+    guest_deletes: u32,
     target_exists: bool,
     target_disk: bool,
+    target_locked: bool,
     target_pool: Option<&'static str>,
     foreign_references_target: bool,
     move_target_to_other_pool: bool,
@@ -473,9 +378,13 @@ async fn fake_worker(mode: Mode) -> (ImportWorker, Arc<Mutex<Fake>>) {
         template_requests: 0,
         removed_disks: 0,
         deleted_guests: Vec::new(),
+        guest_deletes: 0,
         target_exists: false,
         target_disk: false,
-        target_pool: (mode != Mode::CrashedClone).then_some("nephos"),
+        // A clone that crashed before Proxmox finished it never joined the
+        // pool and carries `lock: clone`; every other destination did.
+        target_locked: mode == Mode::CrashedCloneLocked,
+        target_pool: (mode != Mode::CrashedCloneLocked).then_some("nephos"),
         foreign_references_target: false,
         move_target_to_other_pool: false,
         deny_guest_delete: false,
@@ -487,7 +396,9 @@ async fn fake_worker(mode: Mode) -> (ImportWorker, Arc<Mutex<Fake>>) {
         description: String::new(),
         clone_task: String::new(),
     }));
-    let pve = mock_pve(Router::new().fallback(respond).with_state(fake.clone())).await;
+    // Cleanup reaps disks through the recovery credential, as the worker's
+    // connection does in production.
+    let pve = mock_pve_recovery(Router::new().fallback(respond).with_state(fake.clone())).await;
     let worker = ImportWorker {
         pve: pve.with_write_quorum(),
         origin: None,
@@ -500,6 +411,12 @@ async fn fake_worker(mode: Mode) -> (ImportWorker, Arc<Mutex<Fake>>) {
 async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Response {
     let method = request.method().clone();
     let uri = request.uri().clone();
+    let auth = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let params = if method == "PUT" || uri.path().ends_with("/clone") {
         Form::<std::collections::HashMap<String, String>>::from_request(request, &())
             .await
@@ -568,7 +485,7 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
             let query = uri.query().unwrap();
             match fake.mode {
                 _ if query.contains("source=all") => json!([{"upid": fake.clone_task}]),
-                Mode::MissingCloneTask | Mode::CrashedClone
+                Mode::MissingCloneTask | Mode::CrashedClone | Mode::CrashedCloneLocked
                     if fake.mutation_active
                         && fake.clone_requests > 0
                         && query.contains(&format!("vmid={SOURCE}&")) =>
@@ -594,7 +511,10 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
                 ("qmclone", Mode::Failed) => "disk copy failed",
                 ("qmtemplate", Mode::DestroyWarning) => "conversion failed",
                 ("qmdestroy", Mode::DestroyWarning) => "WARNINGS: 1",
-                ("qmclone", Mode::MissingCloneTask | Mode::CrashedClone)
+                (
+                    "qmclone",
+                    Mode::MissingCloneTask | Mode::CrashedClone | Mode::CrashedCloneLocked,
+                )
                 | ("qmtemplate", Mode::MissingConversionTask) => {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -621,7 +541,9 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
             json!({"name": fake.name, "scsi0": disk})
         }
         ("GET", _) if path == format!("{base}/qemu/{target}/config") && fake.target_exists => {
-            if fake.mode == Mode::CrashedClone {
+            if fake.target_locked {
+                // A clone that crashed before Proxmox finished it: no name yet
+                // and the clone lock is still held.
                 return Json(json!({"data": {"lock": "clone"}})).into_response();
             }
             json!({"name": fake.name, "description": fake.description, "tags": pve_client::DEFAULT_TAG,
@@ -637,6 +559,9 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
         ("DELETE", _)
             if path.ends_with(&fake.target_volume().replace('/', "%2F")) && fake.target_disk =>
         {
+            // Orphan disks are reaped through the recovery credential, never the
+            // pool-scoped token.
+            assert_eq!(auth, RECOVERY_AUTH, "disk reaping uses the recovery token");
             if fake.mode == Mode::DestroyWarning && !fake.disk_delete_paused {
                 fake.disk_delete_paused = true;
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -665,11 +590,21 @@ async fn respond(State(state): State<Arc<Mutex<Fake>>>, request: Request) -> Res
             Value::Null
         }
         ("DELETE", _) if path == format!("{base}/qemu/{target}") && fake.target_exists => {
-            if fake.deny_guest_delete {
+            fake.guest_deletes += 1;
+            assert_eq!(
+                auth, PRIMARY_AUTH,
+                "a catalog guest is destroyed by the scoped token"
+            );
+            // Proxmox accepts `skiplock` only from `root@pam`; a token is a
+            // distinct identity even when it was issued to that account.
+            if uri
+                .query()
+                .is_some_and(|query| query.split('&').any(|part| part == "skiplock=1"))
+            {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            if fake.mode == Mode::CrashedClone {
-                assert_eq!(uri.query(), Some("skiplock=1"));
+            if fake.deny_guest_delete {
+                return StatusCode::FORBIDDEN.into_response();
             }
             fake.deleted_guests.push(target);
             fake.target_exists = false;

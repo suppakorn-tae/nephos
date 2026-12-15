@@ -273,7 +273,8 @@ impl PveClient {
     /// Destroy the exact destination of a settled catalog clone or conversion.
     /// The caller must hold that build's checkpointed VMID reservation, ensure
     /// its submitted tasks are settled, and retain the reservation through cleanup.
-    /// Proxmox still enforces guest permissions and its root-only clone lock override.
+    /// Proxmox still enforces guest permissions: a guest left outside the pool
+    /// with a clone lock is an operator condition, never a retried destroy.
     pub async fn delete_reserved_catalog_clone(
         &self,
         node: &str,
@@ -312,7 +313,6 @@ impl PveClient {
         let member = self.catalog_clone_member(&owner, &guests)?;
         let vmid = vmid.to_string();
         let path = ["nodes", node, "qemu", &vmid];
-        let mut skiplock = false;
         for current in ["0", "1"] {
             let config: BTreeMap<String, Value> = self
                 .get(
@@ -320,11 +320,12 @@ impl PveClient {
                     &[("current", current.into())],
                 )
                 .await?;
-            let clone_lock = config.get("lock").and_then(Value::as_str) == Some("clone")
-                && member.vm.pool.is_none();
-            if config.contains_key("lock") && !clone_lock {
-                return Err(owner.refuse("the catalog clone has an unexpected lock"));
-            }
+            // Proxmox applies a clone's `pool` only as the clone finishes, so a
+            // crash before that leaves a nameless guest outside the pool with
+            // `lock: clone` on it. Only root@pam may pass `skiplock`, and a
+            // scoped token has no permission on a guest outside its pool, so
+            // this credential can neither destroy nor unlock it.
+            let clone_lock = config.get("lock").and_then(Value::as_str) == Some("clone");
             match config.get("name") {
                 Some(value) if value.as_str() == Some(name) => {}
                 None if clone_lock => {}
@@ -342,16 +343,20 @@ impl PveClient {
                     return Err(owner.refuse("the catalog clone has an unverified disk"));
                 }
             }
-            skiplock = clone_lock;
+            if let Some(lock) = config.get("lock").and_then(Value::as_str) {
+                if clone_lock {
+                    return Err(Error::OperatorLockRequired {
+                        node: node.to_owned(),
+                        vmid: owner.vmid,
+                        lock: lock.to_owned(),
+                    });
+                }
+                return Err(owner.refuse("the catalog clone has an unexpected lock"));
+            }
         }
         // Proxmox can remove attached disks during destroy. Leave additional
         // disks for the individually guarded storage cleanup.
-        let query = if skiplock {
-            &[("skiplock", "1".into())][..]
-        } else {
-            &[]
-        };
-        let task = self.send(Method::DELETE, &path, query, &[]).await?;
+        let task = self.send(Method::DELETE, &path, &[], &[]).await?;
         Ok(Some(upid_from(&task)?))
     }
 

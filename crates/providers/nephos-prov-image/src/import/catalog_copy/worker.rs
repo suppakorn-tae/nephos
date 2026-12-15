@@ -11,9 +11,9 @@ use uuid::Uuid;
 use crate::templates::{claim_template_vmid_in, to_vmid};
 
 use super::{CopyState, media::external_media};
-use crate::import::{Error, TASK_TIMEOUT};
+use crate::import::{Error, SaveError, TASK_TIMEOUT};
 
-use self::cleanup::{cleanup, fail};
+use self::cleanup::{cleanup, fail, require_operator};
 
 const RECOVERY_WINDOW: time::Duration = time::Duration::minutes(2);
 
@@ -74,7 +74,26 @@ pub(in crate::import) async fn run(
         }
     }
     if attempt.cleaning {
-        cleanup(pool, pve, build, &name, &attempt).await?;
+        match cleanup(pool, pve, build, &name, &attempt).await {
+            Ok(()) => {}
+            // Cleanup errors the scoped token cannot resolve arrive through the
+            // save wrapper, as they do for the saved-image flow. Retrying would
+            // loop forever, so fail the build, keep its VMID reservation, and
+            // log the operator action.
+            Err(Error::Save(SaveError::Pve(
+                ref error @ (PveError::RecoveryUnavailable { .. }
+                | PveError::RecoveryBlocked { .. }
+                | PveError::OperatorLockRequired { .. }),
+            ))) => {
+                require_operator(pool, build).await?;
+                tracing::warn!(
+                    %build,
+                    reason = %error,
+                    "catalog image copy cleanup requires operator action"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(true)
 }
