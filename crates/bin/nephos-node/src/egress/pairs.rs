@@ -81,6 +81,7 @@ fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
     matches.next().is_none().then_some(first)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve<'a>(
     rules: &'a [NatRule],
     host: &impl Host,
@@ -92,6 +93,21 @@ pub(crate) fn resolve_each<'a>(
     rules: &'a [NatRule],
     host: &impl Host,
 ) -> Result<Vec<Result<Pair<'a>, PairError>>, PairError> {
+    Ok(resolve_all(rules, host)?.pairs)
+}
+
+/// The pairs plus the bridges of every VRF on the host, from the same link
+/// snapshot, so hairpin rules need no second discovery call.
+pub(crate) struct Resolved<'a> {
+    pub pairs: Vec<Result<Pair<'a>, PairError>>,
+    /// VRF device name to the safe names of the bridges directly enslaved to it.
+    pub vrf_bridges: BTreeMap<String, BTreeSet<String>>,
+}
+
+pub(crate) fn resolve_all<'a>(
+    rules: &'a [NatRule],
+    host: &impl Host,
+) -> Result<Resolved<'a>, PairError> {
     let mut pairs: Vec<_> = rules
         .iter()
         .filter_map(|rule| match rule {
@@ -100,7 +116,10 @@ pub(crate) fn resolve_each<'a>(
         })
         .collect();
     if pairs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Resolved {
+            pairs: Vec::new(),
+            vrf_bridges: BTreeMap::new(),
+        });
     }
     pairs.sort_by_key(|pair| {
         (
@@ -140,10 +159,28 @@ pub(crate) fn resolve_each<'a>(
     let output = run_ok(host, "ip", &["-j", "-d", "link", "show"], None)?;
     let links: Vec<Link> = serde_json::from_str(&output.stdout)?;
     let mut tables = BTreeMap::new();
-    Ok(pairs
-        .into_iter()
-        .map(|rule| bind(rule, &links, host, &mut tables))
-        .collect())
+    let mut vrf_bridges: BTreeMap<_, BTreeSet<_>> = links
+        .iter()
+        .filter(|link| link.kind() == Some("vrf"))
+        .map(|link| (link.ifname.clone(), BTreeSet::new()))
+        .collect();
+    for link in links.iter().filter(|link| link.kind() == Some("bridge")) {
+        if let Some(bridges) = link
+            .master
+            .as_ref()
+            .and_then(|vrf| vrf_bridges.get_mut(vrf))
+            && safe_name(&link.ifname)
+        {
+            bridges.insert(link.ifname.clone());
+        }
+    }
+    Ok(Resolved {
+        pairs: pairs
+            .into_iter()
+            .map(|rule| bind(rule, &links, host, &mut tables))
+            .collect(),
+        vrf_bridges,
+    })
 }
 
 fn bind<'a>(

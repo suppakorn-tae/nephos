@@ -13,6 +13,8 @@ use super::routes::{RoutePlane, del_from_line, is_agent_owned};
 use crate::dataplane::{DataPlane, DataPlaneError, FileDataPlane, testutil::empty_config};
 use crate::host::{FakeHost, HostCall, HostError, Output};
 
+#[path = "tests_hairpin.rs"]
+mod hairpin;
 #[path = "tests_pairs.rs"]
 mod pairs;
 

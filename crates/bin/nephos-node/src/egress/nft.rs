@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use nephos_proto::{EgressSnat, NatRule, OneToOneNat};
 
+use super::hairpin::Hairpin;
 use super::pairs::{self, Pair, PairError, RETURN_MARK};
 use crate::host::Host;
 
@@ -50,8 +51,12 @@ fn guarded_set() -> String {
 ///   guards.
 /// - Only 1:1 NAT flows use conntrack zones. Their guards require the
 ///   routing realm installed by the pair policy (#894).
+/// - Hairpin (IP-07) is derived, not configured: every pair gets zone, DNAT,
+///   input-guard and forward rules for every VPC the rules name (see
+///   [`super::hairpin`]), and a source translation in `post`.
 pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairError> {
-    let pairs = pairs::resolve(rules, host)?;
+    let resolved = pairs::resolve_all(rules, host)?;
+    let pairs = resolved.pairs.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut snats: Vec<&EgressSnat> = rules
         .iter()
         .filter_map(|rule| match rule {
@@ -70,34 +75,30 @@ pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairErr
     }
     // Deterministic order: the same input always renders the same text.
     snats.sort_by_key(|snat| (snat.vrf_id, snat.subnet));
+    let hairpin = Hairpin::collect(&pairs, &snats, &resolved.vrf_bridges);
     let set = guarded_set();
 
     let mut out = String::new();
     out.push_str("destroy table inet nephos\n");
     out.push_str("table inet nephos {\n");
-    pair_chain(
-        &mut out,
-        &pairs,
-        "zone",
-        "filter hook prerouting priority -300",
-        zone,
-    );
+    zone_chain(&mut out, &pairs, &hairpin);
     pair_chain(
         &mut out,
         &pairs,
         "pre",
         "nat hook prerouting priority -100",
-        pre,
+        |pair| format!("{}{}", pre(pair), hairpin.pre(pair)),
     );
     pair_chain(
         &mut out,
         &pairs,
         "local_guard",
         "filter hook input priority 0",
-        local_guard,
+        |pair| format!("{}{}", local_guard(pair), hairpin.local_guard(pair)),
     );
     out.push_str("    chain guard {\n");
     out.push_str("        type filter hook forward priority 0;\n");
+    out.push_str(&hairpin.guard(&pairs));
     for pair in &pairs {
         out.push_str(&guard(pair));
     }
@@ -118,6 +119,7 @@ pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairErr
     out.push_str("    chain post {\n");
     out.push_str("        type nat hook postrouting priority 100;\n");
     for pair in &pairs {
+        out.push_str(&hairpin.post(pair));
         let OneToOneNat {
             public_address,
             private_address,
@@ -152,7 +154,7 @@ fn pair_chain(
     pairs: &[Pair<'_>],
     name: &str,
     hook: &str,
-    rules: fn(&Pair<'_>) -> String,
+    rules: impl Fn(&Pair<'_>) -> String,
 ) {
     if pairs.is_empty() {
         return;
@@ -164,7 +166,27 @@ fn pair_chain(
     out.push_str("    }\n");
 }
 
-fn zone(pair: &Pair<'_>) -> String {
+fn zone_chain(out: &mut String, pairs: &[Pair<'_>], hairpin: &Hairpin) {
+    if pairs.is_empty() {
+        return;
+    }
+    out.push_str("    chain zone {\n        type filter hook prerouting priority -300;\n");
+    for pair in pairs {
+        out.push_str(&zone(pair, hairpin));
+    }
+    // Every hairpin line must come after every pair's own lines. A pair's guest
+    // line carries the return mark (`RETURN_MARK`), so it also matches hairpin
+    // traffic from another VPC and, when it came later, would overwrite the
+    // zone the hairpin line set — and `pre` then DNATs in the wrong zone. The
+    // hairpin lines of different pairs match different `ip daddr`s, so their
+    // order among themselves does not matter; only that they are last.
+    for pair in pairs {
+        out.push_str(&hairpin.zone(pair));
+    }
+    out.push_str("    }\n");
+}
+
+fn zone(pair: &Pair<'_>, hairpin: &Hairpin) -> String {
     let OneToOneNat {
         public_address,
         private_address,
@@ -173,9 +195,9 @@ fn zone(pair: &Pair<'_>) -> String {
         ..
     } = pair.rule;
     let ingress = names(pair.bridges.iter().map(String::as_str));
+    let foreign_drop = hairpin.foreign_drop(pair);
     format!(
-        "        ip daddr {public_address} iifname != {public_interface:?} counter drop
-        iifname {public_interface:?} ip daddr {public_address} fib daddr . iif type != local counter drop
+        "{foreign_drop}        iifname {public_interface:?} ip daddr {public_address} fib daddr . iif type != local counter drop
         iifname {public_interface:?} ip daddr {public_address} ct zone set {vrf_id}
         iifname {ingress} ip saddr {private_address} meta mark set meta mark | {RETURN_MARK}
         iifname {ingress} ip saddr {private_address} fib daddr . mark oifname {public_interface:?} ct zone set {vrf_id}
@@ -183,8 +205,10 @@ fn zone(pair: &Pair<'_>) -> String {
     )
 }
 
-/// The bridge sets on the zone chain's guest-source rules. nft can list the
-/// anonymous set elements in a different order than the renderer emitted them.
+/// The bridge sets on the zone chain's guest-source and hairpin rules, keyed by
+/// the guest or public address. nft can list the anonymous set elements in a
+/// different order than the renderer emitted them, and prints a one-element set
+/// without braces.
 pub(super) fn zone_bridge_matches(table: &str) -> impl Iterator<Item = (&str, BTreeSet<&str>)> {
     table
         .lines()
@@ -193,13 +217,18 @@ pub(super) fn zone_bridge_matches(table: &str) -> impl Iterator<Item = (&str, BT
         .skip(1)
         .take_while(|line| *line != "}")
         .filter_map(|line| {
-            let (bridges, rule) = line.strip_prefix("iifname {")?.split_once('}')?;
-            let source = rule
-                .trim_start()
-                .strip_prefix("ip saddr ")?
-                .split_ascii_whitespace()
-                .next()?;
-            Some((source, bridges.split(',').map(str::trim).collect()))
+            let rest = line.strip_prefix("iifname ")?;
+            let (bridges, rule) = match rest.strip_prefix('{') {
+                Some(set) => set.split_once('}')?,
+                None => rest.split_once(' ')?,
+            };
+            let rule = rule.trim_start();
+            let key = rule.strip_prefix("ip saddr ").or_else(|| {
+                rule.strip_prefix("ip daddr ")
+                    .filter(|rest| rest.contains(" meta mark set "))
+            })?;
+            let key = key.split_ascii_whitespace().next()?;
+            Some((key, bridges.split(',').map(str::trim).collect()))
         })
 }
 
@@ -269,7 +298,12 @@ fn vip_guard(pair: &Pair<'_>) -> String {
     )
 }
 
-fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+/// A quoted interface name, or a set of them. nft prints a one-element set as
+/// the bare name, so the renderer does the same.
+pub(super) fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     let quoted: Vec<_> = names.into_iter().map(|name| format!("{name:?}")).collect();
-    format!("{{ {} }}", quoted.join(", "))
+    match quoted.as_slice() {
+        [one] => one.clone(),
+        _ => format!("{{ {} }}", quoted.join(", ")),
+    }
 }
