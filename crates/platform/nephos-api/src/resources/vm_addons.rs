@@ -3,9 +3,8 @@
 //! answers a signed-in member of the project. The note compares the pinned
 //! version with the cached add-on offers; nothing is fetched upstream.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::get;
-use axum::{Json, Router, middleware};
 use serde::Serialize;
 use sqlx::FromRow;
 use utoipa::ToSchema;
@@ -88,16 +87,6 @@ pub async fn list_vm_addons(
         addons.push(view);
     }
     Ok(Json(addons))
-}
-
-/// The add-ons sub-router, with caller resolution ahead of the handler.
-pub fn router(state: AppState) -> Router<AppState> {
-    Router::new()
-        .route(VM_ADDONS_PATH, get(list_vm_addons))
-        .layer(middleware::from_fn_with_state(
-            state,
-            crate::auth::resolve_caller,
-        ))
 }
 
 #[cfg(test)]

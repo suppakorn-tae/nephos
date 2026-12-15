@@ -582,8 +582,8 @@ the installed version, so an installed version equal to or newer than the cache,
 an unknown add-on and an empty cache all give `None`, not an error.
 
 main had no read of a VM's add-ons, so the smallest additive read was added:
-`GET /api/projects/{id}/vm/{vm}/addons` (new `vm_addons` module, documented in
-`openapi/addons.rs`) lists id, name, pinned version, status and `newer_version`
+`GET /api/projects/{id}/vm/{vm}/addons` (new `resources::vm_addons` module, documented in
+`openapi/addons.rs`, route in `resources`) lists id, name, pinned version, status and `newer_version`
 (always present, `null` when there is no note). It is a separate route and does
 not change the generic resource detail or any write path. Access matches the other
 VM sub-reads: a non-member or a VM outside the project is `404`. A pinned version
