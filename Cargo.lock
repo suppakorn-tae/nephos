@@ -2206,6 +2206,7 @@ dependencies = [
  "nephos-store",
  "pve-client",
  "reqwest 0.13.5",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
