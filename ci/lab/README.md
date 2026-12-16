@@ -151,6 +151,45 @@ longest gap 1.08 s) and the egress leg received 576/589 — 13 lost, distributed
 4+5+4 across the rounds with no gap over 1.06 s; worst gap 1.08 s against the
 5 s limit (total 126 s).
 
+## The pseudo-public NAT lab
+
+Issue #735 (IP-03, IP-07, R-01): a pseudo-public address reachable from the
+LAN and from another VPC (hairpin). `ci/lab/nat.sh` (setup, after the egress
+step) and `ci/lab/check-nat.sh` (assertions) use the real agent via
+`apply-file` — nothing in the scripts hand-writes nft/ip/keepalived rules.
+
+| Piece | Address | Notes |
+|---|---|---|
+| Pseudo-public pool (VLAN 40) | `10.10.40.0/24`, gateway `10.10.40.1` | the nodes' `vmbr1.40` (the lab-facing bridge, node-1 `10.10.40.11`, node-2 `10.10.40.12`); the gateway lives in the runner `router` netns (`rtr0.40`) |
+| LAN client | `10.10.40.50` on `home0.40` (VLAN 40) in the `homelan` netns | reaches `10.10.40.101` on-link, as a normal LAN address |
+| Public address (VIP) | `10.10.40.101` on `vmbr1.40` | 1:1 pair to VM-A; keepalived instance `nat-735b0001` (VRID 40, priority 150/100) holds it on the master |
+| Pair target | VM-A = container `10100` (`172.16.4.10`, VPC 1, node-2) | a tiny HTTP responder on port 8080 answers the probes |
+| Hairpin source | VM-B = container `10103` (`172.16.6.20`, VPC 2, node-1) | VPC 2 is zone `laby` / vnet `layv` (VNI 5002, VRF VXLAN 4002) |
+| Pair | `10.10.40.101` ⇄ `172.16.4.10`, `vrf_id 4000`, `vmbr1.40`, routing `10.10.40.0/24` via `10.10.40.1` | plus both VPCs' subnet SNAT (VPC 1 on `vmbr1.98`, VPC 2 on `vmbr1.98`) and one `arp_probes` entry |
+
+`nat.sh` creates the pool interface and VPC 2 (create-only-when-missing, one
+SDN apply), builds `nephos-node --release` and applies
+`ci/lab/fixtures/nat-node-<n>.json` twice per node (the second run must print
+exactly "nothing to change", the same idempotency proof as the egress step),
+pushes `netcat-openbsd` into both containers (the `mtu.sh` pattern) and starts
+the responder. CT 10100's guest firewall (set to `policy_in=DROP` by the
+firewall step, #373/#566) would drop the pair's inbound probes, so `nat.sh`
+adds one explicit inbound accept for tcp/8080 from the pool subnet
+(`nephos-lab:nat-735b-http`). `check-nat.sh` then judges:
+
+1. the LAN client `10.10.40.50` reaches `10.10.40.101:8080` (SNAT/DNAT through
+   the VRF plus the VRRP VIP on the master);
+2. VM-B (`172.16.6.20`) reaches the same address — hairpin: the `0x40000000`
+   mark, realm-4000 routing and guard accept, source-translated to
+   `10.10.40.101`;
+3. with keepalived stopped on **both** nodes (the VIP gone everywhere) the
+   same probes **fail** — the test cannot pass on a stale table;
+4. on the master, the `inet nephos` table carries the hairpin
+   `zone`/`pre`/`guard`/`post` lines and `ip rule show` carries the pref-840
+   hairpin rule (plus pref-800/860), with keepalived holding the VIP.
+
+Run them after the egress step: `ci/lab/agent-egress.sh && ci/lab/check-egress.sh && ci/lab/nat.sh && ci/lab/check-nat.sh`. The workflow chains them the same way.
+
 ## Run it locally
 
 Needs Linux with `/dev/kvm`, `qemu-system-x86`, `qemu-utils`, `sshpass`, `iproute2` and sudo —

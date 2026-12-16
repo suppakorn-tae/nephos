@@ -108,6 +108,16 @@ jobs:
       - name: Build the second VPC, set the firewall and prove the six assertions
         run: ci/lab/firewall.sh && ci/lab/check-firewall.sh
 
+      # The 1:1 NAT lab (#735): nat.sh adds the pseudo-public pool (VLAN 40,
+      # 10.10.40.0/24, gateway 10.10.40.1 in the router netns, LAN client
+      # 10.10.40.50 in homelan), builds a second VPC (zone laby / vnet layv /
+      # 172.16.5.0/24, container 10103 = VM-B on node-1) and lets the real
+      # agent apply the pairs (public 10.10.40.101, private 172.16.4.10, VM-A
+      # container 10100) twice per node; check-nat.sh judges the four
+      # assertions (LAN reachability, hairpin, fails-closed, table state).
+      - name: Apply the real agent and prove the four NAT assertions
+        run: ci/lab/nat.sh && ci/lab/check-nat.sh
+
       - name: Show the cluster status
         run: |
           . ci/lab/lib.sh

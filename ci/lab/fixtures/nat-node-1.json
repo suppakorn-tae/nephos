@@ -1,0 +1,86 @@
+{
+  "protocol_version": { "major": 1, "minor": 2 },
+  "host_id": "01936f8a-0000-7000-8000-0000000000a1",
+  "version": 2,
+  "nat_rules": [
+    {
+      "type": "one_to_one",
+      "ip_id": "01936f8a-0000-7000-8000-0000000000b1",
+      "vm_id": "01936f8a-0000-7000-8000-0000000000b2",
+      "vpc_id": "01936f8a-0000-7000-8000-000000000001",
+      "public_address": "10.10.40.101",
+      "private_address": "172.16.4.10",
+      "vrf_id": 4000,
+      "public_interface": "vmbr1.40",
+      "routing": {
+        "pool_subnet": "10.10.40.0/24",
+        "pool_gateway": "10.10.40.1",
+        "vpc_subnets": ["172.16.4.0"]
+      }
+    },
+    {
+      "type": "egress_snat",
+      "vpc_id": "01936f8a-0000-7000-8000-000000000001",
+      "subnet_id": "01936f8a-0000-7000-8000-000000000002",
+      "subnet": "172.16.4.0",
+      "vrf_id": 1001,
+      "vrf_device": "vrf_labz",
+      "source_address": "198.51.100.10",
+      "egress_interface": "vmbr1.98"
+    },
+    {
+      "type": "egress_snat",
+      "vpc_id": "01936f8a-0000-7000-8000-000000000003",
+      "subnet_id": "01936f8a-0000-7000-8000-000000000004",
+      "subnet": "172.16.6.0",
+      "vrf_id": 1002,
+      "vrf_device": "vrf_laby",
+      "source_address": "198.51.100.10",
+      "egress_interface": "vmbr1.98"
+    }
+  ],
+  "vrf_routes": [
+    {
+      "vpc_id": "01936f8a-0000-7000-8000-000000000001",
+      "vrf_id": 1001,
+      "default_via": "198.51.100.1",
+      "source_address": "198.51.100.11",
+      "egress_interface": "vmbr1.98",
+      "mtu": 1450
+    },
+    {
+      "vpc_id": "01936f8a-0000-7000-8000-000000000003",
+      "vrf_id": 1002,
+      "default_via": "198.51.100.1",
+      "source_address": "198.51.100.11",
+      "egress_interface": "vmbr1.98",
+      "mtu": 1450
+    }
+  ],
+  "keepalived_instances": [
+    {
+      "name": "nephos_egress",
+      "virtual_router_id": 98,
+      "priority": 150,
+      "interface": "vmbr1.98",
+      "virtual_addresses": ["198.51.100.10"]
+    },
+    {
+      "name": "nat-735b0001",
+      "virtual_router_id": 40,
+      "priority": 150,
+      "interface": "vmbr1.40",
+      "virtual_addresses": ["10.10.40.101"]
+    }
+  ],
+  "gateways": [],
+  "arp_probes": [
+    {
+      "ip_id": "01936f8a-0000-7000-8000-0000000000b1",
+      "address": "10.10.40.101",
+      "interface": "vmbr1.40",
+      "interval_seconds": 30
+    }
+  ],
+  "vpc_firewalls": []
+}

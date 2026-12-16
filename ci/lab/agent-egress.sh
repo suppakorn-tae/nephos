@@ -81,6 +81,13 @@ for n in 1 2; do
   lab_scp "$n" "$BIN" /usr/local/sbin/nephos-node
   lab_scp "$n" "$ROOT/ci/lab/fixtures/node-$n.json" "/etc/nephos/node-$n.json"
   lab_ssh "$n" chmod +x /usr/local/sbin/nephos-node
+  # The keepalived notify scripts — the plane writes them as files under
+  # /usr/local/sbin (#496) — exec '/usr/local/bin/nephos-node keepalived-pairs'
+  # (the deployed layout, docs/dev-decisions.md), so the binary must be there
+  # too, not only at the /usr/local/sbin path apply-file is invoked from.
+  # Without it the MASTER/BACKUP/FAULT hooks silently fail and the egress
+  # policy (pref-900 lookup, table 98) never installs after the election.
+  lab_ssh "$n" 'ln -sf /usr/local/sbin/nephos-node /usr/local/bin/nephos-node'
 done
 
 # --- 2. Apply, twice per node. The first run must exit 0 (apply-file prints
