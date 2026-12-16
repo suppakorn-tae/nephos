@@ -35,6 +35,8 @@ use pve_client::{
 
 #[path = "contract/adoption_cases.rs"]
 mod adoption_cases;
+#[path = "contract/create_cases.rs"]
+mod create_cases;
 #[path = "contract/rebuild_cases.rs"]
 mod rebuild_cases;
 #[path = "contract/volume_cases.rs"]
@@ -71,6 +73,11 @@ const WAIT: Duration = Duration::from_secs(300);
 #[tokio::test]
 async fn volume_survives_reattach() {
     volume_cases::run().await;
+}
+
+#[tokio::test]
+async fn create_grows_the_boot_disk_with_the_resize_call() {
+    create_cases::run().await;
 }
 
 #[tokio::test]

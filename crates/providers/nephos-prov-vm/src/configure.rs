@@ -61,14 +61,12 @@ pub fn requested(input: &ConfigureInput) -> BTreeMap<String, String> {
     set
 }
 
-/// The diff to apply: requested values that differ from the current config,
-/// plus a boot-disk grow when the template disk is smaller than requested.
+/// The diff to apply: requested values that differ from the current config.
 ///
-/// Returns `None` for the boot-disk key when the current size is unknown;
-/// the caller then skips the resize (it still applies the other keys and
-/// re-checks the disk on the next pass). A disk that is already as large as
-/// requested adds nothing, and a disk that is larger is a [`crate::Error`],
-/// not a diff: shrinking a cloned disk is not supported.
+/// The boot disk is not part of it: Proxmox rejects the relative
+/// `scsi0=<volid>,size=+NG` config value, so the grow is a separate resize
+/// call, see [`grow_to_gib`]. A disk that is larger than requested is a
+/// [`crate::Error`], not a diff: shrinking a cloned disk is not supported.
 pub fn configure_diff(input: &ConfigureInput) -> Option<BTreeMap<String, String>> {
     diff_for(input, requested(input))
 }
@@ -97,25 +95,29 @@ fn diff_for(
             diff.insert(key, value);
         }
     }
-    if let Some(disk) = input.disk
-        && let Some(size_bytes) = disk.size
-    {
-        let current_gib = size_bytes.div_ceil(1 << 30);
-        let want = input.spec.boot_disk_gib;
-        match want.cmp(&current_gib) {
-            std::cmp::Ordering::Greater => {
-                // Grow the cloned template disk by the difference only; the
-                // relative syntax keeps a retry a no-op once the size holds.
-                diff.insert(
-                    "scsi0".into(),
-                    format!("{},size=+{}G", disk.volid, want - current_gib),
-                );
-            }
-            std::cmp::Ordering::Less => return None, // DiskTooSmall, reported by the caller.
-            std::cmp::Ordering::Equal => {}
-        }
+    // A disk larger than requested cannot be shrunk: no diff at all.
+    if current_gib(input).is_some_and(|current| current > input.spec.boot_disk_gib) {
+        return None;
     }
     Some(diff)
+}
+
+/// The current size of the boot disk in GiB (rounded up), when the storage
+/// listing gave one.
+fn current_gib(input: &ConfigureInput) -> Option<u64> {
+    input
+        .disk
+        .and_then(|disk| disk.size)
+        .map(|bytes| bytes.div_ceil(1 << 30))
+}
+
+/// The absolute size, in GiB, to grow the boot disk to with Proxmox's resize
+/// call; `None` when the disk is already that size (so a retry sends
+/// nothing), larger, or its size is unknown (the next pass re-checks).
+pub(crate) fn grow_to_gib(input: &ConfigureInput) -> Option<u64> {
+    current_gib(input)
+        .filter(|current| *current < input.spec.boot_disk_gib)
+        .map(|_| input.spec.boot_disk_gib)
 }
 
 /// The [`VmConfigUpdate`] a `set_vm_config` call carries; `None` when the
@@ -129,9 +131,10 @@ pub fn configure_update(input: &ConfigureInput) -> Option<VmConfigUpdate> {
     Some(update)
 }
 
-/// Whether the config already matches the spec (no diff, disk not smaller).
+/// Whether the config already matches the spec (no diff, disk not smaller,
+/// nothing to grow).
 pub fn configured(input: &ConfigureInput) -> bool {
-    matches!(configure_diff(input), Some(d) if d.is_empty())
+    matches!(configure_diff(input), Some(d) if d.is_empty()) && grow_to_gib(input).is_none()
 }
 
 #[cfg(test)]
@@ -305,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_grow_is_relative_and_idempotent() {
+    fn disk_grow_is_an_absolute_size_and_idempotent() {
         let s = spec();
         let st = status();
         let uid = uuid::Uuid::now_v7();
@@ -321,20 +324,19 @@ mod tests {
             disk: Some(&template_disk),
             config: &config,
         };
-        let diff = configure_diff(&before).unwrap();
-        assert_eq!(
-            diff.get("scsi0").unwrap().as_str(),
-            "local-lvm:vm-10001-disk-0,size=+10G"
-        );
+        // The grow is the resize call's absolute size, never a config value.
+        assert_eq!(grow_to_gib(&before), Some(20));
+        assert!(!configure_diff(&before).unwrap().contains_key("scsi0"));
+        assert!(!configured(&before));
 
-        // After the grow, the same input is a no-op on the disk.
+        // After the grow, the same input sends nothing.
         let grown_disk = disk(20);
         let after = ConfigureInput {
             disk: Some(&grown_disk),
             ..before
         };
-        let diff = configure_diff(&after).unwrap();
-        assert!(!diff.contains_key("scsi0"), "no second resize");
+        assert_eq!(grow_to_gib(&after), None, "no second resize");
+        assert!(!configure_diff(&after).unwrap().contains_key("scsi0"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Create path: place, clone, configure.
 
 use super::*;
+use crate::configure::grow_to_gib;
 
 impl VmSpec {
     pub(crate) fn placement_request(&self) -> Result<nephos_sched::Request> {
@@ -20,6 +21,20 @@ impl VmSpec {
             storage_class: self.boot_storage_class_id,
             pinned_host: self.pinned_host_id,
         })
+    }
+}
+
+/// What the configure step sends: the config keys that differ, then the
+/// absolute size to grow the boot disk to (Proxmox's resize call; the
+/// relative `size=+NG` config value is rejected).
+struct ConfigurePlan {
+    update: VmConfigUpdate,
+    grow_to_gib: Option<u32>,
+}
+
+impl ConfigurePlan {
+    fn is_empty(&self) -> bool {
+        update_is_empty(&self.update) && self.grow_to_gib.is_none()
     }
 }
 
@@ -200,14 +215,10 @@ impl VmProvider {
 
     // ---- step 3: configure -------------------------------------------------
 
-    /// The config diff for the cloned VM; an empty diff means the step is
-    /// done. `Err(DiskTooSmall)` when the boot disk would have to shrink.
-    async fn configure_update_for(
-        &self,
-        ctx: &VmCtx,
-        row: &VmRow,
-        vm: &Vm,
-    ) -> Result<VmConfigUpdate> {
+    /// What the configure step still has to send to the cloned VM; an empty
+    /// plan means the step is done. `Err(DiskTooSmall)` when the boot disk
+    /// would have to shrink.
+    async fn configure_plan_for(&self, ctx: &VmCtx, row: &VmRow, vm: &Vm) -> Result<ConfigurePlan> {
         let (vnet_id, disk) = self.vnet_and_disk(ctx, row, vm).await?;
         let input = ConfigureInput {
             spec: &row.spec,
@@ -224,52 +235,95 @@ impl VmProvider {
         } else {
             configure_diff(&input)
         };
-        match diff {
-            Some(diff) => {
-                let mut update = VmConfigUpdate::new();
-                for (key, value) in diff {
-                    update = update.set(&key, value);
-                }
-                Ok(update)
-            }
-            None => Err(Error::DiskTooSmall(disk_gib(disk.as_ref()).unwrap_or(0))),
+        let Some(diff) = diff else {
+            return Err(Error::DiskTooSmall(disk_gib(disk.as_ref()).unwrap_or(0)));
+        };
+        let mut update = VmConfigUpdate::new();
+        for (key, value) in diff {
+            update = update.set(&key, value);
         }
+        let grow_to_gib = match grow_to_gib(&input) {
+            Some(gib) => Some(u32::try_from(gib).map_err(|_| Error::BadRowValue {
+                column: "boot_disk_gib",
+                value: gib.to_string(),
+            })?),
+            None => None,
+        };
+        Ok(ConfigurePlan {
+            update,
+            grow_to_gib,
+        })
     }
 
     /// Whether the cloned VM already matches the spec and the disk fits.
-    pub(super) async fn configure_is_empty(
+    pub(crate) async fn configure_is_empty(
         &self,
         ctx: &VmCtx,
         row: &VmRow,
         vm: &Vm,
     ) -> Result<bool> {
-        Ok(update_is_empty(
-            &self.configure_update_for(ctx, row, vm).await?,
-        ))
+        Ok(self.configure_plan_for(ctx, row, vm).await?.is_empty())
     }
 
-    pub(super) async fn step_configure(
+    pub(crate) async fn step_configure(
         &self,
         ctx: &VmCtx,
         r: &mut Resource<VmSpec, VmStatus>,
         row: &mut VmRow,
         vm: &Vm,
     ) -> Result<Outcome> {
-        let update = self.configure_update_for(ctx, row, vm).await?;
-        if update_is_empty(&update) {
+        let plan = self.configure_plan_for(ctx, row, vm).await?;
+        if plan.is_empty() {
             return Ok(Outcome::Progress(Step {
                 seq: 2,
                 name: "configure",
                 outcome: StepOutcome::Skipped,
             }));
         }
-        ctx.pve.set_vm_config(row.status.vmid, &update).await?;
+        if !update_is_empty(&plan.update) {
+            ctx.pve.set_vm_config(row.status.vmid, &plan.update).await?;
+        }
+        if let Some(size_gib) = plan.grow_to_gib
+            && let Some(outcome) = self.grow_boot_disk(ctx, row, size_gib).await?
+        {
+            return Ok(outcome);
+        }
         r.status = row.status.clone();
         Ok(Outcome::Progress(Step {
             seq: 2,
             name: "configure",
             outcome: StepOutcome::Ok,
         }))
+    }
+
+    /// Grows the cloned boot disk with Proxmox's resize call, to the absolute
+    /// size: a retry after the size holds is skipped by the plan, and a
+    /// repeated call ends at the same size. `Some(wait)` while Proxmox is
+    /// still busy with the VM.
+    async fn grow_boot_disk(
+        &self,
+        ctx: &VmCtx,
+        row: &VmRow,
+        size_gib: u32,
+    ) -> Result<Option<Outcome>> {
+        let vmid = row.status.vmid;
+        let Some(boot) = ctx.pve.boot_disk(vmid).await? else {
+            return Err(Error::Pve(pve_client::Error::Config(format!(
+                "VM {vmid} has no boot disk"
+            ))));
+        };
+        let busy = || wait("the boot disk is being grown", TASK_WAIT_AFTER);
+        match ctx.pve.resize_boot_disk(vmid, &boot.key, size_gib).await {
+            Ok(Some(upid)) => match ctx.pve.wait_task(&upid, TASK_WAIT).await {
+                Ok(()) => Ok(None),
+                Err(pve_client::Error::TaskTimeout { .. }) => Ok(Some(busy())),
+                Err(e) => Err(Error::Pve(e)),
+            },
+            Ok(None) => Ok(None),
+            // A task of an earlier pass is still running on the VM.
+            Err(pve_client::Error::Locked { .. }) => Ok(Some(busy())),
+            Err(e) => Err(Error::Pve(e)),
+        }
     }
 
     /// The subnet VNet and the boot-disk volume of the cloned VM.
