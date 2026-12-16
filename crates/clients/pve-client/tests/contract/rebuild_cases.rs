@@ -98,30 +98,27 @@ async fn exercise(c: &PveClient) {
             .is_none()
     );
 
-    // The resize the rebuild step uses: a relative size on the boot disk key.
-    let before = volumes(c).await;
+    // The resize the rebuild step uses: Proxmox's resize call, absolute size.
     let size = |all: &[StorageVolume]| {
         all.iter()
             .find(|v| v.volid == new.volid)
             .and_then(|v| v.size)
             .expect("the new disk is listed")
     };
-    let grown = size(&before) + (1 << 30);
-    c.set_vm_config(
-        TEST_VM,
-        &VmConfigUpdate::new().set(&new.key, format!("{},size=+1G", new.volid)),
-    )
-    .await
-    .unwrap();
-    let mut after = size(&volumes(c).await);
-    for _ in 0..30 {
-        if after >= grown {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        after = size(&volumes(c).await);
+    let before = size(&volumes(c).await);
+    let target_gib = before.div_ceil(1 << 30) + 1;
+    if let Some(upid) = c
+        .resize_boot_disk(TEST_VM, &new.key, u32::try_from(target_gib).unwrap())
+        .await
+        .expect("Proxmox accepts the resize")
+    {
+        c.wait_task(&upid, WAIT).await.unwrap();
     }
-    assert!(after >= grown, "the new disk grew: {after} < {grown}");
+    let after = size(&volumes(c).await);
+    assert!(
+        after >= target_gib << 30 && after > before,
+        "{before} -> {after}"
+    );
 
     c.regenerate_cloudinit(TEST_VM)
         .await

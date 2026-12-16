@@ -244,3 +244,37 @@ async fn regenerates_the_cloudinit_drive_of_a_nephos_vm_only() {
     assert!(c.regenerate_cloudinit(10001).await.is_err());
     assert_eq!(f.mutations().len(), 1);
 }
+
+#[tokio::test]
+async fn grows_only_the_boot_disk_to_an_absolute_size() {
+    let (f, c) = fixture().await;
+    config(&f, json!({}));
+    f.on("PUT", "/nodes/node-1/qemu/10001/resize", json!(null));
+    assert!(
+        c.resize_boot_disk(10001, "scsi0", 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let writes = f.mutations();
+    assert_eq!(writes.len(), 1);
+    let body = &writes[0].body;
+    assert!(
+        body.contains("disk=scsi0") && body.contains("size=20G"),
+        "{body}"
+    );
+    assert!(body.contains("digest=abcd"));
+    // a data disk, a bad size, a lock: nothing is sent
+    assert!(c.resize_boot_disk(10001, "scsi1", 20).await.is_err());
+    assert!(c.resize_boot_disk(10001, "scsi0", 0).await.is_err());
+    f.on(
+        "GET",
+        "/nodes/node-1/qemu/10001/status/current",
+        json!({"status": "stopped", "qmpstatus": "stopped", "lock": "backup"}),
+    );
+    assert!(matches!(
+        c.resize_boot_disk(10001, "scsi0", 20).await.unwrap_err(),
+        Error::Locked { .. }
+    ));
+    assert_eq!(f.mutations().len(), 1);
+}

@@ -273,16 +273,6 @@ fn put_config(st: &mut Inner, form: &[(String, String)]) -> Response {
                 "scsi0".into(),
                 json!(format!("{fresh},size={}G", size / GIB)),
             );
-        } else if key == "scsi0"
-            && let Some((volid, grow)) = value.split_once(",size=+")
-        {
-            let grow: u64 = grow.trim_end_matches('G').parse().unwrap_or(0);
-            let size = st.volumes.get(volid).copied().unwrap_or(0) + grow * GIB;
-            st.volumes.insert(volid.to_owned(), size);
-            st.config.insert(
-                "scsi0".into(),
-                json!(format!("{volid},size={}G", size / GIB)),
-            );
         } else {
             st.config.insert(key.clone(), json!(value));
         }
@@ -364,6 +354,32 @@ async fn handler(
             )))
         }
         ("PUT", ["nodes", _, "qemu", _, "config"]) => put_config(&mut st, &form),
+        ("PUT", ["nodes", _, "qemu", _, "resize"]) => {
+            let get = |k: &str| form.iter().find(|(f, _)| f == k).map(|(_, v)| v.clone());
+            if get("digest") != Some(digest(&st)) {
+                return refuse(400, "digest mismatch");
+            }
+            let (Some(key), Some(size)) = (get("disk"), get("size")) else {
+                return refuse(400, "disk and size are required");
+            };
+            let gib: u64 = size.trim_end_matches('G').parse().unwrap_or(0);
+            let Some(volid) = st
+                .config
+                .get(&key)
+                .and_then(Value::as_str)
+                .and_then(|v| v.split(',').next())
+                .map(str::to_owned)
+            else {
+                return refuse(400, "no such disk");
+            };
+            if gib * GIB < st.volumes.get(&volid).copied().unwrap_or(0) {
+                return refuse(400, "shrinking disks is not supported");
+            }
+            st.volumes.insert(volid.clone(), gib * GIB);
+            st.config.insert(key, json!(format!("{volid},size={gib}G")));
+            st.version += 1;
+            ok(Value::Null)
+        }
         ("PUT", ["nodes", _, "qemu", _, "cloudinit"]) => {
             // The drive is rebuilt: its instance-id is new every time.
             let id = format!("instance-{}", st.instance_ids.len() + 1);

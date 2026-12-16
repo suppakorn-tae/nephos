@@ -1166,8 +1166,19 @@ issue and how they were closed (fail-closed):
 - **The done event** is one transaction: the four columns cleared (only while the request is
   still for this build), an `audit_log` row `vm.rebuilt` (actor `system`) with the detail
   `message` "rebuilt from build <serial>", and a `resource` event on the stream.
-- **Proxmox contract still to confirm.** The swap sets `scsi0` to `<storage>:0,import-from=
-  <template boot-disk volume>` on an existing VM, as the issue says. The fake-Proxmox tests prove
-  the requests and the retry rules; the nested-Proxmox contract run (`needs-pve`) has to confirm
-  that a pool-scoped token may import from a template's base volume this way. If it may not,
-  the fallback is to import from the build's `nas_volid` import volume, as `create_vm` does.
+- **Proxmox contract, proven on the nested Proxmox.** The contract test
+  `rebuild_swaps_the_boot_disk_and_frees_only_the_old_one` (`pve-client/tests/contract/rebuild_cases.rs`,
+  VMID 19025) runs the calls with the pool-scoped CI token: clone the template, add a cloud-init
+  drive and one unused disk, `replace_boot_disk` (`scsi0=local-lvm:0,import-from=<template base
+  volume>`), grow, `regenerate_cloudinit`, `delete_unused_volume`, and always destroy the VM.
+  Proxmox accepts `import-from` the template's base volume with that token, so no fallback to the
+  build's `nas_volid` was needed.
+- **The grow uses Proxmox's resize call, not a config write.** The nested Proxmox refuses the
+  create path's `scsi0=<volid>,size=+NG` config value ("value does not look like a valid disk
+  size"). The rebuild therefore calls `PUT .../resize` with the absolute size
+  (`PveClient::resize_boot_disk`, boot disk only), so a retry ends at the same size. The create
+  path's `configure` step still uses the config value; that is a separate defect, not fixed here.
+- **VMs with snapshots are refused.** A snapshot keeps the old disk alive, so the cleanup could not
+  free it. The API answers `409` "delete the VM's snapshots before a rebuild" when the VM has
+  `snapshots` rows, and the provider's first call fails the same way, before any change, when the
+  Proxmox snapshot list holds anything besides `current`.

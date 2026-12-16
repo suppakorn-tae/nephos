@@ -152,6 +152,51 @@ impl PveClient {
         task_of(&result)
     }
 
+    /// Grow the boot disk `key` of a Nephos VM to `size_gib` GiB in total
+    /// (`PUT .../resize`, absolute size, so a repeat ends at the same size).
+    /// `key` must be the VM's boot disk. Returns the task to wait for, or
+    /// `None` when Proxmox finished at once. Refused (nothing sent) for any
+    /// other disk, for a VM with a lock or a running task, or without a digest.
+    /// Proxmox itself refuses a size below the current one.
+    pub async fn resize_boot_disk(
+        &self,
+        vmid: u32,
+        key: &str,
+        size_gib: u32,
+    ) -> Result<Option<Upid>> {
+        if size_gib == 0 || size_gib > i32::MAX as u32 {
+            return Err(Error::Config("invalid disk size".into()));
+        }
+        let vm = self.require_vm(vmid).await?;
+        if boot_disk_of(&vm).is_none_or(|disk| disk.key != key) {
+            return Err(refuse(vmid, key, "not the boot disk of this VM"));
+        }
+        let status = self.vm_status(vmid).await?;
+        if let Some(lock) = status.lock.or_else(|| vm.config_str("lock")) {
+            return Err(Error::Locked { vmid, lock });
+        }
+        if self.node_has_active_vm_mutations(&vm.node, vm.vmid).await? {
+            return Err(Error::Locked {
+                vmid,
+                lock: "active task".into(),
+            });
+        }
+        let digest = digest_of(&vm)?;
+        let result = self
+            .send(
+                Method::PUT,
+                &["nodes", &vm.node, "qemu", &vmid.to_string(), "resize"],
+                &[],
+                &[
+                    ("disk", key.to_owned()),
+                    ("size", format!("{size_gib}G")),
+                    ("digest", digest),
+                ],
+            )
+            .await?;
+        task_of(&result)
+    }
+
     /// Write the VM's cloud-init drive again from its config
     /// (`PUT .../cloudinit`), so the guest runs first-boot configuration
     /// (user, keys, hostname, network) on its next boot. Retry-safe: the drive

@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::cloudinit::cloud_init;
-use crate::configure::grow_value;
 use crate::spec::DesiredPower;
 
 /// The storage a volume ID lives on (`local-lvm:vm-1-disk-0` is `local-lvm`).
@@ -99,8 +98,7 @@ impl VmProvider {
         }
     }
 
-    /// `resizing`: grow the new boot disk to `boot_disk_gib` with the same
-    /// config write the create path uses. A disk that is already that size
+    /// `resizing`: grow the new boot disk to `boot_disk_gib`. A disk that is already that size
     /// needs nothing.
     pub(super) async fn rebuild_resize(
         &self,
@@ -129,9 +127,17 @@ impl VmProvider {
             return Err(Error::DiskTooSmall(current));
         }
         if current < want {
-            let update =
-                VmConfigUpdate::new().set(&boot.key, grow_value(&boot.volid, want - current));
-            ctx.pve.set_vm_config(vmid, &update).await?;
+            let size = u32::try_from(want).map_err(|_| Error::BadRowValue {
+                column: "boot_disk_gib",
+                value: want.to_string(),
+            })?;
+            let reason = "the boot disk is being grown";
+            // Proxmox's resize call, to the absolute size: a retry ends at the same size.
+            if let Some(upid) = ctx.pve.resize_boot_disk(vmid, &boot.key, size).await?
+                && let Some(outcome) = self.rebuild_run_task(ctx, row, &upid, reason).await?
+            {
+                return Ok(Some(outcome));
+            }
         }
         Ok(None)
     }

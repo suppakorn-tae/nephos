@@ -61,13 +61,6 @@ pub fn requested(input: &ConfigureInput) -> BTreeMap<String, String> {
     set
 }
 
-/// The boot-disk config value that grows `volid` by `grow_gib` GiB. Relative,
-/// so a retry that finds the size already reached adds nothing. Shared with
-/// the OS-disk rebuild.
-pub(crate) fn grow_value(volid: &str, grow_gib: u64) -> String {
-    format!("{volid},size=+{grow_gib}G")
-}
-
 /// The diff to apply: requested values that differ from the current config,
 /// plus a boot-disk grow when the template disk is smaller than requested.
 ///
@@ -113,7 +106,10 @@ fn diff_for(
             std::cmp::Ordering::Greater => {
                 // Grow the cloned template disk by the difference only; the
                 // relative syntax keeps a retry a no-op once the size holds.
-                diff.insert("scsi0".into(), grow_value(&disk.volid, want - current_gib));
+                diff.insert(
+                    "scsi0".into(),
+                    format!("{},size=+{}G", disk.volid, want - current_gib),
+                );
             }
             std::cmp::Ordering::Less => return None, // DiskTooSmall, reported by the caller.
             std::cmp::Ordering::Equal => {}
