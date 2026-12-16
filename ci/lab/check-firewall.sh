@@ -294,8 +294,12 @@ fi
 
 # --- assertion 6: a rule change takes effect within 10 s (FW-03) -----------------
 # Measured in both directions with the tcp/22 rule: delete it and measure until the
-# SYN stops getting through; add it back and measure until it does again. The probe
-# has a 2 s timeout, so the measurement lands within ~2 s of the real switch.
+# SYN stops getting through; add it back and measure until it does again. Each time is
+# taken from the change to the START of the first probe that sees the new state: a
+# failed probe only reports after its 2 s timeout, and the loop sleeps 1 s between
+# probes, so timing the end would add up to ~3 s of lab overhead on top of
+# pve-firewall's own 10 s compile loop. The start of that probe is when the rule was
+# already in force.
 pos="$(rule_pos "$SSH22_BASE" "$SSH22_MARKER")"
 if [[ ! "$pos" =~ ^[0-9]+$ ]]; then
   note_fail 6 "could not find the tcp/22 rule ($SSH22_MARKER) in $SSH22_BASE/rules to remove"
@@ -305,8 +309,9 @@ else
   t0=$SECONDS
   blocked_s=""
   while [ $((SECONDS - t0)) -le 30 ]; do
+    ts=$SECONDS
     if ! tcp_open "$CT_A_IP" 22 2; then
-      blocked_s=$((SECONDS - t0))
+      blocked_s=$((ts - t0))
       break
     fi
     sleep 1
@@ -316,8 +321,9 @@ else
   t1=$SECONDS
   open_s=""
   while [ $((SECONDS - t1)) -le 30 ]; do
+    ts=$SECONDS
     if tcp_open "$CT_A_IP" 22 2; then
-      open_s=$((SECONDS - t1))
+      open_s=$((ts - t1))
       break
     fi
     sleep 1
