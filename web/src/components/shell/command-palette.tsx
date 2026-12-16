@@ -21,6 +21,7 @@ const ADMIN_PAGES = [
   { id: 'admin-shapes', label: 'Shapes', href: '/admin/shapes' },
   { id: 'admin-addons', label: 'Add-ons', href: '/admin/addons' },
   { id: 'admin-images', label: 'Image sources', href: '/admin/images' },
+  { id: 'admin-updates', label: 'Updates', href: '/admin/updates' },
   { id: 'admin-provisioning', label: 'Provisioning statistics', href: '/admin/provisioning' },
 ];
 

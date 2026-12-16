@@ -145,6 +145,10 @@ export default function AdminPage() {
           <h2 className="font-semibold text-fg group-hover:text-accent-text">IP pools</h2>
           <p className="text-sm text-fg-muted">Manage pseudo-public address pools</p>
         </Link>
+        <Link href="/admin/updates" className="group rounded-sm border border-border bg-layer p-6 transition-colors hover:border-accent-text">
+          <h2 className="font-semibold text-fg group-hover:text-accent-text">Updates</h2>
+          <p className="text-sm text-fg-muted">Check versions and update the panel</p>
+        </Link>
         <Link
           href="/admin/provisioning"
           className="group flex flex-col gap-3 rounded-sm border border-border bg-layer p-6 hover:border-accent-text transition-colors"
