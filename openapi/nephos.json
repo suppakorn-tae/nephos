@@ -7699,6 +7699,100 @@
         }
       }
     },
+    "/api/projects/{id}/vm/{vm}/rebuild": {
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "`POST /api/projects/{id}/vm/{vm}/rebuild` rebuild the OS disk from the\nnewest build of the Virtual Machine's image; answers `202` with the operation.",
+        "description": "The request is confirmed by typing the VM's name. Asking for the build the\nVM already runs is allowed; it reinstalls the OS disk.",
+        "operationId": "rebuild_vm",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "description": "The Virtual Machine's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebuildVmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted; watch the operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Viewers cannot rebuild",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a member, or no such Virtual Machine in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A rebuild is already pending, the Virtual Machine is being deleted or restored, or no build of its image qualifies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The typed name does not match, or the Virtual Machine has no image build (adopted)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/projects/{id}/vm/{vm}/snapshots": {
       "get": {
         "tags": [
@@ -12765,6 +12859,38 @@
           }
         }
       },
+      "RebuildTargetView": {
+        "type": "object",
+        "description": "The newest image build a rebuild would reinstall the OS disk from.",
+        "required": [
+          "build_id",
+          "serial"
+        ],
+        "properties": {
+          "build_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The build's id."
+          },
+          "serial": {
+            "type": "string",
+            "description": "The build's serial, e.g. `20261203`."
+          }
+        }
+      },
+      "RebuildVmRequest": {
+        "type": "object",
+        "description": "The body of the rebuild route: the Virtual Machine's name, typed to confirm.",
+        "required": [
+          "confirm_name"
+        ],
+        "properties": {
+          "confirm_name": {
+            "type": "string",
+            "description": "The Virtual Machine's own name; anything else is refused."
+          }
+        }
+      },
       "ReleaseView": {
         "type": "object",
         "description": "A verified release.",
@@ -12850,7 +12976,8 @@
           {
             "type": "object",
             "required": [
-              "conditions"
+              "conditions",
+              "rebuild_pending"
             ],
             "properties": {
               "conditions": {
@@ -12867,6 +12994,21 @@
                 ],
                 "format": "uuid",
                 "description": "The newest operation of this resource (running or finished), if any."
+              },
+              "rebuild": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RebuildTargetView",
+                    "description": "Virtual Machines only: the newest tested build of the machine's image,\nwhich a rebuild would reinstall the OS disk from; `null` when none\nqualifies, for an adopted Virtual Machine and for other kinds."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "rebuild_pending": {
+                "type": "boolean",
+                "description": "Virtual Machines only: whether a rebuild was requested and is not done yet."
               },
               "spec": {
                 "description": "What the user asked for; the shape depends on the kind."

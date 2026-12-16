@@ -85,6 +85,12 @@ pub struct ResourceDetail {
     pub conditions: Vec<ConditionView>,
     /// The newest operation of this resource (running or finished), if any.
     pub current_operation_id: Option<Uuid>,
+    /// Virtual Machines only: the newest tested build of the machine's image,
+    /// which a rebuild would reinstall the OS disk from; `null` when none
+    /// qualifies, for an adopted Virtual Machine and for other kinds.
+    pub rebuild: Option<crate::resources::vm::rebuild::RebuildTargetView>,
+    /// Virtual Machines only: whether a rebuild was requested and is not done yet.
+    pub rebuild_pending: bool,
 }
 
 /// Body of `POST` and `PATCH` on a resource.

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::mac::MacAddress;
-use crate::spec::{CpuType, DesiredPower, VmPowerState, VmSpec, VmStatus};
+use crate::spec::{CpuType, DesiredPower, VmPowerState, VmRebuild, VmSpec, VmStatus};
 use nephos_core::ids::ProjectId;
 
 /// One `virtual_machines` row, spec and status columns together, plus the
@@ -25,6 +25,8 @@ pub struct VmRow {
     pub status: VmStatus,
     /// Selected source snapshot for a restored VM.
     pub restore_snapshot_id: Option<Uuid>,
+    /// A requested rebuild of the OS disk (IMG-12); read-only for now.
+    pub rebuild: VmRebuild,
 }
 
 const SELECT: &str = "select v.id, r.name, r.project_id, v.vmid, v.subnet_id, v.host_id, \
@@ -35,7 +37,8 @@ const SELECT: &str = "select v.id, r.name, r.project_id, v.vmid, v.subnet_id, v.
                       v.private_ip::text as private_ip, v.login_user, v.password_login, \
                       v.package_upgrade, v.serial_console, \
                       v.power_state::text as power_state, v.needs_restart, v.pve_task_upid, \
-                      v.desired_power, v.restore_snapshot_id, v.backup_schedule, \
+                      v.desired_power, v.restore_snapshot_id, v.backup_schedule, v.rebuild_build_id, \
+                      v.rebuild_requested_at, v.rebuild_old_volid, v.rebuild_step, \
                       array(select g.security_group_id from vm_security_groups g \
                             where g.vm_id = v.id order by g.position, g.security_group_id) \
                           as security_group_ids \
@@ -68,6 +71,12 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<VmRow> {
         id,
         name: r.get("name"),
         restore_snapshot_id: r.get("restore_snapshot_id"),
+        rebuild: VmRebuild {
+            build_id: r.get("rebuild_build_id"),
+            requested_at: r.get("rebuild_requested_at"),
+            old_volid: r.get("rebuild_old_volid"),
+            step: r.get("rebuild_step"),
+        },
         spec: VmSpec {
             project_id: ProjectId::from_uuid(r.get("project_id")),
             image_build_id: r.try_get("image_build_id")?,

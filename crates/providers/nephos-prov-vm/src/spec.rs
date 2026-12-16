@@ -197,6 +197,23 @@ pub struct VmSpec {
     pub security_group_ids: Vec<Uuid>,
 }
 
+/// A requested rebuild of the OS disk from a newer image build (IMG-12): the
+/// `rebuild_*` columns of `virtual_machines`. The API sets `build_id` and
+/// `requested_at` together; the provider owns the two checkpoints and clears
+/// the request when the rebuild is done. Read-only here until the rebuild step
+/// exists.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct VmRebuild {
+    /// The build to rebuild from; `None` when no rebuild is pending.
+    pub build_id: Option<Uuid>,
+    /// When the rebuild was requested (UTC); set together with `build_id`.
+    pub requested_at: Option<time::OffsetDateTime>,
+    /// Checkpoint: the OS-disk volume ID before the swap.
+    pub old_volid: Option<String>,
+    /// Checkpoint: the last rebuild step done.
+    pub step: Option<String>,
+}
+
 /// What is true (the status columns of `virtual_machines`).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, ToSchema)]
 pub struct VmStatus {

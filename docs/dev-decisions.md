@@ -1087,3 +1087,36 @@ fail-closed:
   `stopped` by an administrator) are `409`.
 - The step ends the run in the new state `done` with `finished_at` set; a run with no
   gateways ends `done` in the same tick that enters the step.
+
+## VM rebuild request API (#964, IMG-12)
+
+`POST /api/projects/{id}/vm/{vm}/rebuild` records a rebuild of a Virtual Machine's OS disk from
+the newest build of its image; the provider work is #786. Gaps in the issue and how they were
+closed (fail-closed):
+
+- **"Passed" is `full` or `basic`.** The `test_result` enum has no `passed`; `full` and `basic`
+  are the two passing results, the same set as the index behind "latest build of a release". A
+  `pending` or `failed` build is never a rebuild source. A trimmed build (`removed_at` set) is
+  excluded too, because its template is gone. Ties on `pulled_at` break on the larger `id`,
+  as the image provider does.
+- **A non-member gets `404`, a viewer `403`.** The route uses the check of every other
+  project write (`project_member` then `require_write`). A stranger must not learn that the
+  project or VM exists (ACC-01), so the "non-member" `403` of the issue is the viewer case.
+- **The restore guard** is the one the snapshot delete route uses: a restore is in flight while
+  its `Cloned` condition is not yet `true` and its phase is not `error`. Rebuild is refused with
+  `409` when this VM is such a restore, or when a restore of one of its snapshots is. Taking a
+  snapshot has no marker in the database (the route is synchronous), so a snapshot taken at
+  the same moment is held off by the Proxmox lock inside the provider step, not by the API.
+- **The operation action is `rebuild`**, with `image_build_id` set to the new build and
+  `target_generation` the bumped generation. The audit entry `vm.rebuild` has target kind
+  `virtual_machine` and the detail `from_build_id`, `to_build_id` and `serial`; it is written
+  in the same transaction as the request.
+- **Check order:** member and role, VM in the project (`404`), name (`422`), no image build
+  (`422`), VM deleting (`409`), pending rebuild (`409`), restore in flight (`409`), no
+  qualifying build (`409`). Nothing is written before the last check passes.
+- **Detail view:** `rebuild` and `rebuild_pending` are fields of `ResourceDetail`, filled for
+  kind `vm` only (`null` and `false` for other kinds, and `rebuild` is `null` for an adopted VM).
+  `rebuild` is the newest qualifying build even when it is the build the VM already runs.
+- **The provider clears both `rebuild_build_id` and `rebuild_requested_at`** when the rebuild is
+  done (the check `vm_rebuild_request_together` allows no other state). `rebuild_old_volid` and
+  `rebuild_step` are the provider's checkpoints; the API never writes them.

@@ -1878,6 +1878,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/vm/{vm}/rebuild": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/projects/{id}/vm/{vm}/rebuild` rebuild the OS disk from the
+         *     newest build of the Virtual Machine's image; answers `202` with the operation.
+         * @description The request is confirmed by typing the VM's name. Asking for the build the
+         *     VM already runs is allowed; it reinstalls the OS disk.
+         */
+        post: operations["rebuild_vm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/vm/{vm}/snapshots": {
         parameters: {
             query?: never;
@@ -3744,6 +3766,21 @@ export interface components {
             /** @description `"ready"` when every dependency is reachable, otherwise `"not ready"`. */
             status: string;
         };
+        /** @description The newest image build a rebuild would reinstall the OS disk from. */
+        RebuildTargetView: {
+            /**
+             * Format: uuid
+             * @description The build's id.
+             */
+            build_id: string;
+            /** @description The build's serial, e.g. `20261203`. */
+            serial: string;
+        };
+        /** @description The body of the rebuild route: the Virtual Machine's name, typed to confirm. */
+        RebuildVmRequest: {
+            /** @description The Virtual Machine's own name; anything else is refused. */
+            confirm_name: string;
+        };
         /** @description A verified release. */
         ReleaseView: {
             /** @description The release notes. */
@@ -3789,6 +3826,9 @@ export interface components {
              * @description The newest operation of this resource (running or finished), if any.
              */
             current_operation_id?: string | null;
+            rebuild?: components["schemas"]["RebuildTargetView"] | null;
+            /** @description Virtual Machines only: whether a rebuild was requested and is not done yet. */
+            rebuild_pending: boolean;
             /** @description What the user asked for; the shape depends on the kind. */
             spec?: unknown;
         };
@@ -11009,6 +11049,71 @@ export interface operations {
             };
             /** @description The metrics are not set up */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    rebuild_vm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The project's id */
+                id: string;
+                /** @description The Virtual Machine's id */
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RebuildVmRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted; watch the operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Viewers cannot rebuild */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not a member, or no such Virtual Machine in the project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description A rebuild is already pending, the Virtual Machine is being deleted or restored, or no build of its image qualifies */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The typed name does not match, or the Virtual Machine has no image build (adopted) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -107,10 +107,16 @@ pub async fn get_resource(
     .bind(id)
     .fetch_optional(pool)
     .await?;
+    let rebuild = match kind.as_str() {
+        "vm" => crate::resources::vm::rebuild::detail_info(pool, id).await?,
+        _ => Default::default(),
+    };
     Ok(Json(ResourceDetail {
         resource,
         spec,
         conditions,
         current_operation_id,
+        rebuild: rebuild.target,
+        rebuild_pending: rebuild.pending,
     }))
 }

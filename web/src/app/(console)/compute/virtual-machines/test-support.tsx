@@ -26,6 +26,7 @@ export const view = (over: Partial<ResourceView> = {}): ResourceView => ({
 export const detail = (over: Partial<ResourceDetail> = {}): ResourceDetail => ({
   ...view(),
   conditions: [],
+  rebuild_pending: false,
   spec: { vcpu: 2, memory_mib: 2048, boot_disk_gib: 20, login_user: 'ubuntu', desired_power: 'running' },
   ...over,
 });

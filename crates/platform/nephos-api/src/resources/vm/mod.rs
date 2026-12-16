@@ -34,6 +34,7 @@ pub(super) use addons::{pin_and_validate_vendor_data, plan};
 mod login;
 mod parse;
 pub(crate) mod quota;
+pub(crate) mod rebuild;
 mod room;
 mod security_groups;
 
