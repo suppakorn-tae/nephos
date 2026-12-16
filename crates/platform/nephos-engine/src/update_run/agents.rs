@@ -3,8 +3,6 @@
 //! `nephos-api` offers the agent release to a host only while that host's ID is
 //! in `steps.agent_host_id` of the one unfinished run in state `agents`.
 
-use std::time::Duration;
-
 use nephos_store::updates::{UpdateRun, get_run};
 use semver::Version;
 use serde_json::{Value, json};
@@ -16,20 +14,7 @@ use super::{
     Error, LOCK_KEY, STATE_AGENTS, STATE_PANEL, STATE_PREFLIGHT, STATE_STOPPED, STEPS, write,
 };
 
-const TICK: Duration = Duration::from_secs(15);
 const HOST_TIMEOUT: time::Duration = time::Duration::minutes(10);
-
-/// Drive the unfinished run every 15 seconds. Errors are logged and retried.
-pub async fn run(pool: PgPool) {
-    let mut ticker = tokio::time::interval(TICK);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        if let Err(error) = tick(&pool, OffsetDateTime::now_utc()).await {
-            tracing::warn!(%error, "update run tick failed");
-        }
-    }
-}
 
 /// One idempotent step for the single unfinished run. Returns the run as
 /// written, or `None` when nothing changed (no run, another state, still waiting).
@@ -189,7 +174,7 @@ fn reached(reported: &str, target: &Version) -> bool {
 }
 
 /// The one unfinished run; with none or several, nothing is driven.
-async fn unfinished(pool: &PgPool) -> Result<Option<UpdateRun>, Error> {
+pub(super) async fn unfinished(pool: &PgPool) -> Result<Option<UpdateRun>, Error> {
     let mut runs: Vec<UpdateRun> =
         sqlx::query_as("SELECT * FROM update_runs WHERE finished_at IS NULL LIMIT 2")
             .fetch_all(pool)
@@ -197,7 +182,7 @@ async fn unfinished(pool: &PgPool) -> Result<Option<UpdateRun>, Error> {
     Ok(if runs.len() == 1 { runs.pop() } else { None })
 }
 
-async fn locked<T>(
+pub(super) async fn locked<T>(
     pool: &PgPool,
     work: impl std::future::Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
