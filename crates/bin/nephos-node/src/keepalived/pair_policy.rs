@@ -44,6 +44,13 @@ impl Pool {
     }
 }
 
+/// One hairpin source subnet and the routing table of the VRF that holds it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct ReplyRoute {
+    pub subnet: Ipv4Addr,
+    pub table: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PairPolicy {
     instance: String,
@@ -53,6 +60,9 @@ struct PairPolicy {
     vrf_table: u32,
     return_table: u32,
     pool: Pool,
+    /// The reverse hairpin routes (#947); a journal written before them has none.
+    #[serde(default)]
+    reply: Vec<ReplyRoute>,
 }
 
 impl PairPolicy {
@@ -60,6 +70,7 @@ impl PairPolicy {
         self.rules()
             .iter()
             .chain(&self.routes())
+            .chain(&self.reply_rules())
             .all(|entry| live.has(entry))
     }
 
@@ -76,6 +87,10 @@ impl PairPolicy {
             if kernel::addresses(host)?.contains(&(self.pool.dev.clone(), self.vip)) {
                 live.add(host, &rules[2])?;
                 live.add(host, &rules[3])?;
+                // The hairpin reply routes open together with the forward path.
+                for entry in &self.reply_rules() {
+                    live.add(host, entry)?;
+                }
             }
         }
         Ok(())
@@ -93,6 +108,9 @@ impl PairPolicy {
         // caller.
         live.remove(host, &ingress)?;
         live.remove(host, &hairpin)?;
+        for entry in &self.reply_rules() {
+            live.remove(host, entry)?;
+        }
         policy_result(
             [prohibit, reply]
                 .into_iter()

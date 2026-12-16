@@ -9,7 +9,8 @@ use crate::dataplane::DataPlaneError;
 use crate::egress::pairs::safe_name;
 use crate::host::Host;
 
-use super::super::{FIRST_TABLE, PairPolicy, Pool, Target};
+use super::super::{FIRST_TABLE, PairPolicy, Pool, ReplyRoute, Target};
+use super::reply::REPLY_PREF;
 use super::{Entry, HAIRPIN_MARK, Inventory, Kind, PROTOCOL, RETURN_MARK};
 
 impl Inventory {
@@ -23,7 +24,13 @@ impl Inventory {
         let installed = known_policies(targets, &rules, &routes);
         let owned: Vec<_> = installed
             .iter()
-            .flat_map(|policy| policy.rules().into_iter().chain(policy.routes()))
+            .flat_map(|policy| {
+                policy
+                    .rules()
+                    .into_iter()
+                    .chain(policy.routes())
+                    .chain(policy.reply_rules())
+            })
             .collect();
         // Retire unclaimed entry paths (ingress and hairpin) first, before
         // removing any return paths.
@@ -31,7 +38,7 @@ impl Inventory {
             .iter()
             .chain(&routes)
             .filter(|entry| !owned.contains(entry))
-            .partition(|entry| entry.key["priority"] == 800 || entry.key["priority"] == 840);
+            .partition(|entry| matches!(entry.key["priority"].as_u64(), Some(800 | 840 | 845)));
         let mut errors: Vec<_> = ingress
             .into_iter()
             .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from))
@@ -119,6 +126,18 @@ fn recover_policy(target: &Target, rules: &[Entry], routes: &[Entry]) -> Option<
         vrf_table: table(&ingress.key)?,
         return_table,
         pool: Pool::new(&pair.public_interface, pair.routing.as_ref()?),
+        reply: rules
+            .iter()
+            .filter(|entry| entry.key["priority"] == REPLY_PREF && entry.key["src"] == guest)
+            .filter_map(|entry| {
+                Some(ReplyRoute {
+                    subnet: address(&entry.key, "dst")?,
+                    table: table(&entry.key)?,
+                })
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     };
     let expected = policy.routes();
     // Adopt a compatible table in place. An older pool or a partial install
@@ -172,6 +191,17 @@ fn rule(row: &Value) -> Option<Entry> {
                 "pref 840 fwmark {HAIRPIN_MARK}/{HAIRPIN_MARK} to {guest}/32 lookup {table} suppress_prefixlength 0 realms {realm}"
             )
         }
+        845 if row["fwmark"] == HAIRPIN_MARK
+            && row["fwmask"] == HAIRPIN_MARK
+            && row["suppress_prefixlen"] == 0
+            && row["dstlen"] == 24 =>
+        {
+            let (guest, subnet) = (address(row, "src")?, address(row, "dst")?);
+            let table = table(row)?;
+            format!(
+                "pref {REPLY_PREF} from {guest}/32 to {subnet}/24 fwmark {HAIRPIN_MARK}/{HAIRPIN_MARK} lookup {table} suppress_prefixlength 0"
+            )
+        }
         860 if row["fwmark"] == RETURN_MARK && row["fwmask"] == RETURN_MARK => {
             let guest = address(row, "src")?;
             let realm: u32 = row["flow_to"].as_str()?.parse().ok()?;
@@ -188,13 +218,13 @@ fn rule(row: &Value) -> Option<Entry> {
     let fields = match priority {
         800 => 8,
         801 => 6,
-        840 => 9,
+        840 | 845 => 9,
         _ => 7,
     };
     if key.len() != fields
-        || (priority != 860 && row["src"] != "all")
+        || (!matches!(priority, 845 | 860) && row["src"] != "all")
         || row.get("srclen").is_some()
-        || row.get("dstlen").is_some()
+        || (priority != 845 && row.get("dstlen").is_some())
     {
         return None;
     }

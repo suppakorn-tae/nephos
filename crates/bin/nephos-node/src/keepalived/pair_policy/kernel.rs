@@ -1,6 +1,7 @@
 //! Reads and changes exact IPv4 policy entries owned by the NAT pair journal.
 
 mod recovery;
+pub(super) mod reply;
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -362,15 +363,7 @@ fn routes(host: &impl Host) -> Result<Vec<Value>, PairError> {
 }
 
 pub(super) fn vrf_tables(host: &impl Host) -> Result<BTreeSet<u32>, PairError> {
-    Ok(dump(host, &["-j", "-d", "link", "show", "type", "vrf"])?
-        .iter()
-        .filter_map(|link| {
-            link.pointer("/linkinfo/info_data/table")?
-                .as_u64()?
-                .try_into()
-                .ok()
-        })
-        .collect())
+    Ok(reply::vrf_table_map(host)?.into_values().collect())
 }
 
 fn dump(host: &impl Host, args: &[&str]) -> Result<Vec<Value>, PairError> {

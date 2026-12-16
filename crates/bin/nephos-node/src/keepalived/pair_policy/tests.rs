@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 mod hairpin;
+mod hairpin_reply;
 mod regressions;
 mod subnet;
 
@@ -336,7 +337,7 @@ fn rule(args: &[&str]) -> Value {
             protocol,
         ] => json!({"priority":800,"src":"all","iif":dev,"dst":guest.trim_end_matches("/32"),
                 "table":table,"flow_to":realm,"suppress_prefixlen":0,"protocol":protocol}),
-        _ => panic!("unexpected rule {args:?}"),
+        _ => hairpin_reply::rule(args),
     }
 }
 
