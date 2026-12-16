@@ -699,40 +699,6 @@ withdrawal. NAT replacement holds the hook lock and withdraws retired
 ingress before replacing its guard. VIP loss still triggers withdrawal if
 the NAT batch fails. New pair ingress requires a successful NAT batch.
 
-## 1:1 NAT pair return policy ownership (#947)
-
-The hairpin reply must leave the guest's node through the pool segment, so the
-reply rule (`pref 860`) and its managed return table install on **both** exit
-nodes while the pair exists, regardless of VIP ownership. The ingress, prohibit
-and hairpin entry paths (`pref 800`, `801`, `840`) stay VIP-owner-only and fail
-closed on the backup: `complete()` treats a non-owner as incomplete while any
-entry path is still present, so a host that just lost the VIP withdraws them
-instead of leaving them in place. `apply()` retires a policy only when its pair
-leaves the desired config, not when this node stops holding the VIP, so a backup
-keeps its return policy across applies and VIP handovers.
-
-Journal recovery stays fail closed. `vrf_table` is recovered from the `pref 800`
-ingress rule, which a non-owner never installs, and no other kernel state on
-that node carries it; the live value comes from the host VRF lookup in
-`wanted()`, not from the target. Recovery therefore skips a return-only policy
-rather than invent a table. A backup that loses its journal leaves the return
-policy unclaimed, and the next full apply re-derives it from the accepted
-topology and reinstalls it. The VIP owner still recovers the full policy, because
-its `pref 800` rule carries the `vrf_table`.
-
-A VRRP hook that arrives after journal loss does not wait for that apply: it
-retires the unclaimed `pref 860` rules of the journal's pairs, drops a return
-table nothing references any more, and reinstalls the hooked instance's pairs
-from scratch. Otherwise it would allocate a second table and leave two reply
-rules for one guest. The other instances' return policy comes back through
-their own hook or the next apply (`current()` reports it missing).
-
-`apply()` also closes the entry paths (800, 840, 801) of a pair that is still
-configured but whose VIP this node no longer holds, before `configure()` runs,
-so a rejected keepalived reload cannot leave ingress open. The return policy
-stays. On the VIP owner a repair keeps the `pref 801` prohibit rule in place
-and only reopens 800/840 once the return rule is back.
-
 ## Virtual Machine security group attachments (#725)
 
 The VM spec accepts an ordered `security_group_ids` UUID array. Omission leaves

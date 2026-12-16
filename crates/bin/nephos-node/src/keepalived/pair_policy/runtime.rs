@@ -163,14 +163,11 @@ impl<'a> Runtime<'a> {
             .installed
             .iter()
             .filter(|policy| {
-                // A policy retires when its pair leaves the desired config,
-                // not when this node stops holding the VIP. The return policy
-                // stays on the backup; install() closes the ingress paths
-                // there, so a VIP handover must not withdraw the return rule.
                 !allowed.iter().any(|target| {
                     target.instance == policy.instance
                         && target.rule.public_address == policy.vip
                         && target.rule.private_address == policy.guest
+                        && live.holds(&target.rule.public_interface, policy.vip)
                 })
             })
             .cloned()
@@ -178,19 +175,6 @@ impl<'a> Runtime<'a> {
         let installed = journal.installed.len();
         for policy in retired {
             self.withdraw(host, &mut live, &mut journal, &policy, &mut errors);
-        }
-        // A pair that stays configured but whose VIP is gone keeps its return
-        // policy; close its entry paths now, before configure() can fail and
-        // leave them in place.
-        for policy in &journal.installed {
-            if !live.holds(&policy.pool.dev, policy.vip) {
-                errors.extend(
-                    policy
-                        .close_entry_paths(host, &mut live)
-                        .err()
-                        .map(Into::into),
-                );
-            }
         }
         if !recovering && journal.installed.len() != installed {
             errors.extend(self.save(&journal).err());

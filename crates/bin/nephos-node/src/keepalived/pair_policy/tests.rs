@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 mod hairpin;
-mod recovery;
 mod regressions;
-mod return_policy;
 mod subnet;
 
 use nephos_proto::{
@@ -477,9 +475,9 @@ impl Lab {
 fn master_installs_ordered_policy_and_repeated_events_are_noops() {
     let lab = Lab::new();
     lab.apply(&config());
-    // The return policy — reply rule plus its managed return table — installs
-    // on this non-owner at first apply, for both pairs; the ingress entry paths
-    // stay closed until the node holds the VIP.
+    assert!(lab.operations().is_empty());
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.event("pool-a", "MASTER").unwrap();
     assert_eq!(
         lab.operations(),
         [
@@ -488,15 +486,6 @@ fn master_installs_ordered_policy_and_repeated_events_are_noops() {
             "route add 10.10.40.0/24 dev vmbr0.40 scope link table 10401 protocol 242",
             "route add default via 10.10.40.1 dev vmbr0.40 table 10401 protocol 242",
             "rule add pref 860 from 172.16.4.11/32 fwmark 0x80000000/0x80000000 lookup 10401 realms 4000 protocol 242",
-            "rule add pref 860 from 172.16.4.12/32 fwmark 0x80000000/0x80000000 lookup 10401 realms 4000 protocol 242",
-        ]
-    );
-    lab.hold_vips(&["10.10.40.101"]);
-    lab.event("pool-a", "MASTER").unwrap();
-    // Becoming the VIP owner opens only the ingress entry paths, in order.
-    assert_eq!(
-        lab.operations(),
-        [
             "rule add pref 801 iif vmbr0.40 to 172.16.4.11/32 prohibit protocol 242",
             "rule add pref 800 iif vmbr0.40 to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242",
             "rule add pref 840 fwmark 0x40000000/0x40000000 to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242",
@@ -616,23 +605,19 @@ fn backup_and_fault_withdraw_only_the_affected_instance() {
         lab.hold_vips(vips);
         lab.event(instance, state).unwrap();
         let ops = lab.operations();
-        // Losing the VIP withdraws only this instance's ingress entry paths;
-        // its return policy stays so the guest's reply still finds the pool.
         assert!(ops[0].starts_with("rule del pref 800"));
         assert!(ops[1].starts_with("rule del pref 840"));
         assert!(ops[2].starts_with("rule del pref 801"));
-        assert_eq!(ops.len(), 3, "{instance} {state} withdraws only ingress");
+        assert_eq!(ops.len(), if state == "BACKUP" { 4 } else { 8 });
         lab.event(instance, state).unwrap();
         assert!(lab.operations().is_empty());
     }
     let kernel = lab.host.0.lock().unwrap();
-    // Both return rules (860) and their managed table routes survive, alongside
-    // the foreign rules and the subnet egress route.
-    assert_eq!(kernel.rules.len(), 5, "foreign and return rules survive");
+    assert_eq!(kernel.rules.len(), 3, "foreign rules survive teardown");
     assert_eq!(
         kernel.routes.len(),
-        5,
-        "subnet egress and return routes survive"
+        1,
+        "subnet egress route survives teardown"
     );
 }
 
@@ -665,9 +650,7 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
             "rule del pref 840",
             "rule add pref 860",
             "rule add pref 800",
-            "rule add pref 840",
-            // pool-b is not held here: it only gets its return rule back.
-            "rule add pref 860"
+            "rule add pref 840"
         ]
     );
     assert_eq!(lab.host.0.lock().unwrap().reloads, 1);
@@ -679,6 +662,117 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
     let ops = lab.operations();
     assert!(ops[0].starts_with("rule del pref 800"));
     assert!(ops.iter().all(|op| op.contains(" del ")));
+}
+
+#[test]
+fn a_failed_return_lookup_never_enables_ingress() {
+    let lab = Lab::new();
+    lab.apply(&config());
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.host.0.lock().unwrap().fail_return = true;
+    assert!(lab.event("pool-a", "MASTER").is_err());
+    assert!(
+        lab.operations()
+            .iter()
+            .all(|op| !op.starts_with("rule add pref 800"))
+    );
+    assert_eq!(lab.host.0.lock().unwrap().routes.len(), 1);
+
+    lab.host.0.lock().unwrap().fail_return = false;
+    lab.apply(&config());
+    let ops = lab.operations();
+    assert!(ops.iter().any(|op| op.starts_with("rule add pref 800")));
+    assert!(ops.last().unwrap().starts_with("rule add pref 840"));
+}
+
+#[test]
+fn missing_and_ambiguous_topology_closes_an_existing_pair() {
+    let lab = Lab::new();
+    let mut config = config();
+    lab.apply(&config);
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.event("pool-a", "MASTER").unwrap();
+    lab.operations();
+
+    lab.host.0.lock().unwrap().ambiguous_vrf = true;
+    assert!(lab.event("pool-a", "MASTER").is_err());
+    assert!(lab.operations().iter().all(|op| op.contains(" del ")));
+    lab.host.0.lock().unwrap().ambiguous_vrf = false;
+    lab.event("pool-a", "MASTER").unwrap();
+    lab.operations();
+
+    let NatRule::OneToOne(a) = &mut config.nat_rules[0] else {
+        unreachable!()
+    };
+    a.routing = None;
+    let result = lab
+        .plane()
+        .apply(SECTION, &render(&config, SECTION).unwrap(), &config);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("missing configured pool")
+    );
+    let ops = lab.operations();
+    assert_eq!(ops.len(), 8);
+    assert!(ops[0].starts_with("rule del pref 800"));
+}
+
+#[test]
+fn apply_reports_observed_vip_loss_without_a_hook() {
+    let lab = Lab::new();
+    let config = config();
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.apply(&config);
+    let state = lab.dir.path().join("vrrp/pool-a");
+    fs::write(&state, "MASTER").unwrap();
+    lab.operations();
+
+    lab.hold_vips(&[]);
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
+    lab.apply(&config);
+    assert_eq!(fs::read_to_string(&state).unwrap(), "BACKUP");
+    assert!(lab.operations()[0].starts_with("rule del pref 800"));
+    fs::write(&state, "MASTER").unwrap();
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
+    lab.apply(&config);
+    assert!(lab.operations().is_empty());
+    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
+}
+
+#[test]
+fn missing_journal_recovers_shared_return_table_before_vip_loss() {
+    let lab = Lab::new();
+    let config = config();
+    let journal = lab.dir.path().join("vrrp.nat-pairs.json");
+    lab.hold_vips(&["10.10.40.101", "10.10.40.102"]);
+    lab.apply(&config);
+    lab.operations();
+
+    fs::remove_file(&journal).unwrap();
+    lab.apply(&config);
+    assert!(
+        lab.operations().is_empty(),
+        "reuse the live table and its rules"
+    );
+
+    fs::remove_file(&journal).unwrap();
+    lab.hold_vips(&[]);
+    lab.apply(&config);
+    let ops = lab.operations();
+    assert_eq!(ops.len(), 12);
+    assert!(ops[0].starts_with("rule del pref 800"));
+    let kernel = lab.host.0.lock().unwrap();
+    assert!(
+        kernel
+            .rules
+            .iter()
+            .chain(&kernel.routes)
+            .all(|row| row["protocol"] != "242")
+    );
+    assert_eq!(kernel.rules.len(), 3);
+    assert_eq!(kernel.routes.len(), 1);
 }
 
 #[test]

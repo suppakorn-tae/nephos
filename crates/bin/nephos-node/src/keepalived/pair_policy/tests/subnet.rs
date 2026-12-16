@@ -110,13 +110,9 @@ fn running_master_migrates_legacy_table_98_before_backup() {
         ];
     }
     lab.apply(&config);
-    // The pool pairs hold no VIP here: they install their return policy
-    // (table 10401) first. The subnet migration still starts with the legacy
-    // lookup withdrawal.
     let ops = lab.operations();
-    let subnet_ops: Vec<_> = ops.iter().filter(|op| !op.contains("10401")).collect();
     assert_eq!(
-        subnet_ops[0],
+        ops[0],
         "rule del pref 900 from 172.16.4.0/24 lookup 98 protocol 0"
     );
     assert_eq!(managed_lookups(&lab), 1);
@@ -127,13 +123,7 @@ fn running_master_migrates_legacy_table_98_before_backup() {
     lab.event(OWNER, "BACKUP").unwrap();
     lab.event(OWNER, "BACKUP").unwrap();
     let kernel = lab.host.0.lock().unwrap();
-    // Table 98 is back to the foreign route; the pool return table stays.
-    let table_98: Vec<_> = kernel
-        .routes
-        .iter()
-        .filter(|r| r["table"] == "98")
-        .collect();
-    assert_eq!(table_98, [&foreign_route]);
+    assert_eq!(kernel.routes, [foreign_route]);
     assert!(kernel.rules.contains(&foreign_rule));
     assert!(
         !kernel
@@ -272,13 +262,7 @@ fn first_apply_and_backup_preserve_foreign_table_98_routes_and_lookups() {
     lab.event(OWNER, "BACKUP").unwrap();
     let kernel = lab.host.0.lock().unwrap();
     assert!(kernel.rules.contains(&foreign_lookup));
-    // Table 98 is back to the foreign route; the pool return table stays.
-    let table_98: Vec<_> = kernel
-        .routes
-        .iter()
-        .filter(|r| r["table"] == "98")
-        .collect();
-    assert_eq!(table_98, [&foreign_route]);
+    assert_eq!(kernel.routes, [foreign_route]);
 }
 
 #[test]
@@ -555,21 +539,7 @@ fn master_hook_after_journal_loss_reinstalls_rules_without_an_apply() {
         // The rebuilt journal serves the next hooks; each instance only needs
         // its own MASTER report to converge, with no new apply.
         lab.event("subnet-egress", "MASTER").unwrap();
-        // pool-b holds no VIP: its own report reinstalls its return policy,
-        // and the unclaimed return rules from before the journal loss are gone.
-        assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
-        lab.event("pool-b", "BACKUP").unwrap();
         assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
-        let returns = lab
-            .host
-            .0
-            .lock()
-            .unwrap()
-            .rules
-            .iter()
-            .filter(|row| row["priority"] == 860 && row["protocol"] == "242")
-            .count();
-        assert_eq!(returns, 2, "one return rule per guest, none left over");
         lab.operations();
         lab.event("pool-a", "MASTER").unwrap();
         assert!(lab.operations().is_empty(), "a repeated hook is a no-op");

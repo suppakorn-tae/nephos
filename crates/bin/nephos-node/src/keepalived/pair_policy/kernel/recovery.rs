@@ -55,63 +55,6 @@ impl Inventory {
         known_policies(targets, &rules, &routes)
     }
 
-    /// Retire the return-only remains that no recovered policy claims. A pair
-    /// that never held the VIP leaves no `pref 800` rule to recover its table
-    /// from, so a hook after journal loss reinstalls such a pair from scratch;
-    /// keeping the old reply rule would leave two for one guest. A table that
-    /// nothing references afterwards loses its managed routes too.
-    pub(in crate::keepalived::pair_policy) fn withdraw_unclaimed_return(
-        &mut self,
-        host: &impl Host,
-        installed: &[PairPolicy],
-        targets: &[Target],
-    ) -> Vec<DataPlaneError> {
-        let claimed: Vec<_> = installed
-            .iter()
-            .map(|policy| policy.rules()[0].clone())
-            .collect();
-        let stale: Vec<_> = self
-            .rules
-            .iter()
-            .filter_map(rule)
-            .filter(|entry| {
-                entry.key["priority"] == 860
-                    && !claimed.contains(entry)
-                    && targets.iter().any(|target| {
-                        address(&entry.key, "src") == Some(target.rule.private_address)
-                            && entry.key["flow_to"]
-                                .as_str()
-                                .and_then(|realm| realm.parse().ok())
-                                == Some(target.rule.vrf_id)
-                    })
-            })
-            .collect();
-        let tables: BTreeSet<u32> = stale.iter().filter_map(|entry| table(&entry.key)).collect();
-        let mut errors: Vec<_> = stale
-            .iter()
-            .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from))
-            .collect();
-        if errors.is_empty() {
-            let orphaned: Vec<_> = self
-                .routes
-                .iter()
-                .filter_map(route)
-                .filter(|entry| {
-                    table(&entry.key).is_some_and(|number| {
-                        tables.contains(&number)
-                            && !self.rules.iter().any(|row| table(row) == Some(number))
-                    })
-                })
-                .collect();
-            errors.extend(
-                orphaned
-                    .iter()
-                    .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from)),
-            );
-        }
-        errors
-    }
-
     pub(in crate::keepalived::pair_policy) fn withdraw_ingress(
         &mut self,
         host: &impl Host,
