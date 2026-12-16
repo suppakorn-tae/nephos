@@ -1010,3 +1010,26 @@ argv lists (`docker pull` of `ghcr.io/suppakorn-tae/nephos[-web]:<semver>` and
   stack can live in any host directory.
 - `deploy/updater.token` is git-ignored like `deploy/master.key`. The test is not in CI yet
   (follow-up).
+
+## Panel step of an update run (#699)
+
+The panel step (`update_run/panel.rs`) hands the panel update to the updater and resumes when
+the panel comes back as a new process of the target version. Choices the issue left open, all
+fail-closed:
+
+- One loop drives both steps: `update_run::run(pool, database_url)` (15 s) calls
+  `agents::tick`, then `panel::tick`. If `Config::from_env` fails (a relative path), the
+  panel step stays off and the error is logged at start-up; the agents step still runs.
+- The updater URL and token file are read on every tick. A missing URL, or a missing or empty
+  token file, fails the step with `panel: updater not configured`, both at hand-off and while
+  waiting. The token is trimmed, never logged (`Updater` has a redacted `Debug`) and never put
+  in `steps`.
+- Both calls (`POST /v1/update`, `GET /v1/status`) send the bearer token and time out after
+  10 s. While waiting, a status that cannot be read (transport error, non-2xx, bad JSON) is the
+  same as an unreachable updater: wait.
+- `rolled_back`/`failed` only counts when the status `version` equals the run's target, so
+  the result of an older update is ignored.
+- A crash after `handed_off` was written but before the request leaves the step waiting; it
+  ends as `no result within 15 minutes`, and `retry_panel` sends the request again.
+- A `passed` or `failed` panel step in any state other than the one it was written for is
+  never driven again.

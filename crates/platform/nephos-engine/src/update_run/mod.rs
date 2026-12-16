@@ -4,6 +4,9 @@ pub mod agents;
 #[cfg(test)]
 mod agents_tests;
 mod backup;
+pub mod panel;
+#[cfg(test)]
+mod panel_tests;
 mod preflight;
 #[cfg(test)]
 mod tests;
@@ -26,10 +29,13 @@ pub const STATE_AGENTS: &str = "agents";
 /// Run state after a host did not report in time. The run is not finished: the
 /// admin retries or skips that host.
 pub const STATE_STOPPED: &str = "stopped";
-/// Run state once every agent is done; the panel update (#699) takes over.
+/// Run state once every agent is done; the panel hands its update to the updater.
 pub const STATE_PANEL: &str = "panel";
+/// Run state once the panel runs the target version; the gateways update next.
+pub const STATE_GATEWAYS: &str = "gateways";
 
 const LOCK_KEY: &str = "nephos:update-run";
+const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 /// Step names in the order they run.
 const STEPS: [&str; 4] = ["hosts", "disk", "protocol", "backup"];
 
@@ -70,6 +76,29 @@ impl Config {
             pg_dump: path("NEPHOS_PG_DUMP", "/usr/bin/pg_dump")?,
             database_url,
         })
+    }
+}
+
+/// Drive the unfinished run every 15 seconds: the agents step, then the panel
+/// step. Errors are logged and retried.
+pub async fn run(pool: PgPool, database_url: String) {
+    let config = Config::from_env(database_url)
+        .inspect_err(|error| tracing::error!(%error, "update run: the panel step is off"))
+        .ok();
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let now = OffsetDateTime::now_utc();
+        if let Err(error) = agents::tick(&pool, now).await {
+            tracing::warn!(%error, "update run agents tick failed");
+        }
+        if let Some(config) = &config {
+            let updater = panel::Updater::from_env().await;
+            if let Err(error) = panel::tick(&pool, config, &updater, now).await {
+                tracing::warn!(%error, "update run panel tick failed");
+            }
+        }
     }
 }
 
