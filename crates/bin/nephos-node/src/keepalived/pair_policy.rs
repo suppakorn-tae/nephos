@@ -76,12 +76,12 @@ impl PairPolicy {
     fn install(&self, host: &impl Host, live: &mut Inventory) -> Result<(), PairError> {
         if !self.complete(live) {
             let rules = self.rules();
-            // Close the VIP-owner entry paths (prohibit, ingress, hairpin)
-            // before replacing anything; they reopen only once this host
-            // holds the VIP.
-            live.remove(host, &rules[1])?;
+            // Close the VIP-owner entry paths before replacing anything, in the
+            // same order teardown uses (ingress, hairpin, prohibit); they reopen
+            // only once this host holds the VIP.
             live.remove(host, &rules[2])?;
             live.remove(host, &rules[3])?;
+            live.remove(host, &rules[1])?;
             // The return policy is installed on both exit nodes: the reply
             // rule plus its managed return table and routes.
             for entry in self.routes().iter().chain(std::iter::once(&rules[0])) {

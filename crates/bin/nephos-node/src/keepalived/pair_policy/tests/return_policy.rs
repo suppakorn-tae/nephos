@@ -44,7 +44,9 @@ fn a_vip_owner_installs_the_full_policy() {
     let rules = lab.host.0.lock().unwrap().rules.clone();
     for pref in [860, 801, 800, 840] {
         assert!(
-            rules.iter().any(|row| row["priority"] == pref && row["protocol"] == "242"),
+            rules
+                .iter()
+                .any(|row| row["priority"] == pref && row["protocol"] == "242"),
             "the VIP owner holds the pref-{pref} rule live: {rules:?}"
         );
     }
