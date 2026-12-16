@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 mod hairpin;
+mod recovery;
 mod regressions;
 mod return_policy;
 mod subnet;
@@ -664,7 +665,9 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
             "rule del pref 840",
             "rule add pref 860",
             "rule add pref 800",
-            "rule add pref 840"
+            "rule add pref 840",
+            // pool-b is not held here: it only gets its return rule back.
+            "rule add pref 860"
         ]
     );
     assert_eq!(lab.host.0.lock().unwrap().reloads, 1);
@@ -676,117 +679,6 @@ fn restart_repairs_missing_lookups_and_vip_loss_closes_ingress() {
     let ops = lab.operations();
     assert!(ops[0].starts_with("rule del pref 800"));
     assert!(ops.iter().all(|op| op.contains(" del ")));
-}
-
-#[test]
-fn a_failed_return_lookup_never_enables_ingress() {
-    let lab = Lab::new();
-    lab.apply(&config());
-    lab.hold_vips(&["10.10.40.101"]);
-    lab.host.0.lock().unwrap().fail_return = true;
-    assert!(lab.event("pool-a", "MASTER").is_err());
-    assert!(
-        lab.operations()
-            .iter()
-            .all(|op| !op.starts_with("rule add pref 800"))
-    );
-    assert_eq!(lab.host.0.lock().unwrap().routes.len(), 1);
-
-    lab.host.0.lock().unwrap().fail_return = false;
-    lab.apply(&config());
-    let ops = lab.operations();
-    assert!(ops.iter().any(|op| op.starts_with("rule add pref 800")));
-    assert!(ops.last().unwrap().starts_with("rule add pref 840"));
-}
-
-#[test]
-fn missing_and_ambiguous_topology_closes_an_existing_pair() {
-    let lab = Lab::new();
-    let mut config = config();
-    lab.apply(&config);
-    lab.hold_vips(&["10.10.40.101"]);
-    lab.event("pool-a", "MASTER").unwrap();
-    lab.operations();
-
-    lab.host.0.lock().unwrap().ambiguous_vrf = true;
-    assert!(lab.event("pool-a", "MASTER").is_err());
-    assert!(lab.operations().iter().all(|op| op.contains(" del ")));
-    lab.host.0.lock().unwrap().ambiguous_vrf = false;
-    lab.event("pool-a", "MASTER").unwrap();
-    lab.operations();
-
-    let NatRule::OneToOne(a) = &mut config.nat_rules[0] else {
-        unreachable!()
-    };
-    a.routing = None;
-    let result = lab
-        .plane()
-        .apply(SECTION, &render(&config, SECTION).unwrap(), &config);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("missing configured pool")
-    );
-    let ops = lab.operations();
-    assert_eq!(ops.len(), 8);
-    assert!(ops[0].starts_with("rule del pref 800"));
-}
-
-#[test]
-fn apply_reports_observed_vip_loss_without_a_hook() {
-    let lab = Lab::new();
-    let config = config();
-    lab.hold_vips(&["10.10.40.101"]);
-    lab.apply(&config);
-    let state = lab.dir.path().join("vrrp/pool-a");
-    fs::write(&state, "MASTER").unwrap();
-    lab.operations();
-
-    lab.hold_vips(&[]);
-    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
-    lab.apply(&config);
-    assert_eq!(fs::read_to_string(&state).unwrap(), "BACKUP");
-    assert!(lab.operations()[0].starts_with("rule del pref 800"));
-    fs::write(&state, "MASTER").unwrap();
-    assert!(lab.plane().current(SECTION, &config).unwrap().is_none());
-    lab.apply(&config);
-    assert!(lab.operations().is_empty());
-    assert!(lab.plane().current(SECTION, &config).unwrap().is_some());
-}
-
-#[test]
-fn missing_journal_recovers_shared_return_table_before_vip_loss() {
-    let lab = Lab::new();
-    let config = config();
-    let journal = lab.dir.path().join("vrrp.nat-pairs.json");
-    lab.hold_vips(&["10.10.40.101", "10.10.40.102"]);
-    lab.apply(&config);
-    lab.operations();
-
-    fs::remove_file(&journal).unwrap();
-    lab.apply(&config);
-    assert!(
-        lab.operations().is_empty(),
-        "reuse the live table and its rules"
-    );
-
-    fs::remove_file(&journal).unwrap();
-    lab.hold_vips(&[]);
-    lab.apply(&config);
-    let ops = lab.operations();
-    assert_eq!(ops.len(), 12);
-    assert!(ops[0].starts_with("rule del pref 800"));
-    let kernel = lab.host.0.lock().unwrap();
-    assert!(
-        kernel
-            .rules
-            .iter()
-            .chain(&kernel.routes)
-            .all(|row| row["protocol"] != "242")
-    );
-    assert_eq!(kernel.rules.len(), 3);
-    assert_eq!(kernel.routes.len(), 1);
 }
 
 #[test]

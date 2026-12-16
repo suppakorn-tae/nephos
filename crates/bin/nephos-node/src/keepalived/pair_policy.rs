@@ -76,12 +76,12 @@ impl PairPolicy {
     fn install(&self, host: &impl Host, live: &mut Inventory) -> Result<(), PairError> {
         if !self.complete(live) {
             let rules = self.rules();
-            // Close the VIP-owner entry paths before replacing anything, in the
-            // same order teardown uses (ingress, hairpin, prohibit); they reopen
-            // only once this host holds the VIP.
+            // Close both entry paths (ingress and hairpin) before replacing
+            // anything; they reopen only once this host holds the VIP. The
+            // prohibit rule stays while the VIP is held, so a repair on the
+            // owner never leaves a window without it.
             live.remove(host, &rules[2])?;
             live.remove(host, &rules[3])?;
-            live.remove(host, &rules[1])?;
             // The return policy is installed on both exit nodes: the reply
             // rule plus its managed return table and routes.
             for entry in self.routes().iter().chain(std::iter::once(&rules[0])) {
@@ -91,9 +91,21 @@ impl PairPolicy {
                 live.add(host, &rules[1])?;
                 live.add(host, &rules[2])?;
                 live.add(host, &rules[3])?;
+            } else {
+                // A non-owner carries the return policy only.
+                live.remove(host, &rules[1])?;
             }
         }
         Ok(())
+    }
+
+    /// Withdraw the VIP-owner entry paths (ingress, hairpin, prohibit) and keep
+    /// the return policy, the state of a node that does not hold the VIP.
+    fn close_entry_paths(&self, host: &impl Host, live: &mut Inventory) -> Result<(), PairError> {
+        let [_, prohibit, ingress, hairpin] = self.rules();
+        live.remove(host, &ingress)?;
+        live.remove(host, &hairpin)?;
+        live.remove(host, &prohibit)
     }
 
     fn teardown(

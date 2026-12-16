@@ -179,6 +179,19 @@ impl<'a> Runtime<'a> {
         for policy in retired {
             self.withdraw(host, &mut live, &mut journal, &policy, &mut errors);
         }
+        // A pair that stays configured but whose VIP is gone keeps its return
+        // policy; close its entry paths now, before configure() can fail and
+        // leave them in place.
+        for policy in &journal.installed {
+            if !live.holds(&policy.pool.dev, policy.vip) {
+                errors.extend(
+                    policy
+                        .close_entry_paths(host, &mut live)
+                        .err()
+                        .map(Into::into),
+                );
+            }
+        }
         if !recovering && journal.installed.len() != installed {
             errors.extend(self.save(&journal).err());
         }

@@ -720,6 +720,19 @@ policy unclaimed, and the next full apply re-derives it from the accepted
 topology and reinstalls it. The VIP owner still recovers the full policy, because
 its `pref 800` rule carries the `vrf_table`.
 
+A VRRP hook that arrives after journal loss does not wait for that apply: it
+retires the unclaimed `pref 860` rules of the journal's pairs, drops a return
+table nothing references any more, and reinstalls the hooked instance's pairs
+from scratch. Otherwise it would allocate a second table and leave two reply
+rules for one guest. The other instances' return policy comes back through
+their own hook or the next apply (`current()` reports it missing).
+
+`apply()` also closes the entry paths (800, 840, 801) of a pair that is still
+configured but whose VIP this node no longer holds, before `configure()` runs,
+so a rejected keepalived reload cannot leave ingress open. The return policy
+stays. On the VIP owner a repair keeps the `pref 801` prohibit rule in place
+and only reopens 800/840 once the return rule is back.
+
 ## Virtual Machine security group attachments (#725)
 
 The VM spec accepts an ordered `security_group_ids` UUID array. Omission leaves

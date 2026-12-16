@@ -123,9 +123,35 @@ fn a_non_owner_recovers_fail_closed_and_reinstalls_the_return_policy() {
     // the pref 800 rule a non-owner never installs. It fails closed instead of
     // inventing a table, and the next full apply reinstalls the return policy.
     fs::remove_file(lab.dir.path().join("vrrp.nat-pairs.json")).unwrap();
+    lab.operations();
     lab.apply(&config());
 
     let kernel = lab.host.0.lock().unwrap();
+    // Nothing is invented: the unclaimed policy is retired and rebuilt, so each
+    // guest keeps exactly one reply rule and one table serves the pool.
+    let mut returns: Vec<_> = kernel
+        .rules
+        .iter()
+        .filter(|row| row["priority"] == 860 && row["protocol"] == "242")
+        .map(|row| (row["src"].clone(), row["table"].clone()))
+        .collect();
+    returns.sort_by_key(|(src, _)| src.to_string());
+    assert_eq!(
+        returns,
+        [
+            (json!("172.16.4.11"), json!("10401")),
+            (json!("172.16.4.12"), json!("10401"))
+        ]
+    );
+    assert!(
+        kernel
+            .routes
+            .iter()
+            .filter(|row| row["protocol"] == "242")
+            .all(|row| row["table"] == "10401"),
+        "no second table is allocated: {:?}",
+        kernel.routes
+    );
     assert!(
         kernel
             .rules
@@ -150,4 +176,33 @@ fn a_non_owner_recovers_fail_closed_and_reinstalls_the_return_policy() {
         "ingress stays closed through recovery: {:?}",
         kernel.rules
     );
+}
+
+#[test]
+fn a_master_hook_after_journal_loss_retires_the_unclaimed_return_policy() {
+    let lab = Lab::new();
+    lab.apply(&config());
+    fs::remove_file(lab.dir.path().join("vrrp.nat-pairs.json")).unwrap();
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.operations();
+    lab.event("pool-a", "MASTER").unwrap();
+
+    let ops = lab.operations();
+    let position = |prefix: &str| ops.iter().position(|op| op.starts_with(prefix));
+    // The old reply rules are retired before anything is reinstalled, and the
+    // ingress opens only after the new return rule is in place.
+    let (retired, reply, ingress) = (
+        position("rule del pref 860"),
+        position("rule add pref 860"),
+        position("rule add pref 800"),
+    );
+    assert!(retired.is_some() && retired < reply && reply < ingress);
+    let kernel = lab.host.0.lock().unwrap();
+    let guests: Vec<_> = kernel
+        .rules
+        .iter()
+        .filter(|row| row["priority"] == 860 && row["protocol"] == "242")
+        .map(|row| row["src"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(guests, ["172.16.4.11"], "one reply rule, no leftover");
 }

@@ -189,7 +189,7 @@ impl Runtime<'_> {
         };
         // Recover identities, including shared tables, without retiring unknown policy.
         journal.installed = live.known_policies(&journal.targets);
-        let mut errors = Vec::new();
+        let mut errors = live.withdraw_unclaimed_return(host, &journal.installed, &journal.targets);
         let mut torn = Vec::new();
         for policy in &journal.installed {
             if policy.instance == event.0 && !live.holds(&policy.pool.dev, policy.vip) {

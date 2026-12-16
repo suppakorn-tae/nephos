@@ -242,6 +242,10 @@ fn rejected_keepalived_reload_still_withdraws_lost_vip() {
     assert!(error.to_string().contains("config test rejected"));
     assert_eq!(fs::read(path).unwrap(), previous);
     assert_ingress(&lab, "172.16.4.11", false);
+    // Only the ingress paths close; the backup keeps its return rule.
+    assert!(lab.host.0.lock().unwrap().rules.iter().any(|row| {
+        row["priority"] == 860 && row["protocol"] == "242" && row["src"] == "172.16.4.11"
+    }));
 }
 
 #[test]
@@ -320,12 +324,17 @@ fn removing_an_instance_clears_master_even_after_a_queued_hook() {
 fn return_allocation_skips_a_vrf_created_after_the_first_inventory() {
     let lab = Lab::new();
     let config = config();
-    lab.apply(&config);
-    lab.hold_vips(&["10.10.40.101"]);
+    // The return table is allocated on every exit node, VIP held or not, so the
+    // first apply on the backup already meets the late VRF.
     lab.host.0.lock().unwrap().late_vrf = true;
-    lab.event("pool-a", "MASTER").unwrap();
+    lab.apply(&config);
     let operations = lab.operations();
     assert!(operations.iter().any(|op| op.contains("lookup 10402")));
+    assert!(!operations.iter().any(|op| op.contains("10401")));
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.event("pool-a", "MASTER").unwrap();
+    let operations = lab.operations();
+    assert!(operations.iter().any(|op| op.contains("pref 800")));
     assert!(!operations.iter().any(|op| op.contains("10401")));
 }
 
