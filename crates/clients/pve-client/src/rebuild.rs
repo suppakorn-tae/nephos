@@ -112,8 +112,9 @@ impl PveClient {
 
     /// Free the old OS disk after a swap: remove the `unusedN` entry that
     /// holds exactly `volid`, which makes Proxmox free the volume. Returns the
-    /// task to wait for, or `None` when no `unused` entry holds the volume
-    /// (already gone: retry-safe).
+    /// task to wait for, or `None` when Proxmox finished at once or no `unused`
+    /// entry holds the volume (already gone: retry-safe). A second call tells
+    /// which: it sends nothing once the entry is gone.
     ///
     /// Only that one entry is touched. Refused (nothing sent) when the volume
     /// is still referenced by any other key, such as the boot disk or a data

@@ -125,12 +125,10 @@ async fn exercise(c: &PveClient) {
         .expect("the cloud-init drive is written again");
 
     // Cleanup frees the old volume only.
-    let upid = c
-        .delete_unused_volume(TEST_VM, &old.volid)
-        .await
-        .unwrap()
-        .expect("a task frees the volume");
-    c.wait_task(&upid, WAIT).await.unwrap();
+    // Proxmox answers the config write with a task, or at once with nothing.
+    if let Some(upid) = c.delete_unused_volume(TEST_VM, &old.volid).await.unwrap() {
+        c.wait_task(&upid, WAIT).await.unwrap();
+    }
     assert!(!config_has_volume(c, &old.volid).await);
     let listed = volumes(c).await;
     assert!(
