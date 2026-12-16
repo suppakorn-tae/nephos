@@ -3,7 +3,8 @@
 
 use super::*;
 
-/// The fixture's `pref 845` rule: `ip -j` prints a /24 `dst` with its `dstlen`.
+/// The fixture's `pref 845` and `pref 846` rules: `ip -j` prints a /24 `dst`
+/// with its `dstlen`.
 pub(super) fn rule(args: &[&str]) -> Value {
     match args {
         [
@@ -24,6 +25,23 @@ pub(super) fn rule(args: &[&str]) -> Value {
         ] => json!({"priority":845,"src":guest.trim_end_matches("/32"),
             "dst":subnet.trim_end_matches("/24"),"dstlen":24,"fwmark":"0x40000000",
             "fwmask":"0x40000000","table":table,"suppress_prefixlen":0,"protocol":protocol}),
+        [
+            "pref",
+            "846",
+            "iif",
+            dev,
+            "to",
+            guest,
+            "lookup",
+            table,
+            "suppress_prefixlength",
+            "0",
+            "realms",
+            realm,
+            "protocol",
+            protocol,
+        ] => json!({"priority":846,"src":"all","iif":dev,"dst":guest.trim_end_matches("/32"),
+            "table":table,"suppress_prefixlen":0,"flow_to":realm,"protocol":protocol}),
         _ => panic!("unexpected rule {args:?}"),
     }
 }
@@ -99,6 +117,72 @@ fn the_owner_routes_a_hairpin_reply_into_the_source_vpc_table() {
         hairpin < reply,
         "the reply path opens after the forward one"
     );
+}
+
+fn source_rows(lab: &Lab) -> Vec<Value> {
+    lab.host
+        .0
+        .lock()
+        .unwrap()
+        .rules
+        .iter()
+        .filter(|row| row["priority"] == 846)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn the_reply_source_check_is_answered_from_the_guests_own_table() {
+    let lab = Lab::new();
+    owner(&lab, &config_with_source());
+    let ops = lab.operations();
+    assert!(
+        ops.contains(&"rule add pref 846 iif layv to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242".to_owned()),
+        "iif is the source VPC's bridge, the table the guest's VRF: {ops:?}"
+    );
+    let rows = source_rows(&lab);
+    assert_eq!(rows.len(), 1, "one rule per source bridge");
+    assert_eq!(rows[0]["iif"], "layv");
+    assert_eq!(rows[0]["dst"], "172.16.4.11");
+    assert_eq!(rows[0]["table"], "1001");
+    assert_eq!(
+        rows[0]["suppress_prefixlen"], 0,
+        "no default route is followed"
+    );
+    let pref = rows[0]["priority"].as_u64().unwrap();
+    assert!(
+        840 < pref && pref < 860,
+        "behind the forward hairpin rule, ahead of the egress and return rules"
+    );
+}
+
+#[test]
+fn withdrawing_the_reply_path_removes_the_source_check_too() {
+    let lab = Lab::new();
+    let config = config_with_source();
+    owner(&lab, &config);
+    lab.operations();
+    lab.hold_vips(&[]);
+    lab.event("pool-a", "BACKUP").unwrap();
+    assert!(source_rows(&lab).is_empty());
+    let ops = lab.operations();
+    let del = |prefix: &str| ops.iter().position(|op| op.starts_with(prefix));
+    assert!(
+        del("rule del pref 846") < del("rule del pref 860"),
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn journal_loss_keeps_exactly_one_source_check_per_bridge() {
+    let lab = Lab::new();
+    let config = config_with_source();
+    owner(&lab, &config);
+    fs::remove_file(lab.dir.path().join("vrrp.nat-pairs.json")).unwrap();
+    lab.apply(&config);
+    lab.event("pool-a", "MASTER").unwrap();
+    assert_eq!(source_rows(&lab).len(), 1);
+    assert_eq!(reply_rows(&lab).len(), 1);
 }
 
 #[test]

@@ -63,6 +63,9 @@ struct PairPolicy {
     /// The reverse hairpin routes (#947); a journal written before them has none.
     #[serde(default)]
     reply: Vec<ReplyRoute>,
+    /// The bridges of those source VPCs, for the reply's source validation.
+    #[serde(default)]
+    reply_bridges: Vec<String>,
 }
 
 impl PairPolicy {

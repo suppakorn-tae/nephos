@@ -7,7 +7,7 @@ use nephos_proto::{DesiredHostConfig, KeepalivedInstance, NatRule, OneToOneNat};
 use serde::{Deserialize, Serialize};
 
 use crate::dataplane::DataPlaneError;
-use crate::egress::pairs::{PairError, PoolRouting, invalid, resolve_each, safe_name};
+use crate::egress::pairs::{PairError, PoolRouting, invalid, resolve_all, safe_name};
 use crate::host::Host;
 
 use super::{FIRST_TABLE, Inventory, PairPolicy, Pool, ReplyRoute, kernel, runtime::Journal};
@@ -186,7 +186,9 @@ pub(super) fn wanted(
             rules.push(NatRule::OneToOne(rule.clone()));
         }
     }
-    let resolved = resolve_each(&rules, host)?;
+    let resolved = resolve_all(&rules, host)?;
+    let source_bridges = resolved.vrf_bridges;
+    let resolved = resolved.pairs;
     let mut blocked = live.blocked_tables(&journal.installed);
     // The topology lookup can race creation of a VRF after the initial dump.
     // The same read names the source VRFs the hairpin replies are routed into.
@@ -218,7 +220,7 @@ pub(super) fn wanted(
                 .copied()
                 .or_else(|| (FIRST_TABLE..=u32::MAX).find(|table| !used.contains(table)))
                 .ok_or_else(|| invalid(rule, "no free pair return routing table"))?;
-            let reply = sources
+            let reply: Vec<_> = sources
                 .remove(&rule.ip_id)
                 .into_iter()
                 .flatten()
@@ -227,10 +229,21 @@ pub(super) fn wanted(
                     // shares the guest's table, gets no rule: its hairpin
                     // reply stays unrouted (fail closed).
                     let table = *vrfs.get(&source.vrf)?;
-                    (table != pair.table).then_some(ReplyRoute {
-                        subnet: source.subnet,
-                        table,
-                    })
+                    (table != pair.table).then_some((source, table))
+                })
+                .collect();
+            let reply_bridges = reply
+                .iter()
+                .flat_map(|(source, _)| source_bridges.get(&source.vrf).into_iter().flatten())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let reply = reply
+                .into_iter()
+                .map(|(source, table)| ReplyRoute {
+                    subnet: source.subnet,
+                    table,
                 })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -255,6 +268,7 @@ pub(super) fn wanted(
                 return_table,
                 pool,
                 reply,
+                reply_bridges,
             })
         });
         match result {

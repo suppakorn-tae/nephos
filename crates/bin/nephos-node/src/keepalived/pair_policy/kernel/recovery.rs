@@ -10,7 +10,7 @@ use crate::egress::pairs::safe_name;
 use crate::host::Host;
 
 use super::super::{FIRST_TABLE, PairPolicy, Pool, ReplyRoute, Target};
-use super::reply::REPLY_PREF;
+use super::reply::{REPLY_PREF, SOURCE_PREF};
 use super::{Entry, HAIRPIN_MARK, Inventory, Kind, PROTOCOL, RETURN_MARK};
 
 impl Inventory {
@@ -38,7 +38,9 @@ impl Inventory {
             .iter()
             .chain(&routes)
             .filter(|entry| !owned.contains(entry))
-            .partition(|entry| matches!(entry.key["priority"].as_u64(), Some(800 | 840 | 845)));
+            .partition(|entry| {
+                matches!(entry.key["priority"].as_u64(), Some(800 | 840 | 845 | 846))
+            });
         let mut errors: Vec<_> = ingress
             .into_iter()
             .filter_map(|entry| self.remove(host, entry).err().map(DataPlaneError::from))
@@ -138,6 +140,17 @@ fn recover_policy(target: &Target, rules: &[Entry], routes: &[Entry]) -> Option<
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
+        reply_bridges: rules
+            .iter()
+            .filter(|entry| {
+                entry.key["priority"] == SOURCE_PREF
+                    && entry.key["dst"] == guest
+                    && entry.key["flow_to"] == realm
+            })
+            .filter_map(|entry| entry.key["iif"].as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     };
     let expected = policy.routes();
     // Adopt a compatible table in place. An older pool or a partial install
@@ -168,12 +181,12 @@ fn rule(row: &Value) -> Option<Entry> {
     }
     let priority = row["priority"].as_u64()?;
     let args = match priority {
-        800 if row["suppress_prefixlen"] == 0 => {
+        800 | 846 if row["suppress_prefixlen"] == 0 => {
             let (dev, guest) = (device(row, "iif")?, address(row, "dst")?);
             let realm: u32 = row["flow_to"].as_str()?.parse().ok()?;
             let table = table(row)?;
             format!(
-                "pref 800 iif {dev} to {guest}/32 lookup {table} suppress_prefixlength 0 realms {realm}"
+                "pref {priority} iif {dev} to {guest}/32 lookup {table} suppress_prefixlength 0 realms {realm}"
             )
         }
         801 if row["action"] == "8" => {
@@ -216,7 +229,7 @@ fn rule(row: &Value) -> Option<Entry> {
     let mut key = row.as_object()?.clone();
     key.remove("iif_detached");
     let fields = match priority {
-        800 => 8,
+        800 | 846 => 8,
         801 => 6,
         840 | 845 => 9,
         _ => 7,

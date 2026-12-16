@@ -89,6 +89,7 @@ pub(crate) fn resolve<'a>(
     resolve_each(rules, host)?.into_iter().collect()
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_each<'a>(
     rules: &'a [NatRule],
     host: &impl Host,

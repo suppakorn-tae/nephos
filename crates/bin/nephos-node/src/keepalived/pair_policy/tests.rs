@@ -24,7 +24,8 @@ const LINKS: &str = r#"[
     {"ifname":"vrfvx_labz","master":"vrfbr_labz","linkinfo":{"info_kind":"vxlan","info_data":{"id":4000}}},
     {"ifname":"vrfbr_labz","master":"vrf_labz","linkinfo":{"info_kind":"bridge"}},
     {"ifname":"vrf_labz","linkinfo":{"info_kind":"vrf","info_data":{"table":1001}}},
-    {"ifname":"vrf_other","linkinfo":{"info_kind":"vrf","info_data":{"table":10400}}}
+    {"ifname":"vrf_other","linkinfo":{"info_kind":"vrf","info_data":{"table":10400}}},
+    {"ifname":"layv","master":"vrf_other","linkinfo":{"info_kind":"bridge"}}
 ]"#;
 
 #[derive(Default)]
