@@ -91,6 +91,7 @@ async fn serve() -> anyhow::Result<()> {
         tokio::spawn(run_vmid_reaper(db.pool().clone(), VMID_REAP_INTERVAL));
         tokio::spawn(nephos_prov_addon::versions::run(db.pool().clone()));
         tokio::spawn(nephos_engine::release_check::run(db.pool().clone()));
+        tokio::spawn(nephos_engine::update_run::agents::run(db.pool().clone()));
     }
     match config.role {
         Role::All | Role::Api => {
