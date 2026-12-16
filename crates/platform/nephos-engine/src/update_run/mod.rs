@@ -1,5 +1,8 @@
 //! Update run driver: starts a run in `preflight`, checks the cluster, then backs up the database.
 
+pub mod agents;
+#[cfg(test)]
+mod agents_tests;
 mod backup;
 mod preflight;
 #[cfg(test)]
@@ -17,6 +20,14 @@ use uuid::Uuid;
 pub const STATE_PREFLIGHT: &str = "preflight";
 /// Run state after a failed step. The run is finished and changed nothing.
 pub const STATE_FAILED: &str = "failed";
+
+/// Run state while the agents are updated one host at a time.
+pub const STATE_AGENTS: &str = "agents";
+/// Run state after a host did not report in time. The run is not finished: the
+/// admin retries or skips that host.
+pub const STATE_STOPPED: &str = "stopped";
+/// Run state once every agent is done; the panel update (#699) takes over.
+pub const STATE_PANEL: &str = "panel";
 
 const LOCK_KEY: &str = "nephos:update-run";
 /// Step names in the order they run.
@@ -74,6 +85,8 @@ pub enum Error {
     InProgress(Uuid),
     #[error("update run {0} disappeared")]
     Missing(Uuid),
+    #[error("update run {id} is in state {state}, which does not allow this")]
+    WrongState { id: Uuid, state: String },
     #[error("update store: {0}")]
     Store(#[from] nephos_store::Error),
     #[error("update database: {0}")]
