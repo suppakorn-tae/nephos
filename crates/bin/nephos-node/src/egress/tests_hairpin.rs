@@ -253,22 +253,56 @@ fn every_hairpin_zone_line_is_the_last_writer() {
     }
 }
 
-/// Marked traffic is always DNAT'd. A marked packet that was not can leave
-/// through any uplink, so the drop must come before the per-uplink drops.
+/// #944: the #933 hardening only drops marked traffic that would leave through
+/// an uplink. A marked packet without `ct status dnat` still cannot leave one,
+/// but a marked DNAT'd packet forwarded into a VPC bridge must not hit this
+/// rule: the drop's `oifname` set excludes the bridges, and the zone-scoped
+/// hairpin accept for that flow comes before the generic DNAT drop.
 #[test]
-fn marked_traffic_that_is_not_dnated_is_dropped_on_any_uplink() {
+fn marked_traffic_without_dnat_is_dropped_only_on_uplinks() {
     let text = render(&rules(), LINKS);
-    let not_dnated_drop = format!("{MARK} ct status != dnat counter drop");
     let guard: Vec<&str> = chain(&text, "guard");
+    let scoped_drop = format!(r#"oifname "vmbr0.40" {MARK} ct status != dnat counter drop"#);
     let drop = guard
         .iter()
-        .position(|line| *line == not_dnated_drop)
-        .expect("no marked-traffic drop in guard");
+        .position(|line| *line == scoped_drop)
+        .expect("no uplink-scoped marked-traffic drop in guard");
     let uplink = guard
         .iter()
         .position(|line| *line == format!(r#"oifname "vmbr0.40" {MARK} counter drop"#))
         .expect("no per-uplink drop in guard");
-    assert!(drop < uplink);
+    assert!(
+        drop < uplink,
+        "the scoped drop must precede the per-uplink drop"
+    );
+    // The blanket form is gone: it evaluated `ct status` outside the pair's
+    // zone and dropped DNAT'd hairpin packets before the accepts below.
+    assert!(
+        !guard
+            .iter()
+            .any(|line| *line == format!("{MARK} ct status != dnat counter drop")),
+        "the blanket marked-traffic drop must not remain: {guard:?}"
+    );
+    // A marked DNAT'd packet from vrf_laby to the pair's guest is accepted on
+    // the target's bridges after the scoped drop and before the generic drop.
+    let accept = guard
+        .iter()
+        .position(|line| {
+            line.contains(r#"iifname "vrf_laby" ip daddr 172.16.4.10 ct zone 4000 ct status dnat"#)
+                && line.contains(r#"oifname { "labv", "vrfbr_labz" }"#)
+                && line.ends_with("counter accept")
+        })
+        .expect("no hairpin accept for vrf_laby -> 172.16.4.10 in guard");
+    let generic = guard
+        .iter()
+        .position(|line| {
+            *line == r#"iifname { "vrf_labs", "vrf_laby", "vrf_labz" } ip daddr 172.16.4.10 ct status dnat counter drop"#
+        })
+        .expect("no generic DNAT drop in guard");
+    assert!(
+        accept < generic,
+        "the hairpin accept must precede the generic drop"
+    );
 }
 
 #[test]

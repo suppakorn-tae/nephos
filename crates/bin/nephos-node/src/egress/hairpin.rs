@@ -161,17 +161,22 @@ impl Hairpin {
             return String::new();
         }
         let mut out = String::new();
-        // Every marked flow is expected to be DNAT'd (`pre` takes the same tuple
-        // from the same bridges), so a marked packet that is not DNAT'd can only
-        // be one this host must not forward at all. Dropping it here catches it
-        // on any uplink, not only the pair's own `public_interface`.
-        out.push_str(&format!(
-            "        meta mark & {HAIRPIN_MARK} == {HAIRPIN_MARK} ct status != dnat counter drop\n"
-        ));
         let uplinks: BTreeSet<_> = pairs
             .iter()
             .map(|pair| pair.rule.public_interface.as_str())
             .collect();
+        // The #933 hardening must only stop marked traffic that would leave
+        // through an uplink. The blanket forward-hook form evaluated `ct status`
+        // without the pair's conntrack zone, so a DNAT'd hairpin packet — DNAT'd
+        // in the target's zone by `pre` — still looked non-DNAT here and was
+        // dropped before the zone-scoped accepts below could take it (lab run
+        // 49668539468: `pre` 20 packets, this guard 20/25, nothing on
+        // `vrfbr_labz`). Scoping the drop to the uplinks keeps the leak closed
+        // and lets marked DNAT'd traffic reach the VPC-bridge accepts (#944).
+        out.push_str(&format!(
+            "        oifname {} meta mark & {HAIRPIN_MARK} == {HAIRPIN_MARK} ct status != dnat counter drop\n",
+            names(uplinks.iter().copied())
+        ));
         for uplink in uplinks {
             out.push_str(&format!(
                 "        oifname {uplink:?} meta mark & {HAIRPIN_MARK} == {HAIRPIN_MARK} counter drop\n"

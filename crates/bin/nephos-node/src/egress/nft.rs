@@ -57,7 +57,10 @@ fn guarded_set() -> String {
 ///   (#941). No pair, no exception.
 /// - Hairpin (IP-07) is derived, not configured: every pair gets zone, DNAT,
 ///   input-guard and forward rules for every VPC the rules name (see
-///   [`super::hairpin`]), and a source translation in `post`.
+///   [`super::hairpin`]), and a source translation in `post`. The guard's
+///   marked-not-DNAT'd drop is scoped to the pair uplinks (#944): the blanket
+///   form evaluated `ct status` outside the pair's zone and dropped DNAT'd
+///   hairpin packets before the zone-scoped accepts could take them.
 pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairError> {
     let resolved = pairs::resolve_all(rules, host)?;
     let pairs = resolved.pairs.into_iter().collect::<Result<Vec<_>, _>>()?;
