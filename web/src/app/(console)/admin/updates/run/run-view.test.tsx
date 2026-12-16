@@ -222,3 +222,71 @@ it('shows the no-run state with a link back to Updates', () => {
   expect(screen.getByText('No update is running')).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Back to Updates' }).getAttribute('href')).toBe('/admin/updates');
 });
+
+const VPCS = [
+  { id: 'g1', vpc_id: 'v1', name: 'prod', from: 'local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst', to: 'local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst', state: 'passed', requested: true },
+  { id: 'g2', vpc_id: 'v2', name: 'dev', from: 'local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst', to: 'local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst', state: 'rebuilding', requested: true },
+  { id: 'g3', vpc_id: 'v3', name: 'lab', state: 'timed_out', requested: true },
+  { id: 'g4', vpc_id: 'v4', name: 'old', state: 'skipped', requested: false },
+];
+
+const gwRun = (gwState: string, over: Partial<UpdateRun> = {}) =>
+  makeRun({ state: 'gateways', ...over }, { gateways: { state: gwState, detail: 'Rebuilding gateways', vpcs: VPCS } });
+
+it('shows one gateways row per VPC with shortened templates and states', () => {
+  render(<RunView initialRun={gwRun('running')} />);
+  const prod = screen.getByRole('row', { name: /prod/ });
+  expect(within(prod).getByText('debian-12-standard_12.7-1 → debian-13-standard_13.1-2')).toBeTruthy();
+  expect(within(prod).getByText('Passed')).toBeTruthy();
+  const dev = within(screen.getByRole('row', { name: /dev/ })).getByText('Rebuilding');
+  expect(dev).toBeTruthy();
+});
+
+it('draws rebuilding as accent with a spinner', () => {
+  render(<StateMark state="rebuilding" />);
+  const mark = screen.getByText('Rebuilding');
+  expect(mark.className).toContain('text-accent-text');
+  expect(mark.querySelector('svg[class*="ui-spin"]')).not.toBeNull();
+});
+
+it('reads missing or odd gateway VPCs defensively', () => {
+  const run = makeRun({ state: 'gateways' }, { gateways: { state: 'running', vpcs: ['x', null, { name: 'lab' }] } });
+  render(<RunView initialRun={run} />);
+  expect(within(screen.getByRole('row', { name: /lab/ })).getByText('? → ?')).toBeTruthy();
+  expect(screen.getAllByRole('row').length).toBeGreaterThan(3);
+});
+
+it('names the buttons after the gateways step when paused there', async () => {
+  const user = userEvent.setup();
+  const fetchFn = stubFetch(() => [200, gwRun('running')]);
+  render(<RunView initialRun={gwRun('stopped', { state: 'stopped' })} />);
+  expect(screen.queryByRole('button', { name: 'Retry host' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Skip host' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Retry gateway' })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Skip gateways' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(within(dialog).getByText('Skip gateways?')).toBeTruthy();
+  expect(within(dialog).getByText(/the run finishes/)).toBeTruthy();
+  await user.click(within(dialog).getByRole('button', { name: 'Skip gateways' }));
+  await vi.waitFor(() => expect(calls(fetchFn)).toEqual([`POST /api/admin/updates/runs/${ID}/skip`]));
+});
+
+it('confirms Retry gateway with its own copy', async () => {
+  const user = userEvent.setup();
+  render(<RunView initialRun={gwRun('stopped', { state: 'stopped' })} />);
+  await user.click(screen.getByRole('button', { name: 'Retry gateway' }));
+  expect(within(await screen.findByRole('dialog')).getByText('Retry gateway?')).toBeTruthy();
+});
+
+it('offers Skip gateways, but not retry, while the gateways step runs', () => {
+  render(<RunView initialRun={gwRun('running')} />);
+  expect(screen.getByRole('button', { name: 'Skip gateways' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Retry/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Skip host' })).toBeNull();
+});
+
+it('shows Succeeded for a run in state done', () => {
+  render(<RunView initialRun={gwRun('passed', { state: 'done' })} />);
+  expect(screen.getByText('Succeeded')).toBeTruthy();
+  expect(screen.queryByRole('button')).toBeNull();
+});

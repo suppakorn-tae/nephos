@@ -1,4 +1,4 @@
-// The stepper pieces of the update run view: status marks, the four checks, the host table.
+// The stepper pieces of the update run view: status marks, the four checks, the host and VPC tables.
 
 import type { ReactNode } from 'react';
 import { SpinnerIcon, StatusCheckIcon, StatusCrossIcon, StatusHollowIcon, StatusWarningIcon } from '@/components/ui/icons';
@@ -76,6 +76,30 @@ export function HostTable({ hosts }: { hosts: RunModel['agents']['hosts'] }) {
             <th scope="row" className="py-1.5 pr-4 font-medium text-fg">{h.name}</th>
             <td className="py-1.5 pr-4 font-mono text-xs">{h.from ?? '?'} → {h.to ?? '?'}</td>
             <td className="py-1.5"><StateMark state={h.state} /></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export function VpcTable({ vpcs }: { vpcs: RunModel['gateways']['vpcs'] }) {
+  if (vpcs.length === 0) return null;
+  return (
+    <table className="mt-2 w-full text-left">
+      <thead>
+        <tr className="text-xs text-fg-muted">
+          <th scope="col" className="py-1 pr-4 font-medium">VPC</th>
+          <th scope="col" className="py-1 pr-4 font-medium">Template</th>
+          <th scope="col" className="py-1 font-medium">State</th>
+        </tr>
+      </thead>
+      <tbody>
+        {vpcs.map((v) => (
+          <tr key={v.id} className="border-t border-border">
+            <th scope="row" className="py-1.5 pr-4 font-medium text-fg">{v.name}</th>
+            <td className="py-1.5 pr-4 font-mono text-xs">{v.from ?? '?'} → {v.to ?? '?'}</td>
+            <td className="py-1.5"><StateMark state={v.state} /></td>
           </tr>
         ))}
       </tbody>

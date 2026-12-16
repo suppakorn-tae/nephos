@@ -17,6 +17,7 @@ const STATES: Record<string, StateStyle> = {
   pending: { label: 'Pending', tone: 'muted', spinner: false },
   running: { label: 'Running', tone: 'accent', spinner: true },
   updating: { label: 'Updating', tone: 'accent', spinner: true },
+  rebuilding: { label: 'Rebuilding', tone: 'accent', spinner: true },
   handed_off: { label: 'Handed off', tone: 'accent', spinner: true },
   passed: { label: 'Passed', tone: 'success', spinner: false },
   failed: { label: 'Failed', tone: 'danger', spinner: false },
@@ -64,17 +65,33 @@ export interface HostRow {
   state: string;
 }
 
+export interface VpcRow {
+  id: string;
+  name: string;
+  from?: string;
+  to?: string;
+  state: string;
+}
+
+/** `local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst` -> `debian-13-standard_13.1-2`. */
+export function shortTemplate(volume: string | undefined): string | undefined {
+  if (!volume) return undefined;
+  return volume.replace(/^.*vztmpl\//, '').replace(/_amd64\.tar\.zst$/, '');
+}
+
 export interface RunModel {
   checks: Check[];
   preflight: string;
   agents: { state: string; detail?: string; hosts: HostRow[] };
   panel: { state: string; detail?: string; from?: string };
-  gateways: { state: string; detail?: string; available: boolean };
+  gateways: { state: string; detail?: string; available: boolean; vpcs: VpcRow[] };
   error?: string;
   finished: boolean;
   failed: boolean;
   /** Stopped, not finished: the run waits for retry, skip or stop. */
   paused: boolean;
+  /** Paused at the gateways step (otherwise at agents). */
+  pausedAtGateways: boolean;
   /** Stopped by an administrator: finished with the reason. */
   adminStopped: boolean;
 }
@@ -83,6 +100,11 @@ function preflightState(checks: Check[], runState: string): string {
   if (checks.some((c) => c.state === 'failed')) return 'failed';
   if (checks.every((c) => c.state === 'passed')) return 'passed';
   return runState === 'preflight' ? 'running' : 'pending';
+}
+
+/** A run is finished once it has a finish time or is in state `done`. */
+export function isFinished(run: UpdateRun): boolean {
+  return !!run.finished_at || run.state === 'done';
 }
 
 export function readRun(run: UpdateRun): RunModel {
@@ -100,7 +122,18 @@ export function readRun(run: UpdateRun): RunModel {
   });
   const panel = rec(steps.panel);
   const gateways = rec(steps.gateways);
-  const finished = !!run.finished_at;
+  const vpcs = (Array.isArray(gateways.vpcs) ? gateways.vpcs : []).map((raw, i) => {
+    const v = rec(raw);
+    const id = text(v.id) ?? text(v.vpc_id) ?? String(i);
+    return {
+      id,
+      name: text(v.name) ?? text(v.vpc_id) ?? id,
+      from: shortTemplate(text(v.from)),
+      to: shortTemplate(text(v.to)),
+      state: String(v.state ?? 'pending'),
+    };
+  });
+  const finished = isFinished(run);
   return {
     checks,
     preflight: preflightState(checks, run.state),
@@ -110,11 +143,13 @@ export function readRun(run: UpdateRun): RunModel {
       state: String(gateways.state ?? 'pending'),
       detail: text(gateways.detail),
       available: steps.gateways !== undefined && steps.gateways !== null,
+      vpcs,
     },
     error: text(steps.error),
     finished,
     failed: run.state === 'failed',
     paused: run.state === 'stopped' && !finished,
+    pausedAtGateways: run.state === 'stopped' && !finished && gateways.state === 'stopped',
     adminStopped: run.state === 'stopped' && finished,
   };
 }
