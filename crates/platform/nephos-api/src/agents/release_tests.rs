@@ -251,8 +251,8 @@ async fn config_advertises_only_the_verified_newer_release_from_its_active_run()
         ("preflight", target.clone(), None),
         ("agents", json!([]), None),
         ("agents", json!({"agent_host_id": [host]}), None),
-        ("agents", target.clone(), Some(OffsetDateTime::now_utc())),
         ("failed", target.clone(), None),
+        ("agents", target.clone(), Some(OffsetDateTime::now_utc())),
     ] {
         update_run(&server.pool, run.id, state, &steps, finished_at)
             .await
@@ -263,6 +263,12 @@ async fn config_advertises_only_the_verified_newer_release_from_its_active_run()
             "{state} {steps}"
         );
     }
+    // A finished run is never changed, so reopen it by hand.
+    sqlx::query("UPDATE update_runs SET finished_at = NULL WHERE id = $1")
+        .bind(run.id)
+        .execute(&server.pool)
+        .await
+        .unwrap();
     update_run(&server.pool, run.id, "agents", &target, None)
         .await
         .unwrap();
