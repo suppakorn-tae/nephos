@@ -77,7 +77,7 @@ fn every_pair_gets_hairpin_rules_for_every_vpc() {
     for (public, private, zone) in pairs {
         for (vrf, bridges) in vpcs {
             let zone_line = format!(
-                "iifname {bridges} ip daddr {public} meta mark set meta mark | 0x40000000 ct zone set {zone}"
+                "iifname {bridges} ip saddr != {private} ip daddr {public} meta mark set meta mark | 0x40000000 ct zone set {zone}"
             );
             let pre_line = format!(
                 "iifname {bridges} ip daddr {public} ct zone {zone} counter dnat ip to {private}"
@@ -165,6 +165,47 @@ fn the_hairpin_reply_is_carried_on_a_node_that_does_not_own_the_vip() {
     assert_eq!(guard.len(), 5);
 }
 
+/// #947 (lab run 49749651936): a guest's reply to its pseudo-public address
+/// must stay in the conntrack zone of the request that created it. On the node
+/// that hosts the guest but does not own the VIP that is zone 0, so only the
+/// owner (the route to the pool is the return table) moves the reply to the
+/// pair's zone. A hairpin line that zoned every packet to the public address
+/// put the reply in a zone with no entry on the other node, where `pre` DNAT'd
+/// the loose-pickup ACK and data segments back to the guest.
+#[test]
+fn a_guests_reply_is_zoned_only_where_the_route_to_the_pool_is_the_return_table() {
+    let text = render(&rules(), LINKS);
+    let zones = chain(&text, "zone");
+    for (guest, public, zone) in [
+        ("172.16.4.10", "10.10.40.101", 4000),
+        ("172.16.5.10", "10.10.40.102", 4001),
+    ] {
+        // No hairpin line matches the guest itself ...
+        for line in zones.iter().filter(|line| {
+            line.contains(&format!("ip daddr {public} meta mark set")) && line.contains("iifname")
+        }) {
+            assert!(
+                line.contains(&format!("ip saddr != {guest} ")),
+                "a hairpin line must exclude the guest: {line}"
+            );
+        }
+        // ... and the reply is marked and zoned only behind the fib check.
+        let reply: Vec<&&str> = zones
+            .iter()
+            .filter(|line| {
+                address(line, "saddr") == Some(guest) && address(line, "daddr") == Some(public)
+            })
+            .collect();
+        assert_eq!(reply.len(), 1, "one reply line for {guest}: {reply:?}");
+        assert!(
+            reply[0].contains(r#"fib daddr . mark oifname "vmbr0.40" meta mark set meta mark | 0x40000000 ct zone set"#)
+                && reply[0].ends_with(&format!("ct zone set {zone}")),
+            "{}",
+            reply[0]
+        );
+    }
+}
+
 #[test]
 fn hairpin_input_guard_drops_untranslated_traffic_from_every_vpc() {
     let text = render(&rules(), LINKS);
@@ -245,7 +286,10 @@ fn inputs(line: &str) -> Vec<String> {
 /// The address in a rule's `ip <field>` match, if it has one.
 fn address<'a>(line: &'a str, field: &str) -> Option<&'a str> {
     let (_, rest) = line.split_once(&format!("ip {field} "))?;
-    rest.split_ascii_whitespace().next()
+    // `ip saddr != X` excludes X: it is not a match on an address.
+    rest.split_ascii_whitespace()
+        .next()
+        .filter(|word| *word != "!=")
 }
 
 /// The last `zone` rule that can match `guest` (arriving on `bridge`) to `public`.
@@ -275,7 +319,11 @@ fn every_hairpin_zone_line_is_the_last_writer() {
     let hairpins: Vec<usize> = zones
         .iter()
         .enumerate()
-        .filter(|(_, line)| line.contains("| 0x40000000") && line.contains("ct zone set"))
+        .filter(|(_, line)| {
+            line.contains("| 0x40000000")
+                && line.contains("ct zone set")
+                && address(line, "saddr").is_none()
+        })
         .map(|(index, _)| index)
         .collect();
     // Two pairs, three VPCs.

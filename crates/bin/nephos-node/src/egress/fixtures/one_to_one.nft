@@ -6,7 +6,8 @@ table inet nephos {
         iifname "vmbr0.40" ip daddr 10.10.40.101 ct zone set 4000
         iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 meta mark set meta mark | 0x80000000
         iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 fib daddr . mark oifname "vmbr0.40" ct zone set 4000
-        iifname { "labv", "vrfbr_labz" } ip daddr 10.10.40.101 meta mark set meta mark | 0x40000000 ct zone set 4000
+        iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 ip daddr 10.10.40.101 fib daddr . mark oifname "vmbr0.40" meta mark set meta mark | 0x40000000 ct zone set 4000
+        iifname { "labv", "vrfbr_labz" } ip saddr != 172.16.4.10 ip daddr 10.10.40.101 meta mark set meta mark | 0x40000000 ct zone set 4000
     }
     chain foreign_guard {
         type filter hook prerouting priority filter;

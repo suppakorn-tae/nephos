@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use nephos_proto::{EgressSnat, NatRule, OneToOneNat};
 
-use super::hairpin::Hairpin;
+use super::hairpin::{HAIRPIN_MARK, Hairpin};
 use super::pairs::{self, Pair, PairError, RETURN_MARK};
 use crate::host::Host;
 
@@ -208,6 +208,7 @@ fn zone(pair: &Pair<'_>) -> String {
         iifname {public_interface:?} ip daddr {public_address} ct zone set {vrf_id}
         iifname {ingress} ip saddr {private_address} meta mark set meta mark | {RETURN_MARK}
         iifname {ingress} ip saddr {private_address} fib daddr . mark oifname {public_interface:?} ct zone set {vrf_id}
+        iifname {ingress} ip saddr {private_address} ip daddr {public_address} fib daddr . mark oifname {public_interface:?} meta mark set meta mark | {HAIRPIN_MARK} ct zone set {vrf_id}
 "
     )
 }
