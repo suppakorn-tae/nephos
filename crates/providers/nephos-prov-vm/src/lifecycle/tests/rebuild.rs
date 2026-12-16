@@ -276,6 +276,53 @@ async fn a_crash_mid_cleanup_never_deletes_twice_or_another_volume() {
     assert!(volumes.contains(&DATA_DISK.to_owned()));
 }
 
+/// The writes that stopped the VM (`POST .../status/shutdown|stop`).
+fn stops(pve: &Pve) -> usize {
+    pve.writes()
+        .iter()
+        .filter(|c| c.path.ends_with("/status/shutdown") || c.path.ends_with("/status/stop"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_vm_started_after_swapping_is_stopped_again_and_cleanup_finishes() {
+    let Some(mut env) = env("running", 3).await else {
+        return;
+    };
+    // Swapped and recorded, then the VM was started before `cleanup`.
+    env.pve.crash_after_import();
+    env.pve.start_vm();
+    env.checkpoint(Some("cleanup"), Some(OLD_DISK)).await;
+    let run = env.run().await;
+    assert!(run.stopped.is_none(), "{:?}", run.stopped);
+    assert_eq!(stops(&env.pve), 1);
+    assert_eq!(deletes(&env.pve), ["unused0"]);
+    let volumes = env.pve.volumes();
+    assert!(!volumes.contains(&OLD_DISK.to_owned()));
+    assert!(volumes.contains(&DATA_DISK.to_owned()));
+    assert!(volumes.contains(&TEMPLATE_DISK.to_owned()));
+    assert_eq!(imports(&env.pve), 0);
+    // It went on from `cleanup`; the VM runs again at the end.
+    assert_eq!(run.steps, ["cleanup", "cloud-init"]);
+    assert_eq!(env.pve.power(), "running");
+    assert_eq!(env.rebuild_columns().await, (None, false, None, None));
+}
+
+#[tokio::test]
+async fn a_vm_started_before_the_import_is_stopped_again_and_imported_once() {
+    let Some(mut env) = env("running", 3).await else {
+        return;
+    };
+    env.checkpoint(Some("swapping"), Some(OLD_DISK)).await;
+    let run = env.run().await;
+    assert!(run.stopped.is_none(), "{:?}", run.stopped);
+    // The VM runs while `swapping` is due: the one stop is the retry's.
+    assert_eq!(stops(&env.pve), 1);
+    assert_eq!(imports(&env.pve), 1);
+    assert_eq!(deletes(&env.pve), ["unused0"]);
+    assert_eq!(env.rebuild_columns().await, (None, false, None, None));
+}
+
 #[tokio::test]
 async fn cleanup_deletes_only_the_recorded_unused_entry() {
     let Some(mut env) = env("stopped", 3).await else {
