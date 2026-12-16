@@ -14,6 +14,7 @@ mod health;
 mod images;
 mod projects;
 mod resources;
+mod updates;
 
 /// The OpenAPI 3.1 document for the public API.
 #[derive(OpenApi)]
@@ -44,6 +45,7 @@ impl Modify for MergeDomains {
         document.merge(resources::ResourcesApi::openapi());
         document.merge(admin::AdminApi::openapi());
         document.merge(connections::ConnectionsApi::openapi());
+        document.merge(updates::UpdatesApi::openapi());
     }
 }
 

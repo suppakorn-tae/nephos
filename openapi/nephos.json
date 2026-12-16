@@ -2932,6 +2932,512 @@
         }
       }
     },
+    "/api/admin/updates": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/updates` — running versions, the newest release and the active run.",
+        "operationId": "overview",
+        "responses": {
+          "200": {
+            "description": "Panel and agent versions, the newest verified release and the active run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatesOverview"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/check": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/updates/check` — look for a new release now.",
+        "operationId": "check",
+        "responses": {
+          "200": {
+            "description": "The newest verified release, or null when there is none",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may check for updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The release feed could not be read or verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/runs": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/updates/runs` — start an update run for a verified release.",
+        "operationId": "start_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The run was started. Its state is `failed` when a pre-flight step failed; `steps.error` says why",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateRunView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not a JSON object with target_version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may start updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another run is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The release is unknown or not verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/runs/active": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/updates/runs/active` — the unfinished run.",
+        "operationId": "active_run",
+        "responses": {
+          "200": {
+            "description": "The unfinished run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateRunView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/runs/{id}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/updates/runs/{id}` — the progress of one run.",
+        "operationId": "get_run_view",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The update run",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateRunView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/runs/{id}/retry": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/updates/runs/{id}/retry` — retry the step the run stopped at.",
+        "operationId": "retry_run",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The update run",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run was resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateRunView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may retry updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run has no stopped step to retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/runs/{id}/skip": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/updates/runs/{id}/skip` — skip the host the agents step stopped at.",
+        "operationId": "skip_run",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The update run",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The host was skipped and the run resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateRunView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may skip hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The agents step is not stopped",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/updates/runs/{id}/stop": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/updates/runs/{id}/stop` — finish an unfinished run.",
+        "operationId": "stop_run",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The update run",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run is finished and no host is offered the update",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateRunView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may stop updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run is already finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/users": {
       "get": {
         "tags": [
@@ -9432,6 +9938,40 @@
           }
         }
       },
+      "AgentVersionView": {
+        "type": "object",
+        "description": "One host and the agent version it last reported.",
+        "required": [
+          "host_id",
+          "name"
+        ],
+        "properties": {
+          "agent_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the agent last contacted the panel (UTC), if ever."
+          },
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent version the host last reported, if any."
+          },
+          "host_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The host's permanent id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The host name."
+          }
+        }
+      },
       "ApiTokenView": {
         "type": "object",
         "description": "A token listed on the owner's profile.",
@@ -9786,6 +10326,23 @@
           "new": {
             "type": "string",
             "description": "The new password."
+          }
+        }
+      },
+      "CheckView": {
+        "type": "object",
+        "description": "The answer of a release check.",
+        "properties": {
+          "latest_release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseView",
+                "description": "The newest verified release, or null when there is none."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -12206,6 +12763,30 @@
           }
         }
       },
+      "ReleaseView": {
+        "type": "object",
+        "description": "A verified release.",
+        "required": [
+          "version",
+          "notes",
+          "published_at"
+        ],
+        "properties": {
+          "notes": {
+            "type": "string",
+            "description": "The release notes."
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the release was published (UTC)."
+          },
+          "version": {
+            "type": "string",
+            "description": "The release version."
+          }
+        }
+      },
       "ReplaceFirewallRequest": {
         "type": "object",
         "description": "The body of `PUT .../firewall`: both directions, replaced together. The\nhandler parses the JSON itself so a bad rule answers `400` naming its index,\nso this type documents the request shape for OpenAPI but is never built.",
@@ -12924,6 +13505,20 @@
         },
         "additionalProperties": false
       },
+      "StartRunRequest": {
+        "type": "object",
+        "description": "The version to update to. It must be a verified release.",
+        "required": [
+          "target_version"
+        ],
+        "properties": {
+          "target_version": {
+            "type": "string",
+            "description": "The release version, as listed by the overview."
+          }
+        },
+        "additionalProperties": false
+      },
       "StepView": {
         "type": "object",
         "description": "One step of an operation (UX-02).",
@@ -13397,6 +13992,61 @@
           }
         }
       },
+      "UpdateRunView": {
+        "type": "object",
+        "description": "The progress of one update run, as stored.",
+        "required": [
+          "id",
+          "target_version",
+          "state",
+          "steps",
+          "started_by",
+          "started_at",
+          "updated_at"
+        ],
+        "properties": {
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the run finished (UTC); null while it is unfinished."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The run id."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the run started (UTC)."
+          },
+          "started_by": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The administrator who started the run."
+          },
+          "state": {
+            "type": "string",
+            "description": "`preflight`, `agents`, `stopped`, `panel`, `gateways` or `failed`."
+          },
+          "steps": {
+            "type": "object",
+            "description": "Progress of each step as stored, with `error` when the run stopped."
+          },
+          "target_version": {
+            "type": "string",
+            "description": "The version the run updates to."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the run last changed (UTC)."
+          }
+        }
+      },
       "UpdateSeriesRequest": {
         "type": "object",
         "description": "Body of `PATCH /api/admin/shapes/{id}` for a series.",
@@ -13568,6 +14218,49 @@
               "null"
             ],
             "description": "New last name."
+          }
+        }
+      },
+      "UpdatesOverview": {
+        "type": "object",
+        "description": "The running versions and the newest verified release.",
+        "required": [
+          "panel_version",
+          "agents"
+        ],
+        "properties": {
+          "active_run": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpdateRunView",
+                "description": "The update run that has not finished, if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentVersionView"
+            },
+            "description": "Every host with the agent version it last reported, ordered by name."
+          },
+          "latest_release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseView",
+                "description": "The newest release whose signature and checksum were verified, if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "panel_version": {
+            "type": "string",
+            "description": "The version of the running panel."
           }
         }
       },
