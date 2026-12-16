@@ -91,3 +91,61 @@ fn no_pair_installs_nothing() {
     let ops = lab.operations();
     assert!(ops.is_empty(), "no pair installs nothing: {ops:?}");
 }
+
+#[test]
+fn a_non_owner_recovers_fail_closed_and_reinstalls_the_return_policy() {
+    let lab = Lab::new();
+    // The node holds no VIP, so only the return policy installs.
+    lab.apply(&config());
+    {
+        let kernel = lab.host.0.lock().unwrap();
+        assert!(
+            kernel
+                .rules
+                .iter()
+                .any(|row| row["priority"] == 860 && row["protocol"] == "242"),
+            "the return rule installs on the non-owner: {:?}",
+            kernel.rules
+        );
+        assert!(
+            !kernel
+                .rules
+                .iter()
+                .any(|row| row["priority"] == 800 && row["protocol"] == "242"),
+            "ingress stays closed on the non-owner: {:?}",
+            kernel.rules
+        );
+    }
+
+    // Recovery cannot reconstruct a return-only policy: the vrf_table lives in
+    // the pref 800 rule a non-owner never installs. It fails closed instead of
+    // inventing a table, and the next full apply reinstalls the return policy.
+    fs::remove_file(lab.dir.path().join("vrrp.nat-pairs.json")).unwrap();
+    lab.apply(&config());
+
+    let kernel = lab.host.0.lock().unwrap();
+    assert!(
+        kernel
+            .rules
+            .iter()
+            .any(|row| row["priority"] == 860 && row["protocol"] == "242"),
+        "the return rule is reinstalled after journal loss: {:?}",
+        kernel.rules
+    );
+    assert!(
+        kernel
+            .routes
+            .iter()
+            .any(|row| row["table"] == "10401" && row["protocol"] == "242"),
+        "the return table routes are reinstalled: {:?}",
+        kernel.routes
+    );
+    assert!(
+        !kernel
+            .rules
+            .iter()
+            .any(|row| row["priority"] == 800 && row["protocol"] == "242"),
+        "ingress stays closed through recovery: {:?}",
+        kernel.rules
+    );
+}

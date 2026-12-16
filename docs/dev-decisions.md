@@ -699,6 +699,27 @@ withdrawal. NAT replacement holds the hook lock and withdraws retired
 ingress before replacing its guard. VIP loss still triggers withdrawal if
 the NAT batch fails. New pair ingress requires a successful NAT batch.
 
+## 1:1 NAT pair return policy ownership (#947)
+
+The hairpin reply must leave the guest's node through the pool segment, so the
+reply rule (`pref 860`) and its managed return table install on **both** exit
+nodes while the pair exists, regardless of VIP ownership. The ingress, prohibit
+and hairpin entry paths (`pref 800`, `801`, `840`) stay VIP-owner-only and fail
+closed on the backup: `complete()` treats a non-owner as incomplete while any
+entry path is still present, so a host that just lost the VIP withdraws them
+instead of leaving them in place. `apply()` retires a policy only when its pair
+leaves the desired config, not when this node stops holding the VIP, so a backup
+keeps its return policy across applies and VIP handovers.
+
+Journal recovery stays fail closed. `vrf_table` is recovered from the `pref 800`
+ingress rule, which a non-owner never installs, and no other kernel state on
+that node carries it; the live value comes from the host VRF lookup in
+`wanted()`, not from the target. Recovery therefore skips a return-only policy
+rather than invent a table. A backup that loses its journal leaves the return
+policy unclaimed, and the next full apply re-derives it from the accepted
+topology and reinstalls it. The VIP owner still recovers the full policy, because
+its `pref 800` rule carries the `vrf_table`.
+
 ## Virtual Machine security group attachments (#725)
 
 The VM spec accepts an ordered `security_group_ids` UUID array. Omission leaves
