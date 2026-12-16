@@ -6,6 +6,7 @@ use std::time::Duration;
 
 mod hairpin;
 mod regressions;
+mod return_policy;
 mod subnet;
 
 use nephos_proto::{
