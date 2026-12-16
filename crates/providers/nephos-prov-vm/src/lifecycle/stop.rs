@@ -11,7 +11,7 @@ impl VmProvider {
     /// issued and checkpointed, the next call waits for it, so one call never
     /// blocks past the job lease. `stopped` is recorded only once a task has
     /// succeeded or Proxmox reports the VM stopped.
-    pub(super) async fn step_stop(
+    pub(crate) async fn step_stop(
         &self,
         ctx: &VmCtx,
         r: &mut Resource<VmSpec, VmStatus>,

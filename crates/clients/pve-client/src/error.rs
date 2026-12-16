@@ -105,6 +105,12 @@ pub enum Error {
         /// The source VMID.
         vmid: u32,
     },
+    /// The VM must be stopped for this change and is not. Nothing was changed.
+    #[error("VM {vmid} must be stopped for this change")]
+    NotStopped {
+        /// The VM.
+        vmid: u32,
+    },
     /// The VM is locked (a task such as its create is still running on it).
     /// Nothing was changed; try again later.
     #[error("VM {vmid} is locked (`{lock}`); try again later")]

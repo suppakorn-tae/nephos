@@ -200,8 +200,7 @@ pub struct VmSpec {
 /// A requested rebuild of the OS disk from a newer image build (IMG-12): the
 /// `rebuild_*` columns of `virtual_machines`. The API sets `build_id` and
 /// `requested_at` together; the provider owns the two checkpoints and clears
-/// the request when the rebuild is done. Read-only here until the rebuild step
-/// exists.
+/// the request when the rebuild is done (`provider/rebuild.rs`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct VmRebuild {
     /// The build to rebuild from; `None` when no rebuild is pending.

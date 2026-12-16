@@ -178,6 +178,11 @@ impl VmProvider {
         }
         let now = OffsetDateTime::now_utc();
 
+        // A requested OS-disk rebuild runs before the normal steps (IMG-12).
+        if let Some(outcome) = self.rebuild_gate(ctx, r, &mut row, now).await? {
+            return Ok(outcome);
+        }
+
         // Step 1: place (host + storage + MAC + address).
         if row.status.host_id.is_none() {
             return self.step_place(ctx, r, &mut row, now).await;
@@ -357,7 +362,9 @@ impl VmProvider {
 mod boot;
 mod create;
 mod errors;
+mod rebuild;
 pub(crate) mod restore;
+mod template;
 pub(crate) use errors::{retry_cleanup, transient, user_message};
 
 #[cfg(test)]

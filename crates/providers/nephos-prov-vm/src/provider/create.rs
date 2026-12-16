@@ -190,36 +190,12 @@ impl VmProvider {
         }))
     }
 
-    /// The template to clone: the host's cached copy of the build first (fast,
-    /// local), then the NAS template. The boot disk always goes on the
-    /// selected host's storage.
+    /// The template to clone: see [`template::template_for_build`].
     async fn template_for(&self, ctx: &VmCtx, row: &VmRow) -> Result<Option<(u32, String)>> {
         let Some(build) = row.spec.image_build_id else {
             return Ok(None);
         };
-        let host_storage: Option<String> =
-            sqlx::query_scalar("select pve_storage from host_storages where id = $1")
-                .bind(row.status.boot_storage_id)
-                .fetch_optional(&ctx.pool)
-                .await?;
-        let cached: Option<i32> = sqlx::query_scalar(
-            "select template_vmid from host_image_cache where host_id = $1 and build_id = $2",
-        )
-        .bind(row.status.host_id)
-        .bind(build)
-        .fetch_optional(&ctx.pool)
-        .await?;
-        if let Some(template_vmid) = cached {
-            return Ok(host_storage.map(|s| (u32::try_from(template_vmid).unwrap_or(0), s)));
-        }
-        let nas: Option<i32> =
-            sqlx::query_scalar("select template_vmid from image_builds where id = $1")
-                .bind(build)
-                .fetch_optional(&ctx.pool)
-                .await?;
-        Ok(nas.and_then(|template_vmid| {
-            host_storage.map(|s| (u32::try_from(template_vmid).unwrap_or(0), s))
-        }))
+        template::template_for_build(&ctx.pool, &row.status, build).await
     }
 
     // ---- step 3: configure -------------------------------------------------

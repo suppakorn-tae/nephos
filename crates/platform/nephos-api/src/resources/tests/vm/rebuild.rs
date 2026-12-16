@@ -332,6 +332,34 @@ async fn a_deleting_vm_or_a_running_restore_is_a_conflict() {
 }
 
 #[tokio::test]
+async fn a_vm_with_snapshots_cannot_be_rebuilt_until_they_are_deleted() {
+    let Some(f) = Fixture::start().await else {
+        return;
+    };
+    sqlx::query("insert into snapshots (vm_id, pve_name) values ($1, 'before')")
+        .bind(f.vm)
+        .execute(f.server.pool())
+        .await
+        .unwrap();
+    let before = f.state().await;
+    let r = f.rebuild("web").await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert!(
+        r.text
+            .contains("delete the VM's snapshots before a rebuild"),
+        "{}",
+        r.text
+    );
+    assert_eq!(f.state().await, before, "nothing was written");
+    sqlx::query("delete from snapshots where vm_id = $1")
+        .bind(f.vm)
+        .execute(f.server.pool())
+        .await
+        .unwrap();
+    assert_eq!(f.rebuild("web").await.status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
 async fn only_project_members_who_may_write_can_rebuild() {
     let Some(f) = Fixture::start().await else {
         return;

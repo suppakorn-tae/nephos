@@ -143,6 +143,13 @@ impl VmCreate {
     }
 }
 
+/// The disk config value that allocates a new disk on `storage` and fills it
+/// from `source`: `<storage>:0,import-from=<source>`. The create and the
+/// OS-disk rebuild both build it here.
+pub(crate) fn import_disk_value(storage: &str, source: &str) -> String {
+    format!("{storage}:0,import-from={source}")
+}
+
 /// Description line that carries the create token.
 const TOKEN_PREFIX: &str = "nephos-create-token=";
 
@@ -213,7 +220,7 @@ impl PveClient {
             ("scsihw".into(), "virtio-scsi-pci".into()),
             (
                 "scsi0".into(),
-                format!("{}:0,import-from={}", req.storage, req.import_volid),
+                import_disk_value(&req.storage, &req.import_volid),
             ),
             ("ide2".into(), format!("{cloudinit}:cloudinit")),
             ("boot".into(), "order=scsi0".into()),

@@ -1120,3 +1120,65 @@ closed (fail-closed):
 - **The provider clears both `rebuild_build_id` and `rebuild_requested_at`** when the rebuild is
   done (the check `vm_rebuild_request_together` allows no other state). `rebuild_old_volid` and
   `rebuild_step` are the provider's checkpoints; the API never writes them.
+
+## VM rebuild in the VM provider (#786, IMG-12)
+
+The provider swaps the OS disk of an existing VM in place (`provider/rebuild.rs`). Gaps in the
+issue and how they were closed (fail-closed):
+
+- **Order and checkpoints.** `stopping`, `swapping`, `resizing`, `cleanup`, `cloud-init`,
+  `starting`. `rebuild_step` holds the step that is due. It is written before the Proxmox call
+  the step guards, and moves to the next step only after the step finished. Each step reads the
+  live config first, so a repeat finds its work done and moves on. One step runs per reconcile.
+- **Nothing changes before the VM and its template are checked.** The first call (no `rebuild_step`) fails if the VM has snapshots (they keep the old disk alive, so the cleanup could not free it; the API refuses the request too, with `409`), then checks the
+  template (host cache, else NAS, and the VM must exist in Proxmox) and that its boot disk is not
+  larger than `boot_disk_gib`. If not, the VM fails with a reason and the guest is still running
+  and unchanged. The same helper as the create clone picks the template
+  (`provider/template.rs`), with the rebuild's build in place of the spec's.
+- **The old disk is recorded once.** `rebuild_old_volid` is written with `coalesce`, so a retry
+  never overwrites it. The import is sent only while the live boot disk is still that volume
+  (`PveClient::replace_boot_disk`). Proxmox keeps the old disk as an `unusedN` entry.
+- **The import task is checkpointed** in `pve_task_upid` (kind `qmconfig`), like the clone, and
+  the config `digest` makes Proxmox refuse a stale second write.
+- **Only the recorded volume is freed.** `PveClient::delete_unused_volume` removes the one
+  `unusedN` key whose volume equals `rebuild_old_volid` (Proxmox then frees the volume). It
+  refuses when the volume is also used by another key (boot disk, data volume), when it is not a
+  disk of this VMID (`<storage>:vm-<vmid>-disk-<n>`), when the VM is locked, or when a task runs.
+  No `unusedN` entry for the volume means done. Data volumes (other VMIDs) and other `unusedN`
+  entries are never touched.
+- **A rebuild step never goes through the create cleanup.** An error in a rebuild step returns
+  `Failed` (phase `error`, reason, hint) straight from the gate: the create failure cleanup would
+  release the address of a live VM. A lock (snapshot, backup, clone) or a 5xx waits instead of
+  failing. The columns stay, and the next reconcile resumes at `rebuild_step`.
+- **A VM that was never created.** If `Cloned` is not true and no clone is in flight (no
+  `pve_task_upid`, not visible in Proxmox) the four columns are cleared at once; the create uses
+  `image_build_id`, which the API set to the new build. While a clone is in flight the request
+  waits until it is done.
+- **Start only what was running.** `starting` starts the VM only when it is `Ready` and its
+  `desired_power` is not `stopped`; a stopped VM stays stopped. A VM that never became ready is
+  left for the create flow, which starts it after its own configure and cloud-init steps.
+- **Cloud-init instance-id.** Proxmox builds the instance-id of the cloud-init drive from the
+  user and network data and has no setting for it, so Nephos cannot choose a new one. The step
+  re-applies the current cloud-init keys (never `cicustom`) and writes the drive again
+  (`PveClient::regenerate_cloudinit`, `PUT .../cloudinit`). The fresh disk holds no first-boot
+  record of this VM, so cloud-init runs its per-instance setup again. The tests assert the
+  drive is rewritten after the swap; they cannot assert the hash, which only Proxmox computes.
+- **The done event** is one transaction: the four columns cleared (only while the request is
+  still for this build), an `audit_log` row `vm.rebuilt` (actor `system`) with the detail
+  `message` "rebuilt from build <serial>", and a `resource` event on the stream.
+- **Proxmox contract, proven on the nested Proxmox.** The contract test
+  `rebuild_swaps_the_boot_disk_and_frees_only_the_old_one` (`pve-client/tests/contract/rebuild_cases.rs`,
+  VMID 19025) runs the calls with the pool-scoped CI token: clone the template, add a cloud-init
+  drive and one unused disk, `replace_boot_disk` (`scsi0=local-lvm:0,import-from=<template base
+  volume>`), grow, `regenerate_cloudinit`, `delete_unused_volume`, and always destroy the VM.
+  Proxmox accepts `import-from` the template's base volume with that token, so no fallback to the
+  build's `nas_volid` was needed.
+- **The grow uses Proxmox's resize call, not a config write.** The nested Proxmox refuses the
+  create path's `scsi0=<volid>,size=+NG` config value ("value does not look like a valid disk
+  size"). The rebuild therefore calls `PUT .../resize` with the absolute size
+  (`PveClient::resize_boot_disk`, boot disk only), so a retry ends at the same size. The create
+  path's `configure` step still uses the config value; that is a separate defect, not fixed here.
+- **VMs with snapshots are refused.** A snapshot keeps the old disk alive, so the cleanup could not
+  free it. The API answers `409` "delete the VM's snapshots before a rebuild" when the VM has
+  `snapshots` rows, and the provider's first call fails the same way, before any change, when the
+  Proxmox snapshot list holds anything besides `current`.

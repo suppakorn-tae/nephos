@@ -11103,7 +11103,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description A rebuild is already pending, the Virtual Machine is being deleted or restored, or no build of its image qualifies */
+            /** @description A rebuild is already pending, the Virtual Machine is being deleted or restored, has snapshots, or no build of its image qualifies */
             409: {
                 headers: {
                     [name: string]: unknown;
