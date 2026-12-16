@@ -29,15 +29,26 @@ services:
       NEPHOS_MASTER_KEY_FILE: /run/secrets/master_key
       NEPHOS_BOOTSTRAP_ADMIN: ${NEPHOS_BOOTSTRAP_ADMIN:-}
       NEPHOS_DEFAULT_TZ: ${NEPHOS_DEFAULT_TZ:-Asia/Bangkok}
+      NEPHOS_UPDATER_URL: http://updater:9000
+      NEPHOS_UPDATER_TOKEN_FILE: /run/secrets/updater_token
     ports: ["8443:8443"]
     volumes: [nephos_data:/var/lib/nephos]
-    secrets: [master_key]
+    networks: [default, updates]
+    secrets: [master_key, updater_token]
     depends_on: { postgres: { condition: service_healthy } }
     restart: unless-stopped
   nephos-web:
     image: ghcr.io/suppakorn-tae/nephos-web:${NEPHOS_VERSION:-latest}
     environment: { NEPHOS_API_URL: http://nephos:8080 }
     depends_on: [nephos]
+    restart: unless-stopped
+  updater:
+    # The only service that holds the Docker socket (AD-15). It takes one request from the panel
+    # on the internal `updates` network: update the panel to version X. No published ports.
+    build: ./updater
+    volumes: [/var/run/docker.sock:/var/run/docker.sock, "./:/deploy", updater_state:/state]
+    networks: [updates]
+    secrets: [updater_token]
     restart: unless-stopped
   caddy:
     build: ./caddy
@@ -46,6 +57,9 @@ services:
     volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddy_data:/data, caddy_config:/config]
     depends_on: [nephos, nephos-web]
     restart: unless-stopped
+networks:
+  updates: { internal: true }
 secrets:
   master_key: { file: ./master.key }
-volumes: { pgdata: {}, nephos_data: {}, caddy_data: {}, caddy_config: {} }
+  updater_token: { file: ./updater.token }
+volumes: { pgdata: {}, nephos_data: {}, caddy_data: {}, caddy_config: {}, updater_state: {} }

@@ -973,3 +973,25 @@ VMID once. The same settling applies to `RecoveryUnavailable`: set the recovery
 token in the worker's environment, then rerun the build. Deployment note: the
 worker needs `NEPHOS_PVE_RECOVERY_TOKEN_ID` and `NEPHOS_PVE_RECOVERY_TOKEN_SECRET`
 for save cleanup to run at all.
+
+## Updater service (#698, UPD-06, AD-15)
+
+The updater is a stdlib Python script in its own container (`deploy/updater/`), not a role
+of the Rust binary. It is the only container with the Docker socket and runs only fixed
+argv lists (`docker pull` of `ghcr.io/suppakorn-tae/nephos[-web]:<semver>` and
+`docker compose ... up -d nephos nephos-web`). Choices the issue left open, all fail-closed:
+
+- The version is checked with a full match (no trailing newline) and at most 128 characters.
+  Any body other than exactly `{"version": "<semver>"}` is a 400, and a missing token file
+  or an empty one stops the updater from starting.
+- A status file that cannot be read starts as `idle`. `updating` found at start-up becomes
+  `failed` (`updater restarted during the update`) and is never resumed.
+- A failed `up -d` after the version was written to `.env` takes the rollback path, like a
+  `/readyz` timeout. A failed `.env` write does too.
+- The updater runs Compose inside its container with `./` mounted at `/deploy`, so relative
+  bind mounts in `compose.yaml` (`./master.key`, `./updater.token`) resolve to `/deploy/...`
+  on the Docker host. The stack must therefore live in `/deploy` on the host (README). Mounting
+  the directory at its real host path would remove this limit but changes the exact spec
+  of #698; left as a follow-up if Tae wants it.
+- `deploy/updater.token` is git-ignored like `deploy/master.key`. The test is not in CI yet
+  (follow-up).
