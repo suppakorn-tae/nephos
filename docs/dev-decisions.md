@@ -1177,7 +1177,14 @@ issue and how they were closed (fail-closed):
   create path's `scsi0=<volid>,size=+NG` config value ("value does not look like a valid disk
   size"). The rebuild therefore calls `PUT .../resize` with the absolute size
   (`PveClient::resize_boot_disk`, boot disk only), so a retry ends at the same size. The create
-  path's `configure` step still uses the config value; that is a separate defect, not fixed here.
+  path's `configure` step used the config value until #968.
+- **The create path grows the boot disk with the resize call too (#968).** `configure_diff` no
+  longer carries a `scsi0` key; `grow_to_gib` gives the absolute size and `step_configure` sends
+  `resize_boot_disk` after the config write, then waits for its task (a timeout or a still-running
+  task of an earlier pass answers `wait`, never an error). The plan is empty once the disk has the
+  size, so a retry sends nothing. The contract test `create_grows_the_boot_disk_with_the_resize_call`
+  (`pve-client/tests/contract/create_cases.rs`, VMID 19026) logs what Proxmox answers to the old
+  `scsi0=<volid>,size=+1G` write, then proves the resize call on the same clone.
 - **VMs with snapshots are refused.** A snapshot keeps the old disk alive, so the cleanup could not
   free it. The API answers `409` "delete the VM's snapshots before a rebuild" when the VM has
   `snapshots` rows, and the provider's first call fails the same way, before any change, when the

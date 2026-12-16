@@ -303,6 +303,7 @@ pub(super) fn stopped_resource(id: Uuid) -> Resource<VmSpec, VmStatus> {
     .expect("valid resource")
 }
 
+mod create_resize;
 mod delete;
 mod fake_pve;
 mod firewall;
