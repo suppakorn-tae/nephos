@@ -74,8 +74,10 @@ impl Hairpin {
         devices
     }
 
-    /// The `zone` chain's drop of the public address on a foreign interface
-    /// must let the hairpin sources through.
+    /// The `foreign_guard` chain's drop of the public address on a foreign
+    /// interface must let the hairpin sources through. It runs after conntrack,
+    /// so the pair's reply-direction accept rendered ahead of it can carry a
+    /// guest's reply that arrives on a PVE guest-firewall bridge (#946).
     pub fn foreign_drop(&self, pair: &Pair<'_>) -> String {
         let OneToOneNat {
             public_address,

@@ -89,6 +89,7 @@ pub fn render_nft(rules: &[NatRule], host: &impl Host) -> Result<String, PairErr
     out.push_str("destroy table inet nephos\n");
     out.push_str("table inet nephos {\n");
     zone_chain(&mut out, &pairs, &hairpin);
+    foreign_guard_chain(&mut out, &pairs, &hairpin);
     pair_chain(
         &mut out,
         &pairs,
@@ -179,7 +180,7 @@ fn zone_chain(out: &mut String, pairs: &[Pair<'_>], hairpin: &Hairpin) {
     }
     out.push_str("    chain zone {\n        type filter hook prerouting priority -300;\n");
     for pair in pairs {
-        out.push_str(&zone(pair, hairpin));
+        out.push_str(&zone(pair));
     }
     // Every hairpin line must come after every pair's own lines. A pair's guest
     // line carries the return mark (`RETURN_MARK`), so it also matches hairpin
@@ -193,7 +194,7 @@ fn zone_chain(out: &mut String, pairs: &[Pair<'_>], hairpin: &Hairpin) {
     out.push_str("    }\n");
 }
 
-fn zone(pair: &Pair<'_>, hairpin: &Hairpin) -> String {
+fn zone(pair: &Pair<'_>) -> String {
     let OneToOneNat {
         public_address,
         private_address,
@@ -202,14 +203,42 @@ fn zone(pair: &Pair<'_>, hairpin: &Hairpin) -> String {
         ..
     } = pair.rule;
     let ingress = names(pair.bridges.iter().map(String::as_str));
-    let foreign_drop = hairpin.foreign_drop(pair);
     format!(
-        "{foreign_drop}        iifname {public_interface:?} ip daddr {public_address} fib daddr . iif type != local counter drop
+        "        iifname {public_interface:?} ip daddr {public_address} fib daddr . iif type != local counter drop
         iifname {public_interface:?} ip daddr {public_address} ct zone set {vrf_id}
         iifname {ingress} ip saddr {private_address} meta mark set meta mark | {RETURN_MARK}
         iifname {ingress} ip saddr {private_address} fib daddr . mark oifname {public_interface:?} ct zone set {vrf_id}
 "
     )
+}
+
+/// The public address must stay unreachable from an interface that is neither a
+/// hairpin source nor the pool, but a guest's reply to a pseudo-public address
+/// arrives on the PVE guest-firewall bridge of the node that does not own the
+/// VIP, and that bridge is not a hairpin source. The reply is a reply to a flow
+/// this node already tracks, so the drop lives in its own chain *after*
+/// conntrack — the `zone` chain runs at raw priority, before conntrack has run —
+/// and the pair's reply direction is accepted ahead of it (#946). Without the
+/// stateful accept the reply would be dropped before conntrack ever sees it.
+fn foreign_guard_chain(out: &mut String, pairs: &[Pair<'_>], hairpin: &Hairpin) {
+    if pairs.is_empty() {
+        return;
+    }
+    out.push_str(
+        "    chain foreign_guard {\n        type filter hook prerouting priority filter;\n",
+    );
+    for pair in pairs {
+        let OneToOneNat {
+            public_address,
+            private_address,
+            ..
+        } = pair.rule;
+        out.push_str(&format!(
+            "        ip saddr {private_address} ip daddr {public_address} ct state established,related ct direction reply counter accept\n"
+        ));
+        out.push_str(&hairpin.foreign_drop(pair));
+    }
+    out.push_str("    }\n");
 }
 
 /// The bridge sets on the zone chain's guest-source and hairpin rules, keyed by
