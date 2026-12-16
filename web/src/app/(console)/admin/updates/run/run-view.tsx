@@ -7,15 +7,22 @@ import { useCallback, useEffect, useState } from 'react';
 import { createNephosClient } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/dialog';
-import { readRun, styleOf, type UpdateRun } from './run-model';
-import { Checks, HostTable, Step } from './run-steps';
+import { isFinished, readRun, styleOf, type UpdateRun } from './run-model';
+import { Checks, HostTable, Step, VpcTable } from './run-steps';
 
 const POLL_MS = 3000;
 const client = () => createNephosClient({ baseUrl: window.location.origin });
 
 type Action = 'retry' | 'skip' | 'stop';
 
-const COPY: Record<Action, { title: string; confirm: string; text: string }> = {
+type Copy = { title: string; confirm: string; text: string };
+
+const GATEWAY_COPY: Record<'retry' | 'skip', Copy> = {
+  retry: { title: 'Retry gateway?', confirm: 'Retry gateway', text: 'The updater tries the stopped gateway again.' },
+  skip: { title: 'Skip gateways?', confirm: 'Skip gateways', text: 'The remaining gateways stay on their current template, the gateways step ends and the run finishes.' },
+};
+
+const COPY: Record<Action, Copy> = {
   retry: { title: 'Retry host?', confirm: 'Retry host', text: 'The updater tries the stopped host again.' },
   skip: { title: 'Skip host?', confirm: 'Skip host', text: 'The host stays on its current version and the run goes on with the next step.' },
   stop: { title: 'Stop the update?', confirm: 'Stop update', text: 'The run ends here. Hosts that are not updated yet stay on their current version.' },
@@ -27,7 +34,7 @@ export function RunView({ initialRun }: { initialRun: UpdateRun | null }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const runId = run?.id;
-  const finished = !!run?.finished_at;
+  const finished = run ? isFinished(run) : false;
 
   const refresh = useCallback(async () => {
     if (!runId) return;
@@ -86,6 +93,9 @@ export function RunView({ initialRun }: { initialRun: UpdateRun | null }) {
   const stopCopy = handedOff
     ? 'The updater may still finish updating the panel after you stop. Type stop to confirm.'
     : COPY.stop.text;
+  const gatewaysRunning = m.gateways.available && m.gateways.state === 'running';
+  const gw = m.pausedAtGateways || gatewaysRunning;
+  const copy = (a: Action): Copy => (gw && a !== 'stop' ? GATEWAY_COPY[a] : COPY[a]);
   const agentsStyle = styleOf(m.agents.state);
   const gatewaysState = m.gateways.available ? m.gateways.state : 'pending';
   const summaryState = m.failed || m.adminStopped ? 'failed' : m.finished ? 'passed' : 'pending';
@@ -114,7 +124,12 @@ export function RunView({ initialRun }: { initialRun: UpdateRun | null }) {
           {m.panel.detail ?? (m.panel.from ? `Updating from ${m.panel.from}.` : null)}
         </Step>
         <Step title="Gateways" state={gatewaysState}>
-          {m.gateways.available ? m.gateways.detail : 'Pending, not available yet'}
+          {m.gateways.available ? (
+            <>
+              {m.gateways.detail ? <p>{m.gateways.detail}</p> : null}
+              <VpcTable vpcs={m.gateways.vpcs} />
+            </>
+          ) : 'Pending, not available yet'}
         </Step>
         <Step title="Summary" state={summaryState} label={summaryLabel}>
           {m.failed || m.adminStopped ? (
@@ -125,23 +140,25 @@ export function RunView({ initialRun }: { initialRun: UpdateRun | null }) {
           ) : m.finished ? (
             <p>Updated to {run.target_version}.</p>
           ) : (
-            <p>{m.paused ? 'Retry the host, skip it, or stop the run.' : (reason ?? 'The update is in progress.')}</p>
+            <p>{m.paused ? (m.pausedAtGateways ? 'Retry the gateway, skip gateways, or stop the run.' : 'Retry the host, skip it, or stop the run.') : (reason ?? 'The update is in progress.')}</p>
           )}
         </Step>
       </ol>
       {unfinishedOk ? (
         <div className="flex gap-2">
-          {m.paused ? <Button variant="secondary" onPress={() => setAction('retry')}>Retry host</Button> : null}
-          {m.paused ? <Button variant="secondary" onPress={() => setAction('skip')}>Skip host</Button> : null}
+          {m.paused ? <Button variant="secondary" onPress={() => setAction('retry')}>{copy('retry').confirm}</Button> : null}
+          {m.paused || gatewaysRunning ? (
+            <Button variant="secondary" onPress={() => setAction('skip')}>{copy('skip').confirm}</Button>
+          ) : null}
           <Button variant="danger" onPress={() => setAction('stop')}>Stop</Button>
         </div>
       ) : null}
       <ConfirmDialog
         isOpen={action !== null}
         onOpenChange={(open) => { if (!open) setAction(null); }}
-        title={action ? COPY[action].title : ''}
-        description={action === 'stop' ? stopCopy : action ? COPY[action].text : ''}
-        confirmLabel={action ? COPY[action].confirm : 'Confirm'}
+        title={action ? copy(action).title : ''}
+        description={action === 'stop' ? stopCopy : action ? copy(action).text : ''}
+        confirmLabel={action ? copy(action).confirm : 'Confirm'}
         tone={action === 'stop' ? 'danger' : 'default'}
         confirmName={action === 'stop' && handedOff ? 'stop' : undefined}
         onConfirm={() => (action ? perform(action) : undefined)}
