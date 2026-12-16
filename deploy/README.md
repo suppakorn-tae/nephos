@@ -56,7 +56,14 @@ These numbers are a starting point; they will be replaced by measured figures.
    printf '{"version":1,"active_key_id":"k1","keys":{"k1":"%s"}}\n' "$(head -c 32 /dev/urandom | base64)" > master.key && chmod 600 master.key
    ```
 
-3. Bring the whole stack up:
+3. Create the updater token, a shared secret between the panel and the updater
+   service (see [Updater](#updater)):
+
+   ```sh
+   openssl rand -hex 32 > updater.token; chmod 600 updater.token
+   ```
+
+4. Bring the whole stack up:
 
    ```sh
    docker compose up -d
@@ -66,14 +73,14 @@ These numbers are a starting point; they will be replaced by measured figures.
    exist yet; point an A/AAAA record for `NEPHOS_DOMAIN` at the host so users
    can reach it.
 
-4. On the first start the server prints the one-time password of the
+5. On the first start the server prints the one-time password of the
    `NEPHOS_BOOTSTRAP_ADMIN` account — save it from the logs:
 
    ```sh
    docker compose logs nephos
    ```
 
-5. Open `https://<NEPHOS_DOMAIN>` and sign in with the bootstrap admin.
+6. Open `https://<NEPHOS_DOMAIN>` and sign in with the bootstrap admin.
 
 ### Proxmox host agent
 
@@ -108,12 +115,47 @@ permission unset, so `arping` cannot open its packet sockets.
 docker compose pull && docker compose up -d
 ```
 
+The panel can also update itself through the updater service (below).
+
 GitHub releases use tags such as `vX.Y.Z`. Pin `NEPHOS_VERSION` in `.env` to the matching image tag `X.Y.Z` to control upgrades.
 With the downloaded agent and its `.minisig` file together, verify it before installing with `minisign -V -p nephos-release.pub -m nephos-node-x86_64-linux`.
 
+## Updater
+
+The `updater` service (UPD-06, AD-15) is the only container that mounts the Docker
+socket; the panel does not. It listens on port 9000 of the internal `updates`
+network that only `updater` and `nephos` join, with no published port, and it
+needs the shared token in `updater.token` (a missing or empty file stops it from
+starting).
+
+It accepts one kind of request from the panel: *update to version X*
+(`POST /v1/update`, `X` must look like `1.2.3` or `1.2.3-rc.1`). Then it:
+
+1. pulls `ghcr.io/suppakorn-tae/nephos:X` and `ghcr.io/suppakorn-tae/nephos-web:X`
+   (if a pull fails, nothing changes);
+2. sets `NEPHOS_VERSION=X` in `.env` (so a later manual `docker compose up -d`
+   keeps it) and runs `docker compose up -d nephos nephos-web`;
+3. waits up to 5 minutes for `/readyz`; on success the status is `succeeded`;
+4. on failure, puts the previous version back in `.env` and starts it again
+   (`rolled_back`; `failed` if that fails too).
+
+`GET /v1/status` shows the state. The updater cannot pull any other image, run any
+other command or touch any other service, and it refuses a request that holds
+anything but the version. **A database schema migration is not undone by the
+rollback**: the old version runs against the migrated schema until you restore the
+pre-flight backup (UPD-06).
+
+The updater runs Compose from inside its container, with this directory mounted at
+`/deploy`, while the Docker daemon runs on the host. So that relative paths in
+`compose.yaml` (`./master.key`, `./updater.token`) point at the real directory, the updater
+asks Docker (`docker inspect` on its own container) where the `/deploy` mount comes from on
+the host and passes that as Compose's `--project-directory`. The stack can live in any
+directory. If that mount cannot be found, the updater refuses to start (see
+`docker compose logs updater`).
+
 ## Notes
 
-- `deploy/.env` and `deploy/master.key` are git-ignored; never commit them.
+- `deploy/.env`, `deploy/master.key` and `deploy/updater.token` are git-ignored; never commit them.
 - `/healthz` and `/readyz` stay internal: Caddy only proxies `/api/*` and
   `/console/*` to the server and everything else to the dashboard.
 - The host agent (`nephos-node`) is not part of the compose stack; it runs on

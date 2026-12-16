@@ -9,5 +9,6 @@ node_modules/
 /web/out/
 deploy/.env
 deploy/master.key
+deploy/updater.token
 web/test-results/
 web/playwright-report/
