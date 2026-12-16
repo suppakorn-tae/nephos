@@ -76,7 +76,7 @@ pub struct UpdateRunView {
     pub id: Uuid,
     /// The version the run updates to.
     pub target_version: String,
-    /// `preflight`, `agents`, `stopped`, `panel`, `gateways` or `failed`.
+    /// `preflight`, `agents`, `stopped`, `panel`, `gateways`, `done` or `failed`.
     pub state: String,
     /// Progress of each step as stored, with `error` when the run stopped.
     #[schema(value_type = Object)]

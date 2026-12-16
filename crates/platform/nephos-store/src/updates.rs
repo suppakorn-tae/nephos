@@ -85,15 +85,15 @@ pub async fn get_run(pool: &PgPool, id: Uuid) -> Result<Option<UpdateRun>> {
 /// Replace a run's state and steps together; return the updated row. `None`
 /// means no row changed: the run does not exist or is already finished (for
 /// example stopped by an administrator), and a finished run is never changed.
-pub async fn update_run(
-    pool: &PgPool,
+pub async fn update_run<'e>(
+    executor: impl PgExecutor<'e>,
     id: Uuid,
     state: &str,
     steps: &Value,
     finished_at: Option<OffsetDateTime>,
 ) -> Result<Option<UpdateRun>> {
     Ok(sqlx::query_as::<_, UpdateRun>("UPDATE update_runs SET state = $2, steps = $3, finished_at = $4, updated_at = now() WHERE id = $1 AND finished_at IS NULL RETURNING *")
-        .bind(id).bind(state).bind(steps).bind(finished_at).fetch_optional(pool).await?)
+        .bind(id).bind(state).bind(steps).bind(finished_at).fetch_optional(executor).await?)
 }
 
 #[cfg(test)]

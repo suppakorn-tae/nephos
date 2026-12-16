@@ -14,7 +14,7 @@ use crate::stale::{self, CleanupMode};
 use crate::task::{TASK_BUDGET, TaskKind, await_task, task_recovery_wait};
 use crate::teardown::{self, Target};
 use crate::{GatewayCtx, GatewayProvider, GatewaySpec, GatewayStatus};
-use crate::{creation, quarantine, steps};
+use crate::{creation, quarantine, rebuild, steps};
 
 mod placement;
 use placement::{Placement, place};
@@ -93,9 +93,18 @@ impl Provider for GatewayProvider {
             await_task(ctx.pve.as_ref(), &mut r.status.template_task, deadline).await;
         let ready = match placement {
             Placement::Placed(node, host_id) => match template_result {
-                Ok(None) => crate::follow::ensure_template(ctx, &mut r.status, &node)
-                    .await
-                    .map(|()| (node, host_id)),
+                Ok(None) => {
+                    let idle = fallback.is_none() && active.is_ok();
+                    if let Err(outcome) = rebuild::begin(ctx, r, &node, idle, deadline).await {
+                        if stale_unchecked {
+                            stale::watch(ctx, id, &mut r.status).await;
+                        }
+                        return outcome;
+                    }
+                    crate::follow::ensure_template(ctx, &mut r.status, &node)
+                        .await
+                        .map(|()| (node, host_id))
+                }
                 Ok(Some(error)) => Err(Outcome::Failed(error)),
                 Err(outcome) => Err(outcome),
             },

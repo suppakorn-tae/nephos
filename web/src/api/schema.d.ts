@@ -793,7 +793,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** `POST /api/admin/updates/runs/{id}/retry` — retry the step the run stopped at. */
+        /**
+         * `POST /api/admin/updates/runs/{id}/retry` — retry the step the run stopped at.
+         * @description That is the agents host, the panel hand-off or the gateway that failed to rebuild.
+         */
         post: operations["retry_run"];
         delete?: never;
         options?: never;
@@ -810,7 +813,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** `POST /api/admin/updates/runs/{id}/skip` — skip the host the agents step stopped at. */
+        /**
+         * `POST /api/admin/updates/runs/{id}/skip` — skip the host the agents step stopped at.
+         * @description A run at the gateways step, or paused there, skips the gateways not yet rebuilt
+         *     and finishes.
+         */
         post: operations["skip_run"];
         delete?: never;
         options?: never;
@@ -4359,7 +4366,7 @@ export interface components {
              * @description The administrator who started the run.
              */
             started_by: string;
-            /** @description `preflight`, `agents`, `stopped`, `panel`, `gateways` or `failed`. */
+            /** @description `preflight`, `agents`, `stopped`, `panel`, `gateways`, `done` or `failed`. */
             state: string;
             /** @description Progress of each step as stored, with `error` when the run stopped. */
             steps: Record<string, never>;
@@ -7468,7 +7475,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The host was skipped and the run resumed */
+            /** @description The host was skipped and the run resumed, or the gateways step was skipped and the run finished */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7486,7 +7493,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description Only administrators may skip hosts */
+            /** @description Only administrators may skip hosts or gateways */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -7504,7 +7511,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorView"];
                 };
             };
-            /** @description The agents step is not stopped */
+            /** @description The agents step is not stopped and the run is not at the gateways step */
             409: {
                 headers: {
                     [name: string]: unknown;

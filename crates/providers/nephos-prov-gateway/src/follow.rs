@@ -20,9 +20,19 @@ pub(crate) async fn ensure_template(
     status: &mut GatewayStatus,
     node: &str,
 ) -> Result<(), Outcome> {
-    if status.template.is_some() {
-        return Ok(());
+    if status.template.is_none() {
+        status.template = Some(newest_appliance(ctx, status, node).await?);
     }
+    Ok(())
+}
+
+/// The volume ID of the newest gateway appliance on `node`. While it is still
+/// downloading, remembers the task and waits.
+pub(crate) async fn newest_appliance(
+    ctx: &GatewayCtx,
+    status: &mut GatewayStatus,
+    node: &str,
+) -> Result<String, Outcome> {
     match ctx
         .pve
         .ensure_appliance(node, TEMPLATE_STORAGE, TEMPLATE_PREFIX)
@@ -32,10 +42,7 @@ pub(crate) async fn ensure_template(
             status.template_task = Some(upid.to_string());
             Err(task_wait(TaskKind::Download))
         }
-        Ok((volid, None)) => {
-            status.template = Some(volid);
-            Ok(())
-        }
+        Ok((volid, None)) => Ok(volid),
         Err(error) if transient_pve_error(&error) => {
             tracing::warn!(%error, %node, "temporarily unable to ensure gateway template");
             Err(Outcome::Wait(
@@ -56,7 +63,11 @@ pub(crate) async fn ensure_template(
 pub(crate) const WATCH_EVERY: Duration = Duration::from_secs(300);
 
 /// The outcome of a reconcile that left the gateway running and up to date.
+/// It is also where a rebuild request is answered: the container now runs and
+/// is configured, so it is built for every request seen so far (UPD-07).
 pub(crate) fn watching(r: &mut Resource<GatewaySpec, GatewayStatus>) -> Outcome {
+    r.status.rebuilt = r.status.rebuilt.max(r.spec.rebuild);
+    r.mark_observed();
     r.phase = Phase::Ready;
     Outcome::Wait("watching".into(), WATCH_EVERY)
 }

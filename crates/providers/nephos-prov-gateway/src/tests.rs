@@ -24,11 +24,14 @@ mod create;
 mod deletion;
 mod follow;
 mod lifecycle;
+mod rebuild;
 mod sizing;
 mod stale;
 mod template;
 
 const VOLID: &str = "local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst";
+/// A newer appliance than [`VOLID`].
+const NEWER_VOLID: &str = "local:vztmpl/debian-13-standard_13.2-1_amd64.tar.zst";
 
 /// Capacity counts one core per gateway; it must match what we create.
 #[test]
@@ -39,6 +42,8 @@ fn gateway_cores_match_the_store() {
 #[derive(Debug)]
 enum Call {
     Ensure(&'static str, bool),
+    /// The newest appliance is [`NEWER_VOLID`], already downloaded.
+    EnsureNewer(&'static str),
     EnsureError(&'static str, u16, &'static str),
     EnsureDuringDelete(PgPool, uuid::Uuid),
     Poll(&'static str, Option<&'static str>),
@@ -158,6 +163,10 @@ impl GatewayPve for FakePve {
             Call::Ensure(expected_node, download) => {
                 assert_eq!(node, expected_node);
                 Ok((VOLID.into(), download.then(|| upid(node))))
+            }
+            Call::EnsureNewer(expected_node) => {
+                assert_eq!(node, expected_node);
+                Ok((NEWER_VOLID.into(), None))
             }
             Call::EnsureError(expected_node, status, message) => {
                 assert_eq!(node, expected_node);

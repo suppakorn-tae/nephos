@@ -362,6 +362,122 @@ async fn retry_and_skip_dispatch_on_the_stopped_step() {
     assert_eq!(body["steps"]["panel"]["state"], "pending");
 }
 
+/// A VPC with its gateway, built on an old template.
+async fn gateway(s: &Server) -> Uuid {
+    sqlx::query_scalar(
+        "WITH project AS (INSERT INTO projects (name) VALUES ('proj') RETURNING id),
+         parent AS (
+             INSERT INTO resources (project_id, kind, name)
+             SELECT id, 'vpc', 'vpc-1' FROM project RETURNING id, project_id
+         ), vpc AS (
+             INSERT INTO vpcs (id, vrf_vni, sdn_zone) SELECT id, 6000, 'testvpc' FROM parent
+         ), child AS (
+             INSERT INTO resources (project_id, parent_id, kind, name, phase, status)
+             SELECT project_id, id, 'gateway', 'gateway-1', 'ready', '{\"template\": \"old\"}'
+             FROM parent RETURNING id, parent_id
+         )
+         INSERT INTO vpc_gateways (id, vpc_id) SELECT id, parent_id FROM child RETURNING id",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap()
+}
+
+fn gateways_step(gateway: Uuid, step: &str, entry: &str) -> Value {
+    json!({"gateways": {"state": step, "vpcs": [
+        {"id": gateway, "vpc_id": Uuid::now_v7(), "name": "vpc-1", "from": "old",
+         "state": entry, "requested": 1}]},
+        "error": "gateways: vpc-1 failed: boom"})
+}
+
+#[tokio::test]
+async fn retry_and_skip_dispatch_on_the_gateways_step() {
+    let s = Server::start().await;
+    let (admin, id) = s.sign_in("admin", true).await;
+    s.release("1.1.0", true, 1).await;
+    let gateway = gateway(&s).await;
+    let post = |action: &str, run: Uuid| {
+        let path = format!("{RUNS_PATH}/{run}/{action}");
+        let admin = admin.clone();
+        let app = &s;
+        async move { app.request(Method::POST, &path, Some(&admin), None).await }
+    };
+    let finish = || async {
+        sqlx::query("UPDATE update_runs SET finished_at = now() WHERE finished_at IS NULL")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    };
+
+    // A failed gateway is requested again and the run resumes at the gateways step.
+    let stopped = s
+        .run(id, "stopped", gateways_step(gateway, "stopped", "failed"))
+        .await;
+    let (status, body) = post("retry", stopped.id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "gateways");
+    assert_eq!(body["steps"]["gateways"]["state"], "running");
+    assert_eq!(body["steps"]["gateways"]["vpcs"][0]["state"], "rebuilding");
+    assert_eq!(body["steps"]["gateways"]["vpcs"][0]["requested"], 1);
+    assert!(body["steps"].get("error").is_none());
+    let rebuilds: i64 =
+        sqlx::query_scalar("SELECT (spec->>'rebuild')::bigint FROM resources WHERE id = $1")
+            .bind(gateway)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(rebuilds, 1);
+    // Running again: nothing to retry; skipping ends the run.
+    assert_eq!(post("retry", stopped.id).await.0, StatusCode::CONFLICT);
+    let (status, body) = post("skip", stopped.id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "done");
+    assert_eq!(body["steps"]["gateways"]["state"], "skipped");
+    assert!(body["finished_at"].is_string());
+    assert_eq!(post("skip", stopped.id).await.0, StatusCode::CONFLICT);
+    assert_eq!(post("retry", stopped.id).await.0, StatusCode::CONFLICT);
+    finish().await;
+
+    // Skipping a paused gateways step skips the failed gateway.
+    let paused = s
+        .run(
+            id,
+            "stopped",
+            gateways_step(gateway, "stopped", "timed_out"),
+        )
+        .await;
+    let (status, body) = post("skip", paused.id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "done");
+    assert_eq!(body["steps"]["gateways"]["vpcs"][0]["state"], "skipped");
+    finish().await;
+
+    // Skipping a run that is still at the gateways step; there is nothing to retry.
+    let running = s
+        .run(id, "gateways", gateways_step(gateway, "running", "pending"))
+        .await;
+    assert_eq!(post("retry", running.id).await.0, StatusCode::CONFLICT);
+    let (status, body) = post("skip", running.id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "done");
+    finish().await;
+
+    // Other states keep their conflict, and a stopped run stays stopped.
+    let panel = s
+        .run(id, "panel", json!({"panel": {"state": "handed_off"}}))
+        .await;
+    assert_eq!(post("skip", panel.id).await.0, StatusCode::CONFLICT);
+    assert_eq!(post("retry", panel.id).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        updates::get_run(&s.pool, panel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "panel"
+    );
+}
+
 #[tokio::test]
 async fn stop_finishes_the_run_and_clears_the_offered_host() {
     let s = Server::start().await;
