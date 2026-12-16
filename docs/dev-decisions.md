@@ -988,10 +988,14 @@ argv lists (`docker pull` of `ghcr.io/suppakorn-tae/nephos[-web]:<semver>` and
   `failed` (`updater restarted during the update`) and is never resumed.
 - A failed `up -d` after the version was written to `.env` takes the rollback path, like a
   `/readyz` timeout. A failed `.env` write does too.
-- The updater runs Compose inside its container with `./` mounted at `/deploy`, so relative
-  bind mounts in `compose.yaml` (`./master.key`, `./updater.token`) resolve to `/deploy/...`
-  on the Docker host. The stack must therefore live in `/deploy` on the host (README). Mounting
-  the directory at its real host path would remove this limit but changes the exact spec
-  of #698; left as a follow-up if Tae wants it.
+- The updater runs Compose inside its container with `./` mounted at `/deploy`, but the
+  daemon is on the host. So that relative binds (`./master.key`, `./updater.token`) resolve
+  to the real host directory, the updater runs `docker inspect --format '{{json .Mounts}}'
+  <own container id>` (id from `$HOSTNAME`, override `NEPHOS_UPDATER_SELF`) at start-up and
+  before each update, takes the `Source` of the one mount whose `Destination` is `/deploy`
+  and passes it as `--project-directory` on every compose call (the compose file and `.env`
+  are still read through `/deploy`). A missing, ambiguous or relative mount refuses to start;
+  if it disappears before an update, that update ends `failed` and nothing changes. The
+  stack can live in any host directory.
 - `deploy/updater.token` is git-ignored like `deploy/master.key`. The test is not in CI yet
   (follow-up).

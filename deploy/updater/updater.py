@@ -50,6 +50,7 @@ class Config:
         self.ready_timeout = float(get("NEPHOS_UPDATER_READY_TIMEOUT_S", "300"))
         self.poll_interval = float(get("NEPHOS_UPDATER_POLL_INTERVAL_S", "5"))
         self.cmd_timeout = float(get("NEPHOS_UPDATER_CMD_TIMEOUT_S", "600"))
+        self.self_id = get("NEPHOS_UPDATER_SELF") or get("HOSTNAME", "")  # own container id
         self.bind = get("NEPHOS_UPDATER_BIND", "0.0.0.0")
         self.port = int(get("NEPHOS_UPDATER_PORT", "9000"))
 
@@ -125,16 +126,40 @@ def write_version(env_path, version):
     atomic_write(env_path, b"".join(lines), like)
 
 
-def run(argv, timeout):
-    """Run a fixed argv list. Returns (ok, output tail)."""
+def run(argv, timeout, keep_stdout=False):
+    """Run a fixed argv list. Returns (ok, output tail; with keep_stdout, the whole stdout)."""
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return False, "timed out after %g s" % timeout
     except OSError as err:
         return False, "cannot run %s: %s" % (argv[0], err)
+    if keep_stdout and done.returncode == 0:
+        return True, done.stdout
     out = tail((done.stdout or "") + (done.stderr or ""), 800).strip()
     return done.returncode == 0, "exit %d: %s" % (done.returncode, out) if done.returncode else out
+
+
+def host_deploy_dir(config):
+    """The host path of this container's /deploy mount, from `docker inspect` (fail closed).
+
+    Compose runs in here but the daemon runs on the host, so relative binds such as ./master.key
+    must resolve against the real host directory: it is passed as --project-directory.
+    """
+    if not config.self_id:
+        raise ValueError("cannot tell which container this is (no HOSTNAME or NEPHOS_UPDATER_SELF)")
+    argv = ["docker", "inspect", "--format", "{{json .Mounts}}", config.self_id]
+    ok, out = run(argv, config.cmd_timeout, keep_stdout=True)
+    if not ok:
+        raise ValueError("docker inspect %s failed: %s" % (config.self_id, out))
+    try:
+        mounts = json.loads(out)
+        sources = [m.get("Source") for m in mounts if m.get("Destination") == config.deploy_dir]
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("docker inspect %s gave no readable Mounts list" % config.self_id)
+    if len(sources) != 1 or not isinstance(sources[0], str) or not sources[0].startswith("/"):
+        raise ValueError("expected exactly one %s mount with a host path, found %r" % (config.deploy_dir, sources))
+    return sources[0]
 
 
 class Updater:
@@ -184,13 +209,17 @@ class Updater:
         except Exception as err:  # never leave the status stuck in `updating`
             self._set(state="failed", reason=tail("unexpected error: %r" % (err,)))
 
-    def _up(self):
-        argv = ["docker", "compose", "-p", "nephos", "-f", self.cfg.compose_path,
-                "--env-file", self.cfg.env_path, "up", "-d", *SERVICES]
+    def _up(self, project_dir):
+        argv = ["docker", "compose", "-p", "nephos", "--project-directory", project_dir,
+                "-f", self.cfg.compose_path, "--env-file", self.cfg.env_path, "up", "-d", *SERVICES]
         return run(argv, self.cfg.cmd_timeout)
 
     def _update(self, version):
         cfg = self.cfg
+        try:
+            project_dir = host_deploy_dir(cfg)
+        except ValueError as err:
+            return self._set(state="failed", reason=tail("cannot find the host path of %s: %s" % (cfg.deploy_dir, err)))
         previous = read_version(cfg.env_path)
         self._set(previous=previous)
         for name in IMAGES:
@@ -200,7 +229,7 @@ class Updater:
                 return self._set(state="failed", reason=tail("docker pull %s failed: %s" % (image, out)))
         try:
             write_version(cfg.env_path, version)
-            ok, out = self._up()
+            ok, out = self._up(project_dir)
             reason = None if ok else "docker compose up failed: " + out
         except OSError as err:
             reason = "cannot write %s: %s" % (cfg.env_path, err)
@@ -208,7 +237,7 @@ class Updater:
             reason = self._wait_ready()
             if reason is None:
                 return self._set(state="succeeded", reason=None)
-        self._rollback(previous, reason)
+        self._rollback(previous, reason, project_dir)
 
     def _wait_ready(self):
         """None once /readyz answers 200, else the reason it did not."""
@@ -228,10 +257,10 @@ class Updater:
                 return "/readyz not ready within %g s (last: %s)" % (cfg.ready_timeout, last)
             time.sleep(min(cfg.poll_interval, left))
 
-    def _rollback(self, previous, reason):
+    def _rollback(self, previous, reason, project_dir):
         try:
             write_version(self.cfg.env_path, previous)
-            ok, out = self._up()
+            ok, out = self._up(project_dir)
             problem = None if ok else "docker compose up failed: " + out
         except OSError as err:
             problem = "cannot write %s: %s" % (self.cfg.env_path, err)
@@ -308,6 +337,10 @@ def load_token(path):
 
 def make_server(config):
     token = load_token(config.token_file)
+    try:
+        host_deploy_dir(config)  # fail closed at start-up too
+    except ValueError as err:
+        raise SystemExit("updater: cannot find the host path of %s: %s" % (config.deploy_dir, err))
     server = ThreadingHTTPServer((config.bind, config.port), Handler)
     server.daemon_threads = True
     server.token = token

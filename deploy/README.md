@@ -146,8 +146,12 @@ rollback**: the old version runs against the migrated schema until you restore t
 pre-flight backup (UPD-06).
 
 The updater runs Compose from inside its container, with this directory mounted at
-`/deploy`. Bind-mount paths in `compose.yaml` therefore resolve under `/deploy` on
-the Docker host, so keep the stack in `/deploy` on the host.
+`/deploy`, while the Docker daemon runs on the host. So that relative paths in
+`compose.yaml` (`./master.key`, `./updater.token`) point at the real directory, the updater
+asks Docker (`docker inspect` on its own container) where the `/deploy` mount comes from on
+the host and passes that as Compose's `--project-directory`. The stack can live in any
+directory. If that mount cannot be found, the updater refuses to start (see
+`docker compose logs updater`).
 
 ## Notes
 

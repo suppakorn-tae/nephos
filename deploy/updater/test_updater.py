@@ -24,11 +24,13 @@ echo "$*" >> "$FAKE_DOCKER_LOG"
 echo "  env: $(grep '^NEPHOS_VERSION=' "$FAKE_DOCKER_ENV" 2>/dev/null)" >> "$FAKE_DOCKER_LOG"
 while [ -f "$FAKE_DOCKER_HOLD" ]; do sleep 0.05; done
 case "$1" in
+  inspect) echo "$FAKE_DOCKER_MOUNTS"; exit "${FAKE_DOCKER_INSPECT_RC:-0}" ;;
   pull) echo "pull says no" >&2; exit "${FAKE_DOCKER_PULL_RC:-0}" ;;
   compose) echo "up says no" >&2; exit "${FAKE_DOCKER_UP_RC:-0}" ;;
 esac
 exit 0
 """
+HOST_DIR = "/srv/nephos-stack"  # where the deploy directory really is on the Docker host
 ENV_BEFORE = b"# comment\r\nNEPHOS_DOMAIN=cloud.example.com\nNEPHOS_VERSION=1.0.0\nPOSTGRES_PASSWORD=p w=1  \nNO_NEWLINE=x"
 
 
@@ -65,6 +67,10 @@ class UpdaterTestCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {
             "PATH": bindir + os.pathsep + os.environ["PATH"], "FAKE_DOCKER_LOG": self.log,
             "FAKE_DOCKER_ENV": self.env_path, "FAKE_DOCKER_HOLD": self.hold,
+            "FAKE_DOCKER_MOUNTS": json.dumps([
+                {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock"},
+                {"Type": "bind", "Source": HOST_DIR, "Destination": self.deploy},
+                {"Type": "volume", "Source": "/var/lib/docker/volumes/x/_data", "Destination": "/state"}]),
             "FAKE_DOCKER_PULL_RC": "0", "FAKE_DOCKER_UP_RC": "0"})
         patcher.start()
         quiet = mock.patch.object(updater.Handler, "log_message", lambda *args: None)
@@ -76,7 +82,7 @@ class UpdaterTestCase(unittest.TestCase):
         self.start_server(self.ready)
         self.config = {
             "NEPHOS_UPDATER_TOKEN_FILE": token_file, "NEPHOS_UPDATER_DEPLOY_DIR": self.deploy,
-            "NEPHOS_UPDATER_STATE_DIR": self.state, "NEPHOS_UPDATER_BIND": "127.0.0.1", "NEPHOS_UPDATER_PORT": "0",
+            "NEPHOS_UPDATER_STATE_DIR": self.state, "NEPHOS_UPDATER_SELF": "abc123", "NEPHOS_UPDATER_BIND": "127.0.0.1", "NEPHOS_UPDATER_PORT": "0",
             "NEPHOS_UPDATER_READY_URL": "http://127.0.0.1:%d/readyz" % self.ready.server_address[1],
             "NEPHOS_UPDATER_READY_TIMEOUT_S": "1", "NEPHOS_UPDATER_POLL_INTERVAL_S": "0.1"}
         self.server = self.new_server()
@@ -119,7 +125,7 @@ class UpdaterTestCase(unittest.TestCase):
         if not os.path.exists(self.log):
             return []
         with open(self.log) as f:
-            return [line.rstrip("\n") for line in f if not line.startswith("  env:")]
+            return [line.rstrip("\n") for line in f if not line.startswith(("  env:", "inspect "))]
 
     def env_bytes(self):
         with open(self.env_path, "rb") as f:
@@ -164,6 +170,54 @@ class AuthAndValidationTests(UpdaterTestCase):
                 updater.make_server(updater.Config({**self.config, "NEPHOS_UPDATER_TOKEN_FILE": path}))
 
 
+class HostPathTests(UpdaterTestCase):
+    def mounts(self, mounts):
+        os.environ["FAKE_DOCKER_MOUNTS"] = json.dumps(mounts)
+
+    def test_inspect_asks_for_own_container_mounts(self):
+        with open(self.log) as f:
+            self.assertEqual(f.readline().rstrip("\n"), "inspect --format {{json .Mounts}} abc123")
+
+    def test_every_compose_call_uses_the_host_path_and_inspect_runs_per_update(self):
+        os.environ["FAKE_DOCKER_UP_RC"] = "1"  # up fails, so the rollback call runs too
+        self.post()
+        self.wait_done()
+        ups = [c for c in self.docker_calls() if c.startswith("compose")]
+        self.assertEqual(len(ups), 2)
+        for call in ups:
+            self.assertIn("--project-directory " + HOST_DIR + " -f " + self.deploy + "/compose.yaml", call)
+        with open(self.log) as f:
+            self.assertEqual(sum(l.startswith("inspect ") for l in f), 2)  # start-up + the update
+
+    def test_missing_or_ambiguous_deploy_mount_refuses_to_start(self):
+        other = {"Type": "bind", "Source": "/x", "Destination": "/other"}
+        mine = {"Type": "bind", "Source": HOST_DIR, "Destination": self.deploy}
+        for name, value in [("none", [other]), ("two", [mine, mine]), ("null", None), ("relative", [dict(mine, Source="rel")]),
+                            ("junk", "not a list")]:
+            self.mounts(value)
+            with self.subTest(name), self.assertRaises(SystemExit):
+                updater.make_server(updater.Config(self.config))
+        os.environ["FAKE_DOCKER_MOUNTS"] = "not json"
+        with self.assertRaises(SystemExit):
+            updater.make_server(updater.Config(self.config))
+        os.environ["FAKE_DOCKER_INSPECT_RC"] = "1"
+        with self.assertRaises(SystemExit):
+            updater.make_server(updater.Config(self.config))
+
+    def test_no_self_id_refuses_to_start(self):
+        with self.assertRaises(SystemExit):
+            updater.make_server(updater.Config({**self.config, "NEPHOS_UPDATER_SELF": "", "HOSTNAME": ""}))
+
+    def test_mount_lost_before_an_update_fails_it_without_changes(self):
+        self.mounts([])
+        self.post()
+        status = self.wait_done()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("host path", status["reason"])
+        self.assertEqual(self.env_bytes(), ENV_BEFORE)
+        self.assertEqual(self.docker_calls(), [])
+
+
 class UpdateFlowTests(UpdaterTestCase):
     def test_success_path(self):
         self.assertEqual(self.post("1.2.3-rc.1"), (202, {"state": "updating", "version": "1.2.3-rc.1"}))
@@ -174,7 +228,8 @@ class UpdateFlowTests(UpdaterTestCase):
         calls = self.docker_calls()
         self.assertEqual(calls[0], "pull ghcr.io/suppakorn-tae/nephos:1.2.3-rc.1")
         self.assertEqual(calls[1], "pull ghcr.io/suppakorn-tae/nephos-web:1.2.3-rc.1")
-        compose = "compose -p nephos -f %s/compose.yaml --env-file %s/.env up -d nephos nephos-web" % (self.deploy, self.deploy)
+        compose = ("compose -p nephos --project-directory %s -f %s/compose.yaml --env-file %s/.env up -d nephos nephos-web"
+                   % (HOST_DIR, self.deploy, self.deploy))
         self.assertEqual(calls[2:], [compose])
         with open(self.log) as f:  # .env already held the new version when `up -d` ran
             self.assertIn("  env: NEPHOS_VERSION=1.2.3-rc.1", f.read().splitlines()[-1])
