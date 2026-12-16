@@ -172,17 +172,27 @@ impl VmProvider {
             row::set_rebuild_step(&ctx.pool, row.id, step.name()).await?;
             row.rebuild.step = Some(step.name().to_owned());
         }
-        let pending = match step {
-            RebuildStep::Stopping => match self.step_stop(ctx, r, row, now).await? {
-                Outcome::Progress(_) => None,
-                other => Some(other),
-            },
-            RebuildStep::Swapping => self.rebuild_swap(ctx, row, build).await?,
-            RebuildStep::Resizing => self.rebuild_resize(ctx, row).await?,
-            RebuildStep::Cleanup => self.rebuild_cleanup(ctx, row).await?,
-            RebuildStep::CloudInit => self.rebuild_cloud_init(ctx, r, row).await?,
-            RebuildStep::Starting => self.rebuild_start(ctx, r, row, now).await?,
-        };
+        let mut pending = self.rebuild_run_step(ctx, r, row, build, step, now).await;
+        // The VM was started again after `stopping` (a user, or a Proxmox HA
+        // restart). Stop it again, then resume the same step. The recorded
+        // step and `rebuild_old_volid` stay as they are.
+        if matches!(step, RebuildStep::Swapping | RebuildStep::Cleanup)
+            && matches!(
+                pending,
+                Err(Error::Pve(pve_client::Error::NotStopped { .. }))
+            )
+        {
+            tracing::warn!(
+                step = step.name(),
+                "the VM was started during the rebuild; stopping it again"
+            );
+            match self.step_stop(ctx, r, row, now).await? {
+                Outcome::Progress(_) => {}
+                other => return Ok(Some(other)),
+            }
+            pending = self.rebuild_run_step(ctx, r, row, build, step, now).await;
+        }
+        let pending = pending?;
         if pending.is_some() {
             return Ok(pending);
         }
@@ -199,6 +209,29 @@ impl VmProvider {
             name: step.name(),
             outcome: StepOutcome::Ok,
         })))
+    }
+
+    /// Runs the work of one step; `Ok(None)` when it is done.
+    async fn rebuild_run_step(
+        &self,
+        ctx: &VmCtx,
+        r: &mut Resource<VmSpec, VmStatus>,
+        row: &mut VmRow,
+        build: Uuid,
+        step: RebuildStep,
+        now: OffsetDateTime,
+    ) -> Result<Option<Outcome>> {
+        match step {
+            RebuildStep::Stopping => Ok(match self.step_stop(ctx, r, row, now).await? {
+                Outcome::Progress(_) => None,
+                other => Some(other),
+            }),
+            RebuildStep::Swapping => self.rebuild_swap(ctx, row, build).await,
+            RebuildStep::Resizing => self.rebuild_resize(ctx, row).await,
+            RebuildStep::Cleanup => self.rebuild_cleanup(ctx, row).await,
+            RebuildStep::CloudInit => self.rebuild_cloud_init(ctx, r, row).await,
+            RebuildStep::Starting => self.rebuild_start(ctx, r, row, now).await,
+        }
     }
 
     /// Waits for the Proxmox task checkpointed in `pve_task_upid`. `Ok(None)`

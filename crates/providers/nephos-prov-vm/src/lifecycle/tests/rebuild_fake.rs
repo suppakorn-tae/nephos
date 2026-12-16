@@ -144,6 +144,12 @@ impl Pve {
         self.state.lock().unwrap().power
     }
 
+    /// The VM is started behind the rebuild's back (a user, a Proxmox HA
+    /// restart). Not logged as a call.
+    pub(super) fn start_vm(&self) {
+        self.state.lock().unwrap().power = "running";
+    }
+
     pub(super) fn instance_ids(&self) -> Vec<String> {
         self.state.lock().unwrap().instance_ids.clone()
     }
