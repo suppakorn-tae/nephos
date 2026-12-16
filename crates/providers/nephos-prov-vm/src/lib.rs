@@ -59,7 +59,7 @@ pub(crate) use lifecycle::sync_power_state;
 pub use mac::MacAddress;
 pub use row::VmRow;
 pub use snapshots::{PveSnapshots, RollbackOutcome, SnapshotSpec, VmSnapshots};
-pub use spec::{CpuType, DesiredPower, VmPowerState, VmSpec, VmStatus};
+pub use spec::{CpuType, DesiredPower, VmPowerState, VmRebuild, VmSpec, VmStatus};
 
 use std::time::Duration;
 

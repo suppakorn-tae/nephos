@@ -9,6 +9,7 @@ mod ip;
 mod login;
 mod patch;
 mod quota;
+mod rebuild;
 mod regressions;
 mod resize;
 mod restore;

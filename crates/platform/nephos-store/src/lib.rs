@@ -21,6 +21,7 @@ pub mod gateway_rebuild;
 pub mod gateways;
 pub mod hosts;
 pub mod identity_providers;
+pub mod image_builds;
 mod image_settings;
 pub mod ip_pools;
 pub mod oidc_group_mappings;

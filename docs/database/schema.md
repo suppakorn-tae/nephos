@@ -984,6 +984,10 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 | `restore_snapshot_id` | `uuid` | yes |  |  | snapshot selected at restore admission, retained after source removal |
 | `restore_clone_submitted_at` | `timestamptz` | yes |  |  | recorded before submitting a snapshot clone |
 | `restore_clone_source_vmid` | `integer` | yes |  |  | Proxmox source VMID used to recover the clone task |
+| `rebuild_build_id` | `uuid` | yes | FK |  | the image build a requested rebuild reinstalls the OS disk from (IMG-12); set by the API, cleared with `rebuild_requested_at` by the provider when the rebuild is done |
+| `rebuild_requested_at` | `timestamptz` | yes |  |  | when the rebuild was requested; set and cleared together with `rebuild_build_id` |
+| `rebuild_old_volid` | `text` | yes |  |  | provider checkpoint: the OS-disk volume ID before the swap |
+| `rebuild_step` | `text` | yes |  |  | provider checkpoint: the last rebuild step done |
 
 - **PK** `(id)`
 - **Unique** `(vmid)`
@@ -995,6 +999,7 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 - **FK** `(host_id) -> hosts(id)` — on delete restrict
 - **FK** `(pinned_host_id) -> hosts(id)` — on delete restrict
 - **FK** `(image_build_id) -> image_builds(id)` — on delete restrict
+- **FK** `(rebuild_build_id) -> image_builds(id)` — on delete restrict
 - **FK** `(shape_id) -> shapes(id)` — on delete set null
 - **FK** `(boot_storage_class_id) -> storage_classes(id)` — on delete restrict
 - **FK** `(boot_storage_id) -> host_storages(id)` — on delete restrict
@@ -1005,11 +1010,13 @@ Subtype vm: sizes, placement, image build, login and power state (VM-01..11).
 - **Check** `cpu_limit > 0`
 - **Check** `cpu_units between 1 and 10000`
 - **Check** The clone submission timestamp and positive source VMID must be present together and refer to a restore row (`vm_restore_clone_submission`).
+- **Check** `rebuild_requested_at` and `rebuild_build_id` are both null or both set (`vm_rebuild_request_together`).
 - **Check** `desired_power in ('running', 'stopped', 'restarting')`
 - **Check** `password_hash like '$6$%'`
 - **Check** `masklen(private_ip) = 32`
 - **Check** `login_user ~ '^[a-z_][a-z0-9_-]{0,31}$'`
 - **Index** `(restore_snapshot_id)` — where `restore_snapshot_id is not null`
+- **Index** `(rebuild_build_id)` — where `rebuild_build_id is not null` — FK: delete checks on image_builds
 - **Index** `(host_id) include (vcpu, memory_mib, power_state)` — — placement and resize: vCPU and memory per host from the index alone (CAP-01..04)
 - **Index** `(subnet_id)` — — FK: joins, and delete checks on subnets
 - **Index** `(pinned_host_id)` — — FK: joins, and delete checks on hosts
