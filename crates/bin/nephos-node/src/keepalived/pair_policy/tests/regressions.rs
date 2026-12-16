@@ -266,6 +266,8 @@ fn failed_teardown_of_one_pair_does_not_prevent_withdrawing_another() {
 
     lab.host.0.lock().unwrap().fail_delete_guest = None;
     lab.apply(&config);
+    // The return policy (860) stays on the non-owner; only the ingress entry
+    // paths are withdrawn.
     assert!(
         lab.host
             .0
@@ -273,7 +275,7 @@ fn failed_teardown_of_one_pair_does_not_prevent_withdrawing_another() {
             .unwrap()
             .rules
             .iter()
-            .all(|row| row["protocol"] != "242")
+            .all(|row| row["protocol"] != "242" || row["priority"] == 860)
     );
 }
 

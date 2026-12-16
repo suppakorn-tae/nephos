@@ -476,9 +476,9 @@ impl Lab {
 fn master_installs_ordered_policy_and_repeated_events_are_noops() {
     let lab = Lab::new();
     lab.apply(&config());
-    assert!(lab.operations().is_empty());
-    lab.hold_vips(&["10.10.40.101"]);
-    lab.event("pool-a", "MASTER").unwrap();
+    // The return policy — reply rule plus its managed return table — installs
+    // on this non-owner at first apply, for both pairs; the ingress entry paths
+    // stay closed until the node holds the VIP.
     assert_eq!(
         lab.operations(),
         [
@@ -487,6 +487,15 @@ fn master_installs_ordered_policy_and_repeated_events_are_noops() {
             "route add 10.10.40.0/24 dev vmbr0.40 scope link table 10401 protocol 242",
             "route add default via 10.10.40.1 dev vmbr0.40 table 10401 protocol 242",
             "rule add pref 860 from 172.16.4.11/32 fwmark 0x80000000/0x80000000 lookup 10401 realms 4000 protocol 242",
+            "rule add pref 860 from 172.16.4.12/32 fwmark 0x80000000/0x80000000 lookup 10401 realms 4000 protocol 242",
+        ]
+    );
+    lab.hold_vips(&["10.10.40.101"]);
+    lab.event("pool-a", "MASTER").unwrap();
+    // Becoming the VIP owner opens only the ingress entry paths, in order.
+    assert_eq!(
+        lab.operations(),
+        [
             "rule add pref 801 iif vmbr0.40 to 172.16.4.11/32 prohibit protocol 242",
             "rule add pref 800 iif vmbr0.40 to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242",
             "rule add pref 840 fwmark 0x40000000/0x40000000 to 172.16.4.11/32 lookup 1001 suppress_prefixlength 0 realms 4000 protocol 242",
@@ -606,19 +615,23 @@ fn backup_and_fault_withdraw_only_the_affected_instance() {
         lab.hold_vips(vips);
         lab.event(instance, state).unwrap();
         let ops = lab.operations();
+        // Losing the VIP withdraws only this instance's ingress entry paths;
+        // its return policy stays so the guest's reply still finds the pool.
         assert!(ops[0].starts_with("rule del pref 800"));
         assert!(ops[1].starts_with("rule del pref 840"));
         assert!(ops[2].starts_with("rule del pref 801"));
-        assert_eq!(ops.len(), if state == "BACKUP" { 4 } else { 8 });
+        assert_eq!(ops.len(), 3, "{instance} {state} withdraws only ingress");
         lab.event(instance, state).unwrap();
         assert!(lab.operations().is_empty());
     }
     let kernel = lab.host.0.lock().unwrap();
-    assert_eq!(kernel.rules.len(), 3, "foreign rules survive teardown");
+    // Both return rules (860) and their managed table routes survive, alongside
+    // the foreign rules and the subnet egress route.
+    assert_eq!(kernel.rules.len(), 5, "foreign and return rules survive");
     assert_eq!(
         kernel.routes.len(),
-        1,
-        "subnet egress route survives teardown"
+        5,
+        "subnet egress and return routes survive"
     );
 }
 
