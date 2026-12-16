@@ -25,7 +25,7 @@ pub struct VmRow {
     pub status: VmStatus,
     /// Selected source snapshot for a restored VM.
     pub restore_snapshot_id: Option<Uuid>,
-    /// A requested rebuild of the OS disk (IMG-12); read-only for now.
+    /// A requested rebuild of the OS disk (IMG-12): the request and the provider's checkpoints.
     pub rebuild: VmRebuild,
 }
 
@@ -245,6 +245,64 @@ pub async fn set_desired_power(
     .bind(from.as_str())
     .bind(to.as_str())
     .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Records the rebuild checkpoint `step`: the step now due (IMG-12). Written
+/// before the Proxmox call that step guards. Does nothing when no rebuild is
+/// pending.
+pub async fn set_rebuild_step<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+    step: &str,
+) -> Result<()> {
+    sqlx::query(
+        "update virtual_machines set rebuild_step = $2 \
+         where id = $1 and rebuild_build_id is not null",
+    )
+    .bind(id)
+    .bind(step)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Records the OS-disk volume ID before the swap, once only: a value that is
+/// already there is never overwritten. Returns the recorded value (`None`
+/// when no rebuild is pending).
+pub async fn record_rebuild_old_volid<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+    volid: &str,
+) -> Result<Option<String>> {
+    let recorded: Option<Option<String>> = sqlx::query_scalar(
+        "update virtual_machines set rebuild_old_volid = coalesce(rebuild_old_volid, $2) \
+         where id = $1 and rebuild_build_id is not null returning rebuild_old_volid",
+    )
+    .bind(id)
+    .bind(volid)
+    .fetch_optional(db)
+    .await?;
+    Ok(recorded.flatten())
+}
+
+/// Clears the four `rebuild_*` columns together (the database requires the
+/// request and its time to be both null or both set), but only while the
+/// request is still for `build`. Returns whether this call cleared it.
+pub async fn clear_rebuild<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+    build: Uuid,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "update virtual_machines set rebuild_build_id = null, rebuild_requested_at = null, \
+         rebuild_old_volid = null, rebuild_step = null \
+         where id = $1 and rebuild_build_id = $2",
+    )
+    .bind(id)
+    .bind(build)
+    .execute(db)
     .await?;
     Ok(done.rows_affected() > 0)
 }

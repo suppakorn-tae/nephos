@@ -123,6 +123,10 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
         Error::SnapshotRestore(_) | Error::SnapshotRestoreCleanup(_) | Error::Device(_) => {
             (e.to_string(), None)
         }
+        Error::RebuildState(_) => (
+            e.to_string(),
+            Some("ask an administrator to check the virtual machine's disks".to_owned()),
+        ),
         Error::BackupMissing { .. } => (
             "Proxmox finished the backup but lists no backup file for it".to_owned(),
             Some("check the backup storage and try again".to_owned()),

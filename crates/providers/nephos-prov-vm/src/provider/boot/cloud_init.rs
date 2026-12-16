@@ -126,7 +126,7 @@ impl VmProvider {
 
     /// The cloud-init input: the spec, the keys from `vm_ssh_keys`, the
     /// gateway address (AD-06) and the VPC search domain (ARC-09).
-    async fn cloud_init_input(
+    pub(crate) async fn cloud_init_input(
         &self,
         ctx: &VmCtx,
         r: &Resource<VmSpec, VmStatus>,

@@ -120,7 +120,7 @@ impl VmProvider {
     /// Powers the VM on if it is not already running. Idempotent: an already
     /// running VM is a skipped step. The Proxmox start task is checkpointed
     /// in `pve_task_upid` so a crash resumes the same task (ARC-03).
-    async fn step_start_lifecycle(
+    pub(crate) async fn step_start_lifecycle(
         &self,
         ctx: &VmCtx,
         r: &mut Resource<VmSpec, VmStatus>,

@@ -47,6 +47,7 @@ mod guard;
 mod lxc;
 mod mapping;
 mod occupancy;
+mod rebuild;
 mod sdn;
 mod snapshot;
 mod storage;
@@ -78,6 +79,7 @@ pub use guard::{DEFAULT_POOL, DEFAULT_TAG, Guard, MIN_VMID_FLOOR};
 pub use lxc::{Lxc, LxcCreate, LxcNet, PreparedLxcCreate, PreparedLxcNets, PreparedLxcTask};
 pub use mapping::{ResourceKind, ResourceMapping};
 pub use occupancy::VmidOccupancy;
+pub use rebuild::BootDisk;
 pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
     Vnet, VnetSpec, Zone, ZoneSettings, ZoneSpec,

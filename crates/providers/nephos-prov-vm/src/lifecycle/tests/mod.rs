@@ -306,6 +306,8 @@ pub(super) fn stopped_resource(id: Uuid) -> Resource<VmSpec, VmStatus> {
 mod delete;
 mod fake_pve;
 mod firewall;
+mod rebuild;
+mod rebuild_fake;
 mod restart_sync;
 mod restore;
 mod start;

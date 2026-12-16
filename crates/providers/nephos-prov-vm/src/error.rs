@@ -150,4 +150,8 @@ pub enum Error {
         /// The VMID.
         vmid: u32,
     },
+    /// The rebuild's checkpoints do not match what Proxmox shows, so it
+    /// cannot go on without risking the wrong disk.
+    #[error("the rebuild cannot continue: {0}")]
+    RebuildState(&'static str),
 }
