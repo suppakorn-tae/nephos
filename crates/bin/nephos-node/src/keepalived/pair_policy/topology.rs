@@ -145,9 +145,10 @@ pub(super) fn wanted(
     let mut owners = BTreeMap::new();
     for target in &journal.targets {
         let rule = &target.rule;
-        if instance.is_none_or(|name| name == target.instance)
-            && live.holds(&rule.public_interface, rule.public_address)
-        {
+        // The return policy is wanted on both exit nodes while the pair
+        // exists. The VIP owner alone enables the ingress and hairpin entry
+        // paths; PairPolicy::install keeps those fail-closed on the backup.
+        if instance.is_none_or(|name| name == target.instance) {
             owners.insert(rule.ip_id, target.instance.clone());
             rules.push(NatRule::OneToOne(rule.clone()));
         }

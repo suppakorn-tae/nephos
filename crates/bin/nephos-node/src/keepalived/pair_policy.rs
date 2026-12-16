@@ -57,23 +57,37 @@ struct PairPolicy {
 
 impl PairPolicy {
     fn complete(&self, live: &Inventory) -> bool {
-        self.rules()
-            .iter()
-            .chain(&self.routes())
+        let rules = self.rules();
+        // A non-owner carries only the return policy; the ingress and hairpin
+        // entry paths belong to the VIP owner.
+        let owned = live.holds(&self.pool.dev, self.vip);
+        let required: Vec<&Entry> = if owned {
+            rules.iter().collect()
+        } else {
+            vec![&rules[0]]
+        };
+        required
+            .into_iter()
+            .chain(self.routes().iter())
             .all(|entry| live.has(entry))
     }
 
     fn install(&self, host: &impl Host, live: &mut Inventory) -> Result<(), PairError> {
         if !self.complete(live) {
             let rules = self.rules();
-            // Close both entry paths (ingress and hairpin) before replacing
-            // anything; they reopen only once this host holds the VIP.
+            // Close the VIP-owner entry paths (prohibit, ingress, hairpin)
+            // before replacing anything; they reopen only once this host
+            // holds the VIP.
+            live.remove(host, &rules[1])?;
             live.remove(host, &rules[2])?;
             live.remove(host, &rules[3])?;
-            for entry in self.routes().iter().chain(&rules[..2]) {
+            // The return policy is installed on both exit nodes: the reply
+            // rule plus its managed return table and routes.
+            for entry in self.routes().iter().chain(std::iter::once(&rules[0])) {
                 live.add(host, entry)?;
             }
             if kernel::addresses(host)?.contains(&(self.pool.dev.clone(), self.vip)) {
+                live.add(host, &rules[1])?;
                 live.add(host, &rules[2])?;
                 live.add(host, &rules[3])?;
             }
