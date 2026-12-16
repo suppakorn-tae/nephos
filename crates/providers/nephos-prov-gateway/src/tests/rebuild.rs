@@ -2,6 +2,7 @@
 
 use nephos_core::resource::Phase;
 
+use super::create::create_and_start;
 use super::follow::built;
 use super::*;
 
@@ -69,7 +70,6 @@ async fn a_newer_template_destroys_then_creates_on_the_same_vmid() {
     assert_eq!((r.status.rebuilt, r.status.created), (1, true));
     assert_eq!(r.status.ct_vmid, Some(VMID));
     assert_eq!(r.phase, Phase::Ready);
-    assert!(r.is_current());
     assert!(r.status.removals.is_empty());
     // The agent is told about the new container.
     assert_eq!(f.config_version(host).await, 2);
@@ -207,4 +207,39 @@ async fn old_stored_json_without_the_new_fields_still_loads() {
         .await
         .unwrap();
     assert_eq!(spec.0.rebuild, 0);
+}
+
+#[tokio::test]
+async fn a_requeued_job_without_a_spec_change_still_reconciles_a_ready_gateway() {
+    // A subnet change or the periodic check only queues the job again: the
+    // generation does not move, so the provider must still run (NET-11).
+    let mut calls = create_and_start("node-1");
+    calls.extend([
+        Call::Find(Some("node-1")),
+        Call::State("running", None),
+        Call::SetNets(true),
+        Call::Find(Some("node-1")),
+    ]);
+    let Some(f) = Fixture::new(calls).await else {
+        return;
+    };
+    f.host_with_storage("node-1").await;
+    f.subnet("10.10.40.0/24", "vneta", false).await;
+    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+    assert!(f.status().await.created);
+    let generation: i64 = sqlx::query_scalar("select generation from resources where id = $1")
+        .bind(f.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    f.subnet("10.10.41.0/24", "vnetb", false).await;
+    assert!(matches!(f.run().await, ReconcileOutcome::Waiting { .. }));
+    f.pve.assert_finished();
+    assert_eq!(f.pve.set_nets().len(), 1);
+    let after: i64 = sqlx::query_scalar("select generation from resources where id = $1")
+        .bind(f.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, generation);
 }

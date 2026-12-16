@@ -67,7 +67,6 @@ pub(crate) const WATCH_EVERY: Duration = Duration::from_secs(300);
 /// is configured, so it is built for every request seen so far (UPD-07).
 pub(crate) fn watching(r: &mut Resource<GatewaySpec, GatewayStatus>) -> Outcome {
     r.status.rebuilt = r.status.rebuilt.max(r.spec.rebuild);
-    r.mark_observed();
     r.phase = Phase::Ready;
     Outcome::Wait("watching".into(), WATCH_EVERY)
 }

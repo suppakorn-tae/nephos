@@ -154,8 +154,6 @@ async fn enter(pool: &PgPool, run: UpdateRun, now: OffsetDateTime) -> Result<Upd
 #[derive(sqlx::FromRow)]
 struct Reported {
     phase: String,
-    generation: i64,
-    observed_generation: i64,
     error_reason: Option<String>,
     deleting: bool,
     rebuilt: i64,
@@ -227,7 +225,7 @@ fn stop(steps: &mut Value, index: usize, reason: &str) -> Option<OffsetDateTime>
 async fn judge(pool: &PgPool, entry: &Value, now: OffsetDateTime) -> Result<Verdict, Error> {
     let id = entry["id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
     let row: Option<Reported> = sqlx::query_as(
-        "SELECT phase::text AS phase, generation, observed_generation, error_reason,
+        "SELECT phase::text AS phase, error_reason,
                 deleting_at IS NOT NULL AS deleting,
                 coalesce((status->>'rebuilt')::bigint, 0) AS rebuilt,
                 status->>'template' AS template
@@ -238,8 +236,6 @@ async fn judge(pool: &PgPool, entry: &Value, now: OffsetDateTime) -> Result<Verd
     .await?;
     let Some(Reported {
         phase,
-        generation,
-        observed_generation,
         error_reason,
         deleting,
         rebuilt,
@@ -252,7 +248,12 @@ async fn judge(pool: &PgPool, entry: &Value, now: OffsetDateTime) -> Result<Verd
         return Ok(Verdict::Gone);
     }
     let requested = entry["requested"].as_i64().unwrap_or(i64::MAX);
-    if rebuilt >= requested && phase == "ready" && observed_generation == generation {
+    // The request sets the phase `updating` and bumps the generation, and a run
+    // that loaded an older generation keeps that phase (`update_resource`), so
+    // `ready` with `rebuilt >= requested` can only come from a reconcile that
+    // loaded the request. Gateways never mark the generation observed: the
+    // reconciler would then skip them (NET-11 re-checks, subnet legs).
+    if rebuilt >= requested && phase == "ready" {
         return Ok(Verdict::Passed(json!(template)));
     }
     if phase == "error" {

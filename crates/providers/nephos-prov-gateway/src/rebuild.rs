@@ -39,8 +39,8 @@ pub(crate) async fn begin(
     }
     let newest = follow::newest_appliance(ctx, status, node).await?;
     if status.template.as_deref() == Some(newest.as_str()) {
+        // `follow::watching` answers the request once the container runs.
         tracing::info!(%vmid, "gateway already runs the newest template");
-        status.rebuilt = wanted;
         return Ok(());
     }
     tracing::info!(%vmid, "rebuilding the gateway on the newest template");

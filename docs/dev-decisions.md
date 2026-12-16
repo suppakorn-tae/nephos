@@ -1068,8 +1068,15 @@ fail-closed:
 - A gateway whose container exists but has no `status.template` (unknown build) is rebuilt.
 - The issue's phase `failed` is the resource phase `error` (there is no `failed` phase). The
   step fails on `error` with the gateway's `error_reason`, and a rebuilding gateway is `passed`
-  when `rebuilt >= requested`, the phase is `ready` and `observed_generation = generation`.
-  `follow::watching` now marks the generation observed: before, a watching gateway never did.
+  when `rebuilt >= requested` and the phase is `ready`. There is no `observed_generation`
+  check, and `follow::watching` does not mark the generation observed: the reconciler skips a
+  current resource, which would stop the 300 s re-check and the subnet leg updates (their
+  jobs are queued without a generation bump). The phase is enough: the request sets it to
+  `updating` and bumps the generation, `update_resource` keeps the phase when the loaded
+  generation is older, and `rebuilt` reaches `requested` only from a reconcile that loaded
+  the request.
+- `rebuilt` is written only by `follow::watching`, also when the gateway already runs the
+  newest template, so it always means the container runs and is configured.
 - A gateway that is deleted, or starts deleting, while the step runs is left out of the list
   or marked `skipped`; nothing is requested for it.
 - Retry requests the failed gateway again at once (it does not wait for the next tick). The

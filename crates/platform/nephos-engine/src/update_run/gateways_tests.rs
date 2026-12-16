@@ -86,7 +86,7 @@ async fn gateway(f: &Fixture, vpc: &str, vni: i32) -> Uuid {
 /// What the provider does when the gateway runs on the new template again.
 async fn settle(f: &Fixture, id: Uuid) {
     sqlx::query(
-        "UPDATE resources SET phase = 'ready', observed_generation = generation,
+        "UPDATE resources SET phase = 'ready',
              status = status || jsonb_build_object('template', 'new',
                  'rebuilt', coalesce((spec->>'rebuild')::bigint, 0))
          WHERE id = $1",
