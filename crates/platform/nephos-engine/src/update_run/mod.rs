@@ -4,6 +4,9 @@ pub mod agents;
 #[cfg(test)]
 mod agents_tests;
 mod backup;
+pub mod gateways;
+#[cfg(test)]
+mod gateways_tests;
 pub mod panel;
 #[cfg(test)]
 mod panel_tests;
@@ -33,6 +36,8 @@ pub const STATE_STOPPED: &str = "stopped";
 pub const STATE_PANEL: &str = "panel";
 /// Run state once the panel runs the target version; the gateways update next.
 pub const STATE_GATEWAYS: &str = "gateways";
+/// Run state once the gateways step ends. The run is finished.
+pub const STATE_DONE: &str = "done";
 
 const LOCK_KEY: &str = "nephos:update-run";
 const TICK: std::time::Duration = std::time::Duration::from_secs(15);
@@ -79,8 +84,8 @@ impl Config {
     }
 }
 
-/// Drive the unfinished run every 15 seconds: the agents step, then the panel
-/// step. Errors are logged and retried.
+/// Drive the unfinished run every 15 seconds: the agents step, the panel step,
+/// then the gateways step. Errors are logged and retried.
 pub async fn run(pool: PgPool, database_url: String) {
     let config = Config::from_env(database_url)
         .inspect_err(|error| tracing::error!(%error, "update run: the panel step is off"))
@@ -98,6 +103,9 @@ pub async fn run(pool: PgPool, database_url: String) {
             if let Err(error) = panel::tick(&pool, config, &updater, now).await {
                 tracing::warn!(%error, "update run panel tick failed");
             }
+        }
+        if let Err(error) = gateways::tick(&pool, now).await {
+            tracing::warn!(%error, "update run gateways tick failed");
         }
     }
 }

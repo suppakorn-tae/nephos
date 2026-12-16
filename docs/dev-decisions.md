@@ -1048,3 +1048,42 @@ fail-closed:
   retried or skipped (`409`), and a new run may start.
 - A failed audit write is logged and does not fail a change that already happened.
 - Errors from the release feed are `502` with a fixed message; the detail is in the panel log.
+
+## Gateways step of the update run (#700)
+
+- A rebuild is a counter: `GatewaySpec.rebuild` goes up by one per request (the generation
+  bumps, the phase becomes `updating`, an `update` operation is recorded and the reconcile is
+  queued, in one transaction: `nephos_store::gateway_rebuild::request_rebuild` plus
+  `update_run::gateways::request_gateway_rebuild`). `GatewayStatus.rebuilt` answers it, and only
+  `follow::watching` writes it, so it means the container runs and is configured.
+- The provider reuses the host-move path for the destroy: `follow::clear_leftover` marks the
+  VMID as a fallback and `teardown::remove` stops and deletes the container, then proves the
+  VMID free (stored `vzdestroy` OK, `vmid_occupancy` free, `find_lxc` empty) before the normal
+  create path builds it again on the same host and VMID. No proof is bypassed. The appliance is
+  looked up first: while the newest one is still downloading, nothing is destroyed. If its
+  volume ID equals `status.template`, only `rebuilt` is set.
+- `status.template` and `status.created` are forgotten only once a destroy is recorded in
+  `status.removals`, and again on every resume while one exists. A crash before that leaves a
+  gateway that starts the rebuild again; a crash after resumes it from the checkpoint.
+- A gateway whose container exists but has no `status.template` (unknown build) is rebuilt.
+- The issue's phase `failed` is the resource phase `error` (there is no `failed` phase). The
+  step fails on `error` with the gateway's `error_reason`, and a rebuilding gateway is `passed`
+  when `rebuilt >= requested` and the phase is `ready`. There is no `observed_generation`
+  check, and `follow::watching` does not mark the generation observed: the reconciler skips a
+  current resource, which would stop the 300 s re-check and the subnet leg updates (their
+  jobs are queued without a generation bump). The phase is enough: the request sets it to
+  `updating` and bumps the generation, `update_resource` keeps the phase when the loaded
+  generation is older, and `rebuilt` reaches `requested` only from a reconcile that loaded
+  the request.
+- `rebuilt` is written only by `follow::watching`, also when the gateway already runs the
+  newest template, so it always means the container runs and is configured.
+- A gateway that is deleted, or starts deleting, while the step runs is left out of the list
+  or marked `skipped`; nothing is requested for it.
+- Retry requests the failed gateway again at once (it does not wait for the next tick). The
+  request and the `rebuilding` entry share one transaction. If the run was finished meanwhile
+  (stopped by an administrator), the transaction rolls back and nothing is requested.
+- Skip marks pending and failed or timed-out entries `skipped`; a gateway already rebuilding is
+  left alone and keeps rebuilding. Skip and retry on a run that is finished (including
+  `stopped` by an administrator) are `409`.
+- The step ends the run in the new state `done` with `finished_at` set; a run with no
+  gateways ends `done` in the same tick that enters the step.

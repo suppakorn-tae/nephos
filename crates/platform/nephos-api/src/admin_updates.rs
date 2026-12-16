@@ -227,6 +227,8 @@ pub(crate) async fn get_run_view(
 }
 
 /// `POST /api/admin/updates/runs/{id}/retry` — retry the step the run stopped at.
+///
+/// That is the agents host, the panel hand-off or the gateway that failed to rebuild.
 #[utoipa::path(
     post,
     path = "/api/admin/updates/runs/{id}/retry",
@@ -252,6 +254,8 @@ pub(crate) async fn retry_run(
         update_run::agents::retry_host(pool, id).await?
     } else if run.steps["panel"]["state"] == "failed" {
         update_run::panel::retry_panel(pool, id).await?
+    } else if run.steps["gateways"]["state"] == "stopped" {
+        update_run::gateways::retry_gateway(pool, id).await?
     } else {
         return Err(UpdatesError::Conflict(
             "the run has no stopped step to retry",
@@ -262,17 +266,20 @@ pub(crate) async fn retry_run(
 }
 
 /// `POST /api/admin/updates/runs/{id}/skip` — skip the host the agents step stopped at.
+///
+/// A run at the gateways step, or paused there, skips the gateways not yet rebuilt
+/// and finishes.
 #[utoipa::path(
     post,
     path = "/api/admin/updates/runs/{id}/skip",
     tag = "admin",
     params(("id" = Uuid, Path, description = "The update run")),
     responses(
-        (status = 200, description = "The host was skipped and the run resumed", body = UpdateRunView),
+        (status = 200, description = "The host was skipped and the run resumed, or the gateways step was skipped and the run finished", body = UpdateRunView),
         (status = 401, description = "Not signed in", body = ErrorView),
-        (status = 403, description = "Only administrators may skip hosts", body = ErrorView),
+        (status = 403, description = "Only administrators may skip hosts or gateways", body = ErrorView),
         (status = 404, description = "No run with this id", body = ErrorView),
-        (status = 409, description = "The agents step is not stopped", body = ErrorView),
+        (status = 409, description = "The agents step is not stopped and the run is not at the gateways step", body = ErrorView),
     )
 )]
 pub(crate) async fn skip_run(
@@ -283,12 +290,17 @@ pub(crate) async fn skip_run(
     caller.require_admin()?;
     let pool = state.db().pool();
     let run = get_run(pool, id).await?.ok_or(UpdatesError::NotFound)?;
-    if run.steps["agents"]["state"] != "stopped" {
+    let at_gateways = run.state == update_run::STATE_GATEWAYS
+        || (run.state == update_run::STATE_STOPPED && run.steps["gateways"]["state"] == "stopped");
+    let run = if run.steps["agents"]["state"] == "stopped" {
+        update_run::agents::skip_host(pool, id).await?
+    } else if at_gateways {
+        update_run::gateways::skip_gateways(pool, id).await?
+    } else {
         return Err(UpdatesError::Conflict(
-            "only a stopped agents step can be skipped",
+            "only a stopped agents step or the gateways step can be skipped",
         ));
-    }
-    let run = update_run::agents::skip_host(pool, id).await?;
+    };
     audit_change(pool, &caller, "update.skip", Some(&run)).await;
     Ok(Json(run.into()))
 }

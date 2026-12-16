@@ -12,6 +12,7 @@ mod follow;
 mod provider;
 mod pve;
 mod quarantine;
+mod rebuild;
 mod stale;
 mod steps;
 mod task;
@@ -26,7 +27,12 @@ pub const ROOTFS_GIB: u32 = 2;
 
 /// The gateway takes its configuration from its owning VPC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct GatewaySpec {}
+pub struct GatewaySpec {
+    /// Rebuild requests so far. Each one asks for the container to be built
+    /// again on the newest gateway template (UPD-07).
+    #[serde(default)]
+    pub rebuild: u64,
+}
 
 /// Gateway allocations, Proxmox task checkpoint and config progress.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -69,6 +75,10 @@ pub struct GatewayStatus {
     /// missing is rebuilt (NET-11).
     #[serde(default)]
     pub created: bool,
+    /// The newest `spec.rebuild` the container was built for. It reaches
+    /// `spec.rebuild` only once the new container runs and is configured.
+    #[serde(default)]
+    pub rebuilt: u64,
 }
 
 pub struct GatewayCtx {

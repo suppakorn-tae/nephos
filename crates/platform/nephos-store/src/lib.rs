@@ -17,6 +17,7 @@ pub mod cloudflare;
 pub mod devices;
 mod error;
 pub mod events;
+pub mod gateway_rebuild;
 pub mod gateways;
 pub mod hosts;
 pub mod identity_providers;
