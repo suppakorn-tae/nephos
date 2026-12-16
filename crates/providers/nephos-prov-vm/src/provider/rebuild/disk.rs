@@ -12,7 +12,7 @@ fn storage_of(volid: &str) -> &str {
 }
 
 impl VmProvider {
-    /// Before any change: the build's template must exist and its disk must
+    /// Before any change: the VM must have no snapshots, the build's template must exist and its disk must
     /// fit the VM's boot disk size, or the rebuild fails with nothing touched.
     pub(super) async fn rebuild_preflight(
         &self,
@@ -20,6 +20,11 @@ impl VmProvider {
         row: &VmRow,
         build: Uuid,
     ) -> Result<()> {
+        // A snapshot keeps the old disk alive, so the cleanup could not free it.
+        let snapshots = ctx.pve.list_snapshots(row.status.vmid).await?;
+        if snapshots.iter().any(|s| s.name != "current") {
+            return Err(Error::RebuildSnapshots);
+        }
         let Some((template_vmid, _)) =
             template::template_for_build(&ctx.pool, &row.status, build).await?
         else {

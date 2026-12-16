@@ -46,6 +46,7 @@ struct Inner {
     /// One-shot failures: (method, path suffix, form key that must be present).
     fail: Vec<(Method, String, String)>,
     instance_ids: Vec<String>,
+    snapshots: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -86,6 +87,7 @@ impl Pve {
             calls: Vec::new(),
             fail: Vec::new(),
             instance_ids: Vec::new(),
+            snapshots: Vec::new(),
         }));
         let app = Router::new().fallback(handler).with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -158,6 +160,11 @@ impl Pve {
             .unwrap()
             .fail
             .push((method, suffix.to_owned(), key.to_owned()));
+    }
+
+    /// The VM has a snapshot.
+    pub(super) fn add_snapshot(&self, name: &str) {
+        self.state.lock().unwrap().snapshots.push(name.to_owned());
     }
 
     /// The template is gone from Proxmox.
@@ -362,6 +369,13 @@ async fn handler(
             let id = format!("instance-{}", st.instance_ids.len() + 1);
             st.instance_ids.push(id);
             ok(Value::Null)
+        }
+        ("GET", ["nodes", _, "qemu", _, "snapshot"]) => {
+            let mut list = st.snapshots.clone();
+            list.push("current".to_owned());
+            ok(json!(
+                list.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()
+            ))
         }
         ("GET", ["nodes", _, "tasks"]) => ok(json!([])),
         ("GET", ["nodes", _, "tasks", _, "status"]) => {

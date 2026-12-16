@@ -120,7 +120,7 @@ async fn restore_in_flight(conn: &mut sqlx::PgConnection, vm: Uuid) -> Result<bo
         (status = 202, description = "Accepted; watch the operation", body = Accepted),
         (status = 403, description = "Viewers cannot rebuild", body = ErrorView),
         (status = 404, description = "Not a member, or no such Virtual Machine in the project", body = ErrorView),
-        (status = 409, description = "A rebuild is already pending, the Virtual Machine is being deleted or restored, or no build of its image qualifies", body = ErrorView),
+        (status = 409, description = "A rebuild is already pending, the Virtual Machine is being deleted or restored, has snapshots, or no build of its image qualifies", body = ErrorView),
         (status = 422, description = "The typed name does not match, or the Virtual Machine has no image build (adopted)", body = ErrorView),
     )
 )]
@@ -173,6 +173,15 @@ pub async fn rebuild_vm(
             "a snapshot restore is still running for this Virtual Machine",
         )
         .into());
+    }
+    // The old disk is freed at the end, and a snapshot keeps it alive.
+    let has_snapshots: bool =
+        sqlx::query_scalar("select exists (select 1 from snapshots where vm_id = $1)")
+            .bind(vm)
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_snapshots {
+        return Err(Error::Conflict("delete the VM's snapshots before a rebuild").into());
     }
     let (to_build, serial) = nephos_store::image_builds::latest_build_for(&mut *tx, from_build)
         .await?

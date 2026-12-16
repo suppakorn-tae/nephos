@@ -123,6 +123,10 @@ pub(crate) fn user_message(e: &Error) -> (String, Option<String>) {
         Error::SnapshotRestore(_) | Error::SnapshotRestoreCleanup(_) | Error::Device(_) => {
             (e.to_string(), None)
         }
+        Error::RebuildSnapshots => (
+            e.to_string(),
+            Some("delete the snapshots, then rebuild again".to_owned()),
+        ),
         Error::RebuildState(_) => (
             e.to_string(),
             Some("ask an administrator to check the virtual machine's disks".to_owned()),

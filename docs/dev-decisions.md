@@ -1130,7 +1130,7 @@ issue and how they were closed (fail-closed):
   `starting`. `rebuild_step` holds the step that is due. It is written before the Proxmox call
   the step guards, and moves to the next step only after the step finished. Each step reads the
   live config first, so a repeat finds its work done and moves on. One step runs per reconcile.
-- **Nothing changes before the template is known.** The first call (no `rebuild_step`) checks the
+- **Nothing changes before the VM and its template are checked.** The first call (no `rebuild_step`) fails if the VM has snapshots (they keep the old disk alive, so the cleanup could not free it; the API refuses the request too, with `409`), then checks the
   template (host cache, else NAS, and the VM must exist in Proxmox) and that its boot disk is not
   larger than `boot_disk_gib`. If not, the VM fails with a reason and the guest is still running
   and unchanged. The same helper as the create clone picks the template
@@ -1145,8 +1145,7 @@ issue and how they were closed (fail-closed):
   refuses when the volume is also used by another key (boot disk, data volume), when it is not a
   disk of this VMID (`<storage>:vm-<vmid>-disk-<n>`), when the VM is locked, or when a task runs.
   No `unusedN` entry for the volume means done. Data volumes (other VMIDs) and other `unusedN`
-  entries are never touched. A volume that is also held by a snapshot is freed by Proxmox only
-  when nothing references it; Proxmox then fails the task and the VM goes to `error`.
+  entries are never touched.
 - **A rebuild step never goes through the create cleanup.** An error in a rebuild step returns
   `Failed` (phase `error`, reason, hint) straight from the gate: the create failure cleanup would
   release the address of a live VM. A lock (snapshot, backup, clone) or a 5xx waits instead of

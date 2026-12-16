@@ -35,6 +35,8 @@ use pve_client::{
 
 #[path = "contract/adoption_cases.rs"]
 mod adoption_cases;
+#[path = "contract/rebuild_cases.rs"]
+mod rebuild_cases;
 #[path = "contract/volume_cases.rs"]
 mod volume_cases;
 
@@ -69,6 +71,11 @@ const WAIT: Duration = Duration::from_secs(300);
 #[tokio::test]
 async fn volume_survives_reattach() {
     volume_cases::run().await;
+}
+
+#[tokio::test]
+async fn rebuild_swaps_the_boot_disk_and_frees_only_the_old_one() {
+    rebuild_cases::run().await;
 }
 
 #[tokio::test]

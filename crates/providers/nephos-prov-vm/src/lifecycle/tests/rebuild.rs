@@ -335,6 +335,24 @@ async fn a_missing_template_fails_before_anything_changes() {
 }
 
 #[tokio::test]
+async fn a_vm_with_snapshots_fails_before_anything_changes() {
+    let Some(mut env) = env("running", 3).await else {
+        return;
+    };
+    env.pve.add_snapshot("before-upgrade");
+    let run = env.run().await;
+    let Some(Outcome::Failed(error)) = run.stopped else {
+        panic!("expected a failure: {:?}", run.stopped);
+    };
+    assert_eq!(error.reason, "delete the VM's snapshots before a rebuild");
+    assert!(run.steps.is_empty());
+    assert!(env.pve.writes().is_empty(), "nothing was changed");
+    assert_eq!(env.pve.power(), "running");
+    let (build, _, old, step) = env.rebuild_columns().await;
+    assert_eq!((build, old, step), (Some(env.build), None, None));
+}
+
+#[tokio::test]
 async fn a_template_disk_larger_than_the_boot_disk_fails_before_anything_changes() {
     let Some(mut env) = env("running", 30).await else {
         return;

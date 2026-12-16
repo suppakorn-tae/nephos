@@ -154,4 +154,8 @@ pub enum Error {
     /// cannot go on without risking the wrong disk.
     #[error("the rebuild cannot continue: {0}")]
     RebuildState(&'static str),
+    /// The VM has snapshots, which keep the old OS disk alive: a rebuild
+    /// would swap the disk and then fail to free it.
+    #[error("delete the VM's snapshots before a rebuild")]
+    RebuildSnapshots,
 }
