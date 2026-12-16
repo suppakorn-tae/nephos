@@ -72,6 +72,18 @@ async fn releases_and_run_progress() {
     .unwrap()
     .unwrap();
     assert_eq!(finished.finished_at, Some(now));
+    // A finished run is never changed: no row changes and it stays finished.
+    assert!(
+        update_run(pool, run.id, "running", &steps, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let kept = get_run(pool, run.id).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.state.as_str(), kept.finished_at),
+        ("failed", Some(now))
+    );
     assert_eq!(
         get_run(pool, run.id).await.unwrap().unwrap().state,
         "failed"

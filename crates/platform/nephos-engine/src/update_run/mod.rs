@@ -13,7 +13,7 @@ mod tests;
 
 use std::path::PathBuf;
 
-use nephos_store::updates::{UpdateRun, create_run, get_release, update_run};
+use nephos_store::updates::{UpdateRun, create_run, get_release, get_run, update_run};
 use serde_json::{Map, Value, json};
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use time::OffsetDateTime;
@@ -125,7 +125,8 @@ pub enum Error {
 /// Start a run for a verified release and drive it through pre-flight and the
 /// backup. Only one unfinished run may exist. Returns the run as stored: still
 /// in `preflight` with every step passed, or `failed` with the reason in
-/// `steps.error`. Nothing is changed on a failure.
+/// `steps.error`. Nothing is changed on a failure. If an administrator stops the
+/// run meanwhile, the work ends and the stopped run is returned, not an error.
 pub async fn start(
     pool: &PgPool,
     config: &Config,
@@ -152,6 +153,10 @@ pub async fn start(
             }
         }
         last = write(pool, last.id, STATE_PREFLIGHT, &steps, None).await?;
+        if last.finished_at.is_some() {
+            // Stopped while this step ran: keep the stopped run, do no more work.
+            return Ok(last);
+        }
     }
     Ok(last)
 }
@@ -249,7 +254,10 @@ async fn write(
     steps: &Value,
     finished_at: Option<OffsetDateTime>,
 ) -> Result<UpdateRun, Error> {
-    update_run(pool, id, state, steps, finished_at)
-        .await?
-        .ok_or(Error::Missing(id))
+    match update_run(pool, id, state, steps, finished_at).await? {
+        Some(run) => Ok(run),
+        // No row changed: the run is gone, or already finished (stopped by an
+        // administrator), and a finished run is never changed. Return it as stored.
+        None => get_run(pool, id).await?.ok_or(Error::Missing(id)),
+    }
 }

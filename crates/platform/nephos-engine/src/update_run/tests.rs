@@ -257,3 +257,31 @@ async fn stop_finishes_an_unfinished_run_once() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn stop_during_the_backup_is_not_overwritten() {
+    let slow = "touch \"$(dirname \"$0\")/started\"\nsleep 1\nprintf PGDMPdata > \"$3\"";
+    let f = fixture(slow).await;
+    host(f.db.pool(), "node-1", Some(OffsetDateTime::now_utc())).await;
+    let (pool, config, user) = (f.db.pool().clone(), f.config.clone(), f.user);
+    let starting = tokio::spawn(async move { start(&pool, &config, "1.1.0", user).await });
+    let marker = f.dir.path().join("bin/started");
+    while !marker.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM update_runs")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    stop(f.db.pool(), id).await.unwrap();
+    let run = starting.await.unwrap().unwrap();
+    assert_eq!((run.id, run.state.as_str()), (id, STATE_STOPPED));
+    assert!(run.finished_at.is_some());
+    assert_eq!(run.steps["error"], "stopped by an administrator");
+    let stored = nephos_store::updates::get_run(f.db.pool(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, STATE_STOPPED);
+    assert_eq!(stored.finished_at, run.finished_at);
+}
