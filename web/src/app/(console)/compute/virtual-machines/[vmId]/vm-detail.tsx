@@ -37,6 +37,7 @@ import { Volumes } from '../../../storage/block-volumes/volumes';
 import { SnapshotsSection } from '../../../storage/snapshots/snapshots-section';
 import { MakePublic } from './make-public';
 import { TailscaleButton } from './tailscale';
+import { RebuildAction } from './rebuild-action';
 import { ResizePanel } from './resize-panel';
 import { VmAddons } from './vm-addons';
 import { VmMetricsPanel } from './vm-metrics-panel';
@@ -235,6 +236,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
               >
                 Resize
               </Button>
+              <RebuildAction vm={vm} projectId={projectId} busy={!actionable} onRebuilt={resized} />
               {project && vm.project_id === project.id ? <TailscaleButton key={`${project.id}:${vm.id}`} projectId={project.id} targetId={vm.id} target="machine" disabled={!actionable || vm.id !== vmId} /> : null}
               {project && vm.project_id === project.id ? (
                 <MakePublic
