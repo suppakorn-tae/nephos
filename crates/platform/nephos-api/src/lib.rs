@@ -8,6 +8,7 @@ pub mod address_map;
 pub mod admin_hosts;
 pub mod admin_overview;
 pub mod admin_settings;
+pub mod admin_updates;
 pub mod adoptions;
 pub mod agent_config;
 pub mod agents;
@@ -40,8 +41,7 @@ mod effective_members_tests;
 
 use std::sync::Arc;
 
-use axum::Router;
-use axum::routing::get;
+use axum::{Router, routing::get};
 use nephos_store::Database;
 use nephos_store::events::EventBus;
 use nephos_store::secrets::SecretStore;
@@ -137,7 +137,6 @@ impl AppState {
                 })
             })
             .unwrap_or_default();
-        // An empty value counts as unset (the repo-wide convention).
         let cloudflare_api_base = std::env::var("NEPHOS_CLOUDFLARE_API_BASE")
             .ok()
             .filter(|value| !value.is_empty());
@@ -377,6 +376,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_hosts::router(state.clone()))
         .merge(admin_overview::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
+        .merge(admin_updates::router(state.clone()))
         .merge(backup_job::router(state.clone()))
         .merge(devices::router(state.clone()))
         .merge(drift::router(state.clone()))

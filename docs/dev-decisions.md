@@ -1033,3 +1033,18 @@ fail-closed:
   ends as `no result within 15 minutes`, and `retry_panel` sends the request again.
 - A `passed` or `failed` panel step in any state other than the one it was written for is
   never driven again.
+
+## Admin updates API (#701)
+
+- Routes live under `/api/admin/updates`, not `/api/v1/admin/updates` as the issue text says:
+  every other route in the contract is `/api/...` and there is no `/api/v1` prefix. #702 reads
+  the generated client, so it follows whichever paths the contract has.
+- The overview's `panel_version` is `env!("CARGO_PKG_VERSION")` of `nephos-api`. Every crate
+  shares the workspace version, so it equals `update_run::Config::current_version`.
+- `POST .../runs` builds `update_run::Config::from_env` with `NEPHOS_DATABASE_URL` (empty when
+  unset: the backup step then fails closed and the run ends `failed`, still `201`). A bad
+  `NEPHOS_*_DIR` is a `500`, logged.
+- `stop` ends the run in state `stopped` with `finished_at` set. A stopped run cannot be
+  retried or skipped (`409`), and a new run may start.
+- A failed audit write is logged and does not fail a change that already happened.
+- Errors from the release feed are `502` with a fixed message; the detail is in the panel log.

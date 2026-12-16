@@ -156,6 +156,31 @@ pub async fn start(
     Ok(last)
 }
 
+/// Finish an unfinished run at an administrator's request: no host is offered
+/// the agent release any more and the run ends in [`STATE_STOPPED`]. A run that
+/// is already finished is refused with [`Error::WrongState`].
+pub async fn stop(pool: &PgPool, id: Uuid) -> Result<UpdateRun, Error> {
+    agents::locked(pool, async {
+        let run = nephos_store::updates::get_run(pool, id)
+            .await?
+            .ok_or(Error::Missing(id))?;
+        if run.finished_at.is_some() {
+            return Err(Error::WrongState {
+                id,
+                state: run.state,
+            });
+        }
+        let mut steps = run.steps;
+        if let Some(map) = steps.as_object_mut() {
+            map.remove("agent_host_id");
+            map.insert("error".to_owned(), json!("stopped by an administrator"));
+        }
+        let now = Some(OffsetDateTime::now_utc());
+        write(pool, id, STATE_STOPPED, &steps, now).await
+    })
+    .await
+}
+
 /// What a step reports: a message and optional extra fields.
 #[derive(Debug, Clone)]
 pub(crate) struct Detail {

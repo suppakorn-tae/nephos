@@ -230,3 +230,30 @@ async fn one_unfinished_run_and_verified_target_only() {
         .unwrap_err();
     assert!(matches!(error, Error::InProgress(id) if id == run.id));
 }
+
+#[tokio::test]
+async fn stop_finishes_an_unfinished_run_once() {
+    let f = fixture(GOOD_DUMP).await;
+    host(f.db.pool(), "node-1", Some(OffsetDateTime::now_utc())).await;
+    let run = start(f.db.pool(), &f.config, "1.1.0", f.user)
+        .await
+        .unwrap();
+    let mut steps = run.steps.clone();
+    steps["agent_host_id"] = serde_json::json!(Uuid::now_v7());
+    write(f.db.pool(), run.id, STATE_AGENTS, &steps, None)
+        .await
+        .unwrap();
+    let stopped = stop(f.db.pool(), run.id).await.unwrap();
+    assert_eq!(stopped.state, STATE_STOPPED);
+    assert!(stopped.finished_at.is_some());
+    assert_eq!(stopped.steps["error"], "stopped by an administrator");
+    assert!(stopped.steps.get("agent_host_id").is_none());
+    let again = stop(f.db.pool(), run.id).await.unwrap_err();
+    assert!(matches!(again, Error::WrongState { id, .. } if id == run.id));
+    let missing = stop(f.db.pool(), Uuid::now_v7()).await.unwrap_err();
+    assert!(matches!(missing, Error::Missing(_)));
+    // The run is finished, so a new one may start.
+    start(f.db.pool(), &f.config, "1.1.0", f.user)
+        .await
+        .unwrap();
+}
