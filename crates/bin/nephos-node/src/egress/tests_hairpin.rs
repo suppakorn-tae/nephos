@@ -119,6 +119,52 @@ fn every_pair_gets_hairpin_rules_for_every_vpc() {
     )));
 }
 
+/// #946: on a node that does not own the VIP, a guest's reply to the
+/// pseudo-public address arrives on the PVE guest-firewall bridge of the node
+/// that hosts the guest, and that bridge is not a hairpin source. The reply is
+/// a reply to a flow this node already tracks, so the foreign-interface guard
+/// lives after conntrack (the `zone` chain runs before it) and accepts the
+/// pair's reply direction before dropping foreign traffic to the public
+/// address. Anything that is not that reply still fails closed.
+#[test]
+fn the_hairpin_reply_is_carried_on_a_node_that_does_not_own_the_vip() {
+    let text = render(&rules(), LINKS);
+    let guard: Vec<&str> = chain(&text, "foreign_guard");
+    // The guard runs after conntrack, so `ct state` and `ct direction` are set.
+    assert_eq!(
+        guard.first().copied(),
+        Some("type filter hook prerouting priority filter;")
+    );
+    // The foreign drop no longer lives in the `zone` chain (it ran before
+    // conntrack, so it could not tell a reply from foreign traffic).
+    assert!(
+        chain(&text, "zone")
+            .iter()
+            .all(|line| !line.contains("iifname != {"))
+    );
+    for (public, private) in [
+        ("10.10.40.101", "172.16.4.10"),
+        ("10.10.40.102", "172.16.5.10"),
+    ] {
+        let accept = format!(
+            "ip saddr {private} ip daddr {public} ct state established,related ct direction reply counter accept"
+        );
+        let drop_prefix = format!("ip daddr {public} iifname != {{ ");
+        let accept_at = guard
+            .iter()
+            .position(|line| *line == accept)
+            .unwrap_or_else(|| panic!("{accept}"));
+        let drop_at = guard
+            .iter()
+            .position(|line| line.starts_with(&drop_prefix))
+            .unwrap_or_else(|| panic!("{drop_prefix}"));
+        // The reply accept must precede the drop and be scoped to this pair.
+        assert!(accept_at < drop_at, "{accept} must precede the drop");
+    }
+    // Hook + one accept + one drop per pair: no extra accepts weaken the guard.
+    assert_eq!(guard.len(), 5);
+}
+
 #[test]
 fn hairpin_input_guard_drops_untranslated_traffic_from_every_vpc() {
     let text = render(&rules(), LINKS);

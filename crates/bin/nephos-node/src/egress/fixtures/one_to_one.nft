@@ -2,12 +2,16 @@ destroy table inet nephos
 table inet nephos {
     chain zone {
         type filter hook prerouting priority -300;
-        ip daddr 10.10.40.101 iifname != { "labv", "vmbr0.40", "vrfbr_labz" } counter drop
         iifname "vmbr0.40" ip daddr 10.10.40.101 fib daddr . iif type != local counter drop
         iifname "vmbr0.40" ip daddr 10.10.40.101 ct zone set 4000
         iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 meta mark set meta mark | 0x80000000
         iifname { "labv", "vrfbr_labz" } ip saddr 172.16.4.10 fib daddr . mark oifname "vmbr0.40" ct zone set 4000
         iifname { "labv", "vrfbr_labz" } ip daddr 10.10.40.101 meta mark set meta mark | 0x40000000 ct zone set 4000
+    }
+    chain foreign_guard {
+        type filter hook prerouting priority filter;
+        ip saddr 172.16.4.10 ip daddr 10.10.40.101 ct state established,related ct direction reply counter accept
+        ip daddr 10.10.40.101 iifname != { "labv", "vmbr0.40", "vrfbr_labz" } counter drop
     }
     chain pre {
         type nat hook prerouting priority -100;
