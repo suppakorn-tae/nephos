@@ -1,20 +1,31 @@
 //! Associates pair specifications with one VRRP instance and validates shared topology.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 use nephos_proto::{DesiredHostConfig, KeepalivedInstance, NatRule, OneToOneNat};
 use serde::{Deserialize, Serialize};
 
 use crate::dataplane::DataPlaneError;
-use crate::egress::pairs::{PairError, PoolRouting, invalid, resolve_each, safe_name};
+use crate::egress::pairs::{PairError, PoolRouting, invalid, resolve_all, safe_name};
 use crate::host::Host;
 
-use super::{FIRST_TABLE, Inventory, PairPolicy, Pool, kernel, runtime::Journal};
+use super::{FIRST_TABLE, Inventory, PairPolicy, Pool, ReplyRoute, kernel, runtime::Journal};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::keepalived) struct Target {
     pub instance: String,
     pub rule: OneToOneNat,
+    /// The other VPCs that may hairpin to this pair: the subnets and VRF device
+    /// of every subnet SNAT rule outside the guest's VPC (#947).
+    #[serde(default)]
+    pub sources: Vec<HairpinSource>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(in crate::keepalived) struct HairpinSource {
+    pub subnet: Ipv4Addr,
+    pub vrf: String,
 }
 
 /// Associate a VIP with a unique instance before letting notifications act on it.
@@ -129,9 +140,30 @@ fn target(
     }) {
         return Err(invalid(&rule, "VPC topology omits a configured subnet"));
     }
+    // A source needs a safe VRF name and must not be one of the guest's own
+    // subnets (those fall through the return table already). One without
+    // either never gets a reply rule, so its hairpin stays closed.
+    let sources: BTreeSet<_> = config
+        .nat_rules
+        .iter()
+        .filter_map(|entry| match entry {
+            NatRule::EgressSnat(snat)
+                if snat.vpc_id != rule.vpc_id
+                    && safe_name(&snat.vrf_device)
+                    && !routing.vpc_subnets.contains(&snat.subnet) =>
+            {
+                Some(HairpinSource {
+                    subnet: snat.subnet,
+                    vrf: snat.vrf_device.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
     Ok(Target {
         instance: instance.name.clone(),
         rule,
+        sources: sources.into_iter().collect(),
     })
 }
 
@@ -143,20 +175,27 @@ pub(super) fn wanted(
 ) -> Result<(Vec<PairPolicy>, Vec<DataPlaneError>), PairError> {
     let mut rules = Vec::new();
     let mut owners = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     for target in &journal.targets {
         let rule = &target.rule;
         if instance.is_none_or(|name| name == target.instance)
             && live.holds(&rule.public_interface, rule.public_address)
         {
             owners.insert(rule.ip_id, target.instance.clone());
+            sources.insert(rule.ip_id, &target.sources);
             rules.push(NatRule::OneToOne(rule.clone()));
         }
     }
-    let resolved = resolve_each(&rules, host)?;
+    let resolved = resolve_all(&rules, host)?;
+    let source_bridges = resolved.vrf_bridges;
+    let resolved = resolved.pairs;
     let mut blocked = live.blocked_tables(&journal.installed);
     // The topology lookup can race creation of a VRF after the initial dump.
+    // The same read names the source VRFs the hairpin replies are routed into.
+    let mut vrfs = BTreeMap::new();
     if !resolved.is_empty() {
-        blocked.extend(kernel::vrf_tables(host)?);
+        vrfs = kernel::reply::vrf_table_map(host)?;
+        blocked.extend(vrfs.values().copied());
     }
     let mut used = blocked.clone();
     let mut pools = BTreeMap::new();
@@ -181,6 +220,34 @@ pub(super) fn wanted(
                 .copied()
                 .or_else(|| (FIRST_TABLE..=u32::MAX).find(|table| !used.contains(table)))
                 .ok_or_else(|| invalid(rule, "no free pair return routing table"))?;
+            let reply: Vec<_> = sources
+                .remove(&rule.ip_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|source| {
+                    // A source VPC without a VRF on this host, or one that
+                    // shares the guest's table, gets no rule: its hairpin
+                    // reply stays unrouted (fail closed).
+                    let table = *vrfs.get(&source.vrf)?;
+                    (table != pair.table).then_some((source, table))
+                })
+                .collect();
+            let reply_bridges = reply
+                .iter()
+                .flat_map(|(source, _)| source_bridges.get(&source.vrf).into_iter().flatten())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let reply = reply
+                .into_iter()
+                .map(|(source, table)| ReplyRoute {
+                    subnet: source.subnet,
+                    table,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             pair.pool_subnets(&PoolRouting {
                 network: routing.pool_subnet.addr(),
                 prefix: routing.pool_subnet.prefix_len(),
@@ -200,6 +267,8 @@ pub(super) fn wanted(
                 vrf_table: pair.table,
                 return_table,
                 pool,
+                reply,
+                reply_bridges,
             })
         });
         match result {

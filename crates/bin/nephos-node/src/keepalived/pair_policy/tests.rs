@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 mod hairpin;
+mod hairpin_reply;
 mod regressions;
 mod subnet;
 
@@ -23,7 +24,8 @@ const LINKS: &str = r#"[
     {"ifname":"vrfvx_labz","master":"vrfbr_labz","linkinfo":{"info_kind":"vxlan","info_data":{"id":4000}}},
     {"ifname":"vrfbr_labz","master":"vrf_labz","linkinfo":{"info_kind":"bridge"}},
     {"ifname":"vrf_labz","linkinfo":{"info_kind":"vrf","info_data":{"table":1001}}},
-    {"ifname":"vrf_other","linkinfo":{"info_kind":"vrf","info_data":{"table":10400}}}
+    {"ifname":"vrf_other","linkinfo":{"info_kind":"vrf","info_data":{"table":10400}}},
+    {"ifname":"layv","master":"vrf_other","linkinfo":{"info_kind":"bridge"}}
 ]"#;
 
 #[derive(Default)]
@@ -336,7 +338,7 @@ fn rule(args: &[&str]) -> Value {
             protocol,
         ] => json!({"priority":800,"src":"all","iif":dev,"dst":guest.trim_end_matches("/32"),
                 "table":table,"flow_to":realm,"suppress_prefixlen":0,"protocol":protocol}),
-        _ => panic!("unexpected rule {args:?}"),
+        _ => hairpin_reply::rule(args),
     }
 }
 

@@ -97,9 +97,19 @@ impl Hairpin {
 
     /// First prerouting pass (the VPC bridge is the input interface): mark the
     /// flow and put it in the target's conntrack zone.
+    ///
+    /// The pair's own guest is excluded: its packets to the public address are
+    /// replies, not new flows. Only the node that owns the VIP tracks them in
+    /// the target's zone (the guest line in `nft.rs` puts them there when the
+    /// route to the pool is the return table); on the node that hosts the guest
+    /// they belong to the zone-0 entry the forwarded request created. Zoning
+    /// them there too left a loose-pickup ACK or data segment as a new entry
+    /// that `pre` DNAT'd back to the guest, while the SYN-ACK and FIN, invalid
+    /// as first packets, slipped through (#947, lab run 49749651936).
     pub fn zone(&self, pair: &Pair<'_>) -> String {
         let OneToOneNat {
             public_address,
+            private_address,
             vrf_id,
             ..
         } = pair.rule;
@@ -107,7 +117,7 @@ impl Hairpin {
             .map(|vpc| {
                 let bridges = names(vpc.bridges.iter().map(String::as_str));
                 format!(
-                    "        iifname {bridges} ip daddr {public_address} meta mark set meta mark | {HAIRPIN_MARK} ct zone set {vrf_id}\n"
+                    "        iifname {bridges} ip saddr != {private_address} ip daddr {public_address} meta mark set meta mark | {HAIRPIN_MARK} ct zone set {vrf_id}\n"
                 )
             })
             .collect()
