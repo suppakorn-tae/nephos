@@ -163,11 +163,14 @@ impl<'a> Runtime<'a> {
             .installed
             .iter()
             .filter(|policy| {
+                // A policy retires when its pair leaves the desired config,
+                // not when this node stops holding the VIP. The return policy
+                // stays on the backup; install() closes the ingress paths
+                // there, so a VIP handover must not withdraw the return rule.
                 !allowed.iter().any(|target| {
                     target.instance == policy.instance
                         && target.rule.public_address == policy.vip
                         && target.rule.private_address == policy.guest
-                        && live.holds(&target.rule.public_interface, policy.vip)
                 })
             })
             .cloned()
