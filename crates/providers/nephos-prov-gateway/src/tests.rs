@@ -24,6 +24,7 @@ mod create;
 mod deletion;
 mod follow;
 mod lifecycle;
+mod power;
 mod rebuild;
 mod sizing;
 mod stale;
@@ -71,6 +72,9 @@ enum Call {
     /// `start_lxc`, `stop_lxc`, `delete_lxc`: whether a task starts.
     Start(bool),
     Stop(bool),
+    /// A start or stop preflight finds the container on this other node: the
+    /// pinned client refuses before any POST.
+    PowerMoved(&'static str),
     StopPreflightError(u16),
     Destroy(bool),
     DestroyVmid(u32),
@@ -93,6 +97,8 @@ struct FakePve {
     created: Mutex<Vec<LxcCreate>>,
     /// The legs of every `set_lxc_nets` call.
     nets: Mutex<Vec<Vec<LxcNet>>>,
+    /// Every pinned power request that passed the node check: action, VMID, node.
+    power: Mutex<Vec<(&'static str, u32, String)>>,
 }
 
 impl FakePve {
@@ -353,10 +359,19 @@ impl GatewayPve for FakePve {
         })))
     }
 
-    async fn prepare_lxc_start(
+    async fn prepare_lxc_start_on(
         &self,
-        _vmid: u32,
+        vmid: u32,
+        node: &str,
     ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'_>>> {
+        let mut calls = self.calls.lock().unwrap();
+        if let Some(Call::PowerMoved(found)) = calls.front() {
+            let error = power::wrong_node(vmid, node, found);
+            calls.pop_front();
+            return Err(error);
+        }
+        drop(calls);
+        self.note_power("start", vmid, node);
         Ok(Some(Box::pin(async move {
             match self.next_call() {
                 Call::Start(true) => Ok(ct_upid("vzstart")),
@@ -365,13 +380,19 @@ impl GatewayPve for FakePve {
         })))
     }
 
-    async fn prepare_lxc_stop(
+    async fn prepare_lxc_stop_on(
         &self,
-        _vmid: u32,
+        vmid: u32,
+        node: &str,
     ) -> pve_client::Result<Option<pve_client::PreparedLxcTask<'_>>> {
-        match self.next_call() {
+        let call = self.next_call();
+        if matches!(call, Call::Stop(_)) {
+            self.note_power("stop", vmid, node);
+        }
+        match call {
             Call::Stop(true) => Ok(Some(Box::pin(async { Ok(ct_upid("vzstop")) }))),
             Call::Stop(false) => Ok(None),
+            Call::PowerMoved(found) => Err(power::wrong_node(vmid, node, found)),
             Call::StopPreflightError(status) => Err(pve_client::Error::Api {
                 status,
                 message: "stop status read failed".into(),
@@ -519,6 +540,7 @@ impl Fixture {
                 calls: Mutex::new(calls.into_iter().collect()),
                 created: Mutex::new(Vec::new()),
                 nets: Mutex::new(Vec::new()),
+                power: Mutex::new(Vec::new()),
             }),
             id,
             _test: test,

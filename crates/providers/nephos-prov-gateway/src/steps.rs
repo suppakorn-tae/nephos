@@ -14,7 +14,9 @@ use sqlx::types::ipnet::{IpNet, Ipv4Net};
 use uuid::Uuid;
 
 use crate::provider::database_error;
-use crate::task::{preflight_failed, run_task, submission_wait};
+use crate::task::{
+    power_preflight_failed, preflight_failed, run_task, submission_wait, wrong_node_wait,
+};
 use crate::{CORES, GatewayCtx, GatewaySpec, GatewayStatus, ROOTFS_GIB};
 use crate::{creation, follow, quarantine, stale, teardown};
 
@@ -151,9 +153,9 @@ pub(crate) async fn provision(
         return outcome;
     }
     if has_subnets && state.power() != PowerState::Running {
-        let start = match ctx.pve.prepare_lxc_start(vmid).await {
+        let start = match ctx.pve.prepare_lxc_start_on(vmid, node).await {
             Ok(start) => start,
-            Err(error) => return preflight_failed("start the gateway container", error),
+            Err(error) => return power_preflight_failed("start", error),
         };
         if let Err(outcome) = ensure_wanted(&ctx.pool, id).await {
             return outcome;
@@ -183,7 +185,7 @@ pub(crate) async fn provision(
         if !has_subnets
             && state.power() != PowerState::Stopped
             && let Err(outcome) =
-                follow::stop_without_subnets(ctx, &mut r.status, vmid, deadline).await
+                follow::stop_without_subnets(ctx, &mut r.status, vmid, node, deadline).await
         {
             return outcome;
         }
@@ -239,10 +241,7 @@ async fn container_size(pool: &PgPool, id: Uuid) -> nephos_store::Result<Size> {
 async fn require_selected_node(ctx: &GatewayCtx, vmid: u32, node: &str) -> Result<(), Outcome> {
     match ctx.pve.find_lxc(vmid).await {
         Ok(Some(lxc)) if lxc.node == node => Ok(()),
-        Ok(_) => Err(Outcome::Wait(
-            "waiting for the gateway container on the selected host".into(),
-            Duration::from_secs(5),
-        )),
+        Ok(_) => Err(wrong_node_wait()),
         Err(error) => Err(preflight_failed(
             "confirm the gateway container location",
             error,

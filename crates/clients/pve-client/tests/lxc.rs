@@ -253,6 +253,61 @@ async fn shutdown_on_sends_post_once() {
 }
 
 #[tokio::test]
+async fn prepared_power_on_posts_to_the_expected_node_after_a_later_move() {
+    let f = Fake::start().await;
+    let path = "/nodes/node-1/lxc/10100/status/start";
+    f.lxc(10_100, TAG, false)
+        .pool_of("lxc", &[10_100])
+        .on("POST", path, json!(UPID));
+    let c = f.client();
+
+    let start = c
+        .prepare_lxc_start_on(10_100, "node-1")
+        .await
+        .unwrap()
+        .unwrap();
+    // The container moves after the lookup: the POST still names the expected
+    // node, so it can never reach the guest's new node.
+    f.on(
+        "GET",
+        "/pools/nephos",
+        json!({"members": [{"type": "lxc", "vmid": 10_100, "node": "node-2"}]}),
+    );
+    assert_eq!(start.await.unwrap().as_str(), UPID);
+    let mutations = f.mutations();
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(mutations[0].path, path);
+}
+
+#[tokio::test]
+async fn prepared_power_on_refuses_wrong_node_and_skips_settled_state() {
+    let f = Fake::start().await;
+    f.lxc(10_100, TAG, true).pool_of("lxc", &[10_100]);
+    let c = f.client();
+
+    for err in [
+        c.prepare_lxc_start_on(10_100, "node-2")
+            .await
+            .err()
+            .unwrap(),
+        c.prepare_lxc_stop_on(10_100, "node-2").await.err().unwrap(),
+    ] {
+        assert!(matches!(
+            err,
+            Error::WrongNode { vmid: 10_100, ref expected, ref found }
+                if expected == "node-2" && found == "node-1"
+        ));
+    }
+    assert!(
+        c.prepare_lxc_start_on(10_100, "node-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
 async fn a_container_without_the_tag_is_refused() {
     let f = Fake::start().await;
     f.lxc(10_101, Some("web"), true).pool_of("lxc", &[10_101]);

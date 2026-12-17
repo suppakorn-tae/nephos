@@ -34,9 +34,20 @@ pub trait GatewayPve: Send + Sync {
         fresh: bool,
     ) -> Result<Option<PreparedLxcTask<'a>>>;
 
-    async fn prepare_lxc_start(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>>;
+    /// Prepares a start pinned to `node`: refuses with `WrongNode` (no POST)
+    /// when the container is elsewhere, and posts to `node` only.
+    async fn prepare_lxc_start_on(
+        &self,
+        vmid: u32,
+        node: &str,
+    ) -> Result<Option<PreparedLxcTask<'_>>>;
 
-    async fn prepare_lxc_stop(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>>;
+    /// Like [`Self::prepare_lxc_start_on`], for a stop.
+    async fn prepare_lxc_stop_on(
+        &self,
+        vmid: u32,
+        node: &str,
+    ) -> Result<Option<PreparedLxcTask<'_>>>;
 
     async fn prepare_lxc_delete(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>>;
 
@@ -96,12 +107,20 @@ impl GatewayPve for PveClient {
         }
     }
 
-    async fn prepare_lxc_start(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
-        PveClient::prepare_lxc_start(self, vmid).await
+    async fn prepare_lxc_start_on(
+        &self,
+        vmid: u32,
+        node: &str,
+    ) -> Result<Option<PreparedLxcTask<'_>>> {
+        PveClient::prepare_lxc_start_on(self, vmid, node).await
     }
 
-    async fn prepare_lxc_stop(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
-        PveClient::prepare_lxc_stop(self, vmid).await
+    async fn prepare_lxc_stop_on(
+        &self,
+        vmid: u32,
+        node: &str,
+    ) -> Result<Option<PreparedLxcTask<'_>>> {
+        PveClient::prepare_lxc_stop_on(self, vmid, node).await
     }
 
     async fn prepare_lxc_delete(&self, vmid: u32) -> Result<Option<PreparedLxcTask<'_>>> {
