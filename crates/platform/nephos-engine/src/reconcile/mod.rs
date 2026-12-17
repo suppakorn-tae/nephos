@@ -62,6 +62,7 @@ mod delete;
 mod error;
 mod finalize;
 mod image_import;
+mod import_wait;
 use self::error::{Error, Result};
 mod run;
 mod sql;

@@ -1317,3 +1317,32 @@ Tae, 2026-12-17):
 - **No worker, cleanup pending.** A server without an import worker cannot finish the cleanup of a
   test clone or a pinned transfer. The job logs a WARN with the build id and rechecks at the
   30 min cap, without counting attempts, until an operator or a worker clears it.
+
+## Image imports that wait for more than six hours are flagged (#1006)
+
+Follow-up to the import retry budget above: waits are outside the 10-failure budget, so a Proxmox
+task or copy that never ends, or a cleanup that never finishes, used to poll forever with only a
+rate-limited INFO line.
+
+- **An age cap that only flags.** When an import job has waited continuously for more than
+  **6 hours**, `jobs.last_error` becomes `waiting for <reason> since <UTC time>` and the engine logs
+  a WARN with `build_id`, `job_id` and the reason, about once an hour. The job is never settled as
+  failed by this: a long copy may be real, and the 10-failure budget still decides real failures.
+- **Reasons.** `copy`: "the image copy to finish"; `cleanup`: "the test clone cleanup to finish";
+  a locked VM: "a locked Proxmox VM to be released"; a running task: "the Proxmox download task to
+  finish"; no import worker installed: "cleanup of a test clone or transfer (no import worker)".
+  `Outcome::Waiting` in `nephos-prov-image` now carries this text (a small change outside the
+  engine, the reason lived only in a debug log).
+- **Streak tracking needs a column.** Migration `0047_jobs_wait_streak.sql` adds nullable
+  `jobs.wait_since` (when the current streak began) and `jobs.wait_warned_at` (the last long-wait
+  WARN). No existing column can hold it: `created_at` cannot restart after a failure, and
+  `last_error` is cleared on every wait. A wait keeps `wait_since` (a changed reason does not reset
+  it); a failed attempt clears both columns; a success deletes the job. Only image-import jobs use
+  them.
+- **Read-only recheck keeps the streak.** A read-only cluster still uses the plain `put_back`
+  (the same recheck as before): it clears `last_error` for that cycle and leaves `wait_since`, so
+  the flag returns on the next wait. An expired lease reaped after a crash is not counted as a
+  failure for the streak either.
+- **Where to look.** `select last_error, wait_since from jobs where job_type = 'image_import' and
+  last_error like 'waiting for%'`. An operator who sees a stuck import should check the Proxmox
+  task or the test clone named in the reason; clearing it lets the next poll finish.
