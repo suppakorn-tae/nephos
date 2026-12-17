@@ -44,6 +44,18 @@ it('lists opted-in candidates, starts a copy and keeps confirmation disabled whi
   await waitFor(() => expect(fetch.mock.calls.some(([r]) => r.url.endsWith('/adoption/rollback'))).toBe(true));
 });
 
+it('hides the new-address warning until a subnet is picked, then shows the CIDR', async () => {
+  vi.stubGlobal('fetch', api());
+  const user = userEvent.setup(); render(<Adoptions />);
+  await screen.findByRole('button', { name: /Original Virtual Machine$/ });
+  await choose(user, 'Project', /Project/);
+  expect(screen.queryByRole('note')).toBeNull();
+  await choose(user, 'Subnet', /Subnet/);
+  const note = screen.getByRole('note');
+  expect(note.textContent).toContain('new IP from 10.10.40.0/24');
+  expect(note.textContent).toContain('DNS, firewall rules');
+});
+
 it('requires a dialog warning before confirming the ready copy', async () => {
   const fetch = api('succeeded'); vi.stubGlobal('fetch', fetch);
   const user = userEvent.setup(); render(<Adoptions />);
@@ -54,6 +66,7 @@ it('requires a dialog warning before confirming the ready copy', async () => {
   const dialog = screen.getByRole('alertdialog');
   expect(within(dialog).getByText(/stopped and deleted/)).toBeTruthy();
   expect(within(dialog).getByText(/Nephos pool/)).toBeTruthy();
+  expect(within(dialog).getByText(/new IP from 10\.10\.40\.0\/24/)).toBeTruthy();
   await user.click(within(dialog).getByRole('button', { name: 'Stop and delete original' }));
   await waitFor(() => expect(fetch.mock.calls.some(([r]) => r.url.endsWith('/adoption/confirm'))).toBe(true));
 });
