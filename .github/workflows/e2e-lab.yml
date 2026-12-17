@@ -1,0 +1,226 @@
+name: e2e-lab
+
+# The nested-Proxmox lab job (#973): boots a single nested Proxmox VE 9 node
+# (the ci/pve pattern), registers it as a Nephos host with the lab seeder, starts
+# the nephos API + dashboard against it, and runs the Playwright + axe suite.
+# This is the job the create-Virtual-Machine flows (#792, #793, #794, #796) run
+# inside. It never touches a real home-lab host. It is opt-in per PR (label
+# `needs-lab`) and runs nightly on main; it is not a required check (`ci-ok` does
+# not depend on it).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '43 3 * * *' # nightly on main; also keeps the cached PVE disk warm
+  workflow_dispatch:
+
+concurrency:
+  # A new push to the same PR replaces the running job. Schedule and manual runs
+  # on `main` use separate groups (`-schedule`, `-workflow_dispatch`) so they
+  # never cancel each other.
+  group: e2e-lab-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The lab job is expensive, so a PR runs it only with the `needs-lab` label.
+  # Schedule and manual runs always run. Mirrors pve-contract.yml's gate.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          LABEL: ${{ github.event.label.name }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          run=false
+          if [ "$EVENT" != pull_request ]; then
+            # schedule and workflow_dispatch always run
+            run=true
+          elif [ "$LABEL" = needs-lab ]; then
+            # labeled: only `needs-lab` starts a run; unrelated labels skip
+            run=true
+          elif echo "$LABELS" | grep -q '"needs-lab"'; then
+            # opened / synchronize / reopened: run when the PR already carries it
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  e2e-lab:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    services:
+      # Same service and credentials as e2e.yml's Postgres.
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM for QEMU
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install QEMU and helpers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd
+
+      # The installed disk depends on the pinned ISO and the install scripts;
+      # the same cache key as pve-contract.yml keeps one warm image per commit.
+      - name: Restore the installed Proxmox disk
+        id: disk
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/pve-nested/pve-base.qcow2
+          key: pve-base-${{ hashFiles('ci/pve/lib.sh', 'ci/pve/answer.toml', 'ci/pve/install.sh') }}
+      - name: Install Proxmox VE 9 unattended (cache miss)
+        if: steps.disk.outputs.cache-hit != 'true'
+        run: ci/pve/install.sh
+      - name: Save the installed Proxmox disk
+        if: steps.disk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/pve-nested/pve-base.qcow2
+          key: ${{ steps.disk.outputs.cache-primary-key }}
+
+      - name: Boot the nested Proxmox and provision it
+        run: |
+          ci/pve/boot.sh
+          ci/pve/provision.sh
+
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the API and the lab seeder
+        run: cargo build --locked --release -p nephos -p nephos-lab-seed
+
+      - uses: pnpm/action-setup@v4
+        with:
+          # Point the setup at the web package to read its pinned `packageManager`.
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install the dashboard and the browser
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Create the database and the master key
+        run: |
+          PGPASSWORD=postgres createdb -h localhost -U postgres nephos
+          printf '{"version":1,"active_key_id":"k1","keys":{"k1":"%s"}}' \
+            "$(head -c 32 /dev/urandom | base64)" > "$RUNNER_TEMP/master.key"
+
+      - name: Seed the nested node
+        run: |
+          # provision.sh wrote the PVE_CONTRACT_* values to GITHUB_ENV and to
+          # ~/pve-nested/contract.env; source the file so the seeder sees them.
+          set -a
+          . "$HOME/pve-nested/contract.env"
+          set +a
+          NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
+          NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
+          ./target/release/nephos-lab-seed
+
+      - name: Start the API and wait for it to be ready
+        run: |
+          NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
+          NEPHOS_ROLE=api \
+          NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
+          NEPHOS_PUBLIC_URL=http://localhost:3000 \
+          NEPHOS_BOOTSTRAP_ADMIN=admin \
+          ./target/release/nephos serve > "$RUNNER_TEMP/nephos.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf http://localhost:8080/readyz > /dev/null; then
+              echo "nephos is ready"
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -sf http://localhost:8080/readyz > /dev/null; then
+            echo "::error::nephos did not become ready within 60 s"
+            cat "$RUNNER_TEMP/nephos.log"
+            exit 1
+          fi
+          # The seeded proxmox_connections row was read: main.rs logs "no Proxmox
+          # connection yet; the console is off" only when connect_pve finds no
+          # connection, so its absence proves the seeder's row was picked up.
+          if grep -q "no Proxmox connection yet" "$RUNNER_TEMP/nephos.log"; then
+            echo "::error::the API did not pick up the seeded Proxmox connection"
+            exit 1
+          fi
+          # Extract the bootstrap administrator's one-time password (printed once
+          # on stdout). The sign-in smoke does not sign in, but a later flow
+          # (#792) will; mask it and export it so later steps can use it.
+          BOOTSTRAP_PASSWORD=$(grep -oP 'One-time password: \K\S+' "$RUNNER_TEMP/nephos.log")
+          if [ -z "$BOOTSTRAP_PASSWORD" ]; then
+            echo "::error::the bootstrap administrator password was not printed"
+            exit 1
+          fi
+          echo "::add-mask::$BOOTSTRAP_PASSWORD"
+          echo "NEPHOS_BOOTSTRAP_PASSWORD=$BOOTSTRAP_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Start the dashboard and wait for it
+        working-directory: web
+        run: |
+          pnpm build
+          NEPHOS_API_URL=http://localhost:8080 pnpm start &
+          for _ in $(seq 1 60); do
+            if curl -sf http://localhost:3000/sign-in > /dev/null; then
+              echo "dashboard is ready"
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -sf http://localhost:3000/sign-in > /dev/null; then
+            echo "::error::dashboard did not serve /sign-in within 60 s"
+            exit 1
+          fi
+
+      - name: Playwright + axe
+        working-directory: web
+        run: NEPHOS_E2E_URL=http://localhost:3000 pnpm e2e
+
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p ~/pve-nested/diag
+          . ci/pve/lib.sh
+          pve_ssh 'journalctl -b --no-pager -u pveproxy -u pvedaemon -u pve-cluster | tail -n 300' > ~/pve-nested/diag/pve-journal.txt 2>&1 || true
+          cp ~/pve-nested/*-serial.log ~/pve-nested/diag/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-lab-artifacts
+          path: |
+            web/playwright-report
+            web/test-results
+            ${{ runner.temp }}/nephos.log
+            /home/runner/pve-nested/diag
+          if-no-files-found: ignore
+      - name: Stop the nested Proxmox
+        if: always()
+        run: ci/pve/stop.sh

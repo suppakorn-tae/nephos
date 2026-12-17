@@ -1,0 +1,18 @@
+[package]
+name = "nephos-lab-seed"
+description = "CI lab tool: registers the nested-Proxmox node (one proxmox_connections + one hosts row) for the e2e-lab workflow."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+nephos-store = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true
