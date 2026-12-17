@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Builds the lab's second VPC (zone labz2, vnet labv2, subnet 172.16.5.0/24, container
-# 10102 on node-1) and configures the Proxmox firewall that gives every VPC its FW-01
-# defaults — allow inside and outbound, deny inbound (issue #373). Guest enforcement
+# 10102 on node-1) and gives every VPC its FW-01 defaults — allow inside and outbound,
+# deny inbound (issue #373). The VPC firewall itself is the REAL provider (#726): the
+# node agent's vpc_firewalls section renders the 'ip nephos_vpc' nft table from
+# ci/lab/fixtures/firewall-node-<n>.json, applied twice per node (the second run must
+# print exactly "nothing to change"). The Proxmox guest firewall below stays as the
+# second layer, and the pvesh VNet rules the agent now owns are gone. Guest enforcement
 # needs the per-interface firewall=1 flag on every asserted net0 too (#566): the CT
 # restarts rebuild the firewall-bridge topology. Runs after vpc.sh, mtu.sh and
-# egress.sh; every step is idempotent, safe to re-run. The API calls are the pvesh
-# equivalents of pve-client's set_vnet_firewall_options, ensure_vnet_firewall_rule
-# and set_vm_firewall_options; docs/firewall-reference.md turns these runs into the
-# reference the provider copies. Never touches a real host; see ci/lab/README.md.
+# egress.sh; every step is idempotent, safe to re-run. The guest API calls are the
+# pvesh equivalents of pve-client's set_vm_firewall_options; docs/firewall-reference.md
+# turns these runs into the reference. Never touches a real host; see ci/lab/README.md.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -32,7 +35,6 @@ CT2_NODE=1 # the issue places 10102 on node-1
 CT_MTU=1450
 TEMPLATE_MATCH=debian-13-standard
 # The first VPC's pieces, which the firewall configuration below covers as well:
-VNET1=labv
 SUBNET1=172.16.4.0/24
 CT1_ID=10100 # vpc.sh, on node-2
 CT1_NODE=2
@@ -44,10 +46,6 @@ NODE1_VLAN98=198.51.100.11
 # Rule markers: a rule's comment is its identity, so a re-run finds its own rules
 # again (the same trick pve-client uses with its 'nephos:<id>' marker; the lab uses
 # its own prefix so it can never match a product rule).
-M_VNET_INSIDE_1="nephos-lab:fw01-forward-inside-1"
-M_VNET_OUT_1="nephos-lab:fw01-forward-out-1"
-M_VNET_INSIDE_2="nephos-lab:fw01-forward-inside-2"
-M_VNET_OUT_2="nephos-lab:fw01-forward-out-2"
 M_GUEST_IN_1="nephos-lab:fw01-in-1"
 M_GUEST_IN_2="nephos-lab:fw01-in-2"
 M_GUEST_IN_3="nephos-lab:fw01-in-3"
@@ -199,42 +197,7 @@ wait_for "node-$CT2_NODE: vrf_$ZONE2 listed by 'ip vrf show'" 60 vrf2_listed
 log "router: routing $SUBNET1 via the exit node $NODE1_VLAN98"
 sudo ip netns exec router ip route replace "$SUBNET1" via "$NODE1_VLAN98" dev rtr0.98
 
-# --- 5. The VNet firewalls: the VPC-level half of FW-01 -------------------------
-# pve-client's set_vnet_firewall_options / ensure_vnet_firewall_rule target these
-# endpoints. Per VNet: (a) options enable=1, policy_forward=DROP — FW-01 "deny";
-# (b) an "inside" forward rule (source AND dest in the VPC's subnet) and an
-# "outbound" rule (source in the VPC) — FW-01 "allow inside and outbound". #563:
-# the stock pve-firewall ignores VNet rules (API-only; only the nft backend
-# consumes them) — assertions 1-3 pass via the SDN nephos table; these calls are
-# what the provider copies. Established traffic needs no rule (rulesets accept
-# 'ct state established,related' first); unchanged 'pvesh set' is harmless.
-set_vnet_fw() { # set_vnet_fw <vnet> <inside-marker> <out-marker> <subnet>
-  local vnet=$1 m_in=$2 m_out=$3 subnet=$4
-  local base="/cluster/sdn/vnets/$vnet/firewall"
-  log "$vnet: enabling the VNet firewall (enable=1, policy_forward=DROP)"
-  lab_ssh 1 pvesh set "$base/options" --enable 1 --policy_forward DROP
-  # ensure_rule: create only when no rule with this comment exists yet.
-  if lab_ssh 1 pvesh get "$base/rules" --output-format json | grep -qF "$m_in"; then
-    log "$vnet: rule $m_in already present"
-  else
-    log "$vnet: creating forward rule $m_in (ACCEPT, source=dest=$subnet)"
-    lab_ssh 1 pvesh create "$base/rules" \
-      --type forward --action ACCEPT --source "$subnet" --dest "$subnet" \
-      --comment "$m_in" --enable 1
-  fi
-  if lab_ssh 1 pvesh get "$base/rules" --output-format json | grep -qF "$m_out"; then
-    log "$vnet: rule $m_out already present"
-  else
-    log "$vnet: creating forward rule $m_out (ACCEPT, source=$subnet)"
-    lab_ssh 1 pvesh create "$base/rules" \
-      --type forward --action ACCEPT --source "$subnet" \
-      --comment "$m_out" --enable 1
-  fi
-}
-set_vnet_fw "$VNET1" "$M_VNET_INSIDE_1" "$M_VNET_OUT_1" "$SUBNET1"
-set_vnet_fw "$VNET2" "$M_VNET_INSIDE_2" "$M_VNET_OUT_2" "$SUBNET2"
-
-# --- 6. The firewall gate + the node firewall: enable PERMISSIVELY -------------
+# --- 5. The firewall gate + the node firewall: enable PERMISSIVELY -------------
 # Verified in pve-firewall 6.0.9 source: the CLUSTER firewall's enable is the master
 # gate (compile() returns empty rulesets while off). IN/OUT policies are CLUSTER
 # options; policy_in defaults to DROP, so permissive cluster policies are required
@@ -249,7 +212,7 @@ for n in 1 2; do
   lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -20' || true
 done
 
-# --- 7. The guest firewalls: the per-VM half of FW-01 ---------------------------
+# --- 6. The guest firewalls: the per-VM half of FW-01 ---------------------------
 # The guest firewall is the layer that sees traffic routed to a guest and delivered
 # to it. Per guest: options enable=1, policy_in=DROP (FW-01 "deny inbound"), one in
 # rule for the guest's own VPC range (neighbour traffic arrives as NEW connections),
@@ -370,16 +333,19 @@ for n in 1 2; do
   lab_ssh "$n" 'journalctl --since "-3 min" --no-pager -u pve-firewall 2>&1 | tail -5' || true
 done
 
+# --- 7. The real VPC firewall provider (#726): firewall-agent.sh builds nephos-node and
+# applies ci/lab/fixtures/firewall-node-<n>.json twice per node (the 2nd run must print
+# "nothing to change"). The nat.sh fixtures carry the same vpc_firewalls.
+"$(dirname "${BASH_SOURCE[0]}")/firewall-agent.sh"
+
 # --- 8. The state every run should leave as evidence (the #269 lesson: verbosity is
 # cheap, and docs/firewall-reference.md is written from these logs). ---
 log "=== firewall state after setup ==="
 log "--- cluster firewall options (the gate + the effective IN/OUT policies) ---"
 lab_ssh 1 pvesh get /cluster/firewall/options --output-format json || true
-for vnet in "$VNET1" "$VNET2"; do
-  log "--- vnet $vnet: options ---"
-  lab_ssh 1 pvesh get "/cluster/sdn/vnets/$vnet/firewall/options" --output-format json || true
-  log "--- vnet $vnet: rules ---"
-  lab_ssh 1 pvesh get "/cluster/sdn/vnets/$vnet/firewall/rules" --output-format json || true
+for n in 1 2; do
+  log "--- node-$n: the agent-rendered VPC firewall (nft list table ip nephos_vpc) ---"
+  lab_ssh "$n" nft list table ip nephos_vpc || true
 done
 for pair in "$CT1_NODE $CT1_ID $SUBNET1" "$CT3_NODE $CT3_ID $SUBNET1" "$CT2_NODE $CT2_ID $SUBNET2"; do
   # shellcheck disable=SC2086
@@ -396,4 +362,4 @@ for n in 1 2; do
   lab_ssh "$n" 'echo "== PVEFW host + fwbr chains =="; iptables-save 2>&1 | grep -E "PVEFW|PVESIG" | head -40; echo; echo "== guest chains (veth<vmid>i0-IN/OUT) =="; iptables-save 2>&1 | grep -E "veth[0-9]+i[0-9]+-(IN|OUT)" | head -40; echo; echo "== firewall-bridge topology =="; ip -br link 2>&1 | grep -E "fwbr|fwln|fwpr" || echo "(none)"' || true
 done
 
-log "firewall setup done: zone $ZONE2/vnet $VNET2 ($SUBNET2) with ct $CT2_ID at $CT2_IP; VNet firewalls (policy_forward=DROP) and guest firewalls (policy_in=DROP + per-interface firewall=1, #566) on both VPCs (${SECONDS} s)"
+log "firewall setup done: zone $ZONE2/vnet $VNET2 ($SUBNET2) with ct $CT2_ID at $CT2_IP; the agent-rendered nephos_vpc table and guest firewalls (policy_in=DROP + per-interface firewall=1, #566) on both VPCs (${SECONDS} s)"

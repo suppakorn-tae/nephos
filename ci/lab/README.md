@@ -105,6 +105,23 @@ packets cross between the nodes unfragmented; the 1451-byte packet is refused
 with "Frag needed and DF set (mtu = 1450)"; 50 MiB of bulk TCP moved in 50 s
 (limit 60 s); and a full-size packet reached "the internet" through the egress.
 
+## The VPC firewall
+
+`ci/lab/firewall.sh` (#373, #726) builds a second VPC (zone `labz2`, vnet `labv2`,
+`172.16.5.0/24`, container `10102` on node-1), enables the Proxmox guest firewalls
+(`policy_in=DROP`, the per-interface `firewall=1` flag) and applies the **real VPC
+firewall provider**: it builds `nephos-node --release` and applies
+`ci/lab/fixtures/firewall-node-<n>.json` (the egress sections plus `vpc_firewalls`
+for both VPCs with the FW-01 defaults — no inbound rules, outbound allow) twice per
+node; the second run must print exactly "nothing to change". The agent renders the
+`ip nephos_vpc` nft table; no hand-written VNet rules remain. `check-firewall.sh`
+judges seven numbered assertions: intra-VPC ping, outbound, no traffic between the
+VPCs (both directions), no inbound from outside, an explicit tcp/22 accept (agent
+apply of a variant fixture) that lets only that through, the FW-03 rule-change
+timing, and the `nft list table ip nephos_vpc` proof on both nodes. The later
+`nat-node-<n>.json` fixtures carry the same `vpc_firewalls` (plus the tcp/8080
+inbound accepts the NAT probes need) so the NAT step keeps the table.
+
 ## SDN apply
 
 Spike #2 (R-02, AD-05): what does a cluster-wide SDN apply — the

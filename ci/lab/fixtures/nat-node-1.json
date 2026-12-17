@@ -1,5 +1,8 @@
 {
-  "protocol_version": { "major": 1, "minor": 2 },
+  "protocol_version": {
+    "major": 1,
+    "minor": 2
+  },
   "host_id": "01936f8a-0000-7000-8000-0000000000a1",
   "version": 2,
   "nat_rules": [
@@ -15,7 +18,9 @@
       "routing": {
         "pool_subnet": "10.10.40.0/24",
         "pool_gateway": "10.10.40.1",
-        "vpc_subnets": ["172.16.4.0"]
+        "vpc_subnets": [
+          "172.16.4.0"
+        ]
       }
     },
     {
@@ -63,14 +68,18 @@
       "virtual_router_id": 98,
       "priority": 150,
       "interface": "vmbr1.98",
-      "virtual_addresses": ["198.51.100.10"]
+      "virtual_addresses": [
+        "198.51.100.10"
+      ]
     },
     {
       "name": "nat-735b0001",
       "virtual_router_id": 40,
       "priority": 150,
       "interface": "vmbr1.40",
-      "virtual_addresses": ["10.10.40.101"]
+      "virtual_addresses": [
+        "10.10.40.101"
+      ]
     }
   ],
   "gateways": [],
@@ -82,5 +91,84 @@
       "interval_seconds": 30
     }
   ],
-  "vpc_firewalls": []
+  "vpc_firewalls": [
+    {
+      "vpc_id": "01936f8a-0000-7000-8000-000000000001",
+      "subnets": [
+        "172.16.4.0"
+      ],
+      "interfaces": [
+        "vrf_labz",
+        "labv",
+        "fwbr10101i0"
+      ],
+      "inbound": [
+        {
+          "action": "accept",
+          "protocol": "tcp",
+          "peer_cidr": "10.10.40.0/24",
+          "port_range": [
+            8080,
+            8080
+          ]
+        },
+        {
+          "action": "accept",
+          "protocol": "tcp",
+          "peer_cidr": "172.16.6.0/24",
+          "port_range": [
+            8080,
+            8080
+          ]
+        }
+      ],
+      "outbound": [
+        {
+          "action": "accept",
+          "protocol": "any",
+          "peer_cidr": null,
+          "port_range": null
+        }
+      ]
+    },
+    {
+      "vpc_id": "01936f8a-0000-7000-8000-000000000003",
+      "subnets": [
+        "172.16.6.0"
+      ],
+      "interfaces": [
+        "vrf_laby",
+        "layv"
+      ],
+      "inbound": [],
+      "outbound": [
+        {
+          "action": "accept",
+          "protocol": "any",
+          "peer_cidr": null,
+          "port_range": null
+        }
+      ]
+    },
+    {
+      "vpc_id": "01936f8a-0000-7000-8000-000000000005",
+      "subnets": [
+        "172.16.5.0"
+      ],
+      "interfaces": [
+        "vrf_labz2",
+        "labv2",
+        "fwbr10102i0"
+      ],
+      "inbound": [],
+      "outbound": [
+        {
+          "action": "accept",
+          "protocol": "any",
+          "peer_cidr": null,
+          "port_range": null
+        }
+      ]
+    }
+  ]
 }
