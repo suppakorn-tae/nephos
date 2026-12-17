@@ -400,14 +400,20 @@ jobs:
           $PSQL -c "select h.id, h.name, h.pve_node, h.maintenance, s.pve_storage from hosts h join host_storages s on s.host_id = h.id where s.pve_storage = 'nephos-fixtures'" >> ~/pve-nested/diag/db-hosts.txt 2>&1 || true
           # What the API's online_nodes() sees. The token secret is already
           # masked job-wide by provision.sh; the mask is re-armed defensively.
-          . "$HOME/pve-nested/contract.env"
+          if [ -f "$HOME/pve-nested/contract.env" ]; then . "$HOME/pve-nested/contract.env"; fi
           if [ -n "${PVE_CONTRACT_TOKEN_SECRET:-}" ]; then echo "::add-mask::$PVE_CONTRACT_TOKEN_SECRET"; fi
           curl -sk "${PVE_CONTRACT_URL:-https://127.0.0.1:8006}/api2/json/nodes" \
             -H "Authorization: PVEAPIToken=${PVE_CONTRACT_TOKEN_ID:-}=${PVE_CONTRACT_TOKEN_SECRET:-}" \
             > ~/pve-nested/diag/pve-nodes.json 2>&1 || true
           # The bridge mount and the guest's fixture directory side by side;
           # timeouts keep a stale FUSE mount from hanging the diagnostics.
-          { timeout 30 ls -laR /mnt/pve/nephos-fixtures; echo '--- guest ---'; timeout 30 pve_ssh 'ls -laR /var/lib/pve-fixtures'; } > ~/pve-nested/diag/import-mount.txt 2>&1 || true
+          # (pve_ssh is a shell function, so the guest listing inlines it under
+          # `timeout`.)
+          { timeout 30 ls -laR /mnt/pve/nephos-fixtures; echo '--- guest ---'; \
+            timeout 30 sshpass -p "$PVE_ROOT_PASSWORD" ssh -p "$PVE_SSH_PORT" \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o LogLevel=ERROR -o ConnectTimeout=5 \
+              root@127.0.0.1 'ls -laR /var/lib/pve-fixtures'; } > ~/pve-nested/diag/import-mount.txt 2>&1 || true
           # Import-relevant API log lines (the full nephos.log is uploaded too).
           grep -iE 'image|import|quorum|reconcile|storage' "$RUNNER_TEMP/nephos.log" > ~/pve-nested/diag/nephos-import-lines.txt 2>&1 || true
       - uses: actions/upload-artifact@v4
