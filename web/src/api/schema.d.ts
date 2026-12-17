@@ -601,6 +601,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/quarantined-vmids": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/admin/quarantined-vmids` — gateway VMIDs held in quarantine, oldest first. */
+        get: operations["list_quarantined_vmids"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/quarantined-vmids/{vmid}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/admin/quarantined-vmids/{vmid}/clear` — release one quarantined VMID after proof.
+         * @description The server reads Proxmox itself: the cluster must be quorate with every
+         *     node answering, no node may list the VMID as a QEMU or LXC guest, and no
+         *     node may report an active task for it. Only then are the quarantine row and
+         *     the VMID reservation deleted, in one transaction with the audit entry.
+         */
+        post: operations["clear_quarantined_vmid"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/settings": {
         parameters: {
             query?: never;
@@ -3739,6 +3779,26 @@ export interface components {
             runs: number;
             step: string;
         };
+        /** @description A gateway VMID held back because its fate could not be proven. */
+        QuarantinedVmidView: {
+            /**
+             * Format: uuid
+             * @description The gateway that last held it.
+             */
+            gateway_id: string;
+            /**
+             * Format: date-time
+             * @description When it was quarantined (UTC).
+             */
+            quarantined_at: string;
+            /** @description Why it was quarantined. */
+            reason: string;
+            /**
+             * Format: int32
+             * @description The held VMID.
+             */
+            vmid: number;
+        };
         /** @description Configured project caps. A null limit means unlimited. */
         QuotaView: {
             /** Format: int32 */
@@ -6766,6 +6826,101 @@ export interface operations {
             };
             /** @description Administrators only */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    list_quarantined_vmids: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Quarantined gateway VMIDs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuarantinedVmidView"][];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may read quarantined VMIDs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    clear_quarantined_vmid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description A quarantined gateway VMID */
+                vmid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Absence was proven; the quarantine and the reservation are gone */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may clear a quarantine */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description The VMID is not quarantined */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Absence could not be proven; nothing changed. The error names the reason */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

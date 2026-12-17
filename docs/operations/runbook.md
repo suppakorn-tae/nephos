@@ -148,16 +148,15 @@ itself may already have been deleted.
     unreachable node, incomplete task visibility, or an error is not proof of
     absence: leave the reservation in place and escalate.
 
-1. Have a database administrator query the Nephos database read-only:
+1. List the quarantined VMIDs as an administrator:
 
-    ```sql
-    SELECT vmid, gateway_id, reason, quarantined_at
-    FROM quarantined_vmids
-    ORDER BY quarantined_at;
+    ```sh
+    curl -sS -H "Authorization: Bearer $NEPHOS_TOKEN" \
+      https://nephos.example.com/api/admin/quarantined-vmids
     ```
 
-    **Expected:** each row identifies a held VMID, its original gateway, the
-    reason and the time of quarantine. Use the relevant ID for the checks below;
+    **Expected:** each entry has `vmid`, `gateway_id`, `reason` and
+    `quarantined_at`, oldest first. Use the relevant ID for the checks below;
     `9001` is an example.
 2. Have the Proxmox administrator inventory all cluster nodes, then on every
     node run these read-only commands:
@@ -180,13 +179,28 @@ itself may already have been deleted.
     account with permission to see all node tasks; a filtered or failed result
     cannot establish that no task is running. Wait for any task to finish, then
     repeat the absence and task checks.
-4. Once both checks succeed and new operations on the ID are prevented, a
-    database administrator can clear the quarantine manually. There is no admin
-    sweep yet; it is a follow-up in [#613](https://github.com/suppakorn-tae/nephos/issues/613).
-    In a database transaction, delete the `quarantined_vmids` row for the
-    verified ID, then delete its `vmids` reservation. Commit only if both deletes
-    succeed; otherwise roll back and investigate. **Expected:** both rows are
-    gone and the ID can be allocated again. Recheck the quarantine query.
+4. Once both checks succeed and new operations on the ID are prevented, clear the
+    quarantine as an administrator:
+
+    ```sh
+    curl -sS -X POST -H "Authorization: Bearer $NEPHOS_TOKEN" \
+      https://nephos.example.com/api/admin/quarantined-vmids/9001/clear
+    ```
+
+    Nephos repeats the proof itself and has no force option. **Expected:** HTTP
+    204; the entry is gone from the list and the ID can be allocated again.
+    HTTP 409 means Nephos could not prove the ID is free (the cluster lacks
+    quorum, a node did not answer, a guest holds the ID, or a task is running
+    for it); the error names the reason and nothing changed. Resolve that and
+    try again; never work around a 409 by hand. HTTP 404 means the ID is not
+    quarantined.
+
+    ??? note "Fallback: manual SQL"
+        Use this only if the API is unavailable and the checks above succeeded.
+        A database administrator runs, in one transaction, a delete of the
+        `quarantined_vmids` row for the verified ID, then a delete of its `vmids`
+        reservation. Commit only if both deletes succeed; otherwise roll back and
+        investigate. **Expected:** both rows are gone. Recheck the list.
 
 ## Next steps
 

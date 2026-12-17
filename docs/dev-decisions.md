@@ -1375,3 +1375,29 @@ rate-limited INFO line.
   the project row (the connection cascades away with it, which frees the `restrict` key), in the same
   transaction. A secret that something else still references rolls everything back and keeps the
   project, with a WARN log. Global connections and other projects' secrets are never touched.
+
+## Admin list and guarded clear for quarantined gateway VMIDs (#995)
+
+- **Two admin routes, no force flag, no sweep.** `GET /api/admin/quarantined-vmids` lists the
+  `quarantined_vmids` rows (oldest first). `POST /api/admin/quarantined-vmids/{vmid}/clear` proves
+  absence itself and only then deletes the quarantine row and its `vmids` reservation in one
+  transaction, with an `ok` audit entry (`gateway.vmid.quarantine_clear`, target = the gateway ID).
+  Nothing clears quarantines in the background: a wrong clear can hand a live VMID to a new guest.
+- **The proof is `PveClient::prove_vmid_absent` (pve-client).** It builds on the cluster-wide
+  `vmid_occupancy` check the gateway provider already uses, run before and after the node reads, and
+  adds: quorate cluster, every node online in `/cluster/status` and `/nodes` (the two lists must
+  name the same nodes), no node lists the VMID in `GET /nodes/{node}/qemu` or `/lxc`, and no node
+  reports an active task for it. Any failed read, offline or unknown node, or list entry without a
+  readable VMID is an error, never absence.
+- **Every unknown is a `409`.** A found guest, an active task, a Proxmox error, no stored Proxmox
+  connection and a `vmids` row that another record still references all answer `409` naming the
+  reason; both rows stay. A refusal writes a `denied` audit entry (best effort). A VMID that is not
+  quarantined is `404` and Proxmox is not read.
+- **The quarantine row is locked while Proxmox is read** (`FOR UPDATE`), so two clears of one VMID
+  serialize and the second finds nothing. The window between the proof and the commit is closed by
+  that lock and by the reservation itself: Nephos cannot allocate the VMID while its `vmids` row
+  exists. A person creating a guest by hand on that ID in that window is covered only by the
+  runbook's "prevent new operations on the ID" step.
+- **Known limit.** The node guest and task lists show only what the API token may see. The
+  cluster-wide `nextid` check does not depend on that, which is why it stays in the proof; the task
+  list does, as in the runbook, so the token must be able to audit tasks on every node.

@@ -2443,6 +2443,118 @@
         }
       }
     },
+    "/api/admin/quarantined-vmids": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`GET /api/admin/quarantined-vmids` — gateway VMIDs held in quarantine, oldest first.",
+        "operationId": "list_quarantined_vmids",
+        "responses": {
+          "200": {
+            "description": "Quarantined gateway VMIDs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/QuarantinedVmidView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may read quarantined VMIDs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/quarantined-vmids/{vmid}/clear": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "`POST /api/admin/quarantined-vmids/{vmid}/clear` — release one quarantined VMID after proof.",
+        "description": "The server reads Proxmox itself: the cluster must be quorate with every\nnode answering, no node may list the VMID as a QEMU or LXC guest, and no\nnode may report an active task for it. Only then are the quarantine row and\nthe VMID reservation deleted, in one transaction with the audit entry.",
+        "operationId": "clear_quarantined_vmid",
+        "parameters": [
+          {
+            "name": "vmid",
+            "in": "path",
+            "description": "A quarantined gateway VMID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Absence was proven; the quarantine and the reservation are gone"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may clear a quarantine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The VMID is not quarantined",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Absence could not be proven; nothing changed. The error names the reason",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/settings": {
       "get": {
         "tags": [
@@ -12777,6 +12889,37 @@
           },
           "step": {
             "type": "string"
+          }
+        }
+      },
+      "QuarantinedVmidView": {
+        "type": "object",
+        "description": "A gateway VMID held back because its fate could not be proven.",
+        "required": [
+          "vmid",
+          "gateway_id",
+          "reason",
+          "quarantined_at"
+        ],
+        "properties": {
+          "gateway_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The gateway that last held it."
+          },
+          "quarantined_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was quarantined (UTC)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it was quarantined."
+          },
+          "vmid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The held VMID."
           }
         }
       },

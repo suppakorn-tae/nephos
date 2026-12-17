@@ -7,6 +7,7 @@
 pub mod address_map;
 pub mod admin_hosts;
 pub mod admin_overview;
+pub mod admin_quarantine;
 pub mod admin_settings;
 pub mod admin_updates;
 pub mod adoptions;
@@ -96,9 +97,8 @@ pub struct AppState {
     /// configured Proxmox connection, and answers `503` when there is none.
     vm_guest: Option<Arc<dyn vm_guest::VmGuestSource>>,
     /// The snapshot operations source (STO-05): the provider crate runs the
-    /// guarded pve-client calls. `None` until a test installs one; the
-    /// snapshot routes then connect through the configured Proxmox
-    /// connection, and answer `503` when there is none.
+    /// guarded pve-client calls. `None` until a test installs one; the routes
+    /// then use the configured Proxmox connection, or answer `503`.
     vm_snapshots: Option<Arc<dyn nephos_prov_vm::VmSnapshots>>,
     /// The pool backup job source (STO-06). `None` until a test installs
     /// one; the route then connects through the configured Proxmox
@@ -106,16 +106,14 @@ pub struct AppState {
     backup_job: Option<Arc<dyn backup_job::BackupJobSource>>,
     /// The backup operations source (STO-07, STO-08): the provider crate
     /// runs the guarded pve-client calls. `None` until a test installs one;
-    /// the backup routes then connect through the configured Proxmox
-    /// connection, and answer `503` when there is none.
+    /// the routes then use the configured Proxmox connection, or answer `503`.
     vm_backups: Option<Arc<dyn nephos_prov_vm::VmBackups>>,
     image_import: images::ImportSettings,
-    /// Live security-group reference scanner (#725 delete contract): the
-    /// Proxmox client the stored connection builds, or a test fake. `None`
-    /// until a test installs one; with no connection the delete route fails
-    /// closed with the documented 409 instead of recording a deletion it
-    /// cannot verify.
+    /// Live security-group reference scanner (#725): the stored connection's
+    /// Proxmox client, or a test fake. With neither, delete fails closed (409).
     secgroup_refs: Option<Arc<dyn secgroup_refs::SecGroupRefs>>,
+    /// Absence proof behind the quarantine clear route (#995); same pattern.
+    vmid_absence: Option<Arc<dyn admin_quarantine::VmidAbsenceProof>>,
 }
 
 impl AppState {
@@ -165,6 +163,7 @@ impl AppState {
             vm_backups: None,
             image_import: images::ImportSettings::configured(),
             secgroup_refs: None,
+            vmid_absence: None,
         }
     }
 
@@ -375,6 +374,7 @@ pub fn router(state: AppState) -> Router {
         .merge(address_map::router(state.clone()))
         .merge(admin_hosts::router(state.clone()))
         .merge(admin_overview::router(state.clone()))
+        .merge(admin_quarantine::router(state.clone()))
         .merge(admin_settings::router(state.clone()))
         .merge(admin_updates::router(state.clone()))
         .merge(backup_job::router(state.clone()))
