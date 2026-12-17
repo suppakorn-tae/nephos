@@ -21,6 +21,7 @@ use super::{KindSpecStore, KindSpecs, SpecError, VmSpecStore, VolumeSpecStore};
 use crate::AppState;
 use crate::auth::{LOGIN_PATH, hash};
 mod secgroup;
+mod spec_written;
 mod subnet;
 mod vm;
 mod vpc;

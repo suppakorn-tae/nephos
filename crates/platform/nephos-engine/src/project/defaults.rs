@@ -5,7 +5,8 @@
 //! (`VpcSpec` needs `name`, the subnet `Spec` needs `vpc_id`). The engine
 //! cannot name those types (the providers depend on the engine), so the JSON
 //! is written here and a test in `project/tests.rs` deserializes it into the
-//! real types.
+//! real types. The API builds the spec of a user-created VPC or subnet with
+//! the same two functions (#990), so there is one source of truth.
 
 use nephos_core::ids::ResourceId;
 use serde_json::{Value, json};
@@ -15,15 +16,24 @@ use uuid::Uuid;
 
 use super::Result;
 
-/// The `VpcSpec` of a default VPC: its name, the configured default range.
-pub(super) fn vpc_spec(name: &str) -> Value {
+/// The `VpcSpec` of a VPC: its name, and no range (the configured default
+/// range applies). Shared by the default VPC and the API's create path (#990).
+pub fn vpc_spec(name: &str) -> Value {
     json!({ "name": name })
 }
 
-/// The subnet `Spec` of a default subnet: the next free /24 of its VPC,
-/// with internet access on (SNAT), the default of a user-created subnet.
-pub(super) fn subnet_spec(vpc_id: Uuid) -> Value {
-    json!({ "vpc_id": vpc_id, "snat": true })
+/// The subnet `Spec` of a subnet in `vpc_id` with internet access `snat`.
+/// A default subnet passes no `cidr` and no `vni`, so the allocator picks the
+/// next free /24; the API passes the values it allocated (#990).
+pub fn subnet_spec(vpc_id: Uuid, snat: bool, cidr: Option<&str>, vni: Option<i32>) -> Value {
+    let mut spec = json!({ "vpc_id": vpc_id, "snat": snat });
+    if let Some(cidr) = cidr {
+        spec["cidr"] = json!(cidr);
+    }
+    if let Some(vni) = vni {
+        spec["vni"] = json!(vni);
+    }
+    spec
 }
 
 /// Adopt a default that already exists, including one created by a concurrent

@@ -2,6 +2,14 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-17 — The API stores the VPC and subnet spec at create time (#990)
+
+- **Problem.** A VPC or subnet created through the API kept `resources.spec = '{}'` (the spec stores wrote only the `vpcs` / `subnets` rows), so the reconciler failed with "stored spec is not valid JSON" every ~60 s and the resource never provisioned. Migration 0045 (#978) only fixes rows that exist when it runs.
+- **Decision (orchestrator, delegated by Tae).** Write the spec in the API, in the same transaction as the kind row, with the shape #978 uses. The reconciler is unchanged.
+- **One builder.** `nephos_engine::project::{vpc_spec, subnet_spec}` (in `defaults.rs`, now public) build the JSON for both the default resources and the API. VPC: `{"name": <name>}`. Subnet: `{"vpc_id", "snat", "cidr", "vni"}`; the default subnet passes no `cidr`/`vni`.
+- **Subnet values come from the row.** After the allocator runs, `resources.spec` is rebuilt from the `subnets` row (the source of truth): the allocated `cidr` and `vni` and the parsed `snat` (default true). A PATCH of `snat` rewrites the same way after it updates the row, so the two never differ. `cidr` and `vni` stay immutable.
+- **Not changed.** A VPC rename does not rewrite `spec.name` (a rename never touches the spec or the provider). The provider reads only the `vpcs` row for the zone, so this is harmless today; the default VPC from #978 behaves the same.
+
 ## 2026-12-17 — Default VPC and subnet rows carry their typed spec (#978)
 
 - **Problem.** `create_default_resources` inserted the default VPC and subnet with the column default `spec = '{}'`. The reconciler deserializes `resources.spec` into the kind's typed spec (`VpcSpec` needs `name`, the subnet `Spec` needs `vpc_id`), so both rows ended in `reconcile job finished Errored { reason: "stored spec is not valid JSON ..." }` every minute and the project's SDN never came up.

@@ -5,7 +5,9 @@
 //! transaction (option A) — and written to the `vpcs` row, which the
 //! provider then realizes as an EVPN zone in Proxmox (NET-01, NET-08). A
 //! spec edit is therefore refused; the only change is a rename, which the
-//! generic route handles.
+//! generic route handles. The create also stores the kind spec
+//! (`{"name": ..}`, the shape of a default VPC) in `resources.spec`, in the
+//! same transaction, because the reconciler loads that column (#990).
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -135,10 +137,21 @@ impl KindSpecStore for VpcSpecStore {
                 "ask an admin to free some",
             ));
         };
-        // The VNI is written to the row by the allocator; the spec stays empty.
+        // The VNI is written to the row by the allocator.
         nephos_ipam::allocate_vpc_in(&mut *conn, resource_id, &zone)
             .await
             .map_err(map_ipam_error)?;
+        // The reconciler rehydrates the resource from `resources.spec`: store
+        // the typed spec next to the row (#990).
+        let name: String = sqlx::query_scalar("select name from resources where id = $1")
+            .bind(resource_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        sqlx::query("update resources set spec = $2 where id = $1")
+            .bind(resource_id)
+            .bind(nephos_engine::project::vpc_spec(&name))
+            .execute(&mut *conn)
+            .await?;
         Ok(())
     }
 

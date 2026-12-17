@@ -16,7 +16,8 @@ mod defaults;
 mod error;
 mod teardown;
 pub use self::cascade::cascade_delete_project;
-use self::defaults::{find_or_create_default, subnet_spec, vpc_spec};
+use self::defaults::find_or_create_default;
+pub use self::defaults::{subnet_spec, vpc_spec};
 pub use self::error::{Error, Result};
 pub use self::teardown::*;
 
@@ -51,7 +52,7 @@ pub async fn create_default_resources(
         "subnet",
         DEFAULT_SUBNET_NAME,
         Some(vpc_id),
-        &subnet_spec(vpc_id),
+        &subnet_spec(vpc_id, true, None, None),
         now,
     )
     .await?;

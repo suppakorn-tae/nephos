@@ -2147,6 +2147,7 @@ dependencies = [
  "nephos-prov-addon",
  "nephos-prov-image",
  "nephos-prov-ip",
+ "nephos-prov-subnet",
  "nephos-prov-tsnode",
  "nephos-prov-vm",
  "nephos-prov-vpc",
