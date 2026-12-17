@@ -190,6 +190,28 @@ adds one explicit inbound accept for tcp/8080 from the pool subnet
 
 Run them after the egress step: `ci/lab/agent-egress.sh && ci/lab/check-egress.sh && ci/lab/nat.sh && ci/lab/check-nat.sh`. The workflow chains them the same way.
 
+### Failover of the public address
+
+Issue #732 (IP-03, R-01): the pseudo-public address keeps working when the
+MASTER exit node fails over. `ci/lab/check-nat-failover.sh` runs after
+`check-nat.sh` (its own workflow step) and shares the probe helpers
+(`nat_vip_on`, `rule_840_on`, `lan_probe`, `hairpin_probe`) with it through
+`ci/lab/lib.sh`. It stops keepalived on the MASTER **only** and judges:
+
+1. before the failover exactly one node holds `10.10.40.101` and the LAN probe
+   works through it;
+2. within 90 s of the stop the VIP is on the other node;
+3. that node carries the pref-840 hairpin rule (fwmark `0x40000000` to
+   `172.16.4.10`);
+4. the LAN probe works again within the same 90 s;
+5. so does the hairpin probe from VM-B (`172.16.6.20`);
+6. after keepalived is started again on the old MASTER exactly one node holds
+   the VIP and the LAN probe still works.
+
+All waits are bounded, and an `EXIT` trap starts keepalived on both nodes
+whether the script passes or fails. Run it after the NAT step:
+`ci/lab/check-nat.sh && ci/lab/check-nat-failover.sh`.
+
 ## Run it locally
 
 Needs Linux with `/dev/kvm`, `qemu-system-x86`, `qemu-utils`, `sshpass`, `iproute2` and sudo —
