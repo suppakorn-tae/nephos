@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# The six firewall assertions from issue #373, run after ci/lab/firewall.sh on the
-# nested lab: (1) inside one VPC the two containers ping each other, (2) outbound
+# The seven firewall assertions (the six of issue #373 plus the provider proof of
+# #726), run after ci/lab/firewall.sh on the nested lab. The VPC firewall is the real
+# node agent's 'ip nephos_vpc' table (7): the inbound accept of 5 and 6 is an agent
+# apply of a variant fixture, not a hand-written rule. The first six: (1) inside one VPC the two containers ping each other, (2) outbound
 # reaches "the internet" (203.0.113.1), (3) traffic between the two VPCs fails in
 # both directions, (4) inbound from outside the VPC — the router netns pinging
 # 172.16.4.10 via the exit node — fails, (5) an explicit inbound accept rule (tcp 22
 # from the router's address) makes only that work, (6) a rule change takes effect
-# within 10 s (FW-03), measured and printed. #566: before judging, the script
+# within 10 s (FW-03), measured and printed, (7) the agent's nft table exists on both
+# nodes with the default-deny inbound chain. #566: before judging, the script
 # verifies each guest's compiled enforcement state with iptables-save — the
 # legacy-backend view the stock pve-firewall uses (`nft list ruleset` is blind to
 # it) — and assertion 4 passes only when the inbound block coincides with compiled,
@@ -63,39 +66,42 @@ tcp_open() {
   return 0
 }
 
-# rule_pos <firewall base> <comment> — the position of the rule carrying this exact
-# comment (its identity, like pve-client's marker), empty when absent. The rules
-# listing carries each rule's 'pos' — the same field pve-client puts in the delete
-# path.
-rule_pos() {
-  # The marker goes in via an ENVIRONMENT VARIABLE, not a trailing argument:
-  # a trailing argument makes perl treat it as an INPUT FILENAME, so <> reads
-  # the marker "file" instead of the rules JSON on STDIN (the FILEARG bug of
-  # run 48571306524: "Can't open nephos-lab:fw03-ssh22: No such file or
-  # directory.", pos always empty, assertion 6's lookup always failing).
-  lab_ssh 1 pvesh get "$1/rules" --output-format json 2>/dev/null |
-    RULE_MARKER="$2" perl -MJSON::PP -0777 -ne '
-      my $rules = eval { decode_json($_) } // [];
-      for my $r (@$rules) {
-        if (defined $r->{comment} && $r->{comment} eq $ENV{RULE_MARKER}) {
-          print $r->{pos} // "";
-          last;
-        }
-      }'
-}
-
-# ensure_ssh22_rule — the explicit inbound accept rule of assertion 5: tcp/22 from
-# the router's address into container 10100. Idempotent: present = leave alone.
+# The inbound accept of assertions 5 and 6 has two layers: the guest firewall (a pvesh
+# rule on 10100, which the agent does not own) and the VPC firewall (the agent's nft
+# table). ensure_ssh22_rule adds the guest rule, idempotent by marker.
 ensure_ssh22_rule() {
   if lab_ssh 1 pvesh get "$SSH22_BASE/rules" --output-format json |
     grep -qF "$SSH22_MARKER"; then
-    log "the tcp/22 inbound rule ($SSH22_MARKER) is already in place"
+    log "the tcp/22 guest inbound rule ($SSH22_MARKER) is already in place"
   else
-    log "adding the inbound accept rule: tcp/22 from $ROUTER_IP into $CT_A_ID ($SSH22_MARKER)"
+    log "adding the guest inbound accept rule: tcp/22 from $ROUTER_IP into $CT_A_ID ($SSH22_MARKER)"
     lab_ssh 1 pvesh create "$SSH22_BASE/rules" \
       --type in --action ACCEPT --proto tcp --dport 22 \
       --source "$ROUTER_IP" --comment "$SSH22_MARKER" --enable 1
   fi
+}
+
+# agent_apply <base|ssh22> — apply a firewall fixture on both nodes with the agent
+# firewall.sh installed. 'base' is ci/lab/fixtures/firewall-node-<n>.json (FW-01
+# defaults); 'ssh22' is the same plus one inbound accept (tcp/22 from the router into
+# the first VPC), made with jq. The agent's exit status must be 0 (fail-closed).
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMPD="$(mktemp -d)"
+trap 'rm -rf "$TMPD"' EXIT
+agent_apply() {
+  local variant=$1 n src
+  for n in 1 2; do
+    src="$ROOT/ci/lab/fixtures/firewall-node-$n.json"
+    if [ "$variant" = ssh22 ]; then
+      jq --arg peer "$ROUTER_IP/32" '(.vpc_firewalls[] | select(.subnets == ["172.16.4.0"]) | .inbound) += [{action: "accept", protocol: "tcp", peer_cidr: $peer, port_range: [22, 22]}]' \
+        "$src" >"$TMPD/fw-$n.json" || return 1
+      src="$TMPD/fw-$n.json"
+    fi
+    sshpass -p "$PVE_ROOT_PASSWORD" scp -P "$(if [ "$n" = 1 ]; then echo "$LAB_SSH_PORT_1"; else echo "$LAB_SSH_PORT_2"; fi)" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+      "$src" "root@127.0.0.1:/etc/nephos/firewall-$variant-node-$n.json" || return 1
+    lab_ssh "$n" /usr/local/sbin/nephos-node apply-file "/etc/nephos/firewall-$variant-node-$n.json" || return 1
+  done
 }
 
 # All three containers must exist and run (ci/lab/firewall.sh creates 10102 and
@@ -228,7 +234,7 @@ fi
 
 # --- assertion 3: between VPCs, both directions fail (NET-05/NET-14) -------------
 # The two VPCs live in separate VRFs (vrf_labz / vrf_labz2) with no route between
-# them — the first isolation layer; the firewalls are the second (NET-05). A ping
+# them — the first isolation layer; the agent's nephos_vpc table is the second (NET-05). A ping
 # that gets through here would mean the isolation has a hole.
 out_fwd="$(ping_ct "$CT_A_NODE" "$CT_A_ID" "$CT_C_IP")" && fwd_up=1 || fwd_up=0
 out_rev="$(ping_ct "$CT_C_NODE" "$CT_C_ID" "$CT_A_IP")" && rev_up=1 || rev_up=0
@@ -266,10 +272,13 @@ if [ "$a_ok" != 1 ]; then
 fi
 
 # --- assertion 5: an explicit inbound accept rule makes ONLY that work -----------
-# tcp/22 from the router's address into 10100, on top of policy_in=DROP: the SYN must
-# get through (an immediate refusal proves it reached the container's kernel), while
-# icmp and another tcp port stay dropped.
+# tcp/22 from the router's address into 10100, on top of the default deny: the guest
+# rule (pvesh) plus the VPC firewall rule applied by the real agent on both nodes (the
+# SYN crosses node-1's forward hook and node-2's bridge hook). The SYN must get through
+# (an immediate refusal proves it reached the container's kernel), while icmp and
+# another tcp port stay dropped.
 ensure_ssh22_rule
+agent_apply ssh22 || note_fail 5 "the agent could not apply the tcp/22 inbound rule (see the output above)"
 ok5_22=""
 for _ in $(seq 1 15); do
   if tcp_open "$CT_A_IP" 22 2; then
@@ -279,7 +288,7 @@ for _ in $(seq 1 15); do
   sleep 1
 done
 if [ -z "$ok5_22" ]; then
-  note_fail 5 "tcp/22 from the router to $CT_A_IP never got through after adding the accept rule — the inbound rule does not work (or the firewall reload is slower than 15 s)${state_note}"
+  note_fail 5 "tcp/22 from the router to $CT_A_IP never got through after the agent applied the accept rule — the inbound rule does not work (or the guest rule reload is slower than 15 s)${state_note}"
 else
   ping_ok=0
   sudo ip netns exec router ping -c2 -W2 "$CT_A_IP" >/dev/null 2>&1 && ping_ok=1
@@ -292,20 +301,18 @@ else
   fi
 fi
 
-# --- assertion 6: a rule change takes effect within 10 s (FW-03) -----------------
-# Measured in both directions with the tcp/22 rule: delete it and measure until the
-# SYN stops getting through; add it back and measure until it does again. Each time is
-# taken from the change to the START of the first probe that sees the new state: a
-# failed probe only reports after its 2 s timeout, and the loop sleeps 1 s between
-# probes, so timing the end would add up to ~3 s of lab overhead on top of
-# pve-firewall's own 10 s compile loop. The start of that probe is when the rule was
-# already in force.
-pos="$(rule_pos "$SSH22_BASE" "$SSH22_MARKER")"
-if [[ ! "$pos" =~ ^[0-9]+$ ]]; then
-  note_fail 6 "could not find the tcp/22 rule ($SSH22_MARKER) in $SSH22_BASE/rules to remove"
+# --- assertion 6: a rule change takes effect within 10 s (FW-03) ----------------
+# Measured in both directions with the agent: apply the base fixture (the tcp/22
+# rule is removed) and measure until the SYN stops getting through; apply the ssh22
+# fixture again and measure until it does. Each time is taken from the END of the
+# apply (the rule is then in force) to the START of the first probe that sees the new
+# state: a failed probe only reports after its 2 s timeout, and the loop sleeps 1 s
+# between probes. The guest rule stays in place throughout, so only the agent's table
+# changes.
+log "ASSERTION 6 (FW-03): the agent removes the rule (base fixture), measuring until tcp/22 stops getting through"
+if ! agent_apply base; then
+  note_fail 6 "the agent could not apply the base fixture to remove the tcp/22 rule (see the output above)"
 else
-  log "ASSERTION 6 (FW-03): removing the rule (pos $pos), measuring until tcp/22 stops getting through"
-  lab_ssh 1 pvesh delete "$SSH22_BASE/rules/$pos"
   t0=$SECONDS
   blocked_s=""
   while [ $((SECONDS - t0)) -le 30 ]; do
@@ -316,8 +323,8 @@ else
     fi
     sleep 1
   done
-  log "ASSERTION 6 (FW-03): adding the rule back, measuring until tcp/22 gets through again"
-  ensure_ssh22_rule
+  log "ASSERTION 6 (FW-03): the agent adds the rule back, measuring until tcp/22 gets through again"
+  agent_apply ssh22 || note_fail 6 "the agent could not re-apply the tcp/22 rule (see the output above)"
   t1=$SECONDS
   open_s=""
   while [ $((SECONDS - t1)) -le 30 ]; do
@@ -330,7 +337,7 @@ else
   done
   log "ASSERTION 6 (FW-03): measured — the block took ${blocked_s:-never}s, the allow took ${open_s:-never}s (limit ${FW03_LIMIT_S}s)"
   if [ -z "$blocked_s" ]; then
-    note_fail 6 "tcp/22 kept getting through 30 s after deleting the rule — the rule change did not take effect${state_note}"
+    note_fail 6 "tcp/22 kept getting through 30 s after the agent removed the rule — the rule change did not take effect${state_note}"
   elif [ "$blocked_s" -gt "$FW03_LIMIT_S" ]; then
     note_fail 6 "the block took ${blocked_s}s, the limit is ${FW03_LIMIT_S}s (FW-03)${state_note}"
   elif [ -z "$open_s" ]; then
@@ -341,9 +348,36 @@ else
     log "ASSERTION 6 OK: the rule change took effect in both directions within ${FW03_LIMIT_S}s (block ${blocked_s}s, allow ${open_s}s)"
   fi
 fi
+# Leave the lab on the FW-01 defaults (no inbound rule), whatever 5 and 6 did.
+agent_apply base || note_fail 6 "the agent could not restore the base fixture at the end"
+
+# --- assertion 7: the real provider's table is in place on both nodes (FW-01) ----
+# 'nft list table ip nephos_vpc' must exist on both nodes (the agent applied it,
+# firewall.sh), carry both VPCs' interfaces and end its inbound chains in 'drop' —
+# the default deny that makes inter-VPC and outside-in traffic fail closed.
+ok7=1
+for n in 1 2; do
+  tbl="$(lab_ssh "$n" nft list table ip nephos_vpc 2>&1)" || {
+    note_fail 7 "node-$n: 'nft list table ip nephos_vpc' failed: $tbl"
+    ok7=0
+    continue
+  }
+  for want in '"vrf_labz"' '"labv"' '"vrf_labz2"' '"labv2"' 'jump vpc_'; do
+    if ! printf '%s\n' "$tbl" | grep -qF "$want"; then
+      note_fail 7 "node-$n: the nephos_vpc table lacks $want:
+$tbl"
+      ok7=0
+    fi
+  done
+  if ! printf '%s\n' "$tbl" | grep -qE '^[[:space:]]*drop$'; then
+    note_fail 7 "node-$n: the nephos_vpc table has no default 'drop' verdict"
+    ok7=0
+  fi
+done
+[ "$ok7" = 1 ] && log "ASSERTION 7 OK: 'nft list table ip nephos_vpc' exists on both nodes with both VPCs' interfaces and the default-deny drop"
 
 if [ -n "$failures" ]; then
   log "RESULT: FAILED assertions:$failures"
   exit 1
 fi
-log "RESULT: all six firewall assertions passed (${SECONDS}s)"
+log "RESULT: all seven firewall assertions passed (${SECONDS}s)"

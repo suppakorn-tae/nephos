@@ -86,6 +86,12 @@ And what Proxmox does by itself that must be **changed** (the defaults are open)
 
 ## The calls, in order — per VNet (the VPC-level layer)
 
+> **Since #726 the lab no longer applies these VNet calls:** the real provider
+> (the agent's `vpc_firewalls` section, below) renders the VPC firewall as the
+> `ip nephos_vpc` nft table, and `ci/lab/firewall.sh` applies it from
+> `ci/lab/fixtures/firewall-node-<n>.json`. The calls stay documented as the
+> pve-client equivalents; on the stock backend they were inert anyway.
+
 Run once per VNet (`labv`, `labv2`; the provider runs them per VPC). pve-client
 equivalents in parentheses.
 
@@ -170,6 +176,18 @@ traffic switched inside a VNet and traffic terminated on the host or gateway.
    ignoring whitespace. An unchanged live table needs no write. Drift or a
    missing table is reconciled on the next cycle. The agent reports a
    read-back mismatch as an apply failure.
+
+### Lab proof (#726)
+
+`ci/lab/firewall.sh` applies `firewall-node-<n>.json` (both VPCs, no inbound
+rules, outbound accept) with the real agent twice per node; the second run
+prints "nothing to change". `ci/lab/check-firewall.sh` then asserts that
+`nft list table ip nephos_vpc` exists on both nodes with the default `drop`,
+that `172.16.5.10` and `172.16.4.x` cannot reach each other, that traffic
+inside a VPC and outbound still work, and that an inbound rule changes
+behaviour within 10 s (FW-03) when the agent applies it. The NAT step's
+fixtures carry the same `vpc_firewalls` (plus the tcp/8080 inbound accepts its
+probes need), so its full apply keeps the table.
 
 ### Desired-config delivery for #722
 
