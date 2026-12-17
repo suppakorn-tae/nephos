@@ -125,6 +125,12 @@ jobs:
               pveum acl modify /vms/19023 --roles ContractVolumeAgent "$principal" "$id"
             done'
       - name: Contract tests
+        env:
+          # The test-boot lifecycle contract test (nephos-prov-image) needs a
+          # disposable VMID for its test VM. 19003 is reserved for it; the rest
+          # of the suite uses 10000, 19000-19002, 19010, 19020-19021, and
+          # 19023-19026.
+          PVE_CONTRACT_TESTBOOT_VMID: "19003"
         run: |
           # The volume guard scans every guest config. Keep that scan from
           # racing guest creation and destroy in other contract tests.

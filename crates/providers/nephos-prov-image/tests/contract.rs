@@ -8,7 +8,7 @@
 //! PVE_CONTRACT_TOKEN_SECRET=<uuid>
 //! PVE_CONTRACT_FINGERPRINT=<sha256 of the nested node's certificate>
 //! PVE_CONTRACT_TEMPLATE_VMID=10000    # a tagged template in pool `nephos`
-//! PVE_CONTRACT_TESTBOOT_VMID=19010    # a free VMID for the test-boot VM
+//! PVE_CONTRACT_TESTBOOT_VMID=19003    # a free VMID for the test-boot VM
 //! cargo test -p nephos-prov-image --features contract --test contract
 //! ```
 //!
@@ -30,8 +30,8 @@ fn env(name: &str) -> String {
 }
 
 /// An optional environment value. Tests that need extra provisioning (here:
-/// a second free VMID for the test VM) skip with a message until
-/// `ci/pve/provision.sh` provides it.
+/// a second free VMID for the test VM) skip with a message until the
+/// `pve-contract` workflow provides it.
 fn env_opt(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
