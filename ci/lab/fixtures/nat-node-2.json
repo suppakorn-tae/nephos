@@ -99,8 +99,7 @@
       ],
       "interfaces": [
         "vrf_labz",
-        "labv",
-        "fwbr10100i0"
+        "labv"
       ],
       "inbound": [
         {

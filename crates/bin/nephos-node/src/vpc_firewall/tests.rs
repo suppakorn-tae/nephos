@@ -31,6 +31,7 @@ const RULESET: &str = r#"table ip nephos_vpc {
         ip protocol 1 drop
         iifname "nx000004" goto vpc_01936f8a000070008000000000000003_inside
         iifname "vrf_nx000003" goto vpc_01936f8a000070008000000000000003_inside
+        iifname "fwbr*" goto vpc_01936f8a000070008000000000000003_inside
         drop
     }
     chain vpc_01936f8a000070008000000000000003_inside {
@@ -245,6 +246,34 @@ fn sorting_topology_keeps_each_direction_in_storage_order() {
     assert_eq!(render(&config).unwrap(), wanted);
     config.vpc_firewalls.as_mut().unwrap()[1].inbound.reverse();
     assert_ne!(render(&config).unwrap(), wanted);
+}
+
+#[test]
+fn every_in_chain_sends_guest_firewall_bridges_to_inside_before_drop() {
+    let mut config = config();
+    let vpcs = config.vpc_firewalls.as_mut().unwrap();
+    let mut second = vpcs[0].clone();
+    second.vpc_id = "01936f8a-0000-7000-8000-000000000004".parse().unwrap();
+    second.subnets = vec!["172.16.5.0".parse().unwrap()];
+    second.interfaces = vec!["vrf_nx000004".into()];
+    vpcs.push(second);
+    let table = render(&config).unwrap();
+    for id in [
+        "01936f8a000070008000000000000003",
+        "01936f8a000070008000000000000004",
+    ] {
+        let start = table.find(&format!("chain vpc_{id}_in {{")).unwrap();
+        let chain = &table[start..][..table[start..].find("    }\n").unwrap()];
+        let lines: Vec<_> = chain.lines().map(str::trim).collect();
+        let jump = format!("iifname \"fwbr*\" goto vpc_{id}_inside");
+        let at = lines.iter().position(|line| *line == jump).unwrap();
+        assert_eq!(lines[at + 1], "drop");
+        assert!(
+            lines[..at]
+                .iter()
+                .any(|line| line.starts_with("iifname \"vrf_"))
+        );
+    }
 }
 
 #[test]
