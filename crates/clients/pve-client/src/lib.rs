@@ -35,6 +35,7 @@
 mod adoption;
 mod agent;
 mod backup;
+mod backup_delete;
 mod client;
 mod clone;
 mod config;

@@ -275,6 +275,9 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         .context("build the guarded Proxmox client (proxmox_connections)")?;
     let pve = vm_ctx.pve.clone();
     let install_pve = pve.clone();
+    // Deletes the archives of a deleted project's backups, through the guarded client.
+    let backup_archives: Arc<dyn nephos_engine::backup_reclaim::BackupArchives> =
+        Arc::new(nephos_prov_vm::PveBackups::from_client(pve.clone()));
     let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
     let gate = ClusterGate::new();
     gate.set_quorate(false);
@@ -331,6 +334,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         gate,
         nephos_prov_image::import::ImportWorker::configured(pve),
         install_worker,
+        Some(backup_archives),
     ))
 }
 /// The default VPC /16 subnets are allocated from (NET-02).

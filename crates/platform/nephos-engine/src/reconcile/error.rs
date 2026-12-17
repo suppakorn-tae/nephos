@@ -15,6 +15,9 @@ pub enum Error {
     /// A project image import step failed.
     #[error("project image import: {0}")]
     ImageImport(#[from] nephos_prov_image::import::Error),
+    /// Reclaiming a deleted project's backup archive failed.
+    #[error("project backup reclaim: {0}")]
+    BackupReclaim(#[from] crate::backup_reclaim::ReclaimError),
     /// A project finalize step failed.
     #[error("project: {0}")]
     Project(#[from] crate::project::Error),

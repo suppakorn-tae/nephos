@@ -2461,6 +2461,7 @@ dependencies = [
  "hex",
  "ipnet",
  "nephos-core",
+ "nephos-engine",
  "nephos-ipam",
  "nephos-proto",
  "nephos-prov-volume",
