@@ -240,7 +240,7 @@ async fn worker_task(
                 backoff = INITIAL_BACKOFF; // reset on success
             }
             Err(error) => {
-                warn!(%error, "reconcile job errored");
+                warn!(error = format_args!("{error:#}"), "reconcile job errored");
                 // Back off, but let shutdown interrupt the sleep.
                 tokio::select! {
                     _ = shutdown_rx.recv() => return Ok(()),

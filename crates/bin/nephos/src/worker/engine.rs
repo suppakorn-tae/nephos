@@ -1,6 +1,5 @@
 //! Engine wiring shared by the standalone and embedded workers.
 
-use anyhow::Context;
 use nephos_engine::gate::ClusterGate;
 use nephos_engine::operations::Registry;
 use nephos_engine::queue::Queue;
@@ -32,10 +31,13 @@ impl Engine {
 
     /// Runs one due reconcile job.
     pub(crate) async fn run_once(&self) -> anyhow::Result<Option<ReconcileOutcome>> {
-        self.reconciler
-            .run_once()
-            .await
-            .context("run one reconcile job")
+        self.reconciler.run_once().await.map_err(|error| {
+            // One flat message: the worker logs the cause, not only this context.
+            anyhow::anyhow!(
+                "run one reconcile job: {}",
+                nephos_prov_image::import::error_chain(&error)
+            )
+        })
     }
 
     /// The job queue.

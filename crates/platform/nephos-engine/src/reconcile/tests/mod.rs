@@ -15,6 +15,7 @@ mod basic;
 mod delete_children;
 mod delete_unregistered;
 mod generations;
+mod image_import;
 mod operations;
 mod settle;
 mod spec_writes;
