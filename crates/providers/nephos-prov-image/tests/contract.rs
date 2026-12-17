@@ -71,9 +71,15 @@ fn request(test_vmid: u32) -> TestBootRequest {
 }
 
 /// Remove a leftover test VM from a previous interrupted run, so the
-/// contract check starts from a known state (the delete is retry-safe).
+/// contract check starts from a known state (the delete is retry-safe). A
+/// fresh VMID has no guest at all, and the pool guard rejects a stop on
+/// something it cannot see in the pool — so look first and clean only what
+/// is really there (idempotent, retry-safe).
 async fn remove_leftover(client: &PveClient, vmid: u32) {
     let wait = Duration::from_secs(120);
+    if client.find_vm(vmid).await.unwrap().is_none() {
+        return;
+    }
     if let Some(upid) = client.stop_vm(vmid).await.unwrap() {
         client.wait_task(&upid, wait).await.unwrap();
     }
