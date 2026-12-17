@@ -1398,6 +1398,9 @@ rate-limited INFO line.
   that lock and by the reservation itself: Nephos cannot allocate the VMID while its `vmids` row
   exists. A person creating a guest by hand on that ID in that window is covered only by the
   runbook's "prevent new operations on the ID" step.
-- **Known limit.** The node guest and task lists show only what the API token may see. The
-  cluster-wide `nextid` check does not depend on that, which is why it stays in the proof; the task
-  list does, as in the runbook, so the token must be able to audit tasks on every node.
+- **Token privileges are checked, not assumed.** The node guest and task lists show only what the
+  token may audit, so before reading them the proof requires propagated `VM.Audit` on `/vms` and
+  `Sys.Audit` on every node (`GET /access/permissions?path=...`, same pattern as the volume and
+  recovery checks). A missing key, any other value or a failed read refuses the clear, so an
+  unaudited node can never look empty. The cluster-wide `nextid` check does not depend on these
+  privileges and stays in the proof.

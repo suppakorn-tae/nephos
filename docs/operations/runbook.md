@@ -187,12 +187,14 @@ itself may already have been deleted.
       https://nephos.example.com/api/admin/quarantined-vmids/9001/clear
     ```
 
-    Nephos repeats the proof itself and has no force option. **Expected:** HTTP
+    Nephos repeats the proof itself and has no force option. The Proxmox API
+    token needs `VM.Audit` on `/vms` and `Sys.Audit` on every node (propagated),
+    or Nephos cannot trust the guest and task lists and refuses. **Expected:** HTTP
     204; the entry is gone from the list and the ID can be allocated again.
     HTTP 409 means Nephos could not prove the ID is free (the cluster lacks
-    quorum, a node did not answer, a guest holds the ID, or a task is running
-    for it); the error names the reason and nothing changed. Resolve that and
-    try again; never work around a 409 by hand. HTTP 404 means the ID is not
+    quorum, a node did not answer, the token lacks those privileges, a guest
+    holds the ID, or a task is running for it); the error names the reason and
+    nothing changed. Resolve that and try again; never work around a 409 by hand. HTTP 404 means the ID is not
     quarantined.
 
     ??? note "Fallback: manual SQL"

@@ -30,7 +30,8 @@ impl PveClient {
     /// quorate and every node (cluster status and `/nodes` agree) is online,
     /// the cluster-wide occupancy check is free both before and after, no node
     /// lists the VMID as a QEMU or LXC guest, and no node reports an active
-    /// task for it. Any failed read, offline or unknown node, or malformed
+    /// task for it. The token must also hold `VM.Audit` on `/vms` and `Sys.Audit`
+    /// on every node, or the lists could look empty. Any failed read, offline or unknown node, or malformed
     /// answer is an `Err`: it is never read as absence. Reads only; guest
     /// details are dropped, only VMIDs are compared.
     pub async fn prove_vmid_absent(&self, vmid: u32) -> Result<VmidAbsence> {
@@ -39,6 +40,13 @@ impl PveClient {
             return Ok(VmidAbsence::GuestFound);
         }
         let nodes = self.every_node_online().await?;
+        // The lists below show only what the token may audit: an unaudited
+        // node or guest would read as empty, so prove the visibility first.
+        self.require_audit("/vms", "VM.Audit").await?;
+        for node in &nodes {
+            self.require_audit(&format!("/nodes/{node}"), "Sys.Audit")
+                .await?;
+        }
         for node in &nodes {
             for kind in ["qemu", "lxc"] {
                 if self.node_lists_vmid(node, kind, vmid).await? {
@@ -97,6 +105,22 @@ impl PveClient {
             names.push(node.node);
         }
         Ok(names)
+    }
+
+    /// Fail unless the token holds `privilege` (propagated) on `path`; a
+    /// missing key, another value or a failed read all refuse.
+    async fn require_audit(&self, path: &str, privilege: &str) -> Result<()> {
+        let permissions: Value = self
+            .get(&["access", "permissions"], &[("path", path.to_owned())])
+            .await
+            .map_err(|_| unavailable(format!("the token permissions on `{path}`")))?;
+        let held = &permissions[path][privilege];
+        if matches!(held, Value::Bool(true)) || held.as_u64() == Some(1) {
+            return Ok(());
+        }
+        Err(Error::Decode(format!(
+            "the token lacks {privilege} on `{path}`, so its lists may be incomplete"
+        )))
     }
 
     /// Whether `GET /nodes/{node}/{kind}` lists `vmid`. An entry without a
