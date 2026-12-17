@@ -24,6 +24,7 @@ members = [
     "crates/clients/ts-client",
     "crates/bin/nephos-node",
     "crates/bin/nephos",
+    "crates/tools/nephos-lab-seed",
 ]
 
 [workspace.package]
