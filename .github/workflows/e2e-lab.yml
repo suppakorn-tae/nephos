@@ -137,7 +137,9 @@ jobs:
             exit 1
           fi
           echo "bridging guest $GUEST_FIXTURE_DIR -> /mnt/pve/nephos-fixtures (import verifies at /mnt/pve/nephos-fixtures/import)"
+          # FUSE requires the mounting user to own the mountpoint.
           sudo mkdir -p /mnt/pve/nephos-fixtures
+          sudo chown "$(id -un)" /mnt/pve/nephos-fixtures
           printf '%s\n' "$PVE_ROOT_PASSWORD" | sshfs -o password_stdin \
             -o port="$PVE_SSH_PORT" -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
