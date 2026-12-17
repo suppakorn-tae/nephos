@@ -79,7 +79,7 @@ async fn new_project_defaults_carry_typed_specs() {
     let subnet: SubnetSpec =
         serde_json::from_value(spec_of(pool, subnet_id).await).expect("subnet Spec");
     assert_eq!(subnet.vpc_id.as_uuid(), vpc_id);
-    assert_eq!((subnet.cidr, subnet.vni, subnet.snat), (None, None, false));
+    assert_eq!((subnet.cidr, subnet.vni, subnet.snat), (None, None, true));
 }
 
 #[tokio::test]
@@ -229,7 +229,7 @@ async fn migration_backfills_empty_vpc_and_subnet_specs() {
     let spec: SubnetSpec = serde_json::from_value(spec_of(pool, fresh).await).expect("Spec");
     assert_eq!(
         (spec.vpc_id.as_uuid(), spec.cidr, spec.snat),
-        (vpc, None, false)
+        (vpc, None, true)
     );
     assert_eq!(
         spec_of(pool, orphan).await,

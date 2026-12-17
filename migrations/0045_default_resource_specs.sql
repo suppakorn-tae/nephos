@@ -14,11 +14,11 @@ update resources
 -- Subnet `Spec`: the parent VPC, and what the `subnets` row already holds
 -- (the chosen /24, VNI and internet access) when the subnet was allocated.
 -- A subnet that was never allocated has no row: it keeps asking for the next
--- free /24, private (no SNAT), exactly like a new default subnet.
+-- free /24 with internet access on (SNAT), the default of a user-created subnet.
 update resources r
    set spec = jsonb_build_object(
                 'vpc_id', r.parent_id,
-                'snat', coalesce((select s.internet_access from subnets s where s.id = r.id), false))
+                'snat', coalesce((select s.internet_access from subnets s where s.id = r.id), true))
               || coalesce((select jsonb_build_object('cidr', s.cidr::text, 'vni', s.vni)
                              from subnets s where s.id = r.id), '{}'::jsonb)
  where r.kind = 'subnet'

@@ -21,9 +21,9 @@ pub(super) fn vpc_spec(name: &str) -> Value {
 }
 
 /// The subnet `Spec` of a default subnet: the next free /24 of its VPC,
-/// private (no SNAT) until the user switches internet access on.
+/// with internet access on (SNAT), the default of a user-created subnet.
 pub(super) fn subnet_spec(vpc_id: Uuid) -> Value {
-    json!({ "vpc_id": vpc_id, "snat": false })
+    json!({ "vpc_id": vpc_id, "snat": true })
 }
 
 /// Adopt a default that already exists, including one created by a concurrent
