@@ -86,7 +86,9 @@ jobs:
       - name: Install QEMU and helpers
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd
+          # sshfs bridges the nested guest's import storage onto the runner
+          # (the "Bridge the guest import storage" step below, #974 finding).
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd sshfs
 
       # The installed disk depends on the pinned ISO and the install scripts;
       # the same cache key as pve-contract.yml keeps one warm image per commit.
@@ -110,6 +112,42 @@ jobs:
         run: |
           ci/pve/boot.sh
           ci/pve/provision.sh
+
+      # #974 finding (run 50041976017): the project-image upload path verifies
+      # the stored file through the worker host's read-only shared-storage
+      # mount — pve-client ProjectImage::verify_file reads
+      # <directory>/<filename>, and the import worker defaults the directory to
+      # /mnt/pve/<storage>/import (NEPHOS_IMAGE_IMPORT_DIR overrides). In
+      # production the API host mounts the shared storage there; in the lab the
+      # API runs on the runner while the fixture storage lives inside the nested
+      # guest (ci/pve/provision-remote.sh: dir storage "nephos-fixtures" at
+      # /var/lib/pve-fixtures), so the uploaded file is invisible to the worker:
+      # the upload and Proxmox's imgcopy task succeed, then verify_file fails
+      # forever with "could not read project image from shared storage" and the
+      # import job retries without ever settling. Bridge the guest's fixture
+      # directory onto the product's default mount path so the check reads the
+      # same bytes Proxmox stored. The guest path comes from the storage config
+      # itself, so it cannot drift from provision-remote.sh.
+      - name: Bridge the guest import storage onto the runner
+        run: |
+          . ci/pve/lib.sh
+          GUEST_FIXTURE_DIR=$(pve_ssh "pvesh get /storage/nephos-fixtures --output-format json" | jq -r '.path // empty')
+          if [ -z "$GUEST_FIXTURE_DIR" ]; then
+            echo "::error::could not read the nephos-fixtures storage path from the nested PVE"
+            exit 1
+          fi
+          echo "bridging guest $GUEST_FIXTURE_DIR -> /mnt/pve/nephos-fixtures (import verifies at /mnt/pve/nephos-fixtures/import)"
+          sudo mkdir -p /mnt/pve/nephos-fixtures
+          printf '%s\n' "$PVE_ROOT_PASSWORD" | sshfs -o password_stdin \
+            -o port="$PVE_SSH_PORT" -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+            -o reconnect -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "root@127.0.0.1:$GUEST_FIXTURE_DIR" /mnt/pve/nephos-fixtures
+          if ! mountpoint -q /mnt/pve/nephos-fixtures; then
+            echo "::error::the sshfs bridge mount failed"
+            exit 1
+          fi
+          ls -la /mnt/pve/nephos-fixtures
 
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -335,13 +373,43 @@ jobs:
         working-directory: web
         run: NEPHOS_E2E_URL=http://localhost:3000 pnpm e2e
 
+      # #974: the import worker's failures surface only as the engine's
+      # top-level "run one reconcile job" warning (the cause chain is not
+      # logged and put_back clears jobs.last_error), so the failure diagnostics
+      # dump the state the worker leaves behind: the build row (pinned download
+      # node, test VMID, label), the queue rows, the seeded node rows eligible_node
+      # joins against, the live PVE node list online_nodes() sees, the pveproxy
+      # access log, and the bridge mount next to the guest's fixture directory.
       - name: Collect diagnostics
         if: failure()
         run: |
           mkdir -p ~/pve-nested/diag
           . ci/pve/lib.sh
           pve_ssh 'journalctl -b --no-pager -u pveproxy -u pvedaemon -u pve-cluster | tail -n 300' > ~/pve-nested/diag/pve-journal.txt 2>&1 || true
+          pve_ssh 'tail -n 150 /var/log/pveproxy/access.log' > ~/pve-nested/diag/pve-access-log.txt 2>&1 || true
           cp ~/pve-nested/*-serial.log ~/pve-nested/diag/ 2>/dev/null || true
+          export PGPASSWORD=postgres
+          PSQL="psql -h localhost -U postgres -d nephos -X -P pager=off"
+          $PSQL -c 'select * from image_builds' > ~/pve-nested/diag/db-image-builds.txt 2>&1 || true
+          $PSQL -c 'select id, job_type, dedupe_key, resource_id, run_after, attempts, last_error, lease_owner, lease_expires_at, created_at from jobs order by created_at' > ~/pve-nested/diag/db-jobs.txt 2>&1 || true
+          $PSQL -c 'select id, resource_kind, resource_name, action, status, image_build_id, error_message, created_at, finished_at from operations order by created_at desc limit 30' > ~/pve-nested/diag/db-operations.txt 2>&1 || true
+          $PSQL -c 'select * from hosts' > ~/pve-nested/diag/db-hosts.txt 2>&1 || true
+          $PSQL -c 'select * from host_storages' > ~/pve-nested/diag/db-host-storages.txt 2>&1 || true
+          # The eligible_node join (minus the live online-node filter) the import
+          # runs for the configured storage, so a missing/mismatched seed row shows.
+          $PSQL -c "select h.id, h.name, h.pve_node, h.maintenance, s.pve_storage from hosts h join host_storages s on s.host_id = h.id where s.pve_storage = 'nephos-fixtures'" >> ~/pve-nested/diag/db-hosts.txt 2>&1 || true
+          # What the API's online_nodes() sees. The token secret is already
+          # masked job-wide by provision.sh; the mask is re-armed defensively.
+          . "$HOME/pve-nested/contract.env"
+          if [ -n "${PVE_CONTRACT_TOKEN_SECRET:-}" ]; then echo "::add-mask::$PVE_CONTRACT_TOKEN_SECRET"; fi
+          curl -sk "${PVE_CONTRACT_URL:-https://127.0.0.1:8006}/api2/json/nodes" \
+            -H "Authorization: PVEAPIToken=${PVE_CONTRACT_TOKEN_ID:-}=${PVE_CONTRACT_TOKEN_SECRET:-}" \
+            > ~/pve-nested/diag/pve-nodes.json 2>&1 || true
+          # The bridge mount and the guest's fixture directory side by side;
+          # timeouts keep a stale FUSE mount from hanging the diagnostics.
+          { timeout 30 ls -laR /mnt/pve/nephos-fixtures; echo '--- guest ---'; timeout 30 pve_ssh 'ls -laR /var/lib/pve-fixtures'; } > ~/pve-nested/diag/import-mount.txt 2>&1 || true
+          # Import-relevant API log lines (the full nephos.log is uploaded too).
+          grep -iE 'image|import|quorum|reconcile|storage' "$RUNNER_TEMP/nephos.log" > ~/pve-nested/diag/nephos-import-lines.txt 2>&1 || true
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -352,6 +420,15 @@ jobs:
             ${{ runner.temp }}/nephos.log
             /home/runner/pve-nested/diag
           if-no-files-found: ignore
+      - name: Unmount the bridged import storage
+        if: always()
+        run: |
+          # Runs before the guest stops so the FUSE mount is not left stale;
+          # lazy umount is the fallback if the guest is already gone.
+          timeout 30 fusermount3 -u /mnt/pve/nephos-fixtures 2>/dev/null \
+            || timeout 30 fusermount -u /mnt/pve/nephos-fixtures 2>/dev/null \
+            || timeout 10 sudo umount -l /mnt/pve/nephos-fixtures 2>/dev/null \
+            || true
       - name: Stop the nested Proxmox
         if: always()
         run: ci/pve/stop.sh
