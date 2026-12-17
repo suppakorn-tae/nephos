@@ -2,6 +2,13 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-17 — A subnet waits for its parent VPC instead of failing (#992)
+
+- **Problem.** The default VPC and subnet are created together, so the subnet can reconcile before the VPC has its `vpcs` row. The `subnets_vpc_id_fkey` violation came back as `Failed("allocation failed: ...")`.
+- **Decision (ANT FORGE orchestrator, delegated by Tae).** A parent VPC that is not ready yet makes the subnet **wait** (`Wait("waiting for the VPC")`, retry after 5 s). A parent that is gone or Failed fails the subnet with a message naming the VPC.
+- **Where.** Before step 1 (allocate) the provider reads the VPC's `resources` row joined with `vpcs`: no `vpcs` row (or no `sdn_zone`) waits; no `resources` row, phase `error`, or a set `deleting_at` fails. The same wait covers a foreign-key violation on `subnets_vpc_id_fkey` at insert (VPC removed between check and insert) and a missing zone in step 2.
+- **Fail-closed choices.** A VPC that is being deleted fails the subnet (it could never become ready). A database error while reading the parent waits and retries; it never fails the subnet. The check runs only before allocation: once a subnet holds its /24, a VPC that later turns Failed does not fail it (step 2 only waits for the zone).
+
 ## 2026-12-17 — The API stores the VPC and subnet spec at create time (#990)
 
 - **Problem.** A VPC or subnet created through the API kept `resources.spec = '{}'` (the spec stores wrote only the `vpcs` / `subnets` rows), so the reconciler failed with "stored spec is not valid JSON" every ~60 s and the resource never provisioned. Migration 0045 (#978) only fixes rows that exist when it runs.

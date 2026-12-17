@@ -1,5 +1,6 @@
 //! Block, VNI and VNet allocation for subnets.
 
+use crate::parent::{is_vpc_fk_violation, waiting_for_vpc};
 use crate::*;
 
 impl SubnetProvider {
@@ -17,19 +18,6 @@ impl SubnetProvider {
             .bind(r.id.as_uuid())
             .fetch_optional(&ctx.pool)
             .await
-    }
-
-    /// The SDN zone of the parent VPC (its `sdn_zone` column).
-    pub(crate) async fn zone_of(
-        ctx: &Ctx,
-        vpc_id: ResourceId,
-    ) -> std::result::Result<String, String> {
-        let zone: Option<String> = sqlx::query_scalar("select sdn_zone from vpcs where id = $1")
-            .bind(vpc_id.as_uuid())
-            .fetch_optional(&ctx.pool)
-            .await
-            .map_err(|e| format!("reading vpc {vpc_id}: {e}"))?;
-        zone.ok_or_else(|| format!("vpc {vpc_id} has no SDN zone"))
     }
 
     /// Allocate the /24 (chosen or next free), VNI and VNet id, then record
@@ -192,6 +180,10 @@ impl SubnetProvider {
                         format!("VNI {vni} is already in use"),
                         Some("pick another VNI"),
                     ));
+                }
+                // The VPC vanished after the parent check: wait, never fail.
+                Err(nephos_ipam::Error::Sql(e)) if is_vpc_fk_violation(&e) => {
+                    return Err(waiting_for_vpc());
                 }
                 Err(e) => return Err(fail(format!("allocation failed: {e}"), None)),
             }
