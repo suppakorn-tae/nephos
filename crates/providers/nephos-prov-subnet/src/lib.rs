@@ -13,6 +13,7 @@
 //! Proxmox cluster.
 
 mod alloc;
+mod parent;
 mod provider;
 mod sdn;
 

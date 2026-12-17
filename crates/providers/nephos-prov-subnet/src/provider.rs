@@ -79,6 +79,9 @@ impl Provider for SubnetProvider {
 
         // Step 1: allocate the /24, VNI and VNet id.
         if r.status.cidr.is_none() {
+            if let Some(outcome) = Self::check_parent(ctx, r.spec.vpc_id).await {
+                return outcome;
+            }
             return self.allocate(ctx, r, now).await;
         }
 
@@ -122,7 +125,7 @@ impl Provider for SubnetProvider {
         if !r.status.vnet_created {
             let zone = match Self::zone_of(ctx, r.spec.vpc_id).await {
                 Ok(z) => z,
-                Err(e) => return Outcome::Failed(UserError::new(e.to_string(), None)),
+                Err(outcome) => return outcome,
             };
             let created = match ctx
                 .sdn
