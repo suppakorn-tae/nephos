@@ -2111,6 +2111,8 @@ dependencies = [
  "nephos-prov-vpc",
  "nephos-store",
  "pve-client",
+ "reqwest 0.13.5",
+ "rustls",
  "sqlx",
  "tokio",
  "tracing",

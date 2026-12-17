@@ -36,6 +36,7 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod tls;
 mod worker;
 use worker::Engine;
 /// Nephos: an on-premise cloud on Proxmox VE.
@@ -76,6 +77,8 @@ async fn main() -> anyhow::Result<()> {
 /// SIGTERM, then shuts down gracefully and exits 0.
 async fn serve() -> anyhow::Result<()> {
     init_tracing()?;
+    // Before any task builds a TLS config (the release check does).
+    tls::install_crypto_provider();
     let config = Config::from_env()?;
     info!(
         version = env!("CARGO_PKG_VERSION"),
