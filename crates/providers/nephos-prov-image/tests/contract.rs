@@ -8,7 +8,7 @@
 //! PVE_CONTRACT_TOKEN_SECRET=<uuid>
 //! PVE_CONTRACT_FINGERPRINT=<sha256 of the nested node's certificate>
 //! PVE_CONTRACT_TEMPLATE_VMID=10000    # a tagged template in pool `nephos`
-//! PVE_CONTRACT_TESTBOOT_VMID=19010    # a free VMID for the test-boot VM
+//! PVE_CONTRACT_TESTBOOT_VMID=19003    # a free VMID for the test-boot VM
 //! cargo test -p nephos-prov-image --features contract --test contract
 //! ```
 //!
@@ -30,8 +30,8 @@ fn env(name: &str) -> String {
 }
 
 /// An optional environment value. Tests that need extra provisioning (here:
-/// a second free VMID for the test VM) skip with a message until
-/// `ci/pve/provision.sh` provides it.
+/// a second free VMID for the test VM) skip with a message until the
+/// `pve-contract` workflow provides it.
 fn env_opt(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
@@ -71,9 +71,15 @@ fn request(test_vmid: u32) -> TestBootRequest {
 }
 
 /// Remove a leftover test VM from a previous interrupted run, so the
-/// contract check starts from a known state (the delete is retry-safe).
+/// contract check starts from a known state (the delete is retry-safe). A
+/// fresh VMID has no guest at all, and the pool guard rejects a stop on
+/// something it cannot see in the pool — so look first and clean only what
+/// is really there (idempotent, retry-safe).
 async fn remove_leftover(client: &PveClient, vmid: u32) {
     let wait = Duration::from_secs(120);
+    if client.find_vm(vmid).await.unwrap().is_none() {
+        return;
+    }
     if let Some(upid) = client.stop_vm(vmid).await.unwrap() {
         client.wait_task(&upid, wait).await.unwrap();
     }

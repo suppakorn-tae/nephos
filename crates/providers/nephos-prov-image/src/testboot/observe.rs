@@ -13,11 +13,13 @@ impl TestBoot<'_> {
     ) -> Result<(TestSignals, Option<Value>)> {
         // Configure: the guest-agent channel, so the clone can answer as
         // soon as the guest OS has the agent. Writing the same keys twice
-        // gives the same config.
+        // gives the same config. `agent: 1` is the legacy enable value that
+        // `create_vm` sends and PVE 9 accepts; PVE 9's schema rejects the
+        // structured `enable` sub-key with a 400 (#986).
         ops.set_vm_config(
             req.vmid,
             &VmConfigUpdate::new()
-                .set("agent", "enable=1,enabled=1")
+                .set("agent", "1")
                 .set("serial0", "socket"),
         )
         .await?;
