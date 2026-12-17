@@ -1,12 +1,13 @@
 name: e2e-lab
 
-# The nested-Proxmox lab job (#973): boots a single nested Proxmox VE 9 node
-# (the ci/pve pattern), registers it as a Nephos host with the lab seeder, starts
-# the nephos API + dashboard against it, and runs the Playwright + axe suite.
-# This is the job the create-Virtual-Machine flows (#792, #793, #794, #796) run
-# inside. It never touches a real home-lab host. It is opt-in per PR (label
-# `needs-lab`) and runs nightly on main; it is not a required check (`ci-ok` does
-# not depend on it).
+# The nested-Proxmox lab job (#973, #974): boots a single nested Proxmox VE 9
+# node (the ci/pve pattern), registers it as a Nephos host with the lab seeder,
+# starts the nephos API + dashboard against it, runs the Playwright + axe suite,
+# and (#974) builds a bootable cloud image into an offered catalog release whose
+# label is earned by the product's own test-boot. This is the job the
+# create-Virtual-Machine flows (#792, #793, #794, #796) run inside. It never
+# touches a real home-lab host. It is opt-in per PR (label `needs-lab`) and runs
+# nightly on main; it is not a required check (`ci-ok` does not depend on it).
 
 on:
   pull_request:
@@ -59,7 +60,9 @@ jobs:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # #974 adds an image download, a real test-boot of a 331 MB guest under TCG,
+    # and a catalog copy on top of the #973 job, so the budget grew with it.
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
     services:
@@ -128,6 +131,35 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps chromium
 
+      # #974: a real bootable cloud image, acquired in CI (never checked in) and
+      # cached. Debian 12 genericcloud carries qemu-guest-agent so the test-boot
+      # can reach a `full` label, and the test-boot's console observation has
+      # Debian markers. cloud-images.debian.org is unreachable from the runner
+      # network, so use the official cloud.debian.org mirror. The mirror's
+      # "latest" target moves with each point release, so the download is checked
+      # as a valid qcow2 in-job instead of pinned to a SHA-256 that would go
+      # stale (the ci/pve fixture is pinned only because it is a static repo file).
+      - name: Restore the bootable cloud image
+        id: cloud-image
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/lab-image/debian12-genericcloud.qcow2
+          key: lab-cloud-image-debian12-genericcloud-v1
+      - name: Download the bootable cloud image (cache miss)
+        if: steps.cloud-image.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/lab-image
+          curl -fsSL -o ~/lab-image/debian12-genericcloud.qcow2.part \
+            https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+          qemu-img info ~/lab-image/debian12-genericcloud.qcow2.part > /dev/null
+          mv ~/lab-image/debian12-genericcloud.qcow2.part ~/lab-image/debian12-genericcloud.qcow2
+      - name: Save the bootable cloud image
+        if: steps.cloud-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/lab-image/debian12-genericcloud.qcow2
+          key: lab-cloud-image-debian12-genericcloud-v1
+
       - name: Create the database and the master key
         run: |
           PGPASSWORD=postgres createdb -h localhost -U postgres nephos
@@ -141,17 +173,33 @@ jobs:
           set -a
           . "$HOME/pve-nested/contract.env"
           set +a
+          # The lab now creates Virtual Machines (the image test-boot and the
+          # create-Virtual-Machine flow), so the VMID floor must clear the
+          # template VM 10000 that nephos-ipam does not know about (#973 finding,
+          # fixed here per Tae): match PVE_CONTRACT_NEW_VMID.
           NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
+          PVE_CONTRACT_VMID_MIN=19000 \
           ./target/release/nephos-lab-seed
 
       - name: Start the API and wait for it to be ready
         run: |
+          # #974 image worker: IMPORT_ORIGIN gates the embedded worker + URL
+          # imports; IMPORT_STORAGE is the import target; UPLOAD_STAGING_BYTES is
+          # the upload budget. NODE/STORAGE name the nested-PVE target for the
+          # security-pull loop (worker.rs warns "security build pulls disabled"
+          # without them); the image import itself resolves its node from the
+          # host_storages row nephos-lab-seed writes, not from NODE/STORAGE.
           NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
-          NEPHOS_ROLE=api \
+          NEPHOS_ROLE=all \
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
           NEPHOS_PUBLIC_URL=http://localhost:3000 \
           NEPHOS_BOOTSTRAP_ADMIN=admin \
+          NEPHOS_IMAGE_IMPORT_ORIGIN=https://example.com \
+          NEPHOS_IMAGE_IMPORT_STORAGE=nephos-fixtures \
+          NEPHOS_IMAGE_UPLOAD_STAGING_BYTES=8589934592 \
+          NEPHOS_IMAGE_NODE="$PVE_CONTRACT_NODE" \
+          NEPHOS_IMAGE_STORAGE=nephos-fixtures \
           ./target/release/nephos serve > "$RUNNER_TEMP/nephos.log" 2>&1 &
           for _ in $(seq 1 60); do
             if curl -sf http://localhost:8080/readyz > /dev/null; then
@@ -182,6 +230,89 @@ jobs:
           fi
           echo "::add-mask::$BOOTSTRAP_PASSWORD"
           echo "NEPHOS_BOOTSTRAP_PASSWORD=$BOOTSTRAP_PASSWORD" >> "$GITHUB_ENV"
+
+      # #974: build a bootable image into an offered catalog release. The label is
+      # earned by the product's own test-boot (Tae's ruling: never seeded). Sign in
+      # as the bootstrap administrator; the session cookie is `Secure`, which curl
+      # over http will not store, so the token is replayed as an explicit Cookie
+      # header exactly like the API's own tests do. Then create the upload project
+      # and stream the qcow2 through the project image upload path, which queues
+      # the import + test-boot and bypasses the origin guard.
+      - name: Bootable image — sign in, create the project, upload
+        run: |
+          API=http://localhost:8080
+          IMAGE="$HOME/lab-image/debian12-genericcloud.qcow2"
+          LOGIN_HEADERS=$(curl -s -D - -o /dev/null -X POST "$API/api/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin\",\"password\":\"$NEPHOS_BOOTSTRAP_PASSWORD\"}" || true)
+          SESSION=$(printf '%s\n' "$LOGIN_HEADERS" | tr -d '\r' \
+            | sed -nE 's/^[Ss]et-[Cc]ookie: __Host-nephos=([^;]+).*/\1/p' | head -n1)
+          if [ -z "$SESSION" ]; then
+            echo "::error::sign-in returned no session cookie"
+            printf '%s\n' "$LOGIN_HEADERS"
+            exit 1
+          fi
+          echo "::add-mask::$SESSION"
+          echo "NEPHOS_SESSION=$SESSION" >> "$GITHUB_ENV"
+          PROJECT=$(curl -s -X POST "$API/api/projects" \
+            -H "Cookie: __Host-nephos=$SESSION" -H 'Content-Type: application/json' \
+            -d '{"name":"lab-images"}' | jq -r '.id // empty' || true)
+          if [ -z "$PROJECT" ]; then
+            echo "::error::could not create the lab project"; exit 1
+          fi
+          echo "LAB_PROJECT_ID=$PROJECT" >> "$GITHUB_ENV"
+          UPLOADED=$(curl -s -X POST "$API/api/projects/$PROJECT/images/upload?name=lab-debian12&format=qcow2" \
+            -H "Cookie: __Host-nephos=$SESSION" -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$IMAGE" || true)
+          echo "upload response: $UPLOADED"
+          BUILD_ID=$(printf '%s' "$UPLOADED" | jq -r '.build_id // empty' || true)
+          IMAGE_ID=$(printf '%s' "$UPLOADED" | jq -r '.id // empty' || true)
+          if [ -z "$BUILD_ID" ] || [ -z "$IMAGE_ID" ]; then
+            echo "::error::the image upload was not accepted"; exit 1
+          fi
+          echo "LAB_BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "LAB_IMAGE_ID=$IMAGE_ID" >> "$GITHUB_ENV"
+
+      # The embedded worker (NEPHOS_ROLE=all) imports the upload and test-boots a
+      # real clone under TCG; the earned label (full/basic) lands on the build.
+      - name: Bootable image — wait for the test-boot label
+        run: |
+          API=http://localhost:8080
+          for _ in $(seq 1 150); do
+            RESULT=$(curl -s "$API/api/projects/$LAB_PROJECT_ID/images/$LAB_IMAGE_ID" \
+              -H "Cookie: __Host-nephos=$NEPHOS_SESSION" | jq -r '.test_result // empty' || true)
+            case "$RESULT" in
+              full|basic) echo "test-boot earned label: $RESULT"; exit 0 ;;
+              failed) echo "::error::the image test-boot failed"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::the test-boot did not finish within 25 min"; exit 1
+
+      # Copy the tested build into the shared catalog, then assert the public
+      # catalog endpoints: a full/basic build is listed and its release is offered.
+      - name: Bootable image — copy to the catalog and assert offered
+        run: |
+          API=http://localhost:8080
+          COPIED=$(curl -s -X POST "$API/api/projects/$LAB_PROJECT_ID/images/builds/$LAB_BUILD_ID/copy-to-catalog" \
+            -H "Cookie: __Host-nephos=$NEPHOS_SESSION" -H 'Content-Type: application/json' \
+            -d '{"name":"lab-debian12"}')
+          echo "copy response: $COPIED"
+          for _ in $(seq 1 120); do
+            BUILDS=$(curl -s "$API/api/images/builds" -H "Cookie: __Host-nephos=$NEPHOS_SESSION" || true)
+            FAMILIES=$(curl -s "$API/api/images/families" -H "Cookie: __Host-nephos=$NEPHOS_SESSION" || true)
+            BUILD_OK=$(printf '%s' "$BUILDS" | jq -r '[.[] | select(.test_result=="full" or .test_result=="basic")] | length' 2>/dev/null || echo 0)
+            FAMILY_OK=$(printf '%s' "$FAMILIES" | jq -r '[.[] | select(.offered==true)] | length' 2>/dev/null || echo 0)
+            if [ "${BUILD_OK:-0}" -ge 1 ] && [ "${FAMILY_OK:-0}" -ge 1 ]; then
+              echo "catalog lists a full/basic build and an offered family"
+              printf '%s\n' "$BUILDS" | jq '[.[] | {id, test_result, limitations}]'
+              printf '%s\n' "$FAMILIES" | jq '[.[] | {id, distro, release, offered}]'
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::the copied image never appeared as an offered catalog build"
+          exit 1
 
       - name: Start the dashboard and wait for it
         working-directory: web

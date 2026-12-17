@@ -29,6 +29,7 @@ fn test_input(token_secret: &str) -> SeedInput {
         ),
         node: "pve-lab".to_owned(),
         vmid_min: 10_000,
+        import_storage: "nephos-fixtures".to_owned(),
     }
 }
 
@@ -75,6 +76,10 @@ async fn seeding_twice_leaves_one_row_per_table_and_rotates_the_secret() {
         .fetch_one(pool)
         .await
         .expect("count hosts");
+    let host_storages: i64 = sqlx::query_scalar("select count(*) from host_storages")
+        .fetch_one(pool)
+        .await
+        .expect("count host_storages");
     let connections: i64 = sqlx::query_scalar("select count(*) from proxmox_connections")
         .fetch_one(pool)
         .await
@@ -84,8 +89,8 @@ async fn seeding_twice_leaves_one_row_per_table_and_rotates_the_secret() {
         .await
         .expect("count secrets");
     assert_eq!(
-        (hosts, connections, secrets_rows),
-        (1, 1, 1),
+        (hosts, host_storages, connections, secrets_rows),
+        (1, 1, 1, 1),
         "seeding twice must leave exactly one row per table"
     );
 
@@ -130,6 +135,10 @@ async fn seeding_three_times_is_still_one_row_per_table() {
         .fetch_one(pool)
         .await
         .expect("count hosts");
+    let host_storages: i64 = sqlx::query_scalar("select count(*) from host_storages")
+        .fetch_one(pool)
+        .await
+        .expect("count host_storages");
     let connections: i64 = sqlx::query_scalar("select count(*) from proxmox_connections")
         .fetch_one(pool)
         .await
@@ -138,7 +147,35 @@ async fn seeding_three_times_is_still_one_row_per_table() {
         .fetch_one(pool)
         .await
         .expect("count secrets");
-    assert_eq!((hosts, connections, secrets_rows), (1, 1, 1));
+    assert_eq!(
+        (hosts, host_storages, connections, secrets_rows),
+        (1, 1, 1, 1)
+    );
+}
+
+/// The seeded `host_storages` row links the node to the image import storage,
+/// which is what the import's `eligible_node` joins on to pick a target node.
+#[tokio::test]
+async fn the_seeded_host_storage_links_the_node_to_the_import_storage() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let pool: &PgPool = db.pool();
+    let secrets = SecretStore::from_json(TEST_KEY_FILE.as_bytes()).expect("test key file");
+    seed(pool, &secrets, &test_input(FIRST_TOKEN))
+        .await
+        .expect("seed");
+
+    let row: Option<(String, String)> = sqlx::query_as(
+        "select h.pve_node, s.pve_storage from hosts h
+         join host_storages s on s.host_id = h.id",
+    )
+    .fetch_optional(pool)
+    .await
+    .expect("read the host_storages join");
+    let (pve_node, pve_storage) = row.expect("a host_storages row exists");
+    assert_eq!(pve_node, "pve-lab");
+    assert_eq!(pve_storage, "nephos-fixtures");
 }
 
 /// The seeded connection is the one `connect_pve` reads back: the guard's pool,
