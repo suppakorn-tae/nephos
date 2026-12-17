@@ -1235,3 +1235,20 @@ issue and how they were closed (fail-closed):
   `image_releases.project_id`, so a shared release (`project_id is null`) and a finished full copy
   of a project image are left alone. Host cache templates (`host_image_cache`) are not reclaimed:
   project releases are never offered, so no cache is built from them.
+
+## Project teardown deletes the project row (#1001)
+
+- **`finalize` deletes the `projects` row in the cascade's transaction.** After the resource cascade
+  it runs `delete from projects where id = $1 and deleting_at is not null`, so a deleted project's
+  name (`projects.name` is unique) can be used again and its memberships, grants, quotas, adoptions,
+  alerts, outbox events and image rows go with it (their foreign keys cascade). A second run finds no
+  project and is `Done`.
+- **A blocking foreign key keeps the project (fail closed).** A `restrict` or `no action` key that
+  still points at the project (SQLSTATE 23001 or 23503) rolls the whole transaction back, including
+  the cascade, and `finalize` answers `Waiting` with a WARN log naming the table and constraint. The
+  job asks again every 15 seconds, so a stuck delete is visible in the log, never silent.
+- **Operations keep their history.** Every key to `projects(id)` cascades except `resources`, which
+  the cascade empties first. `operations.project_id` also cascaded, which would have erased the
+  delete trail and the provisioning times of a deleted project, so migration 0046 drops that key and
+  leaves the id as plain data, like `audit_log.project_id` (DB-08). `operations.project_id` null still
+  means an admin action. `audit_log` already had no key.

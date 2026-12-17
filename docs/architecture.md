@@ -157,7 +157,7 @@ Every resource is one row with a *spec* (what the user wants) and a *status* (wh
 
 ### Deleting
 
-Delete sets `deleting_at`. The engine deletes *children first* (owner tree, ARC-08), then calls the provider’s `delete`, then frees allocations and removes the row. Data volumes are detached and kept unless the user ticked them (STO-04). A VPC is deleted last: VMs → routes and tunnel → gateway → subnets → zone → one SDN apply.
+Delete sets `deleting_at`. The engine deletes *children first* (owner tree, ARC-08), then calls the provider’s `delete`, then frees allocations and removes the row. Deleting a project ends the same way: once its resources are gone, the finalize job removes the project row, so the name can be used again; operations and audit records keep the project ID. Data volumes are detached and kept unless the user ticked them (STO-04). A VPC is deleted last: VMs → routes and tunnel → gateway → subnets → zone → one SDN apply.
 
 ### Drift
 

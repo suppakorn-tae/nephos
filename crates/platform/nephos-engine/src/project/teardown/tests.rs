@@ -12,6 +12,7 @@ use crate::queue::{Queue, WorkerId};
 use crate::reconcile::{ReconcileOutcome, Reconciler};
 
 mod image;
+mod project_row;
 
 /// Inserts a user to act as the deleting owner.
 async fn insert_user(pool: &PgPool) -> Uuid {
