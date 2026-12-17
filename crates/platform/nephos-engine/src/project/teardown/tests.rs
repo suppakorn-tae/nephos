@@ -11,6 +11,8 @@ use crate::project::tests::{insert_project, test_db};
 use crate::queue::{Queue, WorkerId};
 use crate::reconcile::{ReconcileOutcome, Reconciler};
 
+mod image;
+
 /// Inserts a user to act as the deleting owner.
 async fn insert_user(pool: &PgPool) -> Uuid {
     sqlx::query_scalar(

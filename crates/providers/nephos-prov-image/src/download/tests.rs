@@ -38,6 +38,7 @@ pub(crate) struct State {
     pub fail_finish: bool,
     pub clones: Vec<(u32, u32, Option<String>)>,
     pub fail_download_with: Option<String>,
+    pub fail_delete_volume: bool,
     pub hold_project_copy: bool,
     pub hold_template_task: Option<&'static str>,
     pub project_image_directory: Option<PathBuf>,
@@ -121,6 +122,9 @@ impl ImageOps for Fake {
     }
 
     async fn delete_volume(&self, _n: &str, _s: &str, volid: &str) -> OpsResult<Option<Upid>> {
+        if self.state(|s| s.fail_delete_volume) {
+            return Err(PveError::Config("storage unreachable".into()));
+        }
         Ok(self
             .state(|s| s.volumes.remove(volid))
             .then(|| upid("imgdel")))

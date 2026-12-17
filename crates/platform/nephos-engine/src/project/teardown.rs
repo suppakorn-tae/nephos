@@ -8,6 +8,8 @@ use uuid::Uuid;
 use super::Result;
 use super::cascade::{cascade_in, lock_project};
 
+mod images;
+
 /// The job type of the finalize job, one per project (`project-finalize:<id>`).
 pub const FINALIZE_JOB: &str = "project-finalize";
 
@@ -78,6 +80,10 @@ pub enum Finalized {
 /// top-level resources while it waits, and runs the row cascade
 /// ([`super::cascade_delete_project`]) once no resources remain.
 ///
+/// It also waits for the project's image builds: it queues the cleanup of each
+/// one that is pending or still holds a template, source volume or VMID, and
+/// cascades only after the image worker has reclaimed them.
+///
 /// The check and the cascade share one transaction under the project row
 /// lock, which also holds back a resource insert into the project, so the
 /// cascade never removes a row whose provider has not torn it down. A
@@ -112,6 +118,12 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
         for id in leftovers {
             crate::reconcile::request_delete(&mut tx, id, None).await?;
         }
+        tx.commit().await?;
+        return Ok(Finalized::Waiting);
+    }
+    // Completed imports hold a template, a source volume and a VMID that the
+    // row cascade would orphan: the image worker reclaims them first.
+    if images::pending(&mut tx, &crate::queue::Queue::new(pool), project_id).await? {
         tx.commit().await?;
         return Ok(Finalized::Waiting);
     }
