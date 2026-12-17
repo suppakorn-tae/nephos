@@ -162,6 +162,8 @@ pub struct StepView {
     pub finished_at: Option<OffsetDateTime>,
     /// `ok`, `failed` or `skipped`; `null` while it runs.
     pub outcome: Option<String>,
+    /// What a `wait` step waits for, in the provider's words; `null` for other steps.
+    pub reason: Option<String>,
 }
 
 /// An operation with its steps.

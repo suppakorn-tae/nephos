@@ -38,7 +38,7 @@ impl Reconciler {
                     "wait",
                     started,
                     StepOutcome::Ok,
-                    Tail::Wait(run_after, CHILDREN_WAIT_REASON),
+                    Tail::Wait(run_after, CHILDREN_WAIT_REASON.to_owned()),
                 )
                 .await?;
                 return Ok(ReconcileOutcome::Waiting { run_after });
@@ -101,7 +101,7 @@ impl Reconciler {
                     run_after: OffsetDateTime::now_utc(),
                 })
             }
-            Step::Wait(duration) => {
+            Step::Wait(duration, reason) => {
                 let run_after = OffsetDateTime::now_utc()
                     + TimeDuration::try_from(duration).unwrap_or(TimeDuration::ZERO);
                 self.commit_step(
@@ -111,7 +111,7 @@ impl Reconciler {
                     "wait",
                     started,
                     StepOutcome::Ok,
-                    Tail::Wait(run_after, PROVIDER_WAIT_REASON),
+                    Tail::Wait(run_after, provider_wait_reason(reason)),
                 )
                 .await?;
                 Ok(ReconcileOutcome::Waiting { run_after })

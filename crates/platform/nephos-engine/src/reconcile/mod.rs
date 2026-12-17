@@ -75,8 +75,23 @@ const MAX_STEPS: u32 = 100;
 /// The lease held while a reconcile job runs.
 const LEASE: StdDuration = StdDuration::from_secs(60);
 
-/// Why a provider's `Step::Wait` waits (the provider gives no reason).
+/// Why a provider's `Step::Wait` waits when the provider gives no reason.
 const PROVIDER_WAIT_REASON: &str = "provider wait";
+
+/// The longest provider wait reason recorded, in characters.
+const MAX_WAIT_REASON_CHARS: usize = 200;
+
+/// The reason to record for a provider wait: the provider's own text (cut to
+/// [`MAX_WAIT_REASON_CHARS`]), or [`PROVIDER_WAIT_REASON`] when it gave none
+/// (or only blanks).
+fn provider_wait_reason(reason: Option<String>) -> String {
+    match reason {
+        Some(reason) if !reason.trim().is_empty() => {
+            reason.chars().take(MAX_WAIT_REASON_CHARS).collect()
+        }
+        _ => PROVIDER_WAIT_REASON.to_owned(),
+    }
+}
 
 /// The outcome of reconciling one resource.
 #[derive(Debug, Clone, PartialEq, Eq)]

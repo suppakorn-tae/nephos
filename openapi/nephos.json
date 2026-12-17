@@ -13691,6 +13691,13 @@
             ],
             "description": "`ok`, `failed` or `skipped`; `null` while it runs."
           },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a `wait` step waits for, in the provider's words; `null` for other steps."
+          },
           "seq": {
             "type": "integer",
             "format": "int32",

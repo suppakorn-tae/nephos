@@ -180,7 +180,7 @@ fn non_null(value: &Value) -> Value {
 }
 
 /// Maps a provider [`CoreOutcome`] into an engine [`Step`].
-fn map_outcome(outcome: CoreOutcome) -> Step {
+pub(super) fn map_outcome(outcome: CoreOutcome) -> Step {
     match outcome {
         CoreOutcome::Done => Step::Done,
         CoreOutcome::Progress(step) => Step::Progress {
@@ -192,8 +192,7 @@ fn map_outcome(outcome: CoreOutcome) -> Step {
             },
         },
         CoreOutcome::Wait(reason, duration) => {
-            let _ = reason;
-            Step::Wait(duration)
+            Step::Wait(duration, Some(reason.as_str().to_owned()))
         }
         CoreOutcome::Failed(err) => Step::Error(err.reason),
     }

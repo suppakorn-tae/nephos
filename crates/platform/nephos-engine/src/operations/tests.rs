@@ -205,3 +205,17 @@ async fn test_provider_is_idempotent() {
     assert_eq!(provider.reconcile(&mut r).await, Step::Done);
     assert_eq!(r, before);
 }
+
+/// A provider's wait reason travels with the engine's `Step::Wait`.
+#[test]
+fn a_provider_wait_reason_reaches_the_engine_step() {
+    use nephos_core::provider::{Outcome, WaitReason};
+    let step = adapter::map_outcome(Outcome::Wait(
+        WaitReason::new("waiting for the VPC"),
+        Duration::from_secs(3),
+    ));
+    assert_eq!(
+        step,
+        Step::Wait(Duration::from_secs(3), Some("waiting for the VPC".into()))
+    );
+}

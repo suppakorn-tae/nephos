@@ -29,8 +29,9 @@ pub enum Step {
         /// How the step ended.
         outcome: StepOutcome,
     },
-    /// Do not retry yet: reschedule after this duration.
-    Wait(Duration),
+    /// Do not retry yet: reschedule after this duration. The text says what
+    /// the provider waits for (`None`: it gave no reason).
+    Wait(Duration, Option<String>),
     /// A step failed; the resource goes to `error` with this reason.
     Error(String),
 }

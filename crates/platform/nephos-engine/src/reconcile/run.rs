@@ -86,14 +86,11 @@ impl Reconciler {
         let mut terminal: Option<(OperationStatus, Option<OffsetDateTime>)> = None;
         for _ in 0..MAX_STEPS {
             let started = OffsetDateTime::now_utc();
-            let (step, wait_reason) = if self.read_only() {
+            let step = if self.read_only() {
                 tracing::debug!(resource = %resource.id, reason = READ_ONLY_REASON, "job waits");
-                (Step::Wait(RECHECK_AFTER), READ_ONLY_REASON)
+                Step::Wait(RECHECK_AFTER, Some(READ_ONLY_REASON.to_owned()))
             } else {
-                (
-                    provider.reconcile(&mut resource).await,
-                    PROVIDER_WAIT_REASON,
-                )
+                provider.reconcile(&mut resource).await
             };
             match step {
                 Step::Done => {
@@ -126,7 +123,7 @@ impl Reconciler {
                     .await?;
                     seq += 1;
                 }
-                Step::Wait(duration) => {
+                Step::Wait(duration, reason) => {
                     let run_after = OffsetDateTime::now_utc()
                         + TimeDuration::try_from(duration).unwrap_or(TimeDuration::ZERO);
                     self.commit_step(
@@ -136,7 +133,7 @@ impl Reconciler {
                         "wait",
                         started,
                         StepOutcome::Ok,
-                        Tail::Wait(run_after, wait_reason),
+                        Tail::Wait(run_after, provider_wait_reason(reason)),
                     )
                     .await?;
                     terminal = Some((OperationStatus::Waiting, Some(run_after)));
@@ -264,7 +261,7 @@ impl Reconciler {
             "wait",
             started,
             StepOutcome::Ok,
-            Tail::Wait(run_after, READ_ONLY_REASON),
+            Tail::Wait(run_after, READ_ONLY_REASON.to_owned()),
         )
         .await?;
         Ok(ReconcileOutcome::Waiting { run_after })
@@ -311,14 +308,13 @@ pub(super) async fn heartbeat(
 }
 
 /// What a committed step does besides recording itself.
-#[derive(Clone, Copy)]
 pub(super) enum Tail {
     /// More steps follow.
     Continue,
     /// The operation ends with this status.
     Finish(OperationStatus),
     /// The operation waits for `reason`; a job runs again at this time.
-    Wait(OffsetDateTime, &'static str),
+    Wait(OffsetDateTime, String),
 }
 
 /// One run: what happened, and the generation it applied (when it applies one).

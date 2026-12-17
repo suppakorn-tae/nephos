@@ -279,7 +279,7 @@ async fn retry_after_stale_delete(progress: bool) {
                     name: "remove network state",
                     outcome: crate::operations::StepOutcome::Ok,
                 },
-                0 => Step::Wait(Duration::from_secs(5)),
+                0 => Step::Wait(Duration::from_secs(5), None),
                 1 => Step::Error("IP deletion failed".to_owned()),
                 _ => Step::Done,
             }
@@ -408,7 +408,7 @@ async fn an_old_create_wait_does_not_take_over_an_explicit_delete() {
         }
 
         async fn reconcile(&self, _: &mut EngineResource) -> Step {
-            Step::Wait(Duration::from_secs(3_600))
+            Step::Wait(Duration::from_secs(3_600), None)
         }
 
         async fn delete(&self, _: &mut EngineResource) -> Step {
