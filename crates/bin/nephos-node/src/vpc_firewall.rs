@@ -10,6 +10,7 @@ use crate::dataplane::{DataPlane, DataPlaneError};
 use crate::host::{Host, RealHost, run_ok};
 
 const TABLE: &str = "nephos_vpc";
+const GUEST_BRIDGES: &str = "fwbr*";
 const SECTION: ConfigSection = ConfigSection::VpcFirewalls;
 const LIST: &[&str] = &["-y", "-p", "list", "table", "ip", TABLE];
 
@@ -138,6 +139,12 @@ pub fn render(config: &DesiredHostConfig) -> Result<String, DataPlaneError> {
                         "        iifname \"{interface}\" goto vpc_{id}_inside"
                     );
                 }
+                // A guest with the Proxmox firewall on sits behind its own `fwbr<vmid>i<n>`
+                // bridge, which the panel cannot list. `inside` still drops foreign sources.
+                let _ = writeln!(
+                    table,
+                    "        iifname \"{GUEST_BRIDGES}\" goto vpc_{id}_inside"
+                );
                 table.push_str("        drop\n");
             } else {
                 table.push_str("        accept\n");

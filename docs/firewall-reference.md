@@ -152,7 +152,7 @@ independently of the VPC table and can still drop a packet it accepts.
 | `forward_out` | Forward hook at priority -10. Dispatches by source /24 to the source VPC. Other traffic passes this hook. |
 | `forward_in` | Forward hook at priority -9. Dispatches by destination /24 to the destination VPC, including after destination NAT. Other traffic passes this hook. |
 | `vpc_<uuid without hyphens>_out` | Allows established and related flows, then evaluates outbound rules in storage order. The peer is the destination. Default is accept. |
-| `vpc_<uuid without hyphens>_in` | Allows established and related flows, then evaluates inbound rules in storage order. The peer is the source. The default is drop except for traffic from the VPC's own SDN interfaces and source subnets. |
+| `vpc_<uuid without hyphens>_in` | Allows established and related flows, then evaluates inbound rules in storage order. The peer is the source. The default is drop except for traffic from the VPC's own SDN interfaces and source subnets. Traffic entering on a Proxmox guest firewall bridge (`fwbr*`) also goes to `inside`, because a guest with `firewall=1` sits behind its own `fwbr<vmid>i<n>` bridge that the panel cannot list. |
 | `vpc_<uuid without hyphens>_inside` | Checks the source /24 for the inbound same-VPC default. Drops traffic with a source outside this VPC. |
 
 NET-02 guarantees disjoint /24s, so subnet dispatch works when a routed
