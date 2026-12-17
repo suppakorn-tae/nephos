@@ -63,6 +63,7 @@ sha-crypt = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]
 chrono = "0.4"
+nephos-prov-subnet = { workspace = true }
 nephos-prov-vpc = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }

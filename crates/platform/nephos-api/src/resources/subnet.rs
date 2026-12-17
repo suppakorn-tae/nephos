@@ -69,6 +69,28 @@ async fn enforce_quota(
     Ok(())
 }
 
+/// Rewrites `resources.spec` from the `subnets` row, which is the source of
+/// truth, so the two never differ (#990). Runs in the API's transaction.
+async fn sync_resource_spec(conn: &mut PgConnection, resource_id: Uuid) -> Result<(), SpecError> {
+    let (vpc_id, cidr, vni, snat): (Uuid, String, i32, bool) = sqlx::query_as(
+        "select vpc_id, cidr::text, vni, internet_access from subnets where id = $1",
+    )
+    .bind(resource_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("update resources set spec = $2 where id = $1")
+        .bind(resource_id)
+        .bind(nephos_engine::project::subnet_spec(
+            vpc_id,
+            snat,
+            Some(&cidr),
+            Some(vni),
+        ))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl KindSpecStore for SubnetSpecStore {
     fn kind(&self) -> &str {
@@ -177,7 +199,7 @@ impl KindSpecStore for SubnetSpecStore {
         )
         .await
         .map_err(map_ipam_error)?;
-        Ok(())
+        sync_resource_spec(conn, resource_id).await
     }
 
     async fn update(
@@ -207,7 +229,7 @@ impl KindSpecStore for SubnetSpecStore {
         .bind(input.snat)
         .execute(&mut *conn)
         .await?;
-        Ok(())
+        sync_resource_spec(conn, resource_id).await
     }
 
     async fn read(&self, pool: &PgPool, resource_id: Uuid) -> Result<Option<Value>, SpecError> {
