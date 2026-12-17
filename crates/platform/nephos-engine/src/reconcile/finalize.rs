@@ -73,3 +73,50 @@ impl Reconciler {
         }))
     }
 }
+
+impl Reconciler {
+    /// Releases the lease of `job_id` after a failed attempt: counts it, keeps
+    /// `error` in `last_error`, and makes the job due after `policy`'s backoff
+    /// for that attempt. Unlike [`Self::put_back`] nothing is cleared, so the
+    /// failure stays queryable until a later success removes the job. Only
+    /// while `worker` holds the lease; `None` means it did not, and nothing
+    /// changed. Returns the attempt count and when the job is due.
+    pub(super) async fn requeue_failed(
+        &self,
+        job_id: Uuid,
+        worker: &WorkerId,
+        error: &str,
+        policy: &RetryPolicy,
+    ) -> Result<Option<(i32, OffsetDateTime)>> {
+        let mut tx = self.pool.begin().await?;
+        let attempts: Option<i32> = sqlx::query_scalar(
+            "update jobs set attempts = attempts + 1, last_error = $3,
+                 lease_owner = null, lease_expires_at = null
+             where id = $1 and lease_owner = $2
+             returning attempts",
+        )
+        .bind(job_id)
+        .bind(worker.as_str())
+        .bind(error_text(error))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(attempts) = attempts else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let run_after: OffsetDateTime = sqlx::query_scalar(
+            "update jobs set run_after = clock_timestamp() + $2 where id = $1 returning run_after",
+        )
+        .bind(job_id)
+        .bind(policy.delay(job_id, attempts))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some((attempts, run_after)))
+    }
+}
+
+/// Keeps a stored error a reason, not a log dump (the queue's own limit).
+pub(super) fn error_text(error: &str) -> String {
+    error.chars().take(1000).collect()
+}

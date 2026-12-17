@@ -6,6 +6,7 @@ mod format;
 mod ovf;
 pub mod reclaim;
 mod save;
+mod settle;
 mod source;
 mod test_boot;
 #[cfg(test)]
@@ -23,12 +24,14 @@ use uuid::Uuid;
 use crate::download::{Error as DownloadError, PveImageOps};
 use crate::templates::SharedStorage;
 use crate::testboot::{PveOps, TestBootConfig};
+use settle::settle_error;
 use test_boot::{resume_test_boot, test_template};
 use transfer::{TransferSource, download_source, eligible_node};
 use upload::{StoredUpload, upload_checksum};
 
-pub use failed::mark_failed;
+pub use failed::{error_chain, mark_failed};
 pub use save::{SaveError, SaveRequest};
+pub use settle::Outcome;
 pub use source::{MAX_SOURCE_BYTES, Source, configured_origin};
 pub use upload::StagedUpload;
 
@@ -318,72 +321,6 @@ impl ImportWorker {
 }
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(600);
-
-async fn settle_error(conn: &mut PgConnection, build: Uuid, error: Error) -> Result<(), Error> {
-    use crate::testboot::Error as BootError;
-    match error {
-        Error::ReadOnly
-        | Error::TransferPending(PveError::ReadOnly | PveError::QuorumUnavailable(_))
-        | Error::Download(DownloadError::Pve(
-            PveError::ReadOnly | PveError::QuorumUnavailable(_),
-        ))
-        | Error::TestBoot(BootError::Pve(PveError::ReadOnly | PveError::QuorumUnavailable(_))) => {
-            return Err(Error::ReadOnly);
-        }
-        Error::TestBoot(BootError::Pve(
-            ref recovery @ (PveError::RecoveryUnavailable { .. }
-            | PveError::RecoveryBlocked { .. }
-            | PveError::OperatorLockRequired { .. }),
-        )) => {
-            sqlx::query(
-                "update image_builds set test_result = 'failed', tested_at = now()
-                 where id = $1 and test_result = 'pending' and import_test_vmid is not null",
-            )
-            .bind(build)
-            .execute(&mut *conn)
-            .await?;
-            tracing::warn!(build_id = %build, reason = %recovery, "project image recovery requires operator action");
-            return Ok(());
-        }
-        Error::Sql(_)
-        | Error::TestVmid(_)
-        | Error::Stage(_)
-        | Error::Probe(_)
-        | Error::SourceUnavailable(_)
-        | Error::CopyPending
-        | Error::TransferPending(_)
-        | Error::NoStorage
-        | Error::Download(DownloadError::Sql(_) | DownloadError::Ipam(_)) => {
-            return Err(error);
-        }
-        Error::Download(DownloadError::Pve(
-            PveError::TaskTimeout { .. }
-            | PveError::Locked { .. }
-            | PveError::Transport(_)
-            | PveError::Decode(_)
-            | PveError::InvalidUpid(_)
-            | PveError::Api {
-                status: 500..=599, ..
-            },
-        )) => return Err(error),
-        Error::TransferFailed(_) | Error::TransferMissing => {
-            sqlx::query(
-                "update image_builds set import_download_node = null, import_download_storage = null
-                 where id = $1 and nas_volid is null and test_result = 'pending'",
-            )
-            .bind(build)
-            .execute(&mut *conn)
-            .await?;
-        }
-        _ => {}
-    }
-    tracing::warn!(build_id = %build, error = %error, "project image import failed");
-    if mark_failed(conn, build).await? {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
 
 // Hold this row lock only while recording a checkpoint that authorizes
 // new import work. Project deletion can then proceed during external waits.

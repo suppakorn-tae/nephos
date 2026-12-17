@@ -3,6 +3,31 @@
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::Error;
+
+/// Writes `error` and its sources as one line: `outer: inner: cause`.
+///
+/// A source whose text the outer message already shows is skipped, because
+/// `#[error("...: {0}")]` plus `#[from]`/`#[source]` would print it twice.
+pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// Logs why an import was settled as failed (a retried failure is logged by the engine).
+pub(super) fn log_failure(build: Uuid, error: &Error) {
+    tracing::warn!(build_id = %build, error = %error_chain(error), "project image import failed");
+}
+
 /// Fails a pending project image once there is no transfer or clone to reconcile.
 pub async fn mark_failed(conn: &mut PgConnection, build: Uuid) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query(

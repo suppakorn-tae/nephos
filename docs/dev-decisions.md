@@ -1274,3 +1274,46 @@ issue and how they were closed (fail-closed):
   adoption fence text are unchanged. Two waits with the same reason still collapse into one step,
   so a provider whose reason text changes on every try adds one step per change: keep reasons
   stable. `GET /api/operations/{id}` returns it as `steps[].reason` (`null` on other steps).
+
+## Image-import failures have a retry budget and leave a trail (#987)
+
+A permanently failing import used to retry every 60 s forever: `put_back` cleared
+`jobs.last_error` and `attempts`, and nothing logged the cause. ANT FORGE decided (delegated by
+Tae, 2026-12-17):
+
+- **Every failed attempt logs the cause at WARN.** `settle_error` (`nephos-prov-image`) logs the
+  whole error chain with `build_id`; the engine logs it again with `job_id`, `attempt` and the
+  budget. The worker logs the chain (`{:#}`), not only "run one reconcile job".
+- **A failure requeue keeps its trail.** `Reconciler::requeue_failed` increments `jobs.attempts`,
+  stores `jobs.last_error` (first 1000 characters) and sets `run_after`. `put_back` still clears
+  both, and only for non-failure requeues (a read-only cluster, finalize waits). Removing the job
+  on success removes the error with it.
+- **Backoff doubles from 60 s and is capped at 30 min.** It uses the queue's `RetryPolicy` (so a
+  deterministic jitter below 60 s is added, never past the cap): about 1-2 min, 2-3 min, 4-5 min,
+  ... then 30 min.
+- **The tenth consecutive failed attempt settles the import as failed.** In one transaction the
+  existing guarded `mark_failed` sets the build `failed` (which releases the test VMID and clone
+  reservations the same way the unreachable-build path does), every active operation of the job
+  or of the build (`operations.image_build_id`) becomes `failed` with the last error as
+  `error_message`, and the job is deleted. No more retries.
+- **The guard is not bypassed.** If `mark_failed` refuses (a test clone, or a pinned transfer
+  with no volume yet, still needs cleanup), the budget is spent but nothing is dropped: the job
+  keeps retrying at the 30 min backoff, `attempts` keeps counting, and the next pass settles it
+  once the cleanup finishes. Fail closed: never orphan a Proxmox VM or volume.
+- **Where the error is queryable.** `image_builds` has no error column and this fix adds no
+  migration: while retrying, read `jobs.last_error` and `attempts`; after the budget, read the
+  failed operation's `error_message`. Both also appear in the WARN log lines.
+- **What counts as a failure.** Only real errors count toward the budget. A wait is only a copy
+  or a cleanup that has not finished, or a transfer whose Proxmox task is locked or still running
+  (`CopyPending`, `CleanupPending`, `TransferPending(Locked | TaskTimeout)`). These come back from
+  `ImportWorker::run_or_wait` as `Outcome::Waiting`: the job is put back to poll again in 60 s with
+  `attempts` and `last_error` cleared, nothing is logged as a failed attempt, and a long wait is
+  noted at INFO about once per ten minutes. Every other error counts, including a transfer
+  refusal (Proxmox 401/403/4xx), a transport or decode failure, a size or checksum mismatch and a
+  failed reclaim of a deleting project's build. A read-only cluster is the engine's own
+  non-counting recheck. Ten attempts with the backoff above span about two and a half hours
+  before the import is settled. The failure is logged once by the engine (with `attempt`);
+  `settle_error` logs only when it settles the build itself.
+- **No worker, cleanup pending.** A server without an import worker cannot finish the cleanup of a
+  test clone or a pinned transfer. The job logs a WARN with the build id and rechecks at the
+  30 min cap, without counting attempts, until an operator or a worker clears it.
