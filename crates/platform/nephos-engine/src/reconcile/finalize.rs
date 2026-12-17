@@ -77,8 +77,9 @@ impl Reconciler {
 impl Reconciler {
     /// Releases the lease of `job_id` after a failed attempt: counts it, keeps
     /// `error` in `last_error`, and makes the job due after `policy`'s backoff
-    /// for that attempt. Unlike [`Self::put_back`] nothing is cleared, so the
-    /// failure stays queryable until a later success removes the job. Only
+    /// for that attempt. Unlike [`Self::put_back`] the error is kept, so the
+    /// failure stays queryable until a later success removes the job; a
+    /// failure also ends any wait streak (`wait_since`). Only
     /// while `worker` holds the lease; `None` means it did not, and nothing
     /// changed. Returns the attempt count and when the job is due.
     pub(super) async fn requeue_failed(
@@ -91,6 +92,7 @@ impl Reconciler {
         let mut tx = self.pool.begin().await?;
         let attempts: Option<i32> = sqlx::query_scalar(
             "update jobs set attempts = attempts + 1, last_error = $3,
+                 wait_since = null, wait_warned_at = null,
                  lease_owner = null, lease_expires_at = null
              where id = $1 and lease_owner = $2
              returning attempts",

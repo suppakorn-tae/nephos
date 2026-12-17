@@ -1581,6 +1581,8 @@ Work queue (AD-04): SKIP LOCKED, lease per resource, backoff.
 | `lease_expires_at` | `timestamptz` | yes |  |  |  |
 | `last_error` | `text` | yes |  |  |  |
 | `created_at` | `timestamptz` |  |  | `now()` |  |
+| `wait_since` | `timestamptz` | yes |  |  | image imports: when the current streak of in-progress waits began; cleared by a failed attempt |
+| `wait_warned_at` | `timestamptz` | yes |  |  | image imports: when a wait over 6 hours was last logged (about hourly) |
 
 - **PK** `(id)`
 - **Unique** `(dedupe_key)`

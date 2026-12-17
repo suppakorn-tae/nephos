@@ -13,7 +13,8 @@ pub enum Outcome {
     Done,
     /// Work is still in progress (a copy, a transfer or a cleanup): run again
     /// later. This is not a failure and does not count toward a retry budget.
-    Waiting,
+    /// The text says what is awaited, for "waiting for <reason>" messages.
+    Waiting(&'static str),
 }
 
 impl Error {
@@ -36,6 +37,20 @@ impl Error {
     }
 }
 
+impl Error {
+    /// What a wait ([`Self::is_wait`]) is waiting for, as a noun phrase.
+    #[must_use]
+    pub fn wait_reason(&self) -> &'static str {
+        match self {
+            Self::CopyPending => "the image copy to finish",
+            Self::CleanupPending => "the test clone cleanup to finish",
+            Self::TransferPending(PveError::Locked { .. }) => "a locked Proxmox VM to be released",
+            Self::TransferPending(_) => "the Proxmox download task to finish",
+            _ => "the import to make progress",
+        }
+    }
+}
+
 impl ImportWorker {
     /// Like [`Self::run`], with the in-progress waits returned as [`Outcome::Waiting`]
     /// instead of an error. Everything else that stops a run is still an error.
@@ -44,7 +59,7 @@ impl ImportWorker {
             Ok(()) => Ok(Outcome::Done),
             Err(error) if error.is_wait() => {
                 tracing::debug!(build_id = %build, reason = %error, "project image import still in progress");
-                Ok(Outcome::Waiting)
+                Ok(Outcome::Waiting(error.wait_reason()))
             }
             Err(error) => Err(error),
         }
@@ -159,5 +174,32 @@ mod tests {
         assert!(!Error::SourceUnavailable(reqwest::StatusCode::BAD_GATEWAY).is_wait());
         // A read-only cluster keeps the engine's own faster recheck.
         assert!(!Error::ReadOnly.is_wait());
+    }
+
+    #[test]
+    fn each_wait_names_what_it_awaits() {
+        assert_eq!(Error::CopyPending.wait_reason(), "the image copy to finish");
+        assert_eq!(
+            Error::CleanupPending.wait_reason(),
+            "the test clone cleanup to finish"
+        );
+        let locked = PveError::Locked {
+            vmid: 10001,
+            lock: "create".into(),
+        };
+        assert!(
+            Error::TransferPending(locked)
+                .wait_reason()
+                .contains("locked")
+        );
+        let timeout = PveError::TaskTimeout {
+            upid: "UPID:node-1:1".into(),
+            secs: 600,
+        };
+        assert!(
+            Error::TransferPending(timeout)
+                .wait_reason()
+                .contains("task")
+        );
     }
 }

@@ -48,7 +48,10 @@ impl Reconciler {
                         build_id = %build, job_id = %job.id,
                         "project image import cannot settle: no import worker and cleanup is pending"
                     );
-                    Ok((Outcome::Waiting, IMPORT_BACKOFF_MAX))
+                    Ok((
+                        Outcome::Waiting("cleanup of a test clone or transfer (no import worker)"),
+                        IMPORT_BACKOFF_MAX,
+                    ))
                 }
             })
             .await;
@@ -59,9 +62,12 @@ impl Reconciler {
             }
             // Still in progress is not a failure: no attempt is counted and
             // nothing is logged as one; the job polls again after `poll`.
-            Ok((Outcome::Waiting, poll)) => {
+            // A wait older than six hours is flagged in `last_error` and the log.
+            Ok((Outcome::Waiting(reason), poll)) => {
                 log_wait(job, build);
-                let run_after = self.put_back(job.id, worker, poll).await?;
+                let run_after = self
+                    .put_back_waiting(job, worker, build, poll, reason)
+                    .await?;
                 Ok(ReconcileOutcome::Waiting { run_after })
             }
             Err(error @ Error::LeaseLost(_)) => Err(error),

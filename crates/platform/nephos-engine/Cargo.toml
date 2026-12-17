@@ -37,6 +37,7 @@ nephos-store = { workspace = true }
 # The real VpcSpec / subnet Spec the default-resource specs must deserialize into (#978).
 nephos-prov-subnet = { workspace = true }
 nephos-prov-vpc = { workspace = true }
+tracing-subscriber = { workspace = true }
 utoipa = { workspace = true }
 
 [lints]

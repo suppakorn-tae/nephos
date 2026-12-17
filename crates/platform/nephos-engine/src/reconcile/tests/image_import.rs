@@ -5,7 +5,7 @@ use nephos_prov_image::import::ImportWorker;
 use pve_client::{Config, PveClient};
 
 /// A reconciler whose import worker cannot reach Proxmox, so every attempt fails.
-fn failing_reconciler(pool: &sqlx::PgPool) -> Reconciler {
+pub(super) fn failing_reconciler(pool: &sqlx::PgPool) -> Reconciler {
     // Nothing listens on port 1: each Proxmox request is refused at once.
     let config = Config::new("http://127.0.0.1:1", "nephos@pve!test", "test-token").unwrap();
     let worker = ImportWorker::configured(PveClient::new(config).unwrap());
@@ -14,7 +14,7 @@ fn failing_reconciler(pool: &sqlx::PgPool) -> Reconciler {
 
 /// A pending URL import with a test-clone checkpoint (the guard keeps it until the clone is
 /// gone; Proxmox is unreachable, so a run fails), its job, and a running operation that points at the build.
-async fn seed(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
+pub(super) async fn seed(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
     sqlx::query("insert into vmids (vmid, purpose) values (10001, 'template'), (10002, 'vm')")
         .execute(pool)
         .await
@@ -53,14 +53,14 @@ async fn seed(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
 }
 
 /// The test clone is gone: the guarded cleanup may now fail the build.
-async fn release_clone(pool: &sqlx::PgPool) {
+pub(super) async fn release_clone(pool: &sqlx::PgPool) {
     sqlx::query("update image_builds set import_test_vmid = null")
         .execute(pool)
         .await
         .unwrap();
 }
 
-async fn make_due(pool: &sqlx::PgPool) {
+pub(super) async fn make_due(pool: &sqlx::PgPool) {
     sqlx::query("update jobs set run_after = clock_timestamp() where job_type = 'image_import'")
         .execute(pool)
         .await
