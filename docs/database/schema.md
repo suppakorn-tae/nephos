@@ -1497,7 +1497,7 @@ One user or system action with its steps (UX-02). Kept after the resource is gon
 | Column | Type | Null | Key | Default | Notes |
 |---|---|---|---|---|---|
 | `id` | `uuid` |  | PK | `uuidv7()` | UUIDv7 |
-| `project_id` | `uuid` | yes | FK |  | NULL = admin action |
+| `project_id` | `uuid` | yes |  |  | NULL = admin action; no FK, so history outlives the project |
 | `resource_id` | `uuid` | yes | FK |  |  |
 | `resource_kind` | `text` |  |  |  | copy for history |
 | `resource_name` | `text` |  |  |  | copy for history |
@@ -1515,7 +1515,6 @@ One user or system action with its steps (UX-02). Kept after the resource is gon
 | `finished_at` | `timestamptz` | yes |  |  |  |
 
 - **PK** `(id)`
-- **FK** `(project_id) -> projects(id)` — on delete cascade
 - **FK** `(resource_id) -> resources(id)` — on delete set null
 - **FK** `(actor_id) -> users(id)` — on delete set null
 - **FK** `(image_build_id) -> image_builds(id)` — on delete set null

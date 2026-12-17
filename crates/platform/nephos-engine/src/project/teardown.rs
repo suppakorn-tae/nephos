@@ -78,15 +78,18 @@ pub enum Finalized {
 
 /// The final step of a project delete: requests deletion of unmarked
 /// top-level resources while it waits, and runs the row cascade
-/// ([`super::cascade_delete_project`]) once no resources remain.
+/// ([`super::cascade_delete_project`]) once no resources remain. The same
+/// transaction then deletes the `projects` row, so the project's name is free
+/// again. A foreign key that still blocks that delete rolls everything back
+/// and keeps the project, `Waiting`.
 ///
 /// It also waits for the project's image builds: it queues the cleanup of each
 /// one that is pending or still holds a template, source volume or VMID, and
 /// cascades only after the image worker has reclaimed them.
 ///
-/// The check and the cascade share one transaction under the project row
-/// lock, which also holds back a resource insert into the project, so the
-/// cascade never removes a row whose provider has not torn it down. A
+/// The check, the cascade and the row delete share one transaction under the
+/// project row lock, which also holds back a resource insert into the project,
+/// so the cascade never removes a row whose provider has not torn it down. A
 /// missing project, or one that is not deleting, is `Done` without changes.
 /// Running it twice gives the same result (ARC-03).
 pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
@@ -105,8 +108,8 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
             .fetch_one(&mut *tx)
             .await?;
     if remaining {
-        // An API delete can already hold a resource row and wait for its
-        // operation's foreign key to lock the project. Try those rows next time.
+        // An API delete can already hold a resource row. Skip it and try
+        // that row next time.
         let leftovers: Vec<Uuid> = sqlx::query_scalar(
             "select id from resources
              where project_id = $1 and parent_id is null and deleting_at is null
@@ -128,8 +131,44 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
         return Ok(Finalized::Waiting);
     }
     cascade_in(&mut tx, project_id).await?;
+    if !delete_project_row(&mut tx, project_id).await? {
+        // Something still references the project: undo the cascade too and
+        // keep the project (fail closed).
+        tx.rollback().await?;
+        return Ok(Finalized::Waiting);
+    }
     tx.commit().await?;
     Ok(Finalized::Done)
+}
+
+/// Deletes the deleting project's row, so its name can be used again and its
+/// memberships, grants and image rows go with it (their foreign keys cascade).
+/// Operations and audit records keep the project id as plain data and stay.
+/// Says `false` when a foreign key still points at the project (a blocking
+/// rule such as `resources`): the project stays and the WARN log names the
+/// table and constraint. The caller must roll back, as the error aborted the
+/// transaction.
+async fn delete_project_row(conn: &mut PgConnection, project_id: Uuid) -> Result<bool> {
+    match sqlx::query("delete from projects where id = $1 and deleting_at is not null")
+        .bind(project_id)
+        .execute(conn)
+        .await
+    {
+        Ok(_) => Ok(true),
+        // `restrict` (23001) and `no action` (23503) foreign keys report differently.
+        Err(sqlx::Error::Database(error))
+            if matches!(error.code().as_deref(), Some("23001" | "23503")) =>
+        {
+            tracing::warn!(
+                %project_id,
+                table = error.table().unwrap_or("unknown"),
+                constraint = error.constraint().unwrap_or("unknown"),
+                "project delete is blocked: a foreign key still references the project"
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 // Keep the destination network available while an adoption can still finish.
