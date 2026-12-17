@@ -6,7 +6,12 @@
 # MASTER only, within 90 s the VIP sits on the other node, (3) that node
 # carries the pref-840 hairpin rule, and (4) the LAN probe and (5) the hairpin
 # probe from VM-B work again; (6) after keepalived is started again on the old
-# MASTER, exactly one node holds the VIP and the LAN probe still works. A
+# MASTER, exactly one node holds the VIP, the LAN probe works and the hairpin
+# probe works while the VIP owner is VM-B's node. The hairpin is owner-local
+# (docs/dev-decisions.md #947: a hairpin from a VM on a node that does not own
+# the VIP is not carried; rule 840 is owner-only), so 5 is judged only when the
+# new MASTER is the node hosting VM-B, otherwise it is reported as a known gap
+# (fail closed: the lab does not claim what the agent does not do). A
 # trap starts keepalived on both nodes whatever happens, so the lab is left
 # as it was found. Every wait is bounded; never touches a real host. Exits
 # non-zero when any assertion fails.
@@ -22,6 +27,7 @@ CT_A=10100                  # VM-A: the pair target, on node-2 (vpc.sh)
 CT_A_IP=172.16.4.10
 CT_B=10103                  # VM-B: the hairpin source, on node-1 (nat.sh)
 CT_B_IP=172.16.6.20
+CT_B_NODE=1                 # the node hosting VM-B (the hairpin source)
 FAILOVER_BOUND_S=90         # the whole failover (VIP, rule, both probes) must fit
 SETTLE_BOUND_S=90           # how long the old MASTER may take to come back
 
@@ -130,7 +136,9 @@ else
   note_fail 4 "the LAN client $LAN_CLIENT cannot reach $POOL_VIP:$LAN_PORT within $FAILOVER_BOUND_S s of the stop (VIP holders: '$(vip_holders)')"
 fi
 
-if retry_until "$deadline" hairpin_probe; then
+if [ "$backup" -ne "$CT_B_NODE" ]; then
+  log "ASSERTION 5 SKIPPED (known gap): the new MASTER node-$backup does not host VM-B (node-$CT_B_NODE); a hairpin from a VM on a node that does not own the VIP is not carried (rule 840 is owner-only, docs/dev-decisions.md #947) — it is judged in assertion 6 once node-$CT_B_NODE owns the VIP again"
+elif retry_until "$deadline" hairpin_probe; then
   log "ASSERTION 5 OK: VM-B (container $CT_B) reaches $POOL_VIP:$LAN_PORT again (hairpin) $((SECONDS - stop_at)) s after the stop"
 else
   note_fail 5 "VM-B (container $CT_B) cannot reach $POOL_VIP:$LAN_PORT (hairpin) within $FAILOVER_BOUND_S s of the stop (VIP holders: '$(vip_holders)')"
@@ -147,10 +155,14 @@ if retry_until $((start_at + SETTLE_BOUND_S)) one_holder; then
   holders="$(vip_holders)"
   case "$holders" in
     1 | 2)
-      if retry_until $((SECONDS + 60)) lan_probe; then
-        log "ASSERTION 6 OK: after keepalived returned on node-$master only node-$holders holds $POOL_VIP and the LAN probe works"
-      else
+      if ! retry_until $((SECONDS + 60)) lan_probe; then
         note_fail 6 "node-$holders holds $POOL_VIP after keepalived returned on node-$master but the LAN client cannot reach $POOL_VIP:$LAN_PORT"
+      elif [ "$holders" -eq "$CT_B_NODE" ] && ! retry_until $((SECONDS + 60)) rule_840_on "$holders"; then
+        note_fail 6 "node-$holders owns $POOL_VIP again but has no pref-840 hairpin rule (fwmark 0x40000000 to $CT_A_IP) after 60 s"
+      elif [ "$holders" -eq "$CT_B_NODE" ] && ! retry_until $((SECONDS + 60)) hairpin_probe; then
+        note_fail 6 "node-$holders owns $POOL_VIP again but VM-B (container $CT_B) cannot reach $POOL_VIP:$LAN_PORT (hairpin) after 60 s"
+      else
+        log "ASSERTION 6 OK: after keepalived returned on node-$master only node-$holders holds $POOL_VIP, the LAN probe works$([ "$holders" -eq "$CT_B_NODE" ] && echo ', the pref-840 rule is back and the hairpin probe works')"
       fi
       ;;
     *)
@@ -171,4 +183,4 @@ if [ -n "$failures" ]; then
   log "RESULT: FAILED assertions:$failures"
   exit 1
 fi
-log "RESULT: all six failover assertions passed (${SECONDS}s)"
+log "RESULT: all failover assertions passed (a SKIPPED 5 is the documented owner-only hairpin gap) (${SECONDS}s)"

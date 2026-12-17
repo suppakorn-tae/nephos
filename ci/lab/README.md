@@ -204,9 +204,16 @@ MASTER exit node fails over. `ci/lab/check-nat-failover.sh` runs after
 3. that node carries the pref-840 hairpin rule (fwmark `0x40000000` to
    `172.16.4.10`);
 4. the LAN probe works again within the same 90 s;
-5. so does the hairpin probe from VM-B (`172.16.6.20`);
+5. so does the hairpin probe from VM-B (`172.16.6.20`), but only when the new
+   MASTER is VM-B's node (node-1). The hairpin forward rule (pref 840) is
+   owner-only, so a hairpin from a VM on a node that does not own the VIP is
+   not carried (`docs/dev-decisions.md`, #947). In the normal run node-2 takes
+   over, so the lab reports this as a **known gap** (assertion 5 SKIPPED)
+   instead of claiming it;
 6. after keepalived is started again on the old MASTER exactly one node holds
-   the VIP and the LAN probe still works.
+   the VIP and the LAN probe still works; when that node is VM-B's node the
+   pref-840 rule is back and the hairpin probe works too (this is where the
+   hairpin is proved after a failover and failback).
 
 All waits are bounded, and an `EXIT` trap starts keepalived on both nodes
 whether the script passes or fails. Run it after the NAT step:
