@@ -1207,3 +1207,24 @@ issue and how they were closed (fail-closed):
   free it. The API answers `409` "delete the VM's snapshots before a rebuild" when the VM has
   `snapshots` rows, and the provider's first call fails the same way, before any change, when the
   Proxmox snapshot list holds anything besides `current`.
+
+## Project teardown reclaims image imports (#897)
+
+- **The finalize job waits for the project's `image_builds` before the cascade.** Once no
+  `resources` row is left, `finalize` queues the existing image job (`image_import:<build>`, the
+  dedupe key the API used at admission) for every project-owned build that is pending or still names
+  a template VMID, a source volume or a reserved test-clone VMID, and returns `Waiting`. The image
+  worker's guarded cleanup (`import::reclaim::reclaim_project_build`) deletes the template VM, then
+  the source volume (both through the guarded client, `None` when already gone), then clears the
+  build row and releases the template VMID in one transaction. A failed or unknown Proxmox outcome
+  is an error, leaves the row unchanged, and the job retries after 60 seconds; the finalize job asks
+  again every 15 seconds. The engine never calls Proxmox itself.
+- **Fail closed when the outcome is unknown.** These keep the project waiting until they settle or
+  an operator acts: a pending build, a build with a reserved test-clone VMID (`import_test_vmid`),
+  a pending shared catalog copy sourced from the project's build (`catalog_copy.project`), a failed
+  saved-VM image (reaped by its own path), and a build with a source volume but no pinned node (the
+  volume cannot be deleted safely).
+- **Shared catalog images are never touched.** The reclaim and the wait both start from
+  `image_releases.project_id`, so a shared release (`project_id is null`) and a finished full copy
+  of a project image are left alone. Host cache templates (`host_image_cache`) are not reclaimed:
+  project releases are never offered, so no cache is built from them.

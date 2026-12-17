@@ -4,6 +4,7 @@ pub mod catalog_copy;
 mod failed;
 mod format;
 mod ovf;
+pub mod reclaim;
 mod save;
 mod source;
 mod test_boot;
@@ -173,11 +174,10 @@ impl ImportWorker {
             .bind(format!("{JOB_TYPE}:{build}"))
             .execute(&mut *tx)
             .await?;
-        if catalog_copy::run(pool, &self.pve, &self.storage, build).await? {
-            tx.commit().await?;
-            return Ok(());
-        }
-        if self.run_saved(pool, build).await? {
+        if catalog_copy::run(pool, &self.pve, &self.storage, build).await?
+            || self.reclaim_project_build(pool, build).await?
+            || self.run_saved(pool, build).await?
+        {
             tx.commit().await?;
             return Ok(());
         }
