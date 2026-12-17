@@ -165,7 +165,7 @@ async fn a_wait_resumes_the_same_operation() {
                     resource.generation,
                     now(),
                 ));
-                return Step::Wait(StdDuration::from_secs(30));
+                return Step::Wait(StdDuration::from_secs(30), None);
             }
             Step::Done
         }

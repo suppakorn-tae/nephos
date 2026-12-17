@@ -199,7 +199,7 @@ impl Reconciler {
                     .await?;
                     seq += 1;
                 }
-                ControlFlow::Continue(Step::Wait(duration)) => {
+                ControlFlow::Continue(Step::Wait(duration, reason)) => {
                     return self
                         .adoption_wait(
                             resource,
@@ -207,7 +207,7 @@ impl Reconciler {
                             seq,
                             started,
                             duration,
-                            PROVIDER_WAIT_REASON,
+                            &provider_wait_reason(reason),
                         )
                         .await;
                 }
@@ -291,7 +291,7 @@ mod tests {
                 name: "reserve",
                 outcome: StepOutcome::Ok,
             },
-            Step::Wait(RECHECK_AFTER),
+            Step::Wait(RECHECK_AFTER, None),
             Step::Done,
         ];
         let fake = Fake(Mutex::new(steps.into()), adoption, false);

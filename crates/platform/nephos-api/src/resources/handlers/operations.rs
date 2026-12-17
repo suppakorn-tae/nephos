@@ -50,8 +50,8 @@ pub async fn get_operation(
         _ => None,
     };
     let steps = sqlx::query_as(
-        "select seq, name, started_at, finished_at, outcome::text as outcome \
-         from operation_steps where operation_id = $1 order by seq",
+        "select seq, name, started_at, finished_at, outcome::text as outcome, \
+         detail->>'reason' as reason from operation_steps where operation_id = $1 order by seq",
     )
     .bind(id)
     .fetch_all(pool)

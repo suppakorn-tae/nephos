@@ -13,7 +13,7 @@ async fn repeated_waits_collapse_into_one_step() {
     let id = insert_resource(pool, "fake", 1, 0, None).await;
     let op = api_operation(pool, id, "create", 1).await;
     api_request(pool, id, op).await;
-    let (provider, _calls) = scripted(Step::Wait(StdDuration::from_secs(30)));
+    let (provider, _calls) = scripted(Step::Wait(StdDuration::from_secs(30), None));
     let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider));
 
     for cycle in 1..=5 {
@@ -45,7 +45,7 @@ async fn a_wait_for_another_reason_is_a_new_step() {
     let pool = db.pool();
     let id = insert_resource(pool, "fake", 1, 0, None).await;
     let gate = ClusterGate::new();
-    let (provider, _calls) = scripted(Step::Wait(StdDuration::from_secs(30)));
+    let (provider, _calls) = scripted(Step::Wait(StdDuration::from_secs(30), None));
     let reconciler = Reconciler::new(pool.clone(), Queue::new(pool), registry_of(provider))
         .with_gate(gate.clone());
 

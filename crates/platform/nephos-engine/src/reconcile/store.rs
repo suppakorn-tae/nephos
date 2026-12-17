@@ -171,7 +171,7 @@ impl Reconciler {
         // A wait that repeats the last step's wait updates it; its position and
         // count name the wait job, so each cycle queues exactly one.
         let mut wait_slot = None;
-        if let Tail::Wait(_, reason) = tail {
+        if let Tail::Wait(_, reason) = &tail {
             wait_slot =
                 Some(record_wait(&mut tx, operation_id, seq, started_at, finished, reason).await?);
         } else {
@@ -219,7 +219,7 @@ impl Reconciler {
         seq: u32,
         started: OffsetDateTime,
         duration: StdDuration,
-        reason: &'static str,
+        reason: &str,
     ) -> Result<ReconcileOutcome> {
         let finished = OffsetDateTime::now_utc();
         let run_after = finished + TimeDuration::try_from(duration).unwrap_or(TimeDuration::ZERO);

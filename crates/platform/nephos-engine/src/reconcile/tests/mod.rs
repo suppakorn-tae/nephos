@@ -20,6 +20,7 @@ mod settle;
 mod spec_writes;
 mod typed;
 mod typed_fakes;
+mod wait_reasons;
 mod waits;
 
 /// A migrated test database, or `None` when no test server is reachable.
@@ -231,7 +232,7 @@ impl Provider for WaitProvider {
         }
         resource.mark_observed();
         resource.phase = Phase::Ready;
-        Step::Wait(StdDuration::from_secs(5))
+        Step::Wait(StdDuration::from_secs(5), None)
     }
 
     async fn delete(&self, _resource: &mut EngineResource) -> Step {

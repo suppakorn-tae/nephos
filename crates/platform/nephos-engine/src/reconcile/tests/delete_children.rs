@@ -84,7 +84,7 @@ async fn parent_delete_waits_while_a_child_waits() {
     };
     let pool = db.pool();
     let (parent, child, reconciler, parent_calls, child_calls) =
-        setup(pool, Step::Wait(StdDuration::from_secs(5))).await;
+        setup(pool, Step::Wait(StdDuration::from_secs(5), None)).await;
 
     // The child waits: the parent's provider is not called, its row stays,
     // and it waits too, with a job of its own to look again.

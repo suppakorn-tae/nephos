@@ -4164,6 +4164,8 @@ export interface components {
             name: string;
             /** @description `ok`, `failed` or `skipped`; `null` while it runs. */
             outcome?: string | null;
+            /** @description What a `wait` step waits for, in the provider's words; `null` for other steps. */
+            reason?: string | null;
             /**
              * Format: int32
              * @description Position in the operation, from 0.

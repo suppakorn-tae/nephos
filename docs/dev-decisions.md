@@ -1267,3 +1267,10 @@ issue and how they were closed (fail-closed):
   Proxmox refuse the POST on the old node, which is the existing submission wait.
 - **Out of scope.** The delete path still uses `prepare_lxc_delete`; the gateway never shuts a guest
   down, so no `shutdown` variant was added to the provider trait.
+- **A provider's wait reason shows on the operation (#996).** `Step::Wait(Duration, Option<String>)`
+  carries the reason from the adapter's `Outcome::Wait`. The engine records it as the `wait` step's
+  `detail.reason` (the run, delete and adoption paths), cut to 200 characters. A missing or blank
+  reason falls back to `PROVIDER_WAIT_REASON`; `READ_ONLY_REASON`, `CHILDREN_WAIT_REASON` and the
+  adoption fence text are unchanged. Two waits with the same reason still collapse into one step,
+  so a provider whose reason text changes on every try adds one step per change: keep reasons
+  stable. `GET /api/operations/{id}` returns it as `steps[].reason` (`null` on other steps).
