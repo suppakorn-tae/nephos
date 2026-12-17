@@ -25,6 +25,7 @@ nephos-prov-vpc = { workspace = true }
 nephos-prov-tsnode = { path = "../../providers/nephos-prov-tsnode" }
 nephos-prov-route = { path = "../../providers/nephos-prov-route" }
 nephos-store = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -32,6 +33,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 pve-client = { workspace = true }
+reqwest = { workspace = true }
 
 [lints]
 workspace = true
