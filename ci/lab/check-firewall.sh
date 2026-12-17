@@ -193,6 +193,9 @@ fw_preflight "$CT_A_NODE" "$CT_A_ID"
 fw_preflight "$CT_B_NODE" "$CT_B_ID"
 fw_preflight "$CT_C_NODE" "$CT_C_ID"
 
+# Why the fixtures list fwbr<vmid>i0 (#726): with firewall=1 every CT hangs behind its own
+# firewall bridge, and traffic delivered to the CT crosses the forward hook with that
+# bridge as ingress — the table's inside accept matches only listed interfaces.
 # --- assertion 1: inside one VPC, 10100 <-> 10101 ping works (FW-01 "allow inside") ---
 # Both directions: the request crosses as a NEW connection (covered by the guest's
 # in rule for the VPC range, if the guest firewall sees it at all), the reply is
