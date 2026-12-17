@@ -37,35 +37,8 @@ note_fail() { # note_fail <assertion number> <message>
   log "ASSERTION $1 FAILED: $2"
 }
 
-nat_vip_on() { # nat_vip_on <1|2> — does this node hold 10.10.40.101 on vmbr1.40?
-  lab_ssh "$1" 'ip -4 -o addr show dev vmbr1.'"$POOL_VLAN"' 2>/dev/null' |
-    awk -v addr="$POOL_VIP" '{ split($4, f, "/"); if (f[1] == addr) found = 1 } END { exit !found }'
-}
-
-# lan_probe <outfile> — one HTTP GET from the LAN client (homelan netns, on the
-# pool segment) to the public address. Exits 0 when the reply body is
-# NAT-LAB-OK (the responder's /tmp/natlab/index.html, nat.sh's 4b).
-lan_probe() {
-  local out
-  out="$(sudo ip netns exec homelan curl -sf --max-time 6 "http://$POOL_VIP:$LAN_PORT/" 2>/dev/null)" &&
-    printf '%s\n' "$out" | grep -q '^NAT-LAB-OK$'
-}
-
-# hairpin_probe — one HTTP GET from VM-B (in the second VPC) to the public
-# address. Exits 0 when the reply carries the responder's 200 OK line. The
-# whole remote command goes to lab_ssh as ONE argument: ssh joins its arguments
-# with spaces and the remote shell reparses them, so a multi-arg
-# `bash -c '<pipeline>'` loses its quoting — the GET string ends up as printf's
-# $0 and the `nc` pipe runs host-side on node-1 with empty stdin, so the probe
-# never sends a request (that is what made every earlier assertion-2 run fail
-# before the hairpin path was ever exercised). Building the command in a
-# variable keeps the container-side pipeline intact.
-hairpin_probe() {
-  local out remote_cmd
-  remote_cmd="pct exec $CT_B -- bash -c 'printf \"GET / HTTP/1.0\\r\\n\\r\\n\" | timeout 6 nc -w5 $POOL_VIP $LAN_PORT'"
-  out="$(lab_ssh 1 "$remote_cmd" 2>/dev/null)" &&
-    printf '%s\n' "$out" | grep -qi '200 OK'
-}
+# nat_vip_on, lan_probe and hairpin_probe live in lib.sh (shared with
+# check-nat-failover.sh, #732).
 
 # hairpin_diag — bounded diagnostics for the assertion-2 hairpin path, run only
 # when the (fixed) probe still fails. Mirrors nat.sh's LAN banner: start the

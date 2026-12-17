@@ -118,6 +118,9 @@ jobs:
       - name: Apply the real agent and prove the four NAT assertions
         run: ci/lab/nat.sh && ci/lab/check-nat.sh
 
+      - name: Prove the NAT address survives a keepalived failover
+        run: ci/lab/check-nat-failover.sh
+
       - name: Show the cluster status
         run: |
           . ci/lab/lib.sh
