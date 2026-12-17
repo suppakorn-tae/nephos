@@ -30,6 +30,15 @@ vi.mock('./vm-addons-api', () => ({
   createVmAddonsApi: () => ({ addons: vi.fn(async () => ({ data: [], error: null })) }),
 }));
 
+// The security groups section is tested in security-groups-section.test.tsx.
+vi.mock('./security-groups-api', () => ({
+  createSecurityGroupsApi: () => ({
+    attached: vi.fn(async () => ({ data: { ids: [], pending: false }, error: null })),
+    groups: vi.fn(async () => ({ data: [], error: null })),
+    setGroups: vi.fn(async () => ({ data: null, error: null })),
+  }),
+}));
+
 const operation = (over: Partial<OperationView> = {}): OperationView => ({
   id: 'op-1',
   resource_kind: 'vm',

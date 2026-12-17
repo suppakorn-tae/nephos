@@ -39,6 +39,7 @@ import { MakePublic } from './make-public';
 import { TailscaleButton } from './tailscale';
 import { RebuildAction } from './rebuild-action';
 import { ResizePanel } from './resize-panel';
+import { SecurityGroupsSection } from './security-groups-section';
 import { VmAddons } from './vm-addons';
 import { VmMetricsPanel } from './vm-metrics-panel';
 
@@ -328,6 +329,7 @@ export function VmDetail({ api = defaultApi }: { api?: VmApi }) {
         <>
           <Overview vm={vm} />
           <VmAddons key={`addons:${projectId}:${vmId}`} projectId={projectId} vmId={vmId} />
+          <SecurityGroupsSection key={`secgroups:${projectId}:${vmId}`} projectId={projectId} vmId={vmId} />
           <VmMetricsPanel projectId={projectId} vmId={vmId} />
           {projectId && vm.project_id === projectId && vm.id === vmId && !error ? (
             <PublicIps key={`public-ips:${projectId}:${vmId}`} projectId={projectId} machineId={vmId}
