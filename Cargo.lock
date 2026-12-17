@@ -2207,6 +2207,8 @@ dependencies = [
  "nephos-ipam",
  "nephos-prov-addon",
  "nephos-prov-image",
+ "nephos-prov-subnet",
+ "nephos-prov-vpc",
  "nephos-store",
  "pve-client",
  "reqwest 0.13.5",
