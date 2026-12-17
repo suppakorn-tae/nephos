@@ -10,7 +10,8 @@ use uuid::Uuid;
 use crate::provider::database_error;
 use crate::stale::{StaleTask, node_is_healthy, old_host_unreachable};
 use crate::task::{
-    Completion, TaskKind, named_wait, poll_checkpoint, preflight_failed, submission_wait,
+    Completion, TaskKind, named_wait, poll_checkpoint, power_preflight_failed, preflight_failed,
+    submission_wait,
 };
 use crate::{GatewayCtx, GatewayStatus, creation, quarantine};
 
@@ -217,9 +218,9 @@ pub(crate) async fn remove(
     if state.power() != pve_client::PowerState::Stopped {
         let stop = ctx
             .pve
-            .prepare_lxc_stop(vmid)
+            .prepare_lxc_stop_on(vmid, &node)
             .await
-            .map_err(|error| preflight_failed("stop the gateway container", error))?;
+            .map_err(|error| power_preflight_failed("stop", error))?;
         if let Some(stop) = stop {
             target.check_host(ctx, &node).await?;
             let upid = stop.await.map_err(|error| submission_wait("stop", error))?;

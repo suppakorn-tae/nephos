@@ -165,8 +165,10 @@ pub(crate) async fn stop_without_subnets(
     ctx: &GatewayCtx,
     status: &mut GatewayStatus,
     vmid: u32,
+    node: &str,
     deadline: Instant,
 ) -> Result<(), Outcome> {
-    let upid = crate::task::send_power("stop", ctx.pve.prepare_lxc_stop(vmid).await).await?;
+    let upid =
+        crate::task::send_power("stop", ctx.pve.prepare_lxc_stop_on(vmid, node).await).await?;
     crate::task::run_task(ctx.pve.as_ref(), &mut status.task, upid, deadline).await
 }

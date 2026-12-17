@@ -5,6 +5,8 @@ use crate::error::{Error, Result};
 use crate::task::Upid;
 use crate::types::PowerState;
 
+use super::PreparedLxcTask;
+
 impl PveClient {
     /// Like [`Self::start_lxc`], but only on `expected_node`. Returns
     /// [`Error::WrongNode`] without a power request if the container is on
@@ -30,13 +32,54 @@ impl PveClient {
             .await
     }
 
+    /// Guard the target and check its node before preparing a start on
+    /// `expected_node`. The lookup refuses with [`Error::WrongNode`] (no
+    /// request is built) when the container is elsewhere, and the prepared
+    /// POST goes to `expected_node`, never to a node found by a later lookup.
+    /// `None` when it is already running there.
+    pub async fn prepare_lxc_start_on(
+        &self,
+        vmid: u32,
+        expected_node: &str,
+    ) -> Result<Option<PreparedLxcTask<'_>>> {
+        self.prepare_lxc_power_on(vmid, expected_node, "start", PowerState::Running)
+            .await
+    }
+
+    /// Like [`Self::prepare_lxc_start_on`] for a stop; `None` when it is
+    /// already stopped on `expected_node`.
+    pub async fn prepare_lxc_stop_on(
+        &self,
+        vmid: u32,
+        expected_node: &str,
+    ) -> Result<Option<PreparedLxcTask<'_>>> {
+        self.prepare_lxc_power_on(vmid, expected_node, "stop", PowerState::Stopped)
+            .await
+    }
+
     async fn power_lxc_on(
         &self,
         vmid: u32,
         expected_node: &str,
-        action: &str,
+        action: &'static str,
         done_when: PowerState,
     ) -> Result<Option<Upid>> {
+        match self
+            .prepare_lxc_power_on(vmid, expected_node, action, done_when)
+            .await?
+        {
+            Some(send) => send.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn prepare_lxc_power_on(
+        &self,
+        vmid: u32,
+        expected_node: &str,
+        action: &'static str,
+        done_when: PowerState,
+    ) -> Result<Option<PreparedLxcTask<'_>>> {
         let lxc = self.require_lxc(vmid).await?;
         if lxc.node != expected_node {
             return Err(Error::WrongNode {
@@ -53,21 +96,17 @@ impl PveClient {
         {
             return Ok(None);
         }
-        let upid = self
-            .send(
-                reqwest::Method::POST,
-                &[
-                    "nodes",
-                    expected_node,
-                    "lxc",
-                    &vmid.to_string(),
-                    "status",
-                    action,
-                ],
-                &[],
-                &[],
-            )
-            .await?;
-        Ok(Some(upid_from(&upid)?))
+        let node = expected_node.to_owned();
+        Ok(Some(Box::pin(async move {
+            let upid = self
+                .send(
+                    reqwest::Method::POST,
+                    &["nodes", &node, "lxc", &vmid.to_string(), "status", action],
+                    &[],
+                    &[],
+                )
+                .await?;
+            upid_from(&upid)
+        })))
     }
 }

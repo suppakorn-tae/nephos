@@ -168,9 +168,7 @@ pub(crate) async fn send_power(
     action: &str,
     prepared: pve_client::Result<Option<PreparedLxcTask<'_>>>,
 ) -> Result<Option<Upid>, Outcome> {
-    match prepared
-        .map_err(|error| preflight_failed(&format!("{action} the gateway container"), error))?
-    {
+    match prepared.map_err(|error| power_preflight_failed(action, error))? {
         Some(send) => send
             .await
             .map(Some)
@@ -242,6 +240,24 @@ pub(crate) fn preflight_failed(what: &str, error: PveError) -> Outcome {
     named_wait(
         format!("R3' waiting for Proxmox to {what}"),
         Duration::from_secs(30),
+    )
+}
+
+/// A power preflight failed. A guest on another node than the selected one is
+/// a placement wait (re-checked next pass, never a failure and never a POST);
+/// any other failed read is retried like every guarded read.
+pub(crate) fn power_preflight_failed(action: &str, error: PveError) -> Outcome {
+    if matches!(error, PveError::WrongNode { .. }) {
+        return wrong_node_wait();
+    }
+    preflight_failed(&format!("{action} the gateway container"), error)
+}
+
+/// The container is not on the selected host: wait and look again.
+pub(crate) fn wrong_node_wait() -> Outcome {
+    Outcome::Wait(
+        "waiting for the gateway container on the selected host".into(),
+        Duration::from_secs(5),
     )
 }
 

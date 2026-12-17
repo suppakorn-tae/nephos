@@ -7,16 +7,16 @@ use crate::quarantine::INTENT_SETTLE;
 
 mod mutation_gate;
 
-const FIRST: u32 = DEFAULT_VMID_MIN as u32;
+pub(super) const FIRST: u32 = DEFAULT_VMID_MIN as u32;
 
-async fn fixture(calls: impl IntoIterator<Item = Call>) -> Option<Fixture> {
+pub(super) async fn fixture(calls: impl IntoIterator<Item = Call>) -> Option<Fixture> {
     let f = Fixture::new(calls).await?;
     f.host_with_storage("node-1").await;
     f.subnet("10.10.40.0/24", "vneta", false).await;
     Some(f)
 }
 
-async fn delete(f: &Fixture, now: OffsetDateTime) -> Outcome {
+pub(super) async fn delete(f: &Fixture, now: OffsetDateTime) -> Outcome {
     let mut ctx = f.ctx();
     ctx.test_now = Some(now);
     GatewayProvider.delete(&ctx, &mut f.resource().await).await

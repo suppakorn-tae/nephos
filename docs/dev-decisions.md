@@ -1252,3 +1252,18 @@ issue and how they were closed (fail-closed):
   delete trail and the provisioning times of a deleted project, so migration 0046 drops that key and
   leaves the id as plain data, like `audit_log.project_id` (DB-08). `operations.project_id` null still
   means an admin action. `audit_log` already had no key.
+
+## Gateway power actions are pinned to the selected node (#994)
+
+- **Every gateway start and stop names its node.** `GatewayPve` now has `prepare_lxc_start_on` and
+  `prepare_lxc_stop_on` (pve-client: same names) in place of the unpinned `prepare_lxc_start` and
+  `prepare_lxc_stop`. The client looks the VMID up once, refuses with `Error::WrongNode` when the
+  guest is elsewhere, and the prepared POST goes to the expected node, never to a node found by a
+  second lookup. The prepare/send split stays, so the provider's last checks (still wanted, still on
+  the selected node) run between the lookup and the POST as before.
+- **A refusal is a wait.** `WrongNode` from a start, a stop without subnets, or a teardown stop
+  becomes a 5 s `Wait` that re-checks placement on the next pass; never `Failed`, never a POST. Other
+  failed power preflights keep their existing retry wait. A guest that moves after the lookup makes
+  Proxmox refuse the POST on the old node, which is the existing submission wait.
+- **Out of scope.** The delete path still uses `prepare_lxc_delete`; the gateway never shuts a guest
+  down, so no `shutdown` variant was added to the provider trait.
