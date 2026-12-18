@@ -12,6 +12,7 @@
 // bootstrap administrator's one-time password. Plain `pnpm e2e` against the
 // Postgres-only stack skips it.
 
+import type { Page, Route } from '@playwright/test';
 import { test, expect, checkA11y } from './fixtures';
 
 const ADMIN_USER = process.env.NEPHOS_E2E_ADMIN_USER ?? 'admin';
@@ -23,6 +24,50 @@ const ADMIN_PASSWORD = process.env.NEPHOS_E2E_ADMIN_PASSWORD;
 const RUNNING_WAIT_MS = 20 * 60_000;
 const TEST_TIMEOUT_MS = 25 * 60_000;
 const POLL_INTERVAL_MS = 10_000;
+// The lab API is slow (project creation queues engine jobs, lists wait on the
+// shared Postgres and PVE), so UI assertions get far more than the 5 s default.
+const UI_WAIT = { timeout: 60_000 };
+const API_URL = process.env.NEPHOS_E2E_API_URL ?? 'http://localhost:8080';
+
+/**
+ * The dashboard's browser code calls `/api/...` on its own origin and expects a
+ * reverse proxy in front of it (production); `next start` has no rewrite, and
+ * the Create Project dialog even calls the API origin directly. The lab runs
+ * the dashboard (:3000) and the API (:8080) side by side with no proxy, so this
+ * stands in for it: every `/api/` request is answered by the API. The live
+ * event stream cannot pass through `route.fetch` (it buffers), so it answers
+ * 404 and the page falls back to the reload this test does.
+ */
+async function routeApiToStack(page: Page): Promise<void> {
+  const handle = async (route: Route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const origin = request.headers()['origin'];
+    const cors: Record<string, string> = origin
+      ? {
+          'access-control-allow-origin': origin,
+          'access-control-allow-credentials': 'true',
+          'access-control-allow-headers': request.headers()['access-control-request-headers'] ?? '*',
+          'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        }
+      : {};
+    if (url.pathname === '/api/events') {
+      await route.fulfill({ status: 404, headers: cors });
+      return;
+    }
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers: cors });
+      return;
+    }
+    const response = await route.fetch({ url: `${API_URL}${url.pathname}${url.search}` });
+    await route.fulfill({ response, headers: { ...response.headers(), ...cors } });
+  };
+  await page.route(
+    (url) =>
+      url.pathname.startsWith('/api/') && [new URL(API_URL).port, new URL(process.env.NEPHOS_E2E_URL ?? 'http://localhost:3000').port].includes(url.port),
+    handle,
+  );
+}
 
 test.describe.configure({ retries: 0 });
 
@@ -31,14 +76,15 @@ test.skip(!ADMIN_PASSWORD, 'needs the lab stack: set NEPHOS_E2E_ADMIN_PASSWORD')
 test('create a project and a Virtual Machine, and it reaches Running', async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
   const projectName = `e2e-vm-${Date.now().toString(36)}`;
+  await routeApiToStack(page);
 
   await test.step('sign in as the bootstrap administrator', async () => {
     await page.goto('/sign-in');
     await page.getByRole('textbox', { name: 'Username' }).fill(ADMIN_USER);
     await page.getByLabel('Password').fill(ADMIN_PASSWORD ?? '');
     await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.waitForURL((url) => url.pathname === '/');
-    await expect(page.getByRole('button', { name: /^Project:/ })).toBeVisible();
+    await page.waitForURL((url) => url.pathname === '/', UI_WAIT);
+    await expect(page.getByRole('button', { name: /^Project:/ })).toBeVisible(UI_WAIT);
   });
 
   await test.step('create a project and switch to it', async () => {
@@ -47,36 +93,36 @@ test('create a project and a Virtual Machine, and it reaches Running', async ({ 
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('textbox', { name: 'Name' }).fill(projectName);
     await dialog.getByRole('button', { name: 'Create', exact: true }).click();
-    await expect(dialog).toBeHidden();
-    await expect(page.getByRole('row', { name: new RegExp(projectName) })).toBeVisible();
+    await expect(dialog).toBeHidden(UI_WAIT);
+    await expect(page.getByRole('row', { name: new RegExp(projectName) })).toBeVisible(UI_WAIT);
     await checkA11y(page);
 
     await page.getByRole('button', { name: /^Project:/ }).click();
-    await page.getByRole('option', { name: projectName }).click();
-    await expect(page.getByRole('button', { name: `Project: ${projectName}` })).toBeVisible();
+    await page.getByRole('option', { name: projectName }).click(UI_WAIT);
+    await expect(page.getByRole('button', { name: `Project: ${projectName}` })).toBeVisible(UI_WAIT);
   });
 
   await test.step('the default subnet row is visible', async () => {
     await page.goto('/networking/vpc');
-    await page.getByRole('link', { name: 'default-vpc' }).click();
-    await expect(page.getByRole('row', { name: /default-subnet/ })).toBeVisible();
+    await page.getByRole('link', { name: 'default-vpc' }).click(UI_WAIT);
+    await expect(page.getByRole('row', { name: /default-subnet/ })).toBeVisible(UI_WAIT);
     await checkA11y(page);
   });
 
   await test.step('create a Virtual Machine from the offered image', async () => {
     await page.goto('/compute/virtual-machines/new');
-    await expect(page.getByRole('heading', { name: 'Create Virtual Machine' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Create Virtual Machine' })).toBeVisible(UI_WAIT);
     // The lab offers the Debian build (#974); the form preselects the default
     // or first offered release, so the wizard only has to show one picked.
     const image = page.getByRole('region', { name: 'Image' });
-    await expect(image.getByRole('radio', { checked: true })).toBeVisible();
+    await expect(image.getByRole('radio', { checked: true })).toBeVisible(UI_WAIT);
     await checkA11y(page);
 
     await page.getByRole('button', { name: 'Create Virtual Machine' }).click();
     // The generated key pair is the default login; its one-time dialog gates
     // the move to the new machine's page.
-    await page.getByRole('button', { name: 'I saved the key' }).click();
-    await page.waitForURL(/\/compute\/virtual-machines\/[^/]+$/);
+    await page.getByRole('button', { name: 'I saved the key' }).click(UI_WAIT);
+    await page.waitForURL(/\/compute\/virtual-machines\/[^/]+$/, UI_WAIT);
   });
 
   await test.step('the Virtual Machine reaches Running', async () => {
