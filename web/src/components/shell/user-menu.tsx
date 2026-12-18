@@ -19,7 +19,12 @@ export function UserMenu({ user }: { user: ShellUser }) {
           aria-label={`Account: ${user.name}`}
           className={`ml-2 mr-2 inline-flex size-8 cursor-pointer items-center justify-center bg-[#3d4fe0] text-xs font-semibold text-white data-[hovered]:bg-[#3040c8] ${TOP_BAR_FOCUS}`}
         >
-          {initialsOf(user.name)}
+          {/* Initials are drawn by CSS so the name need not repeat them (axe: label-content-name-mismatch). */}
+          <span
+            aria-hidden="true"
+            data-initials={initialsOf(user.name)}
+            className="after:content-[attr(data-initials)]"
+          />
         </Button>
         <Tooltip>{user.name}</Tooltip>
       </TooltipTrigger>

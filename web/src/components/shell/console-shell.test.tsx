@@ -98,7 +98,7 @@ describe('console shell', () => {
       '', // logo link (its accessible name is the image alt)
       'Services',
       'Project: ml',
-      'Open command palette',
+      'Search, open command palette',
       'Notifications',
       'Theme',
       'Account: Tae Krabtong',
@@ -369,15 +369,15 @@ describe('command palette', () => {
   it('opens from the button and limits administration pages to administrators', async () => {
     const user = userEvent.setup();
     const view = renderShell({ user: { ...USER, isAdmin: false } });
-    await user.click(screen.getByRole('button', { name: 'Open command palette' }));
+    await user.click(screen.getByRole('button', { name: 'Search, open command palette' }));
     await user.type(await screen.findByRole('searchbox', { name: 'Search navigation' }), 'Provisioning statistics');
     expect(screen.getByText('No matching pages.')).toBeTruthy();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull());
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open command palette' })));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Search, open command palette' })));
     view.unmount();
     renderShell();
-    await user.click(screen.getByRole('button', { name: 'Open command palette' }));
+    await user.click(screen.getByRole('button', { name: 'Search, open command palette' }));
     await user.type(await screen.findByRole('searchbox', { name: 'Search navigation' }), 'Provisioning statistics');
     expect(screen.getByRole('option', { name: 'Provisioning statistics' })).toBeTruthy();
   });

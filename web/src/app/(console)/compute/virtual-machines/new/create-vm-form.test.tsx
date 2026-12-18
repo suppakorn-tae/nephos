@@ -150,6 +150,18 @@ describe('CreateVmForm', () => {
     await expectNoA11yViolations();
   });
 
+  it('has no axe violations with Advanced open and on every login tab', async () => {
+    const user = userEvent.setup();
+    render(<CreateVmForm api={fakeApi()} />, { wrapper: Providers });
+    await screen.findByRole('radio', { name: /n1\.medium/ });
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await expectNoA11yViolations();
+    await user.click(screen.getByRole('tab', { name: 'Saved keys' }));
+    await expectNoA11yViolations();
+    await user.click(screen.getByRole('tab', { name: 'Paste a public key' }));
+    await expectNoA11yViolations();
+  });
+
   it('choosing another shape updates the summary', async () => {
     const user = userEvent.setup();
     render(<CreateVmForm api={fakeApi()} />, { wrapper: Providers });

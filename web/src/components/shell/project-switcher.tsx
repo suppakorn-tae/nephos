@@ -35,7 +35,7 @@ export function ProjectSwitcher() {
           className={`flex h-12 min-w-40 cursor-pointer items-center gap-3 px-4 text-left data-[hovered]:bg-[#192036] data-[pressed]:bg-[#192036] ${TOP_BAR_FOCUS}`}
         >
           <span className="flex min-w-0 flex-1 flex-col">
-            <span className="text-[11px] leading-4 text-[#9ba3b5]">Project</span>
+            <span className="text-[11px] leading-4 text-[#9ba3b5]">Project</span>{' '}
             <span className="max-w-48 truncate text-sm leading-5 text-[#f2f4f8]">
               {project?.name ?? 'None'}
             </span>
