@@ -64,8 +64,8 @@ export function CommandPalette({ groups, showAdmin }: { groups: readonly NavGrou
 
   return (
     <>
-      <Button aria-label="Open command palette" onPress={() => setOpen(true)} className={`h-12 cursor-pointer px-3 text-sm text-[#f2f4f8] data-[hovered]:bg-[#192036] ${TOP_BAR_FOCUS}`}>
-        Search <span aria-hidden="true" className="ml-1 text-[#b6bfd1]">⌘K</span>
+      <Button aria-label="Search, open command palette" onPress={() => setOpen(true)} className={`h-12 cursor-pointer px-3 text-sm text-[#f2f4f8] data-[hovered]:bg-[#192036] ${TOP_BAR_FOCUS}`}>
+        Search <span aria-hidden="true" className="ml-1 text-[#b6bfd1] before:content-['⌘K']" />
       </Button>
       <KeyboardShortcuts isOpen={showShortcuts} onOpenChange={setShowShortcuts} />
       <Modal isOpen={isOpen} onOpenChange={setOpen}>

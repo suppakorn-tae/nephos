@@ -82,7 +82,7 @@ describe('keyboard shortcuts', () => {
   it('opens from the palette and shows the platform modifier', async () => {
     const user = userEvent.setup();
     render(<CommandPalette groups={[]} showAdmin={false} />);
-    const trigger = screen.getByRole('button', { name: 'Open command palette' });
+    const trigger = screen.getByRole('button', { name: 'Search, open command palette' });
     await user.click(trigger);
     await user.type(await screen.findByRole('searchbox', { name: 'Search navigation' }), 'Keyboard shortcuts');
     await user.keyboard('{ArrowDown}{Enter}');

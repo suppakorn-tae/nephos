@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react';
 import {
   Dialog as AriaDialog,
   DialogTrigger,
@@ -24,6 +24,30 @@ export interface ModalProps extends Omit<ModalOverlayProps, 'className' | 'child
 
 const WIDTHS = { sm: 'max-w-md', md: 'max-w-xl', lg: 'max-w-3xl' } as const;
 
+/**
+ * Drops React Aria live-announcer nodes whose target has unmounted.
+ *
+ * RAC announces a focused button's pending transitions through a visually
+ * hidden `role="img"` node labelled by that button, kept for 7s. When a dialog
+ * closes right after such a transition the button is gone, the node's
+ * `aria-labelledby` dangles and axe fails the page (`role-img-alt`; the e2e
+ * lab on the projects page, #1028). The node is invisible and its target is
+ * gone, so removing it loses nothing an announcement could still convey.
+ * Rendered inside every `Modal`; the cleanup runs as the dialog content
+ * unmounts, after the DOM removal has already happened.
+ */
+function AnnouncerCleanup() {
+  useEffect(
+    () => () => {
+      document.querySelectorAll('div[role="img"][aria-labelledby]').forEach((el) => {
+        if (!document.getElementById(el.getAttribute('aria-labelledby') ?? '')) el.remove();
+      });
+    },
+    [],
+  );
+  return null;
+}
+
 /** Modal overlay + panel. Focus is trapped and restored; Esc closes unless `isKeyboardDismissDisabled`. */
 export function Modal({ children, size = 'md', isDismissable = true, ...props }: ModalProps) {
   return (
@@ -38,6 +62,7 @@ export function Modal({ children, size = 'md', isDismissable = true, ...props }:
           WIDTHS[size],
         )}
       >
+        <AnnouncerCleanup />
         {children as ReactNode}
       </AriaModal>
     </ModalOverlay>

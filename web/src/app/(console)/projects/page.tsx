@@ -52,7 +52,11 @@ function CreateProjectDialog({ onCreated }: { onCreated: () => void }) {
 
   return (
     <>
-      <DialogTrigger>
+      {/* The trigger is controlled with the same `isOpen` as the Modal below:
+          an uncontrolled trigger keeps its own open state, so closing the
+          dialog programmatically leaves `aria-expanded="true"` and an
+          `aria-controls` pointing at the unmounted overlay (#1028). */}
+      <DialogTrigger isOpen={isOpen} onOpenChange={setIsOpen}>
         <Button onPress={() => setIsOpen(true)}>
           <PlusIcon className="size-4" aria-hidden="true" />
           New Project
