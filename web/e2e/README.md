@@ -80,3 +80,9 @@ project and a Virtual Machine from the offered image, and waits for **Running**
 (the `e2e-lab` workflow) and runs only when `NEPHOS_E2E_ADMIN_PASSWORD` is set
 (`NEPHOS_E2E_ADMIN_USER` defaults to `admin`); without it the test is skipped,
 so the Postgres-only `e2e` workflow stays green.
+
+`make-public.spec.ts` (#793) makes its own project and Virtual Machine, opens
+**Make public**, checks the port validation and asserts what the product answers.
+The lab has no Cloudflare zone, so it asserts the API's refusal and an empty
+Public Endpoints page; reaching a published hostname is out of scope (see the
+spec header). It skips the same way without `NEPHOS_E2E_ADMIN_PASSWORD`.

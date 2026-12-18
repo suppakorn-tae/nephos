@@ -62,7 +62,9 @@ jobs:
     runs-on: ubuntu-latest
     # #974 adds an image download, a real test-boot of a 331 MB guest under TCG,
     # and a catalog copy on top of the #973 job, so the budget grew with it.
-    timeout-minutes: 60
+    # #793 adds a second lab-only flow (a second TCG guest) to the Playwright
+    # step, which runs the specs one at a time.
+    timeout-minutes: 100
     env:
       CARGO_TERM_COLOR: always
     services:
@@ -380,14 +382,17 @@ jobs:
       # flow (sign in, create a project and a Virtual Machine, wait for Running)
       # and runs only because the bootstrap administrator's one-time password
       # (extracted when the API started) is passed in. It waits up to 20 min for
-      # Running under TCG, so the step gets its own budget.
+      # Running under TCG, so the step gets its own budget. #793 adds
+      # e2e/make-public.spec.ts (its own project and Virtual Machine, so it does
+      # not depend on create-vm); one worker runs the specs one after another so
+      # two TCG guests never boot at once on the single nested node.
       - name: Playwright + axe
         working-directory: web
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           NEPHOS_E2E_URL=http://localhost:3000 \
           NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
-          pnpm e2e
+          pnpm e2e --workers=1
 
       # #974: the import worker's failures surface only as the engine's
       # top-level "run one reconcile job" warning (the cause chain is not
