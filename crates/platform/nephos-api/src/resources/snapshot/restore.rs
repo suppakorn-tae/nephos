@@ -145,6 +145,8 @@ pub async fn restore_vm_snapshot(
     .execute(conn)
     .await?;
     address.allocate(resource_id).await.map_err(address_error)?;
+    // The engine rehydrates the copy from `resources.spec` (#1027).
+    crate::resources::vm::sync_resource_spec(&mut tx, resource_id).await?;
     let operation_id = sqlx::query_scalar(
         "insert into operations (project_id, resource_id, resource_kind, resource_name, action,
                                  actor_id, target_generation)

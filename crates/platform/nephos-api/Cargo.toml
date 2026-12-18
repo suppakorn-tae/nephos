@@ -65,6 +65,7 @@ sha-crypt = { version = "0.6", features = ["getrandom"] }
 chrono = "0.4"
 nephos-prov-subnet = { workspace = true }
 nephos-prov-vpc = { workspace = true }
+nephos-prov-volume = { path = "../../providers/nephos-prov-volume" }
 tempfile = "3"
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }

@@ -174,9 +174,9 @@ impl KindSpecStore for VolumeSpecStore {
         .bind(input.size_gib)
         .bind(class)
         .bind(format!("nephos-vol-{resource_id}"))
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
-        Ok(())
+        sync_resource_spec(conn, resource_id).await
     }
 
     async fn update(
@@ -242,20 +242,40 @@ impl KindSpecStore for VolumeSpecStore {
         .bind(patch.vm_id.is_some())
         .bind(patch.vm_id.flatten())
         .bind(patch.size_gib)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
-        Ok(())
+        sync_resource_spec(conn, resource_id).await
     }
 
     async fn read(&self, pool: &PgPool, resource_id: Uuid) -> Result<Option<Value>, SpecError> {
-        let row: Option<(i32, Uuid, Option<Uuid>)> = sqlx::query_as(
-            "select size_gib, storage_class_id, desired_vm_id from volumes where id = $1",
-        )
-        .bind(resource_id)
-        .fetch_optional(pool)
-        .await?;
-        Ok(row.map(|(size_gib, storage_class_id, vm_id)| {
-            json!({ "size_gib": size_gib, "storage_class_id": storage_class_id, "vm_id": vm_id })
-        }))
+        Ok(row_spec(pool, resource_id).await?)
     }
+}
+
+/// The spec of a volume as its `volumes` row holds it, `None` without a row.
+async fn row_spec(
+    db: impl PgExecutor<'_>,
+    resource_id: Uuid,
+) -> Result<Option<Value>, sqlx::Error> {
+    let row: Option<(i32, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select size_gib, storage_class_id, desired_vm_id from volumes where id = $1",
+    )
+    .bind(resource_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(size_gib, storage_class_id, vm_id)| {
+        json!({ "size_gib": size_gib, "storage_class_id": storage_class_id, "vm_id": vm_id })
+    }))
+}
+
+/// Stores the row's spec in `resources.spec`, which the reconciler loads
+/// (`VolumeSpec` needs `size_gib`; the column's default `{}` fails to parse, #1027).
+async fn sync_resource_spec(conn: &mut PgConnection, resource_id: Uuid) -> Result<(), SpecError> {
+    let spec = row_spec(&mut *conn, resource_id).await?;
+    sqlx::query("update resources set spec = $2 where id = $1")
+        .bind(resource_id)
+        .bind(spec.unwrap_or_else(|| json!({})))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }

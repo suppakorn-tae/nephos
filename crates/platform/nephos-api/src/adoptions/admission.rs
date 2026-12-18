@@ -137,6 +137,13 @@ pub(super) async fn reserve(
     ).bind(vm).bind(vmid).bind(body.subnet_id).bind(storage).bind(vcpu).bind(memory).bind(disk)
         .bind(MacAddress::from_uuid(vm).as_str()).execute(&mut *conn).await?;
     reservation.allocate(vm).await.map_err(address_error)?;
+    // The engine loads the VM from `resources.spec` when it deletes it (#1027).
+    crate::resources::vm::sync_resource_spec(tx, vm)
+        .await
+        .map_err(|error| match error {
+            SpecError::Database(error) => AdoptionError::Sql(error),
+            other => Error::Internal(other.to_string()).into(),
+        })?;
     sqlx::query("update adoptions set vm_id = $2 where id = $1")
         .bind(adoption)
         .bind(vm)

@@ -2150,6 +2150,7 @@ dependencies = [
  "nephos-prov-subnet",
  "nephos-prov-tsnode",
  "nephos-prov-vm",
+ "nephos-prov-volume",
  "nephos-prov-vpc",
  "nephos-sched",
  "nephos-store",

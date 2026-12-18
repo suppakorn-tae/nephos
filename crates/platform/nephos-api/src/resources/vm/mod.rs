@@ -37,6 +37,8 @@ pub(crate) mod quota;
 pub(crate) mod rebuild;
 mod room;
 mod security_groups;
+mod spec_sync;
+pub(crate) use spec_sync::sync_resource_spec;
 
 use login::*;
 use parse::*;
@@ -301,7 +303,7 @@ impl KindSpecStore for VmSpecStore {
                 e => SpecError::Database(e),
             })?;
         }
-        Ok(())
+        spec_sync::sync_resource_spec(conn, resource_id).await
     }
 
     async fn update(
@@ -383,7 +385,7 @@ impl KindSpecStore for VmSpecStore {
         .bind(new.backup_schedule.as_ref().map(sqlx::types::Json))
         .execute(&mut *conn)
         .await?;
-        Ok(())
+        spec_sync::sync_resource_spec(conn, resource_id).await
     }
 
     async fn read(&self, pool: &PgPool, resource_id: Uuid) -> Result<Option<Value>, SpecError> {
