@@ -63,8 +63,9 @@ jobs:
     # #974 adds an image download, a real test-boot of a 331 MB guest under TCG,
     # and a catalog copy on top of the #973 job, so the budget grew with it.
     # #796 adds a second Virtual Machine (create, up, delete) after the
-    # Playwright flow, each waiting minutes under TCG, so the budget grew again.
-    timeout-minutes: 100
+    # Playwright flow, and #794 adds a delete-everything flow after the
+    # create flow (#792): all wait on TCG guests, so the budget grew again.
+    timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
     services:
@@ -430,7 +431,7 @@ jobs:
       - name: Playwright + axe
         id: playwright
         working-directory: web
-        timeout-minutes: 30
+        timeout-minutes: 75
         run: |
           NEPHOS_E2E_URL=http://localhost:3000 \
           NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
