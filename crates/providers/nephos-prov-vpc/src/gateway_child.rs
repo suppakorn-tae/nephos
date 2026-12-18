@@ -13,9 +13,13 @@ use crate::{VpcCtx, VpcSpec, VpcStatus};
 
 /// The step after the SDN apply: ensure the VPC's gateway child, then let
 /// the next call settle (`Done`). A resume whose status already records the
-/// gateway id skips the step (ARC-03).
+/// gateway id skips the step (ARC-03). A VPC that has its gateway first
+/// follows the host inventory ([`crate::exit_sync::sync`], #1025).
 pub(crate) async fn finish_ready(ctx: &VpcCtx, r: &mut Resource<VpcSpec, VpcStatus>) -> Outcome {
     if r.status.gateway_id.is_some() {
+        if let Some(outcome) = crate::exit_sync::sync(ctx, r).await {
+            return outcome;
+        }
         return crate::tunnel::reconcile(ctx, r).await;
     }
     match ensure_gateway(ctx, r).await {

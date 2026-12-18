@@ -1789,6 +1789,136 @@
         }
       }
     },
+    "/api/admin/hosts/{id}/exit-priority": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Marks a host as an EVPN exit node with the given priority.",
+        "operationId": "admin_set_host_exit_priority",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The host to mark",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetExitPriorityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The host is an exit node with this priority"
+          },
+          "400": {
+            "description": "The priority is missing or outside 0 through 254",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may change exit priorities",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No host with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Stops using a host as an EVPN exit node.",
+        "operationId": "admin_clear_host_exit_priority",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The host to unmark",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The host is not marked as an exit node"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only administrators may change exit priorities",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No host with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/ip-pools": {
       "get": {
         "tags": [
@@ -11885,6 +12015,14 @@
             "readOnly": true,
             "minimum": 0
           },
+          "exit_priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The host is an EVPN exit node with this priority (lower is preferred);\nabsent when it is not marked."
+          },
           "id": {
             "type": "string",
             "format": "uuid",
@@ -13411,6 +13549,22 @@
             "type": "string",
             "format": "uuid",
             "description": "The shape ID to make default."
+          }
+        }
+      },
+      "SetExitPriorityRequest": {
+        "type": "object",
+        "description": "Marks a host as an exit node.",
+        "required": [
+          "exit_priority"
+        ],
+        "properties": {
+          "exit_priority": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Lower is preferred: the lowest priority is the zones' primary exit node\nand the keepalived master. From 0 through 254.",
+            "maximum": 254,
+            "minimum": 0
           }
         }
       },

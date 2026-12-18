@@ -6,7 +6,7 @@ use nephos_core::ids::{ProjectId, ResourceId, UserId};
 use nephos_core::kinds::Kind;
 use nephos_core::resource::Resource;
 use pve_client::Zone;
-use pve_client::ZoneSpec;
+use pve_client::{ZoneSpec, ZoneUpdate};
 use std::result::Result as StdResult;
 use time::OffsetDateTime;
 
@@ -70,6 +70,7 @@ pub(super) struct FakeSdn {
     zones: std::sync::Arc<std::sync::Mutex<Vec<Zone>>>,
     created: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     deleted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    updated: std::sync::Arc<std::sync::Mutex<Vec<ZoneSpec>>>,
 }
 
 impl Clone for FakeSdn {
@@ -78,6 +79,7 @@ impl Clone for FakeSdn {
             zones: std::sync::Arc::clone(&self.zones),
             created: std::sync::Arc::clone(&self.created),
             deleted: std::sync::Arc::clone(&self.deleted),
+            updated: std::sync::Arc::clone(&self.updated),
         }
     }
 }
@@ -88,7 +90,32 @@ impl FakeSdn {
             zones: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             created: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             deleted: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            updated: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    /// Gives the zone `id` these exit nodes (and primary), as if they were applied.
+    pub(super) fn with_exit_nodes(self, id: &str, nodes: &[&str], primary: Option<&str>) -> Self {
+        for z in self.zones.lock().unwrap().iter_mut().filter(|z| z.id == id) {
+            z.exit_nodes = nodes.iter().map(|n| (*n).to_owned()).collect();
+            z.exit_node_primary = primary.map(str::to_owned);
+        }
+        self
+    }
+
+    /// The zone `id` as the fake holds it.
+    pub(super) fn zone(&self, id: &str) -> Option<Zone> {
+        self.zones
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|z| z.id == id)
+            .cloned()
+    }
+
+    /// Every `update_zone` call that changed something, in order.
+    pub(super) fn updates(&self) -> Vec<ZoneSpec> {
+        self.updated.lock().unwrap().clone()
     }
 
     fn with_zone(self, id: &str, vrf_vxlan: Option<u32>) -> Self {
@@ -131,6 +158,24 @@ impl SdnClient for FakeSdn {
             self.created.lock().unwrap().push(spec.id.clone());
             Ok(true)
         }
+    }
+
+    async fn update_zone(&self, spec: &ZoneSpec) -> StdResult<ZoneUpdate, pve_client::Error> {
+        let mut zones = self.zones.lock().unwrap();
+        let Some(zone) = zones.iter_mut().find(|z| z.id == spec.id) else {
+            return Ok(ZoneUpdate::Missing);
+        };
+        let mut have = zone.exit_nodes.clone();
+        let mut want = spec.exit_nodes.clone();
+        have.sort();
+        want.sort();
+        if have == want && zone.exit_node_primary == spec.exit_node_primary {
+            return Ok(ZoneUpdate::Unchanged);
+        }
+        zone.exit_nodes = spec.exit_nodes.clone();
+        zone.exit_node_primary = spec.exit_node_primary.clone();
+        self.updated.lock().unwrap().push(spec.clone());
+        Ok(ZoneUpdate::Changed)
     }
 
     async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error> {
@@ -295,5 +340,6 @@ async fn parse_vpc_range_accepts_slash16_and_rejects_others() {
 mod alloc;
 mod config;
 mod exit_nodes;
+mod exit_sync;
 mod gateway_child;
 mod reconcile;

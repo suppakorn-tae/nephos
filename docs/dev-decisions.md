@@ -1489,3 +1489,59 @@ rate-limited INFO line.
   the exit nodes it was created with when hosts are added, marked or removed later, and `pve-client` has no
   zone update call (hotspot, outside this issue). The drift detector reports a zone whose exit nodes are no
   longer exit hosts. A zone update on change, and an admin setting for `exit_priority`, are separate issues.
+
+## EVPN exit nodes follow host changes, and admins set the exit priority (#1025)
+
+This closes the follow-up of #1022 above. Decided by the ANT FORGE orchestrator's brief for Tae
+(2026-12-18); the gaps below were picked fail-closed by the builder.
+
+- **Zone update.** `PveClient::update_zone(&ZoneSpec)` (`pve-client`, hotspot) does `PUT
+  /cluster/sdn/zones/{zone}` with only `exitnodes` and `exitnodes-primary` (`delete=exitnodes-primary`
+  when the spec has no primary). It re-reads the zone first: a foreign ID or a non-`evpn` zone is refused
+  before any request (ISO-01), a zone with another VRF VXLAN ID or controller is a `Config` error, and an
+  empty exit-node list is refused (a zone never loses all egress). It returns `ZoneUpdate::Changed`,
+  `Unchanged` (same set, same primary; nothing is sent, so it is safe to repeat) or `Missing`. Like every
+  other `pve-client` edit it only **stages**: the issue's "then apply" is the batched SDN applier (AD-05),
+  which the provider asks with an apply ticket. A contract test (`zone_cases.rs`) runs on the nested PVE.
+- **When the provider updates.** In `finish_ready`, for a VPC that already has its gateway (`status.
+  gateway_id`), before the tunnel step. The initial create path is untouched: the zone is still created
+  with the exit nodes derived at that moment. The step (`exit_sync.rs`) first waits for a ticket it took
+  earlier (`status.apply_ticket`, reused: the field now means "the latest SDN apply ticket this VPC took"),
+  then compares the zone with the inventory. If they differ it calls `update_zone`, takes one apply ticket
+  and waits for it (`sdn apply: exit nodes updated`, 5 s). Once applied, the zone equals the inventory, so
+  every further reconcile sends nothing and takes no second ticket (ARC-03). If the ticket request itself
+  fails after the edit was staged, the next run sees an up-to-date zone and takes no ticket; the drift
+  detector, which reads the *running* zones, reports it until some later apply lands.
+- **What the zone should have** (`ExitNodes::update_for`). The candidates are those of #1022 (the marked
+  hosts, or all hosts when none is marked). The zone is **left alone when no candidate is healthy** (the
+  issue's "only when at least one healthy exit host exists"; also on a database error reading the hosts).
+  Otherwise the exit nodes are the healthy candidates **plus the candidates the zone already has**, even
+  when their agent is silent right now. **Gap picked by the builder (fail closed):** a missed heartbeat
+  (> 300 s) must not remove an exit node from a live zone, because every change is an SDN apply and a
+  network reload on the hosts (R-02) and the node may only be restarting. A node leaves when its host is
+  deleted from the inventory or is no longer marked while another host is. A node that is not healthy yet is
+  not added (a freshly registered host without an agent has no NAT or keepalived config). The primary is the
+  lowest `exit_priority` among those nodes, ties by node name, so it follows the priority the admin sets.
+  A two-node cluster `node-1`/`node-2` whose zone has `node-1,node-2` with primary `node-1` is not changed
+  while both hosts are healthy and `node-1` has the lower priority or no priority is set (tested).
+  A zone that has no primary, or one outside its list, gets the derived primary at the next reconcile.
+- **What triggers a reconcile.** A ready VPC is only reconciled when asked, so two events ask every ready,
+  not-deleting VPC (`request_exit_sync`: generation + 1, an `update` operation, `request_reconcile`, in the
+  caller's transaction): an administrator changing an exit priority (only when the value really changed),
+  and an agent enrolling (a host becoming healthy for the first time). The reconcile is a no-op for zones
+  that already match. A host that is added in the inventory but not enrolled changes nothing. Removing a
+  host has no API yet; the next reconcile of the VPC drops its node.
+- **Admin API.** `PUT /api/admin/hosts/{id}/exit-priority` with `{"exit_priority": 0..=254}` and `DELETE`
+  on the same path (a separate resource, so `PATCH /api/admin/hosts/{id}` keeps "null = keep"). Admin only
+  (403 otherwise, 401 signed out, 404 unknown host, 400 for a missing or out-of-range value: the VRRP
+  priority is `255 - exit_priority`, and the keepalived builder already refuses values outside 0..=254).
+  Each call writes an `audit_log` row in the same transaction (`host.exit_priority.set` / `.clear`, target
+  `host`, detail `{previous, exit_priority}`, written even when the value did not change). The overview's
+  host entry (`HostCapacityView`) now carries `exit_priority` (absent when not marked).
+- **Admin screen.** The host edit panel has an "Exit node" switch and an "Exit priority" field (0 to 254,
+  lowest is primary); the table shows the priority. Saving sends the existing `PATCH` first (when a limit
+  changed), then `PUT`/`DELETE` for the exit setting.
+- **Marking the first host changes the exit set.** While no host is marked, every healthy host is an exit
+  node. Marking one host makes it the only exit node, and its zones lose the others at the next reconcile.
+  That is the existing rule of #1022 (a marked host is the only one with NAT config), now reachable. Mark
+  all intended exit hosts, not just one, in a multi-host cluster.

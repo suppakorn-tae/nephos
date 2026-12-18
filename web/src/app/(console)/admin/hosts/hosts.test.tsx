@@ -119,3 +119,50 @@ it('saves changed limits and placement state, then refreshes the table', async (
   await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
   expect(screen.queryByRole('dialog')).toBeNull();
 });
+
+it('shows the exit priority in the table, "No" for an unmarked host', () => {
+  render(<HostsTable hosts={[{ ...host, exit_priority: 105 }, { ...host, id: 'node-2', name: 'node-2' }]} />);
+  expect(within(screen.getByRole('row', { name: /node-1/ })).getByText('Priority 105')).toBeTruthy();
+  expect(within(screen.getByRole('row', { name: /node-2/ })).getByText('No')).toBeTruthy();
+});
+
+it('marks a host as an exit node with a priority', async () => {
+  const user = userEvent.setup();
+  const fetch = vi.fn(async (request: Request) => {
+    expect(request.method).toBe('PUT');
+    expect(new URL(request.url).pathname).toBe('/api/admin/hosts/node-1/exit-priority');
+    expect(await request.json()).toEqual({ exit_priority: 105 });
+    return new Response(null, { status: 204 });
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<HostsTable hosts={[host]} />);
+  await user.click(screen.getByRole('button', { name: 'Edit node-1' }));
+  await user.click(screen.getByRole('switch', { name: 'Use as an exit node' }));
+  const priority = screen.getByRole('textbox', { name: 'Exit priority' });
+  await user.clear(priority);
+  await user.type(priority, '255');
+  expect(screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true);
+  await user.clear(priority);
+  await user.type(priority, '105');
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('clears the exit mark and shows the API error when it fails', async () => {
+  const user = userEvent.setup();
+  const fetch = vi.fn(async (request: Request) => {
+    expect(request.method).toBe('DELETE');
+    expect(new URL(request.url).pathname).toBe('/api/admin/hosts/node-1/exit-priority');
+    return Response.json({ error: 'no host has this id' }, { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<HostsTable hosts={[{ ...host, exit_priority: 105 }]} />);
+  await user.click(screen.getByRole('button', { name: 'Edit node-1' }));
+  expect(screen.getByRole('textbox', { name: 'Exit priority' })).toBeTruthy();
+  await user.click(screen.getByRole('switch', { name: 'Use as an exit node' }));
+  expect(screen.queryByRole('textbox', { name: 'Exit priority' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('no host has this id');
+  expect(refresh).not.toHaveBeenCalled();
+});

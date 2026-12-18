@@ -41,6 +41,8 @@ mod create_cases;
 mod rebuild_cases;
 #[path = "contract/volume_cases.rs"]
 mod volume_cases;
+#[path = "contract/zone_cases.rs"]
+mod zone_cases;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("contract tests need {name}"))
@@ -69,6 +71,11 @@ fn vmid(name: &str) -> u32 {
 }
 
 const WAIT: Duration = Duration::from_secs(300);
+
+#[tokio::test]
+async fn zone_exit_nodes_change_in_place() {
+    zone_cases::run().await;
+}
 
 #[tokio::test]
 async fn volume_survives_reattach() {

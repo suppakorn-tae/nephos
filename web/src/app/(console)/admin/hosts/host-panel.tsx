@@ -1,4 +1,4 @@
-// Side panel for editing a host's placement limits and maintenance state.
+// Side panel for editing a host's placement limits, maintenance state and exit-node priority.
 'use client';
 
 import { useId, useState, type FormEvent } from 'react';
@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { TextField } from '@/components/ui/text-field';
 import { formatMiB } from '@/lib/format/bytes';
+import { ExitNodeFields, parseExitPriority } from './exit-node-fields';
 
 type Host = components['schemas']['HostCapacityView'];
 
@@ -20,6 +21,9 @@ export function HostPanel({ host, onClose, onSaved }: {
   const [threads, setThreads] = useState(String(host.cpu_thread_limit));
   const [memory, setMemory] = useState(String(host.memory_capacity_mib / 1024));
   const [maintenance, setMaintenance] = useState(host.maintenance);
+  const marked = host.exit_priority ?? null;
+  const [exitNode, setExitNode] = useState(marked !== null);
+  const [priority, setPriority] = useState(String(marked ?? 100));
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const threadLimit = Number(threads);
@@ -27,8 +31,10 @@ export function HostPanel({ host, onClose, onSaved }: {
   const memoryLimit = Math.round(Number(memory) * 1024);
   const validThreads = Number.isInteger(threadLimit);
   const validRatio = Number.isFinite(cpuRatio);
+  const exitPriority = exitNode ? parseExitPriority(priority) : null;
+  const exitChanged = exitNode ? exitPriority !== marked : marked !== null;
   const valid = ratio.trim() && threads.trim() && memory.trim() &&
-    validThreads && validRatio && Number.isFinite(memoryLimit);
+    validThreads && validRatio && Number.isFinite(memoryLimit) && (!exitNode || exitPriority !== null);
   const lowest = validThreads && threadLimit > 0
     ? Math.max(100, Math.ceil(host.vcpu_used * 100 / threadLimit)) / 100
     : null;
@@ -36,7 +42,7 @@ export function HostPanel({ host, onClose, onSaved }: {
     ? Math.floor(threadLimit * Math.round(cpuRatio * 100) / 100)
     : null;
   const changed = cpuRatio !== host.cpu_overcommit_ratio || threadLimit !== host.cpu_thread_limit ||
-    memoryLimit !== host.memory_capacity_mib || maintenance !== host.maintenance;
+    memoryLimit !== host.memory_capacity_mib || maintenance !== host.maintenance || exitChanged;
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -49,11 +55,23 @@ export function HostPanel({ host, onClose, onSaved }: {
     setPending(true);
     setError('');
     try {
-      const { error, response } = await createNephosClient({ baseUrl: window.location.origin })
-        .PATCH('/api/admin/hosts/{id}', { params: { path: { id: host.id } }, body });
-      if (!response.ok) {
-        setError(error?.error ?? 'Could not save host settings.');
-        return;
+      const client = createNephosClient({ baseUrl: window.location.origin });
+      const params = { params: { path: { id: host.id } } };
+      if (Object.keys(body).length > 0) {
+        const { error, response } = await client.PATCH('/api/admin/hosts/{id}', { ...params, body });
+        if (!response.ok) {
+          setError(error?.error ?? 'Could not save host settings.');
+          return;
+        }
+      }
+      if (exitChanged) {
+        const { error, response } = exitPriority === null
+          ? await client.DELETE('/api/admin/hosts/{id}/exit-priority', params)
+          : await client.PUT('/api/admin/hosts/{id}/exit-priority', { ...params, body: { exit_priority: exitPriority } });
+        if (!response.ok) {
+          setError(error?.error ?? 'Could not save the exit node setting.');
+          return;
+        }
       }
       onSaved();
     } catch {
@@ -104,6 +122,8 @@ export function HostPanel({ host, onClose, onSaved }: {
               </Switch>
               <p id={`${formId}-maintenance`} className="text-fg-muted">Existing machines keep running.</p>
             </div>
+            <ExitNodeFields id={formId} enabled={exitNode} onEnabledChange={setExitNode} priority={priority}
+              onPriorityChange={setPriority} isDisabled={pending} />
             {error && <p role="alert" className="text-(--ui-danger)">{error}</p>}
           </form>
         </Dialog>

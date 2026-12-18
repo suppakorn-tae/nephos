@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::patch;
+use axum::routing::{patch, put};
 use axum::{Extension, Json, Router, middleware};
 use nephos_store::hosts;
 use serde::Deserialize;
@@ -17,12 +17,21 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Caller, Error, ErrorView};
 
+pub(crate) mod exit_priority;
+
+pub(crate) use exit_priority::request_exit_sync;
+pub use exit_priority::{EXIT_PRIORITY_PATH, SetExitPriorityRequest};
+
 /// Path of `PATCH /api/admin/hosts/{id}`.
 pub const HOST_PATH: &str = "/api/admin/hosts/{id}";
 
 pub(crate) fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(HOST_PATH, patch(update_host))
+        .route(
+            EXIT_PRIORITY_PATH,
+            put(exit_priority::set_exit_priority).delete(exit_priority::clear_exit_priority),
+        )
         // A capacity edit uses a pool connection for the transaction and a
         // second for the placement read. Queue edits before they take either.
         .layer(Extension(Arc::new(Mutex::new(()))))
@@ -226,3 +235,7 @@ pub(crate) async fn update_host(
 #[cfg(test)]
 #[path = "admin_hosts_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "admin_hosts_exit_tests.rs"]
+mod exit_tests;

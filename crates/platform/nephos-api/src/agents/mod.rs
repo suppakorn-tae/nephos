@@ -248,6 +248,8 @@ async fn enrol(State(state): State<AppState>, body: Bytes) -> Result<Response, A
     if updated.rows_affected() == 0 {
         return Err(AgentError::AlreadyEnrolled);
     }
+    // A new healthy host may be an exit node: ready VPCs compare their zones.
+    crate::admin_hosts::request_exit_sync(&mut tx, None).await?;
     tx.commit().await?;
     tracing::info!(%host_id, "agent enrolled");
     Ok(Json(response).into_response())

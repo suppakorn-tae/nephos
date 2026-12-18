@@ -25,7 +25,7 @@ pub use self::names::{GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, VNI_MA
 use crate::client::PveClient;
 use crate::error::{Error, GuardViolation, Result};
 use crate::task::Upid;
-pub use zone::{Zone, ZoneSettings, ZoneSpec};
+pub use zone::{Zone, ZoneSettings, ZoneSpec, ZoneUpdate};
 
 /// What to create for a subnet's VNet.
 #[derive(Debug, Clone, PartialEq, Eq)]

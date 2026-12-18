@@ -86,7 +86,7 @@ pub use occupancy::VmidOccupancy;
 pub use rebuild::BootDisk;
 pub use sdn::{
     GROUP_PREFIX, IPSET_PREFIX, SDN_ID_MAX, SDN_PREFIX, Subnet, SubnetSpec, SubnetUpdate, VNI_MAX,
-    Vnet, VnetSpec, Zone, ZoneSettings, ZoneSpec,
+    Vnet, VnetSpec, Zone, ZoneSettings, ZoneSpec, ZoneUpdate,
 };
 pub use snapshot::{CreateSnapshotRequest, Snapshot};
 pub use storage::download::{ProjectImage, ProjectImageTransfer};

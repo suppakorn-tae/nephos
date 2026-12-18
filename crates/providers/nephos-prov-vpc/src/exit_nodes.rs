@@ -36,18 +36,46 @@ impl ExitNodes {
     ///
     /// - When at least one host is marked as an exit node (`exit_priority`
     ///   set, healthy or not), the exit nodes are the healthy marked hosts.
-    /// - When no host is marked at all (nothing can set the mark yet, and a
-    ///   single-node lab has none), every healthy host is an exit node.
+    /// - When no host is marked at all (a single-node lab has none), every healthy host is an exit node.
     ///
     /// The primary is the host with the lowest `exit_priority` (the VRRP
     /// master at steady state, `255 - exit_priority`); ties and unmarked hosts
     /// fall back to the node name, so the choice is the same on every call.
     pub(crate) fn derive(hosts: &[HostRow]) -> Option<Self> {
-        let any_marked = hosts.iter().any(|h| h.exit_priority.is_some());
-        let mut chosen: Vec<&HostRow> = hosts
-            .iter()
-            .filter(|h| h.healthy && (!any_marked || h.exit_priority.is_some()))
-            .collect();
+        Self::pick(candidates(hosts).filter(|h| h.healthy).collect())
+    }
+
+    /// The exit nodes a zone that already exists should have after the hosts
+    /// changed, or `None` when it should be left alone: no candidate host is
+    /// healthy (never shrink to nothing, never act on a blind inventory).
+    ///
+    /// The candidates are those of [`Self::derive`]. A healthy candidate is an
+    /// exit node, and so is a candidate the zone already has even when its
+    /// agent is silent right now: a missed heartbeat must not tear an exit
+    /// node out of a live zone (every change is an SDN apply and a network
+    /// reload on the hosts). A node leaves only when its host is removed or no
+    /// longer marked. The primary follows `exit_priority` as in `derive`.
+    pub(crate) fn update_for(hosts: &[HostRow], zone: &Zone) -> Option<Self> {
+        if !candidates(hosts).any(|h| h.healthy) {
+            return None;
+        }
+        Self::pick(
+            candidates(hosts)
+                .filter(|h| h.healthy || zone.exit_nodes.contains(&h.pve_node))
+                .collect(),
+        )
+    }
+
+    /// Whether the zone's list or primary differs from these exit nodes
+    /// (the order of the list does not matter).
+    pub(crate) fn differs_from(&self, zone: &Zone) -> bool {
+        let mut have = zone.exit_nodes.clone();
+        have.sort();
+        have.dedup();
+        have != self.nodes || zone.exit_node_primary != self.primary
+    }
+
+    fn pick(mut chosen: Vec<&HostRow>) -> Option<Self> {
         chosen.sort_by(|a, b| (a.exit_priority, &a.pve_node).cmp(&(b.exit_priority, &b.pve_node)));
         chosen.dedup_by(|a, b| a.pve_node == b.pve_node);
         let primary = chosen.first().map(|h| h.pve_node.clone())?;
@@ -71,9 +99,23 @@ impl ExitNodes {
     }
 }
 
+/// The hosts that may be exit nodes: the marked ones (`exit_priority` set,
+/// healthy or not), or every host when none is marked.
+fn candidates(hosts: &[HostRow]) -> impl Iterator<Item = &HostRow> {
+    let any_marked = hosts.iter().any(|h| h.exit_priority.is_some());
+    hosts
+        .iter()
+        .filter(move |h| !any_marked || h.exit_priority.is_some())
+}
+
 /// Reads the host inventory and derives the exit nodes from it.
 pub(crate) async fn load(pool: &PgPool) -> Result<Option<ExitNodes>, sqlx::Error> {
-    let hosts: Vec<HostRow> = sqlx::query_as(
+    Ok(ExitNodes::derive(&hosts(pool).await?))
+}
+
+/// Reads the registered hosts with their health.
+pub(crate) async fn hosts(pool: &PgPool) -> Result<Vec<HostRow>, sqlx::Error> {
+    sqlx::query_as(
         "select pve_node, exit_priority,
                 coalesce(agent_cert_fingerprint is not null
                          and agent_seen_at > statement_timestamp() - make_interval(secs => $1),
@@ -82,6 +124,5 @@ pub(crate) async fn load(pool: &PgPool) -> Result<Option<ExitNodes>, sqlx::Error
     )
     .bind(HEALTHY_WITHIN.as_secs_f64())
     .fetch_all(pool)
-    .await?;
-    Ok(ExitNodes::derive(&hosts))
+    .await
 }

@@ -460,6 +460,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/hosts/{id}/exit-priority": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Marks a host as an EVPN exit node with the given priority. */
+        put: operations["admin_set_host_exit_priority"];
+        post?: never;
+        /** Stops using a host as an EVPN exit node. */
+        delete: operations["admin_clear_host_exit_priority"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/ip-pools": {
         parameters: {
             query?: never;
@@ -3219,6 +3237,12 @@ export interface components {
              */
             readonly cpu_threads: number;
             /**
+             * Format: int32
+             * @description The host is an EVPN exit node with this priority (lower is preferred);
+             *     absent when it is not marked.
+             */
+            exit_priority?: number | null;
+            /**
              * Format: uuid
              * @description Host id.
              */
@@ -4028,6 +4052,15 @@ export interface components {
              * @description The shape ID to make default.
              */
             shape_id: string;
+        };
+        /** @description Marks a host as an exit node. */
+        SetExitPriorityRequest: {
+            /**
+             * Format: int32
+             * @description Lower is preferred: the lowest priority is the zones' primary exit node
+             *     and the keepalived master. From 0 through 254.
+             */
+            exit_priority: number;
         };
         /** @description Body of `PUT /api/admin/projects/{id}/cloudflare-zones`. */
         SetProjectCloudflareZonesRequest: {
@@ -6288,6 +6321,115 @@ export interface operations {
                 };
             };
             /** @description Only administrators may reset hosts */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No host with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_set_host_exit_priority: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The host to mark */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetExitPriorityRequest"];
+            };
+        };
+        responses: {
+            /** @description The host is an exit node with this priority */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The priority is missing or outside 0 through 254 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may change exit priorities */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description No host with this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+        };
+    };
+    admin_clear_host_exit_priority: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The host to unmark */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The host is not marked as an exit node */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorView"];
+                };
+            };
+            /** @description Only administrators may change exit priorities */
             403: {
                 headers: {
                     [name: string]: unknown;

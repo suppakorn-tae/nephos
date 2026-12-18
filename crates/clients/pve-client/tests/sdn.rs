@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Fake, Req};
-use pve_client::{Error, GuardViolation, SubnetSpec, SubnetUpdate, VnetSpec, ZoneSpec};
+use pve_client::{Error, GuardViolation, SubnetSpec, SubnetUpdate, VnetSpec, ZoneSpec, ZoneUpdate};
 use serde_json::{Value, json};
 
 fn form(r: &Req) -> BTreeMap<String, String> {
@@ -546,4 +546,116 @@ async fn subnet_update_refuses_a_foreign_zone_and_missing_vnet_is_a_no_op() {
             .unwrap(),
         SubnetUpdate::Missing
     );
+}
+
+#[tokio::test]
+async fn zone_exit_nodes_are_updated_in_place_and_only_once() {
+    let f = Fake::start().await;
+    // the zone has node-1 and node-2 (primary node-1); a third node joins and
+    // the primary moves
+    let mut old = zone_json("nxvpc1", "evpn", 4001);
+    old["exitnodes-primary"] = json!("node-1");
+    let mut new = old.clone();
+    new["exitnodes"] = json!("node-1,node-2,node-3");
+    new["exitnodes-primary"] = json!("node-3");
+    f.on_seq(
+        "GET",
+        "/cluster/sdn/zones",
+        vec![json!([old]), json!([new])],
+    )
+    .on("PUT", "/cluster/sdn/zones/nxvpc1", Value::Null);
+    let c = f.client();
+    let mut spec = zone();
+    spec.exit_nodes = vec!["node-3".into(), "node-1".into(), "node-2".into()];
+    spec.exit_node_primary = Some("node-3".into());
+    assert_eq!(c.update_zone(&spec).await.unwrap(), ZoneUpdate::Changed);
+    // the same call again: the zone has it now, nothing more is sent
+    assert_eq!(c.update_zone(&spec).await.unwrap(), ZoneUpdate::Unchanged);
+    let puts = f.mutations();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(
+        form(&puts[0]),
+        BTreeMap::from([
+            ("exitnodes".into(), "node-3,node-1,node-2".into()),
+            ("exitnodes-primary".into(), "node-3".into()),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn zone_update_ignores_the_order_and_can_drop_the_primary() {
+    let f = Fake::start().await;
+    let mut with_primary = zone_json("nxvpc1", "evpn", 4001);
+    with_primary["exitnodes-primary"] = json!("node-1");
+    f.on("GET", "/cluster/sdn/zones", json!([with_primary])).on(
+        "PUT",
+        "/cluster/sdn/zones/nxvpc1",
+        Value::Null,
+    );
+    let c = f.client();
+    let mut spec = zone();
+    spec.exit_nodes = vec!["node-2".into(), "node-1".into()];
+    assert_eq!(c.update_zone(&spec).await.unwrap(), ZoneUpdate::Unchanged);
+    spec.exit_node_primary = None;
+    assert_eq!(c.update_zone(&spec).await.unwrap(), ZoneUpdate::Changed);
+    let puts = f.mutations();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(form(&puts[0])["delete"], "exitnodes-primary");
+    assert!(!form(&puts[0]).contains_key("exitnodes-primary"));
+}
+
+#[tokio::test]
+async fn zone_update_of_a_missing_zone_sends_nothing() {
+    let f = Fake::start().await;
+    f.on("GET", "/cluster/sdn/zones", json!([]));
+    assert_eq!(
+        f.client().update_zone(&zone()).await.unwrap(),
+        ZoneUpdate::Missing
+    );
+    assert!(f.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn zone_update_never_touches_foreign_zones_or_other_settings() {
+    let f = Fake::start().await;
+    f.on(
+        "GET",
+        "/cluster/sdn/zones",
+        json!([
+            zone_json("nxvpc1", "vxlan", 4001),
+            zone_json("nxvpc2", "evpn", 4002),
+            zone_json("nxvpc3", "evpn", 4003)
+        ]),
+    );
+    let c = f.client();
+    // a foreign ID is refused before anything is asked
+    for id in ["vmbr0", "zone1", "NXvpc1", "nx"] {
+        let mut z = zone();
+        z.id = id.into();
+        not_owned(c.update_zone(&z).await.unwrap_err());
+    }
+    assert!(f.requests().is_empty(), "{:?}", f.requests());
+    // a zone of another type
+    not_owned(c.update_zone(&zone()).await.unwrap_err());
+    // another VRF VXLAN ID or controller is a conflict, not an edit
+    let mut z = zone();
+    z.id = "nxvpc2".into();
+    assert!(matches!(c.update_zone(&z).await, Err(Error::Config(_))));
+    z.vrf_vxlan = 4002;
+    z.controller = "other".into();
+    assert!(matches!(c.update_zone(&z).await, Err(Error::Config(_))));
+    // no exit nodes, a primary that is not one of them, a bad name
+    let mut z = zone();
+    z.id = "nxvpc3".into();
+    z.vrf_vxlan = 4003;
+    for edit in [
+        (|z: &mut ZoneSpec| z.exit_nodes.clear()) as fn(&mut ZoneSpec),
+        |z| z.exit_node_primary = Some("node-9".into()),
+        |z| z.exit_nodes = vec!["node-1,node-9".into()],
+    ] {
+        let mut bad = z.clone();
+        edit(&mut bad);
+        assert!(matches!(c.update_zone(&bad).await, Err(Error::Config(_))));
+    }
+    assert!(f.mutations().is_empty());
 }

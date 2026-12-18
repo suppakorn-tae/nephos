@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nephos_core::provider::{Outcome, UserError, WaitReason};
-use pve_client::{Zone, ZoneSpec};
+use pve_client::{Zone, ZoneSpec, ZoneUpdate};
 use tracing::warn;
 
 use crate::VpcCtx;
@@ -105,6 +105,8 @@ pub trait SdnClient: Send + Sync {
     async fn list_zones(&self) -> StdResult<Vec<Zone>, pve_client::Error>;
     /// Stage (or adopt) an EVPN zone. `false` when it already exists.
     async fn ensure_zone(&self, spec: &ZoneSpec) -> StdResult<bool, pve_client::Error>;
+    /// Stage new exit nodes (and primary) on an existing zone, nothing else.
+    async fn update_zone(&self, spec: &ZoneSpec) -> StdResult<ZoneUpdate, pve_client::Error>;
     /// Stage removal of an EVPN zone. `false` when it is already gone.
     async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error>;
 }
@@ -117,6 +119,10 @@ impl SdnClient for pve_client::PveClient {
 
     async fn ensure_zone(&self, spec: &ZoneSpec) -> StdResult<bool, pve_client::Error> {
         self.ensure_zone(spec).await
+    }
+
+    async fn update_zone(&self, spec: &ZoneSpec) -> StdResult<ZoneUpdate, pve_client::Error> {
+        self.update_zone(spec).await
     }
 
     async fn delete_zone(&self, id: &str) -> StdResult<bool, pve_client::Error> {

@@ -1,5 +1,6 @@
 //! Wire types and creation parameters for Proxmox SDN zones.
 
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,6 +24,17 @@ pub struct ZoneSpec {
     pub exit_node_primary: Option<String>,
     /// Nodes the zone spans. Empty: every node.
     pub nodes: Vec<String>,
+}
+
+/// What [`PveClient::update_zone`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneUpdate {
+    /// The exit nodes were changed (staged, not applied yet).
+    Changed,
+    /// The zone already has these exit nodes and primary; nothing was sent.
+    Unchanged,
+    /// The zone does not exist; nothing was sent.
+    Missing,
 }
 
 /// A zone as Proxmox lists it.
@@ -126,6 +138,59 @@ impl PveClient {
             .into_iter()
             .filter(|z| names::is_zone(&z.id))
             .collect())
+    }
+
+    /// Stage a change of an existing Nephos zone's exit nodes and primary exit
+    /// node, so a zone in use is not deleted and recreated. Only `exitnodes`
+    /// and `exitnodes-primary` are sent: the controller and the VRF VXLAN ID
+    /// are never changed, and a spec that disagrees with the zone on either is
+    /// an error. An empty exit-node list is refused (a zone must keep its
+    /// egress). Repeating it is a no-op ([`ZoneUpdate::Unchanged`]); a missing
+    /// zone is [`ZoneUpdate::Missing`]. The caller applies the SDN afterwards
+    /// (AD-05), like for every staged edit.
+    pub async fn update_zone(&self, spec: &ZoneSpec) -> Result<ZoneUpdate> {
+        spec.validate()?;
+        let exit_nodes = names::node_list("exit nodes", &spec.exit_nodes, true)?;
+        let Some(zone) = self
+            .all_zones()
+            .await?
+            .into_iter()
+            .find(|z| z.id == spec.id)
+        else {
+            return Ok(ZoneUpdate::Missing);
+        };
+        super::check_evpn(&zone)?;
+        if zone.vrf_vxlan != Some(spec.vrf_vxlan) {
+            return Err(Error::Config(format!(
+                "zone `{}` exists with VRF VXLAN ID {:?}, not {}",
+                zone.id, zone.vrf_vxlan, spec.vrf_vxlan
+            )));
+        }
+        if zone.controller.as_deref() != Some(spec.controller.as_str()) {
+            return Err(Error::Config(format!(
+                "zone `{}` uses controller {:?}, not `{}`",
+                zone.id, zone.controller, spec.controller
+            )));
+        }
+        let same_nodes = zone.exit_nodes.len() == spec.exit_nodes.len()
+            && spec.exit_nodes.iter().all(|n| zone.exit_nodes.contains(n));
+        if same_nodes && zone.exit_node_primary == spec.exit_node_primary {
+            return Ok(ZoneUpdate::Unchanged);
+        }
+        let mut form = Form::new();
+        form.put("exitnodes", exit_nodes);
+        match &spec.exit_node_primary {
+            Some(p) => form.put("exitnodes-primary", p),
+            None => form.put("delete", "exitnodes-primary"),
+        };
+        self.send(
+            Method::PUT,
+            &["cluster", "sdn", "zones", &spec.id],
+            &[],
+            form.as_slice(),
+        )
+        .await?;
+        Ok(ZoneUpdate::Changed)
     }
 
     /// Whether a zone would be visible in listings to the current token.
