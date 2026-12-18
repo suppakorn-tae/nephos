@@ -7,6 +7,7 @@ import type {
   FamilyView,
   ShapeSeriesView,
   ShapeView,
+  StorageClassView,
   SubnetView,
   WriteResourceRequest,
 } from './create-vm-api';
@@ -32,6 +33,8 @@ export interface CreateVmForm {
   /** 'latest' or a BuildView id (IMG-17). */
   buildId: 'latest' | string;
   subnetId: string;
+  /** A StorageClassView id: where the boot disk lives (`boot_storage_class_id`). */
+  storageClassId: string;
   loginMode: LoginMode;
   savedKeyIds: string[];
   uploadedKeys: string[];
@@ -52,6 +55,7 @@ export interface CreateVmData {
   families: FamilyView[];
   builds: BuildView[];
   subnets: SubnetView[];
+  storageClasses: StorageClassView[];
   devices: DeviceView[];
   /** The enabled add-on catalog; empty hides the add-on step. */
   addons: AddonView[];
@@ -111,6 +115,7 @@ export function defaultsFrom(data: CreateVmData): CreateVmForm {
     releaseId: family?.id ?? '',
     buildId: 'latest',
     subnetId: subnet?.id ?? '',
+    storageClassId: (data.storageClasses.find((c) => c.is_default) ?? data.storageClasses[0])?.id ?? '',
     loginMode: 'generate',
     savedKeyIds: [],
     uploadedKeys: [],
@@ -214,6 +219,7 @@ export function toCreateBody(
   spec.vcpu = form.vcpu;
   spec.memory_mib = form.memoryMib;
   spec.boot_disk_gib = form.bootDiskGib;
+  if (form.storageClassId) spec.boot_storage_class_id = form.storageClassId;
   spec.cpu_type = form.cpuType;
   if (form.loginMode === 'saved' && form.savedKeyIds.length > 0) {
     spec.ssh_key_ids = form.savedKeyIds;
