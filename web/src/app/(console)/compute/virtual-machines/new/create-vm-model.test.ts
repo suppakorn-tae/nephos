@@ -309,6 +309,7 @@ describe('create-vm-model', () => {
     const spec = body.spec as Record<string, unknown>;
     expect(spec).toEqual({
       image_build_id: 'b-basic-new',
+      login_user: 'ubuntu',
       subnet_id: 'n-ready',
       shape_id: 's-medium',
       vcpu: 2,
@@ -333,6 +334,7 @@ describe('create-vm-model', () => {
     >;
     expect(spec.password).toBe('s3cret-pass!');
     expect(spec.password_login).toBe(true);
+    expect(spec.login_user).toBe('ubuntu');
     expect(spec.ssh_public_keys).toEqual(['ssh-ed25519 AAAA test@example.com']);
   });
 
