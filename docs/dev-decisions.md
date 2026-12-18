@@ -1545,3 +1545,38 @@ This closes the follow-up of #1022 above. Decided by the ANT FORGE orchestrator'
   node. Marking one host makes it the only exit node, and its zones lose the others at the next reconcile.
   That is the existing rule of #1022 (a marked host is the only one with NAT config), now reachable. Mark
   all intended exit hosts, not just one, in a multi-host cluster.
+
+## The API stores the Virtual Machine and volume spec at create time (#1027)
+
+The engine rehydrates a resource from `resources.spec` and `resources.status` before every reconcile and
+every delete (`engine_to_resource`). A Virtual Machine created through the API only had its
+`virtual_machines` row, so both columns kept the default `{}` and the reconcile failed with
+`stored spec is not valid JSON for kind "vm": missing field project_id`. Same class as #988/#990 (VPC and
+subnet).
+
+- **Spec follows the row.** `VmSpecStore` now rewrites `resources.spec` from the `virtual_machines` row
+  (`row::load`, serialized as the typed `VmSpec`) at the end of `insert` and `update`, in the API's
+  transaction. The row stays the source of truth; the provider already re-reads it on every call. Every
+  spec-changing edit (resize, power, schedule, security groups) goes through `update`, so no edit leaves the
+  column stale. Add-on selections and the SSH keys are not part of `VmSpec`.
+- **Status is filled once.** `VmStatus` has required fields (`vmid`, `mac_address`, `power_state`), so the
+  default `{}` status fails the same load right after the spec is fixed. The same statement therefore sets
+  `resources.status` from the row, but only while it is still `{}`: the reconciler owns the column after its
+  first run, and an edit must not race its writes. A VM created before this fix is repaired by its next edit.
+- **Other creation paths of kind `vm`.** Restoring a snapshot as a new VM (`snapshot/restore.rs`) and
+  starting an adoption (`adoptions/admission.rs`) insert their own `virtual_machines` row and now call the
+  same helper after the address is reserved. Without it the restored copy could not provision and an adopted
+  VM could not be deleted by the engine.
+- **Audit of the other kinds** the engine rehydrates (the registered `TypedProvider`s):
+
+  | Kind | Result |
+  |---|---|
+  | `vpc`, `subnet` | already write the spec (#990) |
+  | `volume` | same bug: `VolumeSpec.size_gib` is required, `{}` fails. Fixed here: `VolumeSpecStore` writes the row's spec on `insert` and `update` |
+  | `gateway` | fine: `GatewaySpec` and `GatewayStatus` have only defaulted fields, `{}` parses |
+  | `route`, `tsnode` | fine: empty spec structs, status all defaulted |
+  | `secgroup` | fine: `Value` spec and status |
+  | `ip` (no provider), `lxc`, `image_import` (not engine kinds) | not rehydrated by the engine adapter |
+- **Not changed.** No migration and no backfill of existing rows: a VM that was created before the fix and
+  never edited keeps `{}` until its next edit. Such a VM never provisioned (the reconcile failed at once), so
+  it has nothing to lose; delete and re-create it.

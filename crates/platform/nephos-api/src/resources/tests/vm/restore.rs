@@ -145,6 +145,17 @@ async fn restore_admission_reserves_one_vmid_address_and_quota_under_concurrency
     .await
     .unwrap();
     assert!(queued);
+    // The engine rehydrates the copy from these columns (#1027).
+    let (spec, status): (Value, Value) =
+        sqlx::query_as("select spec, status from resources where id = $1")
+            .bind(new_vm)
+            .fetch_one(f.server.pool())
+            .await
+            .unwrap();
+    let spec: nephos_prov_vm::VmSpec = serde_json::from_value(spec).unwrap();
+    let status: nephos_prov_vm::VmStatus = serde_json::from_value(status).unwrap();
+    assert_eq!(spec.desired_power, nephos_prov_vm::DesiredPower::Stopped);
+    assert!(status.private_ip.is_some());
     assert_eq!(
         f.counts().await,
         (vmids + 1, resources + 1, vms + 1, operations + 1, jobs + 1)
