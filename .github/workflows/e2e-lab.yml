@@ -222,6 +222,19 @@ jobs:
           PVE_CONTRACT_VMID_MIN=19000 \
           ./target/release/nephos-lab-seed
 
+      # #1020/#1022: a VPC zone's exit nodes are the registered hosts with a
+      # healthy agent (enrolled certificate + a heartbeat within 5 min). The lab
+      # runs no nephos-node agent, so without this every VPC waits forever on
+      # "no healthy exit node". Mark the seeded host enrolled and "seen" 30 days
+      # ahead (the heartbeat window only compares against now()), so the exit
+      # node stays healthy for the whole job, including the project the e2e
+      # flow creates much later.
+      - name: Mark the lab host as a healthy exit node
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -d nephos -X -v ON_ERROR_STOP=1 \
+            -c "update hosts set agent_cert_fingerprint = 'lab-seed', agent_seen_at = now() + interval '30 days'" \
+            -c "select name, pve_node, agent_seen_at from hosts"
+
       - name: Start the API and wait for it to be ready
         run: |
           # The nested lab has no usable KVM: guests run under TCG, so the
