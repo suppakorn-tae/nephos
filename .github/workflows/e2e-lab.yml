@@ -113,6 +113,24 @@ jobs:
           ci/pve/boot.sh
           ci/pve/provision.sh
 
+      # #1020: every VPC zone the product creates references the cluster-wide
+      # EVPN controller `evpn-controller-1` (nephos-prov-vpc sdn.rs EVPN_CONTROLLER),
+      # which Nephos never creates. ci/pve/provision-remote.sh only makes the
+      # contract tests' `evpn1`, so without this the default VPC of every project
+      # fails with "could not find controller evpn-controller-1". Same values as
+      # that script (private ASN, peers = the node's own address; FRR is already
+      # installed by it), applied so the SDN config is not left pending.
+      - name: Create the EVPN controller Nephos expects
+        run: |
+          . ci/pve/lib.sh
+          pve_ssh 'set -e
+            if ! pvesh get /cluster/sdn/controllers/evpn-controller-1 >/dev/null 2>&1; then
+              NODE_IP=$(ip -4 route get 1.1.1.1 | sed -n "s/.* src \([0-9.]*\).*/\1/p" | head -n1)
+              pvesh create /cluster/sdn/controllers --controller evpn-controller-1 --type evpn --asn 65000 --peers "$NODE_IP"
+              pvesh set /cluster/sdn
+            fi
+            pvesh get /cluster/sdn/controllers --output-format json'
+
       # #974 finding (run 50041976017): the project-image upload path verifies
       # the stored file through the worker host's read-only shared-storage
       # mount — pve-client ProjectImage::verify_file reads
@@ -357,6 +375,26 @@ jobs:
             sleep 10
           done
           echo "::error::the copied image never appeared as an offered catalog build"
+          exit 1
+
+      # #1020: a new project's default VPC provisions on the nested PVE (the
+      # EVPN controller above exists). The lab-images project was created before
+      # the image upload, so its default VPC has had the whole image stage; Ready
+      # is the resource phase the product records once the SDN zone applied.
+      - name: Default VPC reaches Ready
+        run: |
+          API=http://localhost:8080
+          for _ in $(seq 1 60); do
+            VPCS=$(curl -s "$API/api/projects/$LAB_PROJECT_ID/vpc" -H "Cookie: __Host-nephos=$NEPHOS_SESSION" || true)
+            PHASE=$(printf '%s' "$VPCS" | jq -r '[.[] | select(.name=="default-vpc")][0].phase // empty' 2>/dev/null || true)
+            echo "default-vpc phase: ${PHASE:-<none>}"
+            case "$PHASE" in
+              ready) exit 0 ;;
+              error) printf '%s\n' "$VPCS" | jq '[.[] | {name, phase, error_reason, error_hint}]'; break ;;
+            esac
+            sleep 10
+          done
+          echo "::error::the default VPC did not reach ready"
           exit 1
 
       - name: Start the dashboard and wait for it
