@@ -1,18 +1,22 @@
 //! CI lab tool: registers the nested-Proxmox node for the `e2e-lab` workflow.
 //!
-//! Writes the one `proxmox_connections` row (with its encrypted token secret)
-//! and the one `hosts` row the nephos API needs before it will see a Proxmox
-//! connection, so the sign-in smoke runs against a booted nested node instead
-//! of logging "no Proxmox connection yet". Every step is idempotent (ARC-03):
-//! running it twice leaves exactly one row in each table and rotates the token
-//! secret in place, because `ci/pve/provision.sh` mints a fresh API token on
-//! every run.
+//! Writes the one `proxmox_connections` row (with its encrypted token secret),
+//! the one `hosts` row, and the node's `host_storages` rows the nephos API
+//! needs before it will see a Proxmox connection and import a project image.
+//! The sign-in smoke runs against a booted nested node instead of logging "no
+//! Proxmox connection yet", and the image import resolves its target storage
+//! from `host_storages` (the import's `eligible_node` returns "no eligible host
+//! has the shared image storage" without them). Every step is idempotent
+//! (ARC-03): running it twice leaves exactly one row in each table and rotates
+//! the token secret in place, because `ci/pve/provision.sh` mints a fresh API
+//! token on every run.
 //!
 //! The inputs come from the environment, which the workflow sets from
 //! `ci/pve/provision.sh`: `NEPHOS_DATABASE_URL`, `NEPHOS_MASTER_KEY_FILE`,
 //! `PVE_CONTRACT_URL`, `PVE_CONTRACT_TOKEN_ID`, `PVE_CONTRACT_TOKEN_SECRET`,
 //! `PVE_CONTRACT_FINGERPRINT`, `PVE_CONTRACT_NODE`, and optionally
-//! `PVE_CONTRACT_VMID_MIN`. No credential is ever committed.
+//! `PVE_CONTRACT_VMID_MIN` and `PVE_CONTRACT_IMPORT_STORAGE`. No credential is
+//! ever committed.
 
 use anyhow::{Context, Result};
 use nephos_store::Database;
@@ -38,8 +42,17 @@ const TOKEN_PURPOSE: &str = "pve_token";
 
 /// The VMID floor when `PVE_CONTRACT_VMID_MIN` is not set: the column default.
 /// See the PR for the collision finding against the contract template (VMID
-/// 10000); this issue runs `NEPHOS_ROLE=api`, which never allocates a VMID.
+/// 10000). The e2e-lab workflow sets `PVE_CONTRACT_VMID_MIN=19000` so this is
+/// only a fallback; the lab's image test-boot allocates VMs (#974).
 const DEFAULT_VMID_MIN: i32 = 10_000;
+
+/// The image import storage the nested PVE provisions: `ci/pve/provision.sh`
+/// writes `PVE_CONTRACT_IMPORT_STORAGE=nephos-fixtures` and
+/// `ci/pve/provision-remote.sh` creates that `dir` storage with `import,images`
+/// content. The image import resolves its target node from a `host_storages`
+/// row for this storage (`eligible_node` answers "no eligible host has the
+/// shared image storage" without one), so the seeder records it for the node.
+const DEFAULT_IMPORT_STORAGE: &str = "nephos-fixtures";
 
 /// Everything [`seed`] needs, read from the environment once at start-up.
 pub(crate) struct SeedInput {
@@ -49,6 +62,7 @@ pub(crate) struct SeedInput {
     pub(crate) tls_fingerprint: Option<String>,
     pub(crate) node: String,
     pub(crate) vmid_min: i32,
+    pub(crate) import_storage: String,
 }
 
 impl SeedInput {
@@ -62,6 +76,8 @@ impl SeedInput {
             tls_fingerprint: optional_env("PVE_CONTRACT_FINGERPRINT"),
             node: required_env("PVE_CONTRACT_NODE")?,
             vmid_min: optional_i32_env("PVE_CONTRACT_VMID_MIN", DEFAULT_VMID_MIN)?,
+            import_storage: optional_env("PVE_CONTRACT_IMPORT_STORAGE")
+                .unwrap_or_else(|| DEFAULT_IMPORT_STORAGE.to_owned()),
         })
     }
 }
@@ -83,10 +99,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Registers the node: upserts the one `hosts` row, then the one
-/// `proxmox_connections` row and its token secret. Idempotent (ARC-03).
+/// Registers the node: upserts the one `hosts` row, its `host_storages` row(s),
+/// then the one `proxmox_connections` row and its token secret. Idempotent
+/// (ARC-03).
 pub(crate) async fn seed(pool: &PgPool, secrets: &SecretStore, input: &SeedInput) -> Result<()> {
     seed_host(pool, input).await?;
+    seed_host_storage(pool, input).await?;
     seed_connection(pool, secrets, input).await?;
     Ok(())
 }
@@ -110,6 +128,33 @@ async fn seed_host(pool: &PgPool, input: &SeedInput) -> Result<()> {
     .execute(pool)
     .await
     .context("upsert the hosts row")?;
+    Ok(())
+}
+
+/// Records the node's image import storage in `host_storages`.
+///
+/// The image import resolves its target node by joining `hosts` to
+/// `host_storages` on the configured storage (`eligible_node` in
+/// `nephos-prov-image`); without a row for the import storage it answers "no
+/// eligible host has the shared image storage" and the build never imports.
+/// `total_bytes`/`used_bytes` are left null (the import does not read them), and
+/// the row is idempotent on the `(host_id, pve_storage)` unique constraint.
+async fn seed_host_storage(pool: &PgPool, input: &SeedInput) -> Result<()> {
+    let host_id: Uuid = sqlx::query_scalar("select id from hosts where pve_node = $1")
+        .bind(&input.node)
+        .fetch_one(pool)
+        .await
+        .context("read the seeded hosts row id")?;
+    sqlx::query(
+        "insert into host_storages (host_id, pve_storage) \
+         values ($1, $2) \
+         on conflict (host_id, pve_storage) do nothing",
+    )
+    .bind(host_id)
+    .bind(&input.import_storage)
+    .execute(pool)
+    .await
+    .context("upsert the host_storages row")?;
     Ok(())
 }
 
