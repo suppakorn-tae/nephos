@@ -31,7 +31,7 @@ function CreateProjectDialog({ onCreated }: { onCreated: () => void }) {
     setPending(true);
     setError(null);
 
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     const { error: err } = await client.POST('/api/projects', {
       body: { name: name || undefined, description: description || undefined },
     });
@@ -117,7 +117,7 @@ function DeleteProjectDialog({
     setPending(true);
     setError(null);
 
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     const { error: err } = await client.DELETE('/api/projects/{id}', {
       params: { path: { id: project.id } },
     });

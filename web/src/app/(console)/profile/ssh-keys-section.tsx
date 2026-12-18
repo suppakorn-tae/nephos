@@ -8,7 +8,7 @@ import { Dialog, DialogTrigger, Modal } from '@/components/ui/dialog';
 import { TextField } from '@/components/ui/text-field';
 import { PlusIcon, KeyIcon, TrashIcon, CopyIcon } from '@/components/ui/icons';
 import { toast } from '@/components/ui/toast';
-import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
+import { createNephosClient } from '@/api/client';
 import type { components } from '@/api/schema';
 
 type SshKeyView = components['schemas']['SshKeyView'];
@@ -31,7 +31,7 @@ export function SshKeysSection({ onDeleteKey }: SshKeysSectionProps) {
 
   const loadKeys = async () => {
     try {
-      const client = createNephosClient({ baseUrl: DEFAULT_API_URL });
+      const client = createNephosClient({ baseUrl: '' });
       const response = await client.GET('/api/profile/ssh-keys', {});
       if (response.data) {
         setKeys(response.data);
@@ -56,7 +56,7 @@ export function SshKeysSection({ onDeleteKey }: SshKeysSectionProps) {
 
     setIsAdding(true);
     try {
-      const client = createNephosClient({ baseUrl: DEFAULT_API_URL });
+      const client = createNephosClient({ baseUrl: '' });
       const response = await client.POST('/api/profile/ssh-keys', {
         body: {
           name: newKeyName.trim(),
@@ -87,7 +87,7 @@ export function SshKeysSection({ onDeleteKey }: SshKeysSectionProps) {
   const handleGenerateKey = async () => {
     setIsGenerating(true);
     try {
-      const client = createNephosClient({ baseUrl: DEFAULT_API_URL });
+      const client = createNephosClient({ baseUrl: '' });
       const response = await client.POST('/api/profile/ssh-keys/generate', {});
 
       if (response.error) {

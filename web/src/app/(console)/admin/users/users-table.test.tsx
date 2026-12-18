@@ -128,7 +128,7 @@ describe('Password reset confirmation (#686)', () => {
 
     await waitFor(() => expect(requests).toHaveLength(1));
     expect(requests[0]!.method).toBe('POST');
-    expect(requests[0]!.url).toBe(`http://api.test/api/admin/users/${LOCAL_ID}/password`);
+    expect(requests[0]!.url).toBe(`${window.location.origin}/api/admin/users/${LOCAL_ID}/password`);
     expect(requests[0]!.body).toBeNull();
     // Success feedback (a status toast, never an error alert) and the dialog closes.
     const success = await screen.findByText('Password reset. New password: generated-password');

@@ -150,7 +150,7 @@ describe('GroupMappingsDialog', () => {
       requests.some(
         (r) =>
           r.method === 'GET' &&
-          r.url === `http://api.test/api/auth/providers/${PROVIDER_ID}/group-mappings`,
+          r.url === `${window.location.origin}/api/auth/providers/${PROVIDER_ID}/group-mappings`,
       ),
     ).toBe(true);
     expect(
@@ -182,7 +182,7 @@ describe('GroupMappingsDialog', () => {
     expect(JSON.parse(put.body!)).toEqual({
       mappings: [{ group_name: 'lab-ml', project_id: PROJECT_ID, role: 'owner' }],
     });
-    expect(put.url).toBe(`http://api.test/api/auth/providers/${PROVIDER_ID}/group-mappings`);
+    expect(put.url).toBe(`${window.location.origin}/api/auth/providers/${PROVIDER_ID}/group-mappings`);
     const success = await screen.findByText('Group mappings saved');
     expect(success.closest('[role="status"]')).toBeTruthy();
     expect(screen.getByRole('dialog', { name: 'Group mappings' })).toBeTruthy();

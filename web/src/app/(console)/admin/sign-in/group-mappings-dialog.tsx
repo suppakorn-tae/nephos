@@ -33,7 +33,7 @@ interface GroupMappingsDialogProps {
 }
 
 export function GroupMappingsDialog({ providers }: GroupMappingsDialogProps) {
-  const client = createNephosClient();
+  const client = createNephosClient({ baseUrl: '' });
   const nextKey = useRef(0);
   const [isOpen, setIsOpen] = useState(false);
   const [provider, setProvider] = useState<ProviderView | null>(null);

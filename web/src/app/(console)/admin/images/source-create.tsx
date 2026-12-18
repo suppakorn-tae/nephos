@@ -74,7 +74,7 @@ function SourceCreateFormBody({ onOpenChange, onCreated }: Omit<SourceCreateDial
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const client = createNephosClient();
+  const client = createNephosClient({ baseUrl: '' });
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();

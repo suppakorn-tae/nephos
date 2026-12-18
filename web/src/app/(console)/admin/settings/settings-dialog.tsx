@@ -2,7 +2,7 @@
 'use client';
 
 import { useId, useState, type FormEvent } from 'react';
-import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
+import { createNephosClient } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Dialog, Modal } from '@/components/ui/dialog';
 import { NumberField, TextField } from '@/components/ui/text-field';
@@ -62,7 +62,7 @@ export function SettingsDialog({ setting, onClose, onSaved }: {
     setPending(true);
     setError('');
     try {
-      const result = await createNephosClient({ baseUrl: DEFAULT_API_URL }).PUT('/api/admin/settings/{key}', {
+      const result = await createNephosClient({ baseUrl: '' }).PUT('/api/admin/settings/{key}', {
         params: { path: { key: setting.key } }, body: { value },
       });
       if (!result.response.ok) {
