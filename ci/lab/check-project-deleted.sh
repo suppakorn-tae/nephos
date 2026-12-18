@@ -300,13 +300,20 @@ PROJECT_ID=$(api POST /api/projects "{\"name\":\"$PROJECT_NAME\"}" | jq -r '.id 
 
 # The default VPC and subnet are created by jobs after the project row.
 SUBNET_ID=""
+NETWORK_ERROR=""
 subnet_ready() {
+  # wait_for hides this function's output, so a failed network is recorded here
+  # and reported after the wait ends (fail fast, not after the whole timeout).
+  NETWORK_ERROR=$(db "select kind || ' ' || name || ': ' || coalesce(error_reason, '') from resources
+                      where project_id = '$PROJECT_ID' and kind in ('vpc', 'subnet') and phase = 'error' limit 1")
+  [ -z "$NETWORK_ERROR" ] || return 0
   SUBNET_ID=$(api GET "/api/projects/$PROJECT_ID/subnets" |
     jq -r '[.[] | select(.phase == "ready")][0].id // empty') || return 1
   [ -n "$SUBNET_ID" ]
 }
 wait_for "the project's default subnet" "$UP_TIMEOUT_S" subnet_ready ||
   fail "the default subnet never became ready (project $PROJECT_ID)"
+[ -z "$NETWORK_ERROR" ] || fail "the project's default network failed: $NETWORK_ERROR"
 
 # The image: the newest full/basic build of an offered release (the lab built
 # one in the "Bootable image" steps), the way the Create VM page resolves
