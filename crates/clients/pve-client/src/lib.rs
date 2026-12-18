@@ -7,7 +7,8 @@
 //! even when the API token would allow more. VMs and containers share one guard
 //! path ([`PveClient::find_vm`] / [`PveClient::find_lxc`]). The read-only
 //! [`PveClient::vmid_occupancy`] check uses the VMID range guard and returns only
-//! whether the ID is in use across the cluster.
+//! whether the ID is in use across the cluster. [`PveClient::prove_vmid_absent`] adds the
+//! per-node guest and task reads that clearing a quarantined VMID needs.
 //! [`PveClient::list_adoption_candidates`] reads QEMU members of the configured
 //! pool that lack the management tag, regardless of their source VMID.
 //! [`PveClient::reclaim_clone`] uses a separate optional recovery token for a
@@ -32,6 +33,7 @@
 //! A new VM is created untagged and then tagged ([`PveClient::create_vm`],
 //! [`PveClient::finish_untagged_create`]): a pool-scoped token cannot set tags at create.
 
+mod absence;
 mod adoption;
 mod agent;
 mod backup;
@@ -58,6 +60,7 @@ mod vm_backup_schedule;
 mod volume_disk;
 mod volume_storage;
 
+pub use absence::VmidAbsence;
 pub use adoption::{
     AdoptionCandidate, AdoptionCloneRequest, AdoptionCopyIdentity, AdoptionNetwork,
     AdoptionSourceIdentity, ConfirmedAdoptionSource,
