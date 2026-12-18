@@ -62,7 +62,9 @@ jobs:
     runs-on: ubuntu-latest
     # #974 adds an image download, a real test-boot of a 331 MB guest under TCG,
     # and a catalog copy on top of the #973 job, so the budget grew with it.
-    timeout-minutes: 60
+    # #796 adds a second Virtual Machine (create, up, delete) after the
+    # Playwright flow, each waiting minutes under TCG, so the budget grew again.
+    timeout-minutes: 100
     env:
       CARGO_TERM_COLOR: always
     services:
@@ -433,6 +435,15 @@ jobs:
           NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
           pnpm e2e
 
+      # #796: deleting a project leaves nothing behind. Makes its own project
+      # with a Virtual Machine (independent of the Playwright flow's project),
+      # deletes it through the API and asserts that no database row and no
+      # Proxmox object (guest, pool member, SDN zone/VNet/subnet, firewall
+      # group or IP set, volume) is left, printing the list of leftovers.
+      - name: Deleting a project leaves nothing
+        timeout-minutes: 45
+        run: ci/lab/check-project-deleted.sh
+
       # #974: the import worker's failures surface only as the engine's
       # top-level "run one reconcile job" warning (the cause chain is not
       # logged and put_back clears jobs.last_error), so the failure diagnostics
@@ -455,6 +466,8 @@ jobs:
           $PSQL -c 'select id, resource_kind, resource_name, action, status, image_build_id, error_message, created_at, finished_at from operations order by created_at desc limit 30' > ~/pve-nested/diag/db-operations.txt 2>&1 || true
           $PSQL -c 'select * from hosts' > ~/pve-nested/diag/db-hosts.txt 2>&1 || true
           $PSQL -c 'select * from resources order by created_at' > ~/pve-nested/diag/db-resources.txt 2>&1 || true
+          $PSQL -c 'select id, name, deleting_at from projects' > ~/pve-nested/diag/db-projects.txt 2>&1 || true
+          pve_ssh 'pvesh get /cluster/resources --type vm; pvesh get /cluster/sdn/vnets; pvesh get /cluster/sdn/zones' > ~/pve-nested/diag/pve-guests-sdn.txt 2>&1 || true
           $PSQL -c 'select * from host_storages' > ~/pve-nested/diag/db-host-storages.txt 2>&1 || true
           # The eligible_node join (minus the live online-node filter) the import
           # runs for the configured storage, so a missing/mismatched seed row shows.
