@@ -226,6 +226,9 @@ jobs:
         run: |
           # The nested lab has no usable KVM: guests run under TCG, so the
           # image test boot needs longer waits than the production defaults (#1010).
+          # #1020: the lab's nested PVE already has the EVPN controller `evpn1`
+          # (ci/pve/provision-remote.sh); PVE refuses a second one in the same
+          # peer group, so NEPHOS_EVPN_CONTROLLER points the VPC provider at it (#1022).
           # #974 image worker: IMPORT_ORIGIN gates the embedded worker + URL
           # imports; IMPORT_STORAGE is the import target; UPLOAD_STAGING_BYTES is
           # the upload budget. NODE/STORAGE name the nested-PVE target for the
@@ -237,9 +240,6 @@ jobs:
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
           NEPHOS_PUBLIC_URL=http://localhost:3000 \
           NEPHOS_BOOTSTRAP_ADMIN=admin \
-          # #1020: the lab's nested PVE already has the EVPN controller `evpn1`
-          # (ci/pve/provision-remote.sh); PVE refuses a second one in the same
-          # peer group, so point the VPC provider at it (#1022).
           NEPHOS_EVPN_CONTROLLER=evpn1 \
           NEPHOS_TESTBOOT_BOOT_DEADLINE_SECS=300 \
           NEPHOS_TESTBOOT_AGENT_DEADLINE_SECS=300 \
