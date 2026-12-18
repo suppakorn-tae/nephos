@@ -428,6 +428,7 @@ jobs:
       # (extracted when the API started) is passed in. It waits up to 20 min for
       # Running under TCG, so the step gets its own budget.
       - name: Playwright + axe
+        id: playwright
         working-directory: web
         timeout-minutes: 30
         run: |
@@ -440,7 +441,11 @@ jobs:
       # deletes it through the API and asserts that no database row and no
       # Proxmox object (guest, pool member, SDN zone/VNet/subnet, firewall
       # group or IP set, volume) is left, printing the list of leftovers.
+      # It runs even when the Playwright step failed (the stack is still up), so
+      # its result is not hidden by an unrelated create-VM failure; it is skipped
+      # only when Playwright never ran.
       - name: Deleting a project leaves nothing
+        if: ${{ !cancelled() && (steps.playwright.conclusion == 'success' || steps.playwright.conclusion == 'failure') }}
         timeout-minutes: 45
         run: ci/lab/check-project-deleted.sh
 
