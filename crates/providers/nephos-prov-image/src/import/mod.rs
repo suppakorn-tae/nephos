@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::download::{Error as DownloadError, PveImageOps};
 use crate::templates::SharedStorage;
 use crate::testboot::{PveOps, TestBootConfig};
+use crate::testboot_deadlines::TestBootDeadlines;
 use settle::settle_error;
 use test_boot::{resume_test_boot, test_template};
 use transfer::{TransferSource, download_source, eligible_node};
@@ -150,6 +151,7 @@ pub struct ImportWorker {
     origin: Option<Url>,
     storage: String,
     directory: Option<PathBuf>,
+    deadlines: TestBootDeadlines,
 }
 
 impl ImportWorker {
@@ -163,7 +165,15 @@ impl ImportWorker {
                 .filter(|storage| !storage.is_empty())
                 .unwrap_or_else(|| "backup-nfs".to_owned()),
             directory: std::env::var_os("NEPHOS_IMAGE_IMPORT_DIR").map(PathBuf::from),
+            deadlines: TestBootDeadlines::default(),
         })
+    }
+
+    /// Replaces the test-boot waits (the operator's `NEPHOS_TESTBOOT_*` settings).
+    #[must_use]
+    pub fn with_deadlines(mut self, deadlines: TestBootDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
     }
 
     /// Runs one queued build and returns once its test label is terminal.
@@ -243,7 +253,8 @@ impl ImportWorker {
         let config = TestBootConfig {
             vmid_min,
             ..Default::default()
-        };
+        }
+        .with_deadlines(self.deadlines);
         let vms = PveOps::new(self.pve.clone());
         if resume_test_boot(pool, &vms, &config, build).await? {
             return Ok(());

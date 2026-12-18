@@ -23,6 +23,7 @@ pub mod security;
 pub mod sources;
 pub mod templates;
 pub mod testboot;
+pub mod testboot_deadlines;
 pub mod tracker;
 
 #[cfg(test)]

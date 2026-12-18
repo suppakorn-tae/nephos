@@ -406,6 +406,7 @@ async fn fake_worker(mode: Mode) -> (ImportWorker, Arc<Mutex<Fake>>) {
         origin: None,
         storage: STORAGE.to_owned(),
         directory: None,
+        deadlines: Default::default(),
     };
     (worker, fake)
 }

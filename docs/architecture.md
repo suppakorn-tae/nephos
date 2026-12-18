@@ -397,6 +397,9 @@ The environment holds only what Nephos needs to start. Everything an admin chang
 | NEPHOS_BOOTSTRAP_ADMIN | —                        | first admin username; password printed once on first start |
 | NEPHOS_CLOUDFLARE_API_BASE | —                     | override the Cloudflare API base URL (tests use a fake server; default: the public Cloudflare API) |
 | NEPHOS_TAILSCALE_API_BASE  | —                     | override the Tailscale API base URL (tests use a fake server; default: the public Tailscale API) |
+| NEPHOS_TESTBOOT_BOOT_DEADLINE_SECS | `60`          | image test boot: wait for the VM to read `running`; whole seconds, 1 to 3600; set for hosts without KVM |
+| NEPHOS_TESTBOOT_AGENT_DEADLINE_SECS | `60`         | image test boot: wait for the guest agent to answer; same rules |
+| NEPHOS_TESTBOOT_CLOUDINIT_DEADLINE_SECS | `90`     | image test boot: wait for `cloud-init status` to report `done`; same rules |
 
 Proxmox, Cloudflare, Tailscale, OIDC providers, IP pools, VPC range, image sources and host ratios are entered in *Administration* on first run and stored (secrets encrypted).
 
