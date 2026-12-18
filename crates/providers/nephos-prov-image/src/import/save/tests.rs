@@ -146,6 +146,7 @@ async fn worker(
             origin: None,
             storage: "nas".into(),
             directory: None,
+            deadlines: Default::default(),
         },
         state,
     )

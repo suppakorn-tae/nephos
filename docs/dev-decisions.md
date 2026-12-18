@@ -1404,3 +1404,39 @@ rate-limited INFO line.
   recovery checks). A missing key, any other value or a failed read refuses the clear, so an
   unaudited node can never look empty. The cluster-wide `nextid` check does not depend on these
   privileges and stays in the proof.
+
+## Configurable test-boot deadlines (#1010)
+
+- **Why.** The nested-PVE lab runs guests under TCG (no usable KVM). A Debian guest cannot reach a
+  console login or the guest agent within the fixed 60 s, so the build was labelled Failed and the lab
+  could never offer a bootable image. Decided by the ANT FORGE orchestrator for Tae (2026-12-18): make the
+  deadlines configurable, keep the defaults, let the lab raise them.
+- **Three variables, defaults unchanged.** `NEPHOS_TESTBOOT_BOOT_DEADLINE_SECS` (default 60),
+  `NEPHOS_TESTBOOT_AGENT_DEADLINE_SECS` (60) and `NEPHOS_TESTBOOT_CLOUDINIT_DEADLINE_SECS` (90).
+  Unset means the default, so production KVM hosts behave exactly as before. The `e2e-lab` workflow sets
+  all three to 300 on the `nephos` process. They are listed in the Configuration table of
+  `docs/architecture.md`.
+- **Read in the binary, checked at start-up for every role.** `serve()` calls
+  `worker::testboot_deadlines()` (`TestBootDeadlines::from_env()`) right after the configuration is
+  read and before any connection, so `NEPHOS_ROLE=all`, `api` and `worker` all refuse to start on a bad
+  value, even a role that runs no import worker. `build_engine` reads the values again and passes them
+  to `ImportWorker::with_deadlines`; the provider does not read these variables itself. Both import
+  paths, project imports (`run_pending`) and saved Virtual Machines (`save_pending`), build their
+  `TestBootConfig` through `ImportWorker::test_boot_config`, so the deadlines apply to both. The task
+  timeout, the package-list wait and the poll intervals stay fixed.
+- **Fail closed (gap picked by the builder).** A variable that is set but is not a whole number of
+  seconds from 1 to 3600 stops start-up with an error that names the variable. That covers an empty
+  value, `0`, a sign, a decimal, a unit suffix (`5s`), whitespace and a non-UTF-8 value. An empty value is
+  an error, not "unset", so a mistyped compose line cannot silently fall back to 60 s. The 3600 s ceiling
+  is not in the issue: it keeps a typo from parking a build for days and keeps the deadline arithmetic
+  clear of `Instant` overflow.
+- **VMID reaper.** `testboot::TestBootConfig` documents that a run stays inside the VMID reaper's 10
+  minute grace. With three 300 s waits a run can last longer. For project imports that is safe: the
+  reaper skips a VMID that `image_builds.import_test_vmid` references, and the import records it before
+  the first Proxmox call. Operators who raise the deadlines should keep this in mind for any other
+  caller of `TestBootConfig`.
+- **Scope.** Only the image import worker (project imports and saved Virtual Machines) uses the variables. The daily security-build pull
+  keeps `TestBootConfig::default()`; it can take the same `TestBootDeadlines` later if a TCG host needs it.
+  The lab's `nephos serve` runs with `NEPHOS_ROLE=api`, which has no worker: the variables are still
+  validated there, but they take effect only where a worker runs imports (`all` with an import origin,
+  or `worker`).

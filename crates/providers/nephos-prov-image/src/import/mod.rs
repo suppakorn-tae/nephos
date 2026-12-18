@@ -1,6 +1,8 @@
 //! Image jobs build project imports and copy tested builds into the shared catalog.
 
 pub mod catalog_copy;
+#[cfg(test)]
+mod deadline_tests;
 mod failed;
 mod format;
 mod ovf;
@@ -24,6 +26,7 @@ use uuid::Uuid;
 use crate::download::{Error as DownloadError, PveImageOps};
 use crate::templates::SharedStorage;
 use crate::testboot::{PveOps, TestBootConfig};
+use crate::testboot_deadlines::TestBootDeadlines;
 use settle::settle_error;
 use test_boot::{resume_test_boot, test_template};
 use transfer::{TransferSource, download_source, eligible_node};
@@ -150,6 +153,7 @@ pub struct ImportWorker {
     origin: Option<Url>,
     storage: String,
     directory: Option<PathBuf>,
+    deadlines: TestBootDeadlines,
 }
 
 impl ImportWorker {
@@ -163,7 +167,25 @@ impl ImportWorker {
                 .filter(|storage| !storage.is_empty())
                 .unwrap_or_else(|| "backup-nfs".to_owned()),
             directory: std::env::var_os("NEPHOS_IMAGE_IMPORT_DIR").map(PathBuf::from),
+            deadlines: TestBootDeadlines::default(),
         })
+    }
+
+    /// The test-boot settings of every path that boots a build: default
+    /// except for the operator's deadlines.
+    pub(crate) fn test_boot_config(&self, vmid_min: i32) -> TestBootConfig {
+        TestBootConfig {
+            vmid_min,
+            ..Default::default()
+        }
+        .with_deadlines(self.deadlines)
+    }
+
+    /// Replaces the test-boot waits (the operator's `NEPHOS_TESTBOOT_*` settings).
+    #[must_use]
+    pub fn with_deadlines(mut self, deadlines: TestBootDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
     }
 
     /// Runs one queued build and returns once its test label is terminal.
@@ -240,10 +262,7 @@ impl ImportWorker {
         row: &PendingImport,
     ) -> Result<(), Error> {
         let vmid_min = i32::try_from(self.pve.guard().min_vmid()).map_err(|_| Error::NoStorage)?;
-        let config = TestBootConfig {
-            vmid_min,
-            ..Default::default()
-        };
+        let config = self.test_boot_config(vmid_min);
         let vms = PveOps::new(self.pve.clone());
         if resume_test_boot(pool, &vms, &config, build).await? {
             return Ok(());

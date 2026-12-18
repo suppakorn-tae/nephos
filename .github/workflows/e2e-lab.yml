@@ -147,11 +147,16 @@ jobs:
 
       - name: Start the API and wait for it to be ready
         run: |
+          # The nested lab has no usable KVM: guests run under TCG, so the
+          # image test boot needs longer waits than the production defaults (#1010).
           NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
           NEPHOS_ROLE=api \
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
           NEPHOS_PUBLIC_URL=http://localhost:3000 \
           NEPHOS_BOOTSTRAP_ADMIN=admin \
+          NEPHOS_TESTBOOT_BOOT_DEADLINE_SECS=300 \
+          NEPHOS_TESTBOOT_AGENT_DEADLINE_SECS=300 \
+          NEPHOS_TESTBOOT_CLOUDINIT_DEADLINE_SECS=300 \
           ./target/release/nephos serve > "$RUNNER_TEMP/nephos.log" 2>&1 &
           for _ in $(seq 1 60); do
             if curl -sf http://localhost:8080/readyz > /dev/null; then

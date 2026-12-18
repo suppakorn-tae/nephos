@@ -24,6 +24,13 @@ pub(crate) use engine::Engine;
 pub use startup::run_worker;
 pub(crate) use startup::start_embedded;
 
+/// The test-boot waits from `NEPHOS_TESTBOOT_*_DEADLINE_SECS`; a bad value is a start-up error.
+pub(crate) fn testboot_deadlines()
+-> anyhow::Result<nephos_prov_image::testboot_deadlines::TestBootDeadlines> {
+    nephos_prov_image::testboot_deadlines::TestBootDeadlines::from_env()
+        .context("read the NEPHOS_TESTBOOT_*_DEADLINE_SECS settings")
+}
+
 /// Starts security pulls when the worker has an explicit shared image destination.
 pub(crate) fn start_security_pull(vm: &VmCtx, gate: nephos_engine::gate::ClusterGate) {
     use nephos_prov_image::security::{PullConfig, SECURITY_PULL_INTERVAL, run_security_pull};

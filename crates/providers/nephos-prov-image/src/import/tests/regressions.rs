@@ -765,6 +765,7 @@ fn test_worker(pve: PveClient, directory: &std::path::Path) -> ImportWorker {
         origin: Some(Url::parse("https://example.com").unwrap()),
         storage: "nas".into(),
         directory: Some(directory.to_owned()),
+        deadlines: Default::default(),
     }
 }
 

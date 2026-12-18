@@ -80,6 +80,7 @@ async fn serve() -> anyhow::Result<()> {
     // Before any task builds a TLS config (the release check does).
     tls::install_crypto_provider();
     let config = Config::from_env()?;
+    worker::testboot_deadlines()?; // every role fails closed on a bad value (#1010)
     info!(
         version = env!("CARGO_PKG_VERSION"),
         role = config.role.as_str(),
@@ -270,6 +271,7 @@ async fn serve() -> anyhow::Result<()> {
 /// the secrets store (DB-09); ARC-01 keeps Proxmox traffic inside
 /// `pve-client`.
 async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Engine> {
+    let testboot = worker::testboot_deadlines()?;
     let vm_ctx = VmCtx::connect(&pool, secrets)
         .await
         .context("build the guarded Proxmox client (proxmox_connections)")?;
@@ -332,7 +334,8 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
         pool,
         registry,
         gate,
-        nephos_prov_image::import::ImportWorker::configured(pve),
+        nephos_prov_image::import::ImportWorker::configured(pve)
+            .map(|worker| worker.with_deadlines(testboot)),
         install_worker,
         Some(backup_archives),
     ))
