@@ -1,12 +1,15 @@
 //! CI lab tool: registers the nested-Proxmox node for the `e2e-lab` workflow.
 //!
 //! Writes the one `proxmox_connections` row (with its encrypted token secret),
-//! the one `hosts` row, and the node's `host_storages` rows the nephos API
-//! needs before it will see a Proxmox connection and import a project image.
-//! The sign-in smoke runs against a booted nested node instead of logging "no
-//! Proxmox connection yet", and the image import resolves its target storage
-//! from `host_storages` (the import's `eligible_node` returns "no eligible host
-//! has the shared image storage" without them). Every step is idempotent
+//! the one `hosts` row, the node's `host_storages` rows, and the lab's storage
+//! class linking them — the rows the nephos API needs before it will see a
+//! Proxmox connection, import a project image, and place a boot disk. The
+//! sign-in smoke runs against a booted nested node instead of logging "no
+//! Proxmox connection yet", the image import resolves its target storage from
+//! `host_storages` (the import's `eligible_node` returns "no eligible host has
+//! the shared image storage" without them), and the create-Virtual-Machine flow
+//! needs a storage class (STO-09): the form requires one, and placement only
+//! considers storages whose class matches the request. Every step is idempotent
 //! (ARC-03): running it twice leaves exactly one row in each table and rotates
 //! the token secret in place, because `ci/pve/provision.sh` mints a fresh API
 //! token on every run.
@@ -54,6 +57,24 @@ const DEFAULT_VMID_MIN: i32 = 10_000;
 /// shared image storage" without one), so the seeder records it for the node.
 const DEFAULT_IMPORT_STORAGE: &str = "nephos-fixtures";
 
+/// The lab's storage class (STO-09). The create-Virtual-Machine form refuses
+/// to submit without one class and preselects the default; `nephos-sched`
+/// placement only considers storages whose `storage_class_id` matches the
+/// request, so the seeder defines this class and links the node's fixtures
+/// storage to it. The name satisfies the table's check constraint.
+const STORAGE_CLASS_NAME: &str = "fast";
+
+/// The description the create-Virtual-Machine form shows under the class name.
+const STORAGE_CLASS_DESCRIPTION: &str = "Nested-PVE fixtures storage for e2e-lab boot disks";
+
+/// The capacity recorded for the fixtures storage. `ci/pve/lib.sh` gives the
+/// nested node a `PVE_DISK_SIZE` (default 32G) virtual disk and the
+/// `nephos-fixtures` dir storage lives on it; the seeder runs before the image
+/// import and nothing observes the storage in the lab, so `used_bytes` stays 0
+/// and the form's default 20 GiB boot disk passes the 80 % refuse threshold
+/// against this total.
+const STORAGE_TOTAL_BYTES: i64 = 32 * 1_073_741_824;
+
 /// Everything [`seed`] needs, read from the environment once at start-up.
 pub(crate) struct SeedInput {
     pub(crate) api_url: String,
@@ -100,11 +121,12 @@ async fn main() -> Result<()> {
 }
 
 /// Registers the node: upserts the one `hosts` row, its `host_storages` row(s),
-/// then the one `proxmox_connections` row and its token secret. Idempotent
-/// (ARC-03).
+/// the lab's storage class linked to them, then the one `proxmox_connections`
+/// row and its token secret. Idempotent (ARC-03).
 pub(crate) async fn seed(pool: &PgPool, secrets: &SecretStore, input: &SeedInput) -> Result<()> {
     seed_host(pool, input).await?;
     seed_host_storage(pool, input).await?;
+    seed_storage_class(pool, input).await?;
     seed_connection(pool, secrets, input).await?;
     Ok(())
 }
@@ -155,6 +177,55 @@ async fn seed_host_storage(pool: &PgPool, input: &SeedInput) -> Result<()> {
     .execute(pool)
     .await
     .context("upsert the host_storages row")?;
+    Ok(())
+}
+
+/// Defines the lab's storage class and links the node's fixtures storage to it.
+///
+/// The create-Virtual-Machine form blocks submission until a class exists
+/// (STO-09), and `nephos-sched` placement only considers storages whose
+/// `storage_class_id` matches the request — an unclassified storage (or one
+/// never observed) is invisible to it. The seeder owns both rows in the lab:
+/// the class is inserted once, idempotent on its name, and marked default so
+/// the form preselects it; the fixtures storage is linked to it and given a
+/// capacity that fits the form's default boot disk. The capacity columns use
+/// `coalesce`, so a real observation would never be overwritten.
+async fn seed_storage_class(pool: &PgPool, input: &SeedInput) -> Result<()> {
+    sqlx::query(
+        "insert into storage_classes (name, description, is_default) \
+         values ($1, $2, true) \
+         on conflict (name) do nothing",
+    )
+    .bind(STORAGE_CLASS_NAME)
+    .bind(STORAGE_CLASS_DESCRIPTION)
+    .execute(pool)
+    .await
+    .context("upsert the storage class row")?;
+    let class_id: Uuid = sqlx::query_scalar("select id from storage_classes where name = $1")
+        .bind(STORAGE_CLASS_NAME)
+        .fetch_one(pool)
+        .await
+        .context("read the seeded storage class id")?;
+    let host_id: Uuid = sqlx::query_scalar("select id from hosts where pve_node = $1")
+        .bind(&input.node)
+        .fetch_one(pool)
+        .await
+        .context("read the seeded hosts row id")?;
+    sqlx::query(
+        "update host_storages \
+           set storage_class_id = $2, \
+               total_bytes = coalesce(total_bytes, $3), \
+               used_bytes = coalesce(used_bytes, 0), \
+               observed_at = coalesce(observed_at, now()) \
+         where host_id = $1 and pve_storage = $4",
+    )
+    .bind(host_id)
+    .bind(class_id)
+    .bind(STORAGE_TOTAL_BYTES)
+    .bind(&input.import_storage)
+    .execute(pool)
+    .await
+    .context("link the host storage to the class")?;
     Ok(())
 }
 

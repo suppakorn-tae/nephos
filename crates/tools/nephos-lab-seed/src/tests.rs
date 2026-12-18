@@ -203,3 +203,53 @@ async fn the_seeded_row_is_readable_as_a_proxmox_connection() {
     assert_eq!(pool_name, "nephos");
     assert_eq!(vmid_min, 10_000);
 }
+
+/// The lab's storage class exists exactly once and is the default (the
+/// create-Virtual-Machine form preselects it), and the node's fixtures storage
+/// is linked to it with a recorded capacity: a second run must not add a class
+/// or overwrite the capacity.
+#[tokio::test]
+async fn seeding_twice_leaves_one_default_class_and_links_the_storage() {
+    let Some((_test, db)) = fresh().await else {
+        return;
+    };
+    let pool: &PgPool = db.pool();
+    let secrets = SecretStore::from_json(TEST_KEY_FILE.as_bytes()).expect("test key file");
+    seed(pool, &secrets, &test_input(FIRST_TOKEN))
+        .await
+        .expect("first seed");
+    seed(pool, &secrets, &test_input(SECOND_TOKEN))
+        .await
+        .expect("second seed");
+
+    let classes: i64 = sqlx::query_scalar("select count(*) from storage_classes")
+        .fetch_one(pool)
+        .await
+        .expect("count storage_classes");
+    assert_eq!(classes, 1, "seeding twice must leave exactly one class");
+
+    let (name, is_default): (String, bool) =
+        sqlx::query_as("select name, is_default from storage_classes")
+            .fetch_one(pool)
+            .await
+            .expect("read the class");
+    assert_eq!(name, "fast");
+    assert!(is_default, "the create form preselects the default class");
+
+    // The fixtures storage is linked to the class (the only one, enforced by
+    // the foreign key) and carries the recorded capacity exactly once: the
+    // second run's `coalesce` must not overwrite it.
+    let row: Option<(bool, Option<i64>, Option<i64>, bool)> = sqlx::query_as(
+        "select storage_class_id is not null, total_bytes, used_bytes,
+                observed_at is not null
+         from host_storages where pve_storage = 'nephos-fixtures'",
+    )
+    .fetch_optional(pool)
+    .await
+    .expect("read the host_storages row");
+    let (linked, total, used, observed) = row.expect("a host_storages row exists");
+    assert!(linked, "the fixtures storage must be linked to the class");
+    assert_eq!(total, Some(32 * 1_073_741_824));
+    assert_eq!(used, Some(0));
+    assert!(observed, "observed_at must be set");
+}
