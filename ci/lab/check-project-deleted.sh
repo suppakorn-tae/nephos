@@ -318,16 +318,22 @@ wait_for "the project's default subnet" "$UP_TIMEOUT_S" subnet_ready ||
 # The image: the newest full/basic build of an offered release (the lab built
 # one in the "Bootable image" steps), the way the Create VM page resolves
 # `latest`.
-BUILD_ID=$(api GET /api/images/families | jq -r '[.[] | select(.offered == true)] | sort_by(.is_default // false) | reverse | .[].id' |
+FAMILIES=$(api GET /api/images/families)
+BUILD_ID=$(printf '%s' "$FAMILIES" | jq -r '[.[] | select(.offered == true)] | sort_by(.is_default // false) | reverse | .[].id' |
   while IFS= read -r release; do
     id=$(api GET /api/images/builds | jq -r --arg r "$release" \
       '[.[] | select(.release_id == $r and (.test_result == "full" or .test_result == "basic"))] | sort_by(.pulled_at) | reverse | .[0].id // empty')
     if [ -n "$id" ]; then
-      echo "$id"
+      echo "$id $release"
       break
     fi
   done)
 [ -n "$BUILD_ID" ] || fail "the catalog offers no tested image build"
+RELEASE_ID=${BUILD_ID#* }
+BUILD_ID=${BUILD_ID% *}
+# The spec needs the login user; the Create VM page pre-fills the release's.
+LOGIN_USER=$(printf '%s' "$FAMILIES" | jq -r --arg r "$RELEASE_ID" '.[] | select(.id == $r) | .login_user // empty')
+LOGIN_USER="${LOGIN_USER:-debian}"
 CLASS_ID=$(api GET /api/storage-classes | jq -r 'sort_by(.is_default) | reverse | .[0].id // empty')
 [ -n "$CLASS_ID" ] || fail "there is no storage class"
 SHAPE_JSON=$(api GET /api/shapes | jq -c '[.[].shapes[]] | (map(select(.is_default))[0] // .[0]) | {vcpu, memory_mib}')
@@ -337,10 +343,10 @@ MEMORY_MIB=$(printf '%s' "$SHAPE_JSON" | jq -r '.memory_mib // 2048')
 # A throw-away key pair: the VM needs a login key; nobody logs in.
 ssh-keygen -q -t ed25519 -N '' -C 'lab-delete-check' -f "$WORK/key" >/dev/null
 BODY=$(jq -n --arg build "$BUILD_ID" --arg subnet "$SUBNET_ID" --arg class "$CLASS_ID" \
-  --arg power "$VM_POWER" --argjson vcpu "$VCPU" --argjson mem "$MEMORY_MIB" \
+  --arg power "$VM_POWER" --arg login "$LOGIN_USER" --argjson vcpu "$VCPU" --argjson mem "$MEMORY_MIB" \
   --rawfile key "$WORK/key.pub" \
   '{name: "del-vm", spec: {image_build_id: $build, subnet_id: $subnet,
-    boot_storage_class_id: $class, vcpu: $vcpu, memory_mib: $mem, boot_disk_gib: 20,
+    boot_storage_class_id: $class, login_user: $login, vcpu: $vcpu, memory_mib: $mem, boot_disk_gib: 20,
     desired_power: $power, ssh_public_keys: [$key | rtrimstr("\n")]}}')
 log "creating a Virtual Machine in $PROJECT_ID (power $VM_POWER)"
 VM_ID=$(api POST "/api/projects/$PROJECT_ID/vm" "$BODY" | jq -r '.resource_id // empty') ||
