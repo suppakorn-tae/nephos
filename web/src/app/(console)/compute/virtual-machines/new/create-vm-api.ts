@@ -13,6 +13,7 @@ export type DeviceView = components['schemas']['DeviceView'];
 export type SshKeyView = components['schemas']['SshKeyView'];
 export type GenerateSshKeyResponse = components['schemas']['GenerateSshKeyResponse'];
 export type AddonView = components['schemas']['AddonView'];
+export type StorageClassView = components['schemas']['StorageClassView'];
 export type WriteResourceRequest = components['schemas']['WriteResourceRequest'];
 
 export interface ApiError {
@@ -34,6 +35,8 @@ export interface CreateVmApi {
   hosts(): Promise<ApiResult<HostView[]>>;
   /** The devices the project may use for its Virtual Machines (DEV-03). */
   devices(projectId: string): Promise<ApiResult<DeviceView[]>>;
+  /** The classes the boot disk can live on; one is the default (VM-01). */
+  storageClasses(): Promise<ApiResult<StorageClassView[]>>;
   savedKeys(): Promise<ApiResult<SshKeyView[]>>;
   /** The enabled add-on catalog the picker offers (ADD-02). */
   addons(): Promise<ApiResult<AddonView[]>>;
@@ -112,6 +115,13 @@ export function createCreateVmApi(client = createNephosClient({ baseUrl: '' })):
         return data
           ? ok(data)
           : failure(response.status, error, 'The devices could not be loaded.');
+      }),
+    storageClasses: () =>
+      guard(async () => {
+        const { data, error, response } = await client.GET('/api/storage-classes');
+        return data
+          ? ok(data)
+          : failure(response.status, error, 'The storage classes could not be loaded.');
       }),
     savedKeys: () =>
       guard(async () => {

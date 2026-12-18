@@ -8,7 +8,13 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectProvider } from '@/components/shell/project-provider';
 import { Toaster } from '@/components/ui/toast';
-import type { AddonView, ApiResult, CreateVmApi, WriteResourceRequest } from './create-vm-api';
+import type {
+  AddonView,
+  ApiResult,
+  CreateVmApi,
+  StorageClassView,
+  WriteResourceRequest,
+} from './create-vm-api';
 import { CreateVmForm } from './create-vm-form';
 
 vi.mock('next/navigation', () => ({
@@ -71,6 +77,11 @@ const NODE = addon({
 
 const CATALOG = [PYTHON, DJANGO, FLASK, NODE];
 
+const STORAGE_CLASSES: StorageClassView[] = [
+  { id: 'sc-bulk', name: 'bulk', is_default: false },
+  { id: 'sc-fast', name: 'fast', is_default: true },
+];
+
 function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
   return {
     shapes: vi.fn(async () => ({
@@ -130,6 +141,7 @@ function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
     })),
     hosts: vi.fn(async () => ({ data: [], error: null })),
     devices: vi.fn(async () => ({ data: [], error: null })),
+    storageClasses: vi.fn(async () => ({ data: STORAGE_CLASSES, error: null })),
     savedKeys: vi.fn(async () => ({ data: [], error: null })),
     addons: vi.fn(async () => ({ data: CATALOG, error: null })),
     generateKey: vi.fn(async () => ({

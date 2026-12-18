@@ -28,6 +28,7 @@ import { LoginSection } from './login-section';
 import { NetworkSection } from './network-section';
 import { PrivateKeyDialog } from './private-key-dialog';
 import { ShapeSection } from './shape-section';
+import { StorageSection } from './storage-section';
 import { SummaryPanel } from './summary-panel';
 import { suggestName, useCreateVm } from './use-create-vm';
 
@@ -56,19 +57,22 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
     if (!projectId) return;
     const seq = ++loadSeq.current;
     setStatus('loading');
-    const [shapes, families, builds, subnets, hostList, deviceList, keyList, addonList] = await Promise.all([
+    const [shapes, families, builds, subnets, classes, hostList, deviceList, keyList, addonList] = await Promise.all([
       api.shapes(),
       api.families(),
       api.builds(),
       api.subnets(projectId),
+      api.storageClasses(),
       api.hosts(),
       api.devices(projectId),
       api.savedKeys(),
       api.addons(),
     ]);
     if (seq !== loadSeq.current) return;
-    if (shapes.error || families.error || builds.error || subnets.error) {
-      setError(shapes.error ?? families.error ?? builds.error ?? subnets.error ?? null);
+    // The boot disk needs a storage class, so its failure blocks the page too.
+    const failed = shapes.error ?? families.error ?? builds.error ?? subnets.error ?? classes.error;
+    if (failed || !shapes.data || !families.data || !builds.data || !subnets.data || !classes.data) {
+      setError(failed);
       setStatus('error');
       return;
     }
@@ -77,6 +81,7 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
       families: families.data,
       builds: builds.data,
       subnets: subnets.data,
+      storageClasses: classes.data,
       devices: deviceList.error ? [] : deviceList.data,
       // A failed catalog read only hides the optional add-on step.
       addons: addonList.error ? [] : addonList.data,
@@ -169,6 +174,13 @@ export function CreateVmForm({ api = defaultApi }: { api?: CreateVmApi }) {
             onChange={setForm}
             error={errors.addons}
             clearError={() => clearError('addons')}
+          />
+          <StorageSection
+            data={data}
+            form={form}
+            onChange={setForm}
+            error={errors.storageClass}
+            clearError={() => clearError('storageClass')}
           />
           <NetworkSection data={data} form={form} onChange={setForm} />
           {/* The device pick places the Virtual Machine on the device's host,

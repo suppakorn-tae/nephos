@@ -17,6 +17,7 @@ import type {
   HostView,
   ShapeSeriesView,
   ShapeView,
+  StorageClassView,
   SubnetView,
 } from './create-vm-api';
 import { CreateVmForm } from './create-vm-form';
@@ -131,6 +132,11 @@ const DEVICES: DeviceView[] = [
   },
 ];
 
+const STORAGE_CLASSES: StorageClassView[] = [
+  { id: 'sc-bulk', name: 'bulk', is_default: false },
+  { id: 'sc-fast', name: 'fast', is_default: true },
+];
+
 function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
   return {
     shapes: vi.fn(async () => ({ data: SERIES, error: null })),
@@ -139,6 +145,7 @@ function fakeApi(over: Partial<CreateVmApi> = {}): CreateVmApi {
     subnets: vi.fn(async () => ({ data: SUBNETS, error: null })),
     hosts: vi.fn(async () => ({ data: [], error: null })),
     devices: vi.fn(async () => ({ data: [], error: null })),
+    storageClasses: vi.fn(async () => ({ data: STORAGE_CLASSES, error: null })),
     savedKeys: vi.fn(async () => ({ data: [], error: null })),
     addons: vi.fn(async () => ({ data: [], error: null })),
     generateKey: vi.fn(async () => ({ data: null, error: { status: 500, message: 'unused' } })),

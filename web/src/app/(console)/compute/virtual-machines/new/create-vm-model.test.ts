@@ -182,6 +182,7 @@ const DATA: CreateVmData = {
   builds: BUILDS,
   subnets: SUBNETS,
   devices: DEVICES,
+  storageClasses: [{ id: 'sc-fast', name: 'fast', is_default: true }],
   addons: [],
 };
 
@@ -313,6 +314,7 @@ describe('create-vm-model', () => {
       vcpu: 2,
       memory_mib: 4096,
       boot_disk_gib: 20,
+      boot_storage_class_id: 'sc-fast',
       cpu_type: 'x86-64-v3',
       ssh_public_keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@example.com'],
     });

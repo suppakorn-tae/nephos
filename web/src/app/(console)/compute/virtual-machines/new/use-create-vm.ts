@@ -30,11 +30,12 @@ export interface CreateVmErrors {
   name: string | null;
   password: string | null;
   keys: string | null;
+  storageClass: string | null;
   /** The admission 422 for the picked add-ons, shown on the add-on step. */
   addons: string | null;
 }
 
-export const NO_ERRORS: CreateVmErrors = { name: null, password: null, keys: null, addons: null };
+export const NO_ERRORS: CreateVmErrors = { name: null, password: null, keys: null, storageClass: null, addons: null };
 
 /** The pasted text as key lines: trimmed, empty lines dropped (KEY-01). */
 export function parsePastedKeys(text: string): string[] {
@@ -60,6 +61,9 @@ export function validate(form: CreateVmFormState): CreateVmErrors {
     (form.password.length < PASSWORD_MIN || form.password.length > PASSWORD_MAX)
   ) {
     errors.password = `The password must be ${PASSWORD_MIN}–${PASSWORD_MAX} characters long.`;
+  }
+  if (form.storageClassId === '') {
+    errors.storageClass = 'Choose where the boot disk is stored.';
   }
   if (form.loginMode === 'saved' && form.savedKeyIds.length === 0) {
     errors.keys = 'Choose at least one saved key.';
@@ -142,7 +146,9 @@ export function useCreateVm({
     const found = validate(form);
     // A new attempt starts with a clean add-on error; the API answers it again.
     setErrors(found);
-    if (found.name !== null || found.password !== null || found.keys !== null) return;
+    if (found.name !== null || found.password !== null || found.keys !== null || found.storageClass !== null) {
+      return;
+    }
 
     setSubmitting(true);
     let generated: GenerateSshKeyResponse | null = null;
