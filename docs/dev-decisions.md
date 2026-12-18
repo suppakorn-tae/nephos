@@ -1416,10 +1416,14 @@ rate-limited INFO line.
   Unset means the default, so production KVM hosts behave exactly as before. The `e2e-lab` workflow sets
   all three to 300 on the `nephos` process. They are listed in the Configuration table of
   `docs/architecture.md`.
-- **Read once, at start-up, in the binary.** `build_engine` calls `TestBootDeadlines::from_env()`
-  before it connects to anything and passes the result to `ImportWorker::configured`; the provider does
-  not read these variables itself. The task timeout, the package-list wait and the poll intervals stay
-  fixed.
+- **Read in the binary, checked at start-up for every role.** `serve()` calls
+  `worker::testboot_deadlines()` (`TestBootDeadlines::from_env()`) right after the configuration is
+  read and before any connection, so `NEPHOS_ROLE=all`, `api` and `worker` all refuse to start on a bad
+  value, even a role that runs no import worker. `build_engine` reads the values again and passes them
+  to `ImportWorker::with_deadlines`; the provider does not read these variables itself. Both import
+  paths, project imports (`run_pending`) and saved Virtual Machines (`save_pending`), build their
+  `TestBootConfig` through `ImportWorker::test_boot_config`, so the deadlines apply to both. The task
+  timeout, the package-list wait and the poll intervals stay fixed.
 - **Fail closed (gap picked by the builder).** A variable that is set but is not a whole number of
   seconds from 1 to 3600 stops start-up with an error that names the variable. That covers an empty
   value, `0`, a sign, a decimal, a unit suffix (`5s`), whitespace and a non-UTF-8 value. An empty value is
@@ -1431,7 +1435,8 @@ rate-limited INFO line.
   reaper skips a VMID that `image_builds.import_test_vmid` references, and the import records it before
   the first Proxmox call. Operators who raise the deadlines should keep this in mind for any other
   caller of `TestBootConfig`.
-- **Scope.** Only the project image import worker reads the variables. The daily security-build pull
+- **Scope.** Only the image import worker (project imports and saved Virtual Machines) uses the variables. The daily security-build pull
   keeps `TestBootConfig::default()`; it can take the same `TestBootDeadlines` later if a TCG host needs it.
-  The lab's `nephos serve` runs with `NEPHOS_ROLE=api`, which has no worker, so the variables take effect
-  only where a worker runs imports (`all` with an import origin, or `worker`).
+  The lab's `nephos serve` runs with `NEPHOS_ROLE=api`, which has no worker: the variables are still
+  validated there, but they take effect only where a worker runs imports (`all` with an import origin,
+  or `worker`).

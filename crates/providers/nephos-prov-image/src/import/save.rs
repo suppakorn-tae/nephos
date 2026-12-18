@@ -74,10 +74,7 @@ impl ImportWorker {
         row: &SavedBuild,
     ) -> Result<(), Error> {
         let vmid_min = i32::try_from(self.pve.guard().min_vmid()).map_err(|_| Error::NoStorage)?;
-        let config = TestBootConfig {
-            vmid_min,
-            ..Default::default()
-        };
+        let config = self.test_boot_config(vmid_min);
         let vms = PveOps::new(self.pve.clone());
         if resume_test_boot(pool, &vms, &config, build).await? {
             return Ok(());
