@@ -244,6 +244,32 @@ jobs:
             -c "update hosts set agent_cert_fingerprint = 'lab-seed', agent_seen_at = now() + interval '30 days'" \
             -c "select name, pve_node, agent_seen_at from hosts"
 
+      # #796 finding (run 50293217459): creating a Virtual Machine needs a storage
+      # class (the API requires `boot_storage_class_id`; GET /api/storage-classes
+      # is empty in the lab, so "there is no storage class") and a classed,
+      # observed `host_storages` row for the VM disk storage, which nephos-node
+      # reports in production but the lab does not run. Seed both: the default
+      # class `lab`, and local-lvm with its real size and use from the node.
+      - name: Seed the VM storage class and the disk storage
+        run: |
+          . ci/pve/lib.sh
+          STATUS=$(pve_ssh "pvesh get /nodes/$PVE_CONTRACT_NODE/storage/local-lvm/status --output-format json")
+          TOTAL=$(printf '%s' "$STATUS" | jq -r '.total')
+          USED=$(printf '%s' "$STATUS" | jq -r '.used')
+          echo "local-lvm: total $TOTAL used $USED"
+          PGPASSWORD=postgres psql -h localhost -U postgres -d nephos -X -v ON_ERROR_STOP=1 \
+            -v total="$TOTAL" -v used="$USED" <<'SQL'
+          insert into storage_classes (name, description, is_default)
+            values ('lab', 'The nested lab disk storage', true)
+            on conflict (name) do nothing;
+          insert into host_storages (host_id, pve_storage, storage_class_id, total_bytes, used_bytes, observed_at)
+            select h.id, 'local-lvm', (select id from storage_classes where name = 'lab'), :total, :used, now()
+            from hosts h
+            on conflict (host_id, pve_storage) do update
+              set storage_class_id = excluded.storage_class_id, total_bytes = excluded.total_bytes,
+                  used_bytes = excluded.used_bytes, observed_at = excluded.observed_at;
+          SQL
+
       - name: Start the API and wait for it to be ready
         run: |
           # The nested lab has no usable KVM: guests run under TCG, so the
