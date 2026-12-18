@@ -33,11 +33,21 @@ use uuid::Uuid;
 const POOL: &str = "nephos";
 const MANAGED_TAG: &str = "nephos-managed";
 
-/// The nested node's capacity, matching the workflow's `PVE_CPUS`/`PVE_MEM`
-/// (`ci/pve/lib.sh` defaults). The sign-in smoke schedules nothing, so these
-/// only need to satisfy the `hosts` check constraints (both > 0).
+/// The nested node's capacity. `ci/pve/lib.sh` gives the node `PVE_CPUS`/
+/// `PVE_MEM` (defaults 4 / 6144), but `e2e-lab.yml` boots the nested PVE with
+/// `PVE_MEM=10240` so the default VM shape (n1.medium: 4 vCPU / 8192 MiB,
+/// VM-02) fits on the node with room for PVE's own services; these constants
+/// must match the workflow's boot step.
 const HOST_CPU_THREADS: i16 = 4;
-const HOST_MEMORY_MIB: i64 = 6144;
+const HOST_MEMORY_MIB: i64 = 10_240;
+
+/// The node's explicit placement memory ceiling (MiB): `HOST_MEMORY_MIB` minus
+/// 1 GiB of headroom for PVE's own services. Without it, placement falls back
+/// to `memory_mib - 4096` (`DEFAULT_MEMORY_HEADROOM_MIB`) = 6144 MiB — below
+/// the 8192 MiB the default shape requests — and every VM placement fails.
+/// The column is an admin-editable capacity cap (CAP-02), so re-seeding
+/// preserves an existing value and only fills a null one.
+const HOST_MEMORY_LIMIT_MIB: i32 = 9_216;
 
 /// The `purpose` (and therefore the AEAD associated data) of the token secret
 /// row; `nephos_prov_vm::connect_pve` reads the secret back under this purpose.
@@ -133,20 +143,24 @@ pub(crate) async fn seed(pool: &PgPool, secrets: &SecretStore, input: &SeedInput
 
 /// Upserts the one `hosts` row. `name` and `pve_node` are both the nested node
 /// name. `ON CONFLICT (name)` is safe here because `hosts.name` is a regular
-/// unique constraint (unlike the `proxmox_connections` expression index).
+/// unique constraint (unlike the `proxmox_connections` expression index). The
+/// memory ceiling keeps an existing value (an admin edit wins) and fills a null
+/// one, so re-seeding never clobbers it.
 async fn seed_host(pool: &PgPool, input: &SeedInput) -> Result<()> {
     sqlx::query(
-        "insert into hosts (name, pve_node, cpu_threads, memory_mib) \
-         values ($1, $2, $3, $4) \
+        "insert into hosts (name, pve_node, cpu_threads, memory_mib, memory_limit_mib) \
+         values ($1, $2, $3, $4, $5) \
          on conflict (name) do update \
          set pve_node = excluded.pve_node, \
              cpu_threads = excluded.cpu_threads, \
-             memory_mib = excluded.memory_mib",
+             memory_mib = excluded.memory_mib, \
+             memory_limit_mib = coalesce(hosts.memory_limit_mib, excluded.memory_limit_mib)",
     )
     .bind(&input.node)
     .bind(&input.node)
     .bind(HOST_CPU_THREADS)
     .bind(HOST_MEMORY_MIB)
+    .bind(HOST_MEMORY_LIMIT_MIB)
     .execute(pool)
     .await
     .context("upsert the hosts row")?;

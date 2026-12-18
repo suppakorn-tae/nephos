@@ -109,6 +109,13 @@ jobs:
           key: ${{ steps.disk.outputs.cache-primary-key }}
 
       - name: Boot the nested Proxmox and provision it
+        # The default VM shape (n1.medium: 4 vCPU / 8192 MiB, VM-02) needs a
+        # node that can hold an 8 GiB guest plus PVE's own services, so the
+        # nested PVE boots with more memory than ci/pve/lib.sh's 6144 default.
+        # The lab seeder records the matching host size and an explicit
+        # placement ceiling for this value; keep the two in sync.
+        env:
+          PVE_MEM: 10240
         run: |
           ci/pve/boot.sh
           ci/pve/provision.sh

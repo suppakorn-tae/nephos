@@ -107,12 +107,24 @@ async fn seeding_twice_leaves_one_row_per_table_and_rotates_the_secret() {
         .expect("read the stored secret");
     assert_eq!(plaintext.expose(), SECOND_TOKEN.as_bytes());
 
-    // The host row carries the node name in both `name` and `pve_node`.
-    let host: (String, String) = sqlx::query_as("select name, pve_node from hosts")
-        .fetch_one(pool)
-        .await
-        .expect("host row");
-    assert_eq!(host, ("pve-lab".to_owned(), "pve-lab".to_owned()));
+    // The host row carries the node name in both `name` and `pve_node`, and is
+    // sized for the nested PVE boot (`PVE_MEM=10240` in e2e-lab.yml) with the
+    // explicit placement ceiling that leaves 1 GiB for PVE's own services —
+    // both stable across re-seeds.
+    let host: (String, String, i64, Option<i32>) =
+        sqlx::query_as("select name, pve_node, memory_mib, memory_limit_mib from hosts")
+            .fetch_one(pool)
+            .await
+            .expect("host row");
+    assert_eq!(
+        host,
+        (
+            "pve-lab".to_owned(),
+            "pve-lab".to_owned(),
+            10_240,
+            Some(9_216)
+        )
+    );
 }
 
 /// A third run with the same token as the second is a no-op on row counts: the
