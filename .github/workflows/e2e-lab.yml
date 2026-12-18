@@ -124,6 +124,12 @@ jobs:
         run: |
           . ci/pve/lib.sh
           pve_ssh 'set -e
+            # PVE allows one EVPN controller per ASN/peer group, so the contract
+            # tests' `evpn1` (unused by this job: no zone refers to it) is
+            # replaced, not joined.
+            if pvesh get /cluster/sdn/controllers/evpn1 >/dev/null 2>&1; then
+              pvesh delete /cluster/sdn/controllers/evpn1
+            fi
             if ! pvesh get /cluster/sdn/controllers/evpn-controller-1 >/dev/null 2>&1; then
               NODE_IP=$(ip -4 route get 1.1.1.1 | sed -n "s/.* src \([0-9.]*\).*/\1/p" | head -n1)
               pvesh create /cluster/sdn/controllers --controller evpn-controller-1 --type evpn --asn 65000 --peers "$NODE_IP"
