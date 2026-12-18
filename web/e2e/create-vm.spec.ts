@@ -5,7 +5,9 @@
 // "Running" here is the PVE power state the product records, NOT a guest
 // boot: the guest OS is not asserted (the lab guest runs under TCG). The
 // project's default VPC and subnet are asserted only as rows that exist; the
-// flow does not require the SDN provisioning to have finished.
+// flow does not require the SDN provisioning to have finished. The subnet's
+// row appears only after the engine provisions it, so that step polls with
+// reloads rather than watching one page load.
 //
 // The flow needs the lab (a registered node and an offered image), so it runs
 // only when NEPHOS_E2E_ADMIN_PASSWORD is set — the e2e-lab workflow passes the
@@ -24,6 +26,13 @@ const ADMIN_PASSWORD = process.env.NEPHOS_E2E_ADMIN_PASSWORD;
 const RUNNING_WAIT_MS = 20 * 60_000;
 const TEST_TIMEOUT_MS = 25 * 60_000;
 const POLL_INTERVAL_MS = 10_000;
+// The default subnet's row appears only once the engine has provisioned it:
+// the subnet provider allocates its CIDR after the VPC's SDN zone exists, and
+// the lab took 36-60 s for that (CI run 50347918042). The detail page reads
+// the VPC once on mount, so the step polls with reloads; the budget is about
+// twice the observed worst case and still leaves room for the Running wait
+// inside TEST_TIMEOUT_MS.
+const SUBNET_WAIT_MS = 2 * 60_000;
 // The lab API is slow (project creation queues engine jobs, lists wait on the
 // shared Postgres and PVE), so UI assertions get far more than the 5 s default.
 const UI_WAIT = { timeout: 60_000 };
@@ -105,7 +114,21 @@ test('create a project and a Virtual Machine, and it reaches Running', async ({ 
   await test.step('the default subnet row is visible', async () => {
     await page.goto('/networking/vpc');
     await page.getByRole('link', { name: 'default-vpc' }).click(UI_WAIT);
-    await expect(page.getByRole('row', { name: /default-subnet/ })).toBeVisible(UI_WAIT);
+    // The project's default subnet resource exists from creation, but the
+    // detail table lists the allocated `subnets` row, which the subnet
+    // provider writes only after the VPC's SDN zone exists — tens of seconds
+    // on the lab. The page reads the VPC once on mount (and the live stream
+    // is 404 here), so poll with reloads, like the Running wait below,
+    // instead of watching one stale fetch.
+    const row = page.getByRole('row', { name: /default-subnet/ });
+    const deadline = Date.now() + SUBNET_WAIT_MS;
+    while (!(await row.isVisible()) && Date.now() < deadline) {
+      await page.waitForTimeout(POLL_INTERVAL_MS);
+      await page.reload();
+      // Give the reloaded page's mount fetch a moment so the next check sees it.
+      await page.waitForTimeout(1_000);
+    }
+    await expect(row).toBeVisible({ timeout: 5_000 });
     await checkA11y(page);
   });
 
