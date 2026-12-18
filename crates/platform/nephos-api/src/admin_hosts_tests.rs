@@ -20,17 +20,17 @@ use uuid::Uuid;
 
 use super::HOST_PATH;
 
-const SESSION: &str = "host-update-test-session";
+pub(super) const SESSION: &str = "host-update-test-session";
 
-struct Server {
-    app: axum::Router,
-    pool: PgPool,
-    host: Uuid,
+pub(super) struct Server {
+    pub(super) app: axum::Router,
+    pub(super) pool: PgPool,
+    pub(super) host: Uuid,
     _db: TestDatabase,
 }
 
 impl Server {
-    async fn start(is_admin: bool) -> Option<Self> {
+    pub(super) async fn start(is_admin: bool) -> Option<Self> {
         let db = TestDatabase::new()
             .await
             .inspect_err(|error| eprintln!("no test Postgres: {error}"))

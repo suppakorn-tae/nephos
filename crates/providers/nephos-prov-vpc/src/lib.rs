@@ -20,6 +20,7 @@ use std::time::Duration;
 mod alloc;
 mod config;
 mod exit_nodes;
+mod exit_sync;
 mod gateway_child;
 mod sdn;
 mod tunnel;
@@ -80,7 +81,7 @@ pub struct VpcStatus {
     /// VRF VNI, unique per VPC, once allocated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrf_vni: Option<i32>,
-    /// SDN apply ticket taken after staging the zone; the VPC is ready once
+    /// SDN apply ticket taken after staging the zone or its exit nodes; ready once
     /// `applied_seq >= apply_ticket` in the batched applier (AD-05).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_ticket: Option<i64>,

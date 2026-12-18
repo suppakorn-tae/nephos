@@ -48,6 +48,9 @@ export function HostsTable({ hosts }: { hosts: Host[] }) {
         {host.maintenance ? 'Draining' : 'Accepting'}
       </Badge>
     ) },
+    { id: 'exit', header: 'Exit node', cell: (host) => (
+      host.exit_priority == null ? 'No' : `Priority ${host.exit_priority}`
+    ) },
     { id: 'vcpu', header: 'vCPU given out', cell: (host) => (
       <CapacityBar label={`vCPU for ${host.name}`} used={host.vcpu_used} capacity={host.vcpu_capacity} />
     ) },

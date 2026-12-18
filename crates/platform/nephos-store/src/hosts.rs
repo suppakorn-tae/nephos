@@ -127,6 +127,27 @@ pub async fn set_maintenance<'e>(
     Ok(done.rows_affected() == 1)
 }
 
+/// Sets (`Some`) or clears (`None`) a host's exit priority: the host becomes
+/// an exit node, or stops being one. Returns the previous priority, or
+/// `None` when the host is unknown. A repeat with the same value changes
+/// nothing.
+pub async fn set_exit_priority<'e>(
+    db: impl PgExecutor<'e>,
+    host_id: Uuid,
+    priority: Option<i16>,
+) -> Result<Option<Option<i16>>> {
+    let previous: Option<(Option<i16>,)> = sqlx::query_as(
+        "WITH old AS (SELECT exit_priority FROM hosts WHERE id = $1 FOR UPDATE) \
+         UPDATE hosts SET exit_priority = $2 FROM old WHERE hosts.id = $1 \
+         RETURNING old.exit_priority",
+    )
+    .bind(host_id)
+    .bind(priority)
+    .fetch_optional(db)
+    .await?;
+    Ok(previous.map(|(p,)| p))
+}
+
 /// Sets the threads Nephos may use on a host (CAP-08); `None` goes back to
 /// the default (all hardware threads). Returns false if unknown.
 pub async fn set_cpu_thread_limit<'e>(

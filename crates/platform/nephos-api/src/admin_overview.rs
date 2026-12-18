@@ -170,10 +170,11 @@ pub async fn admin_overview(
     let overhead = nephos_store::vm_memory_overhead_mib(pool)
         .await
         .map_err(internal)?;
-    let names: Vec<(Uuid, String)> = sqlx::query_as("select id, name from hosts")
-        .fetch_all(pool)
-        .await
-        .map_err(internal)?;
+    let names: Vec<(Uuid, String, Option<i16>)> =
+        sqlx::query_as("select id, name, exit_priority from hosts")
+            .fetch_all(pool)
+            .await
+            .map_err(internal)?;
     let candidates = nephos_store::hosts::candidates(pool, overhead)
         .await
         .map_err(internal)?;
@@ -183,10 +184,14 @@ pub async fn admin_overview(
             id: c.id,
             name: names
                 .iter()
-                .find(|(id, _)| *id == c.id)
-                .map(|(_, n)| n.clone())
+                .find(|(id, ..)| *id == c.id)
+                .map(|(_, n, _)| n.clone())
                 .unwrap_or_default(),
             maintenance: c.maintenance,
+            exit_priority: names
+                .iter()
+                .find(|(id, ..)| *id == c.id)
+                .and_then(|(.., p)| *p),
             cpu_overcommit_ratio: c.cpu_overcommit_ratio,
             cpu_thread_limit: c.cpu_thread_limit,
             cpu_threads: c.cpu_threads,

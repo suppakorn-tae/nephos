@@ -13,6 +13,10 @@ pub struct HostCapacityView {
     pub name: String,
     /// The host takes no new Virtual Machines.
     pub maintenance: bool,
+    /// The host is an EVPN exit node with this priority (lower is preferred);
+    /// absent when it is not marked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_priority: Option<i16>,
     /// Configured CPU overcommit ratio.
     #[schema(read_only)]
     pub cpu_overcommit_ratio: f64,
