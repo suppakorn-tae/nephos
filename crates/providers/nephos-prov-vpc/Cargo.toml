@@ -19,6 +19,7 @@ pve-client = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
+thiserror = { workspace = true }
 
 # data
 sqlx = { workspace = true, features = ["postgres"] }

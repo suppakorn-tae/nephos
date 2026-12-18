@@ -226,19 +226,21 @@ async fn record_finding(
 ///
 /// Infrastructure errors (Proxmox unreachable, audit write failure) are
 /// logged and the loop goes on; a pass never mutates anything.
-pub async fn run_drift_detector(
+pub async fn run_drift_detector<F>(
     pool: PgPool,
     source: Arc<dyn ProxmoxSource>,
-    zone_spec: fn(String, u32) -> ZoneSpec,
+    zone_spec: F,
     interval: Duration,
-) {
+) where
+    F: Fn(String, u32) -> ZoneSpec + Send + Sync + 'static,
+{
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
         for (kind, result) in [
             ("vm", drift_once(&pool, &*source).await),
-            ("sdn_zone", zones::detect(&pool, &*source, zone_spec).await),
+            ("sdn_zone", zones::detect(&pool, &*source, &zone_spec).await),
         ] {
             match result {
                 Ok(n) if n > 0 => {

@@ -10,24 +10,91 @@ use pve_client::{Zone, ZoneSpec};
 use tracing::warn;
 
 use crate::VpcCtx;
+use crate::exit_nodes::{self, ExitNodes};
 
-/// The EVPN controller that every zone references. It is cluster-wide and
-/// pre-created; Nephos never creates or changes it.
-const EVPN_CONTROLLER: &str = "evpn-controller-1";
+/// How long to wait before looking for an exit node again.
+const EXIT_NODE_RETRY: Duration = Duration::from_secs(10);
 
-/// Exit nodes for every VPC zone (NET-04, NET-12).
-const EXIT_NODES: &[&str] = &["node-1", "node-2"];
-
-/// The desired Proxmox zone for a VPC's allocated zone ID and VRF VNI.
-pub fn zone_spec(id: String, vrf_vxlan: u32) -> ZoneSpec {
+/// The desired Proxmox zone for a VPC's allocated zone ID and VRF VNI, with
+/// the exit nodes chosen from the host inventory. The controller is the
+/// cluster-wide, pre-created one (`NEPHOS_EVPN_CONTROLLER`); Nephos never
+/// creates or changes it.
+pub(crate) fn zone_spec(controller: &str, id: String, vrf_vxlan: u32, exit: ExitNodes) -> ZoneSpec {
     ZoneSpec {
         id,
-        controller: EVPN_CONTROLLER.to_owned(),
+        controller: controller.to_owned(),
         vrf_vxlan,
-        exit_nodes: EXIT_NODES.iter().map(|s| s.to_string()).collect(),
-        exit_node_primary: Some(EXIT_NODES[0].to_owned()),
+        exit_nodes: exit.nodes,
+        exit_node_primary: exit.primary,
         nodes: vec![],
     }
+}
+
+/// The zone as the drift detector expects it: the controller and the VRF
+/// are known from Nephos's records, the exit nodes are left empty because
+/// they come from the host inventory (the detector checks them against it).
+pub fn drift_zone_spec(controller: String) -> impl Fn(String, u32) -> ZoneSpec + Send + Sync {
+    move |id, vrf_vxlan| ZoneSpec {
+        id,
+        controller: controller.clone(),
+        vrf_vxlan,
+        exit_nodes: vec![],
+        exit_node_primary: None,
+        nodes: vec![],
+    }
+}
+
+/// The zone to stage for a VPC. A zone that already exists is adopted with
+/// the exit nodes it has, so a resume never needs the hosts to be healthy
+/// again. A new zone gets its exit nodes from the host inventory; with none
+/// to choose, the step waits (never fails, never creates a zone without
+/// egress) until a healthy exit host appears. `Err` is the outcome to return.
+pub(crate) async fn desired_zone(
+    ctx: &VpcCtx,
+    id: &str,
+    vrf_vxlan: u32,
+) -> StdResult<ZoneSpec, Outcome> {
+    let zones = ctx.sdn.list_zones().await.map_err(|e| {
+        Outcome::Failed(UserError::new(
+            format!("failed to list SDN zones: {e}"),
+            Some("check Proxmox connectivity".to_owned()),
+        ))
+    })?;
+    let exit = if let Some(zone) = zones.iter().find(|z| z.id == id) {
+        ExitNodes::observed(zone)
+    } else {
+        let Some(pool) = &ctx.pool else {
+            return Err(Outcome::Failed(UserError::new(
+                "no database to choose the exit nodes from",
+                None,
+            )));
+        };
+        match exit_nodes::load(pool).await {
+            Ok(Some(exit)) => exit,
+            Ok(None) => {
+                return Err(Outcome::Wait(
+                    WaitReason::new(
+                        "no healthy exit node: enroll a host whose agent is running \
+                         (or mark one with exit_priority)",
+                    ),
+                    EXIT_NODE_RETRY,
+                ));
+            }
+            Err(e) => {
+                warn!("failed to read the host inventory for the exit nodes: {e}");
+                return Err(Outcome::Wait(
+                    WaitReason::new("reading the exit nodes, retrying"),
+                    EXIT_NODE_RETRY,
+                ));
+            }
+        }
+    };
+    Ok(zone_spec(
+        &ctx.evpn_controller,
+        id.to_owned(),
+        vrf_vxlan,
+        exit,
+    ))
 }
 
 /// Abstraction over Proxmox SDN operations so the provider can be unit-tested

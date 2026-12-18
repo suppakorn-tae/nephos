@@ -1440,3 +1440,52 @@ rate-limited INFO line.
   The lab's `nephos serve` runs with `NEPHOS_ROLE=api`, which has no worker: the variables are still
   validated there, but they take effect only where a worker runs imports (`all` with an import origin,
   or `worker`).
+
+## EVPN exit nodes come from the host inventory (#1022)
+
+- **Why.** `nephos-prov-vpc` created every EVPN zone with the fixed exit nodes `node-1,node-2` and the fixed
+  controller `evpn-controller-1`. A cluster whose Proxmox nodes have other names (the nested lab's
+  `pve-contract`, any real install) got a zone Proxmox rejects or that has no egress. Decided by the ANT
+  FORGE orchestrator for Tae (2026-12-18): exit nodes come from Nephos's own host inventory, the controller
+  becomes a setting, and no node name stays in product code.
+- **Which hosts.** The zone's exit nodes are `hosts.pve_node` (the Proxmox node name, not `hosts.name`).
+  `hosts.exit_priority` (not null) already marks an exit node for the NAT and keepalived config, so the
+  provider uses it as the exit flag. A host is *healthy* when it is enrolled
+  (`agent_cert_fingerprint` set) and its heartbeat is newer than `nephos_store::gateways::HEALTHY_WITHIN`
+  (300 s), the same test gateway placement uses. Maintenance does not exclude a host: it means "no new
+  Virtual Machines", not "not an exit"; an exit host that is really down stops sending heartbeats.
+  - If at least one host has `exit_priority` set (healthy or not), the exit nodes are the healthy marked hosts.
+  - **Gap picked by the builder.** Nothing in the product can set `exit_priority` yet (no API, no admin
+    screen; only SQL), and a single-node lab never has it. If *no* host is marked at all, every healthy
+    host is an exit node. That is the issue's "all registered hosts if no such flag exists" read as "no host
+    carries the flag". Once any host is marked, only marked hosts count, so a down marked host never makes
+    an unmarked one (with no NAT config) an exit node.
+- **Stable result.** The list is sorted by node name. The primary is the host with the lowest
+  `exit_priority` (the VRRP master at steady state, priority `255 - exit_priority`), ties and unmarked hosts
+  by node name, so the same inventory always gives the same zone. A cluster of `node-1` and `node-2`
+  with `node-1` at the lower `exit_priority` gets exactly the zone it got before (`node-1,node-2`, primary
+  `node-1`). If `node-2` has the lower priority the primary is now `node-2`; the old fixed primary ignored
+  the priorities and could disagree with the VIP owner (`docs/egress-reference.md`).
+- **When it is read.** Only when the zone does not exist yet (create step, after the VRF VNI is allocated).
+  An existing zone is adopted exactly as before (`ensure_zone` still checks type and VRF) and never needs
+  a healthy host, so a ready VPC keeps reconciling its gateway child during a host outage. No healthy exit
+  host means `Wait` with the reason `no healthy exit node: ...` and a 10 s retry, not `Failed`: nothing is
+  staged, so the retry is safe (ARC-03), and the VPC proceeds when an agent heartbeats. A database error
+  while reading the hosts also waits. No pool configured is `Failed`, as for the SDN apply.
+- **Controller setting.** `NEPHOS_EVPN_CONTROLLER`, default `evpn-controller-1`, read once by
+  `nephos serve` in `build_engine` (worker roles) through `nephos_prov_vpc::evpn_controller_from_env()` and
+  passed in `VpcCtx::evpn_controller`; the provider never reads the environment. Fail closed: a set but
+  empty, blank, longer than 64 characters or otherwise invalid value (anything outside letters, digits,
+  `-`, `_`, `.`) stops start-up with an error that names the variable; it never falls back to the
+  default. Listed in the Configuration table of `docs/architecture.md`.
+- **Drift detector.** `run_drift_detector` took `fn(String, u32) -> ZoneSpec`, which cannot carry a
+  configured controller, so it now takes any `Fn(String, u32) -> ZoneSpec + Send + Sync`. The provider's
+  `drift_zone_spec(controller)` returns specs with **no** exit nodes; for such a spec the detector checks
+  the zone against the inventory instead of a fixed list: every exit node must be a registered exit host
+  (marked hosts, or all hosts when none is marked, healthy or not, so a flapping heartbeat is not drift) and
+  the primary must be one of the zone's exit nodes. A spec that does list exit nodes is compared as before.
+  Drift findings only report; nothing is repaired.
+- **Follow-up (not done).** The provider does not update the exit nodes of an existing zone: a zone keeps
+  the exit nodes it was created with when hosts are added, marked or removed later, and `pve-client` has no
+  zone update call (hotspot, outside this issue). The drift detector reports a zone whose exit nodes are no
+  longer exit hosts. A zone update on change, and an admin setting for `exit_priority`, are separate issues.

@@ -281,6 +281,8 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     let backup_archives: Arc<dyn nephos_engine::backup_reclaim::BackupArchives> =
         Arc::new(nephos_prov_vm::PveBackups::from_client(pve.clone()));
     let sdn: Box<dyn SdnClient> = Box::new(pve.clone());
+    // NEPHOS_EVPN_CONTROLLER names the cluster's EVPN controller; a bad value stops start-up.
+    let evpn_controller = nephos_prov_vpc::evpn_controller_from_env()?;
     let gate = ClusterGate::new();
     gate.set_quorate(false);
     gate.poll_once(&pve).await;
@@ -292,6 +294,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
                 sdn,
                 pool: Some(pool.clone()),
                 secrets: Some(secrets.clone()),
+                evpn_controller: evpn_controller.clone(),
             },
         )));
         r.register(Box::new(TypedProvider::new(
@@ -326,7 +329,7 @@ async fn build_engine(pool: PgPool, secrets: &SecretStore) -> anyhow::Result<Eng
     tokio::spawn(run_drift_detector(
         pool.clone(),
         drift_source,
-        nephos_prov_vpc::zone_spec,
+        nephos_prov_vpc::drift_zone_spec(evpn_controller),
         DRIFT_INTERVAL,
     ));
     let install_worker = Some(InstallWorker::new(pool.clone(), install_pve));

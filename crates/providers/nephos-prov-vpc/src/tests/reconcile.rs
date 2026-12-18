@@ -113,7 +113,11 @@ async fn reconcile_creates_zone_and_waits_for_ticket() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
+    // The two hosts the zone's exit nodes come from.
+    insert_host(&pool, "node-1", Some(105), true).await;
+    insert_host(&pool, "node-2", Some(155), true).await;
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
 
@@ -225,6 +229,7 @@ async fn reconcile_is_idempotent() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -291,6 +296,7 @@ async fn delete_waits_for_the_removal_apply() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     insert_vpc_rows(&pool, &r, "nxabcdef", 1000).await.unwrap();
@@ -342,6 +348,7 @@ async fn existing_zone_is_adopted_with_matching_vrf() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -389,6 +396,7 @@ async fn ready_only_after_the_ticket_is_applied() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -440,6 +448,7 @@ async fn resume_after_lost_status_takes_a_new_ticket_and_still_finishes() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
@@ -502,6 +511,7 @@ async fn delete_waits_for_the_removal_apply_twice_is_idempotent() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     insert_vpc_rows(&pool, &r, "nxabcdef", 1000).await.unwrap();
@@ -537,6 +547,7 @@ async fn a_failed_apply_shows_in_the_wait_reason() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let mut r = resource();
     r.status.vrf_vni = Some(1000);
