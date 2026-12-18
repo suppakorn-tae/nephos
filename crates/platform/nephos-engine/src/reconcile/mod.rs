@@ -58,6 +58,7 @@ use nephos_core::resource::Phase;
 
 mod adoption_dispatch;
 use self::adoption_dispatch::adoption_pending;
+mod backup_reclaim;
 mod delete;
 mod error;
 mod finalize;
@@ -114,6 +115,7 @@ pub struct Reconciler {
     registry: Registry,
     image_import: Option<nephos_prov_image::import::ImportWorker>,
     install: Option<nephos_prov_addon::agent_install::InstallWorker>,
+    backup_archives: Option<std::sync::Arc<dyn crate::backup_reclaim::BackupArchives>>,
     /// Pauses provider steps while Proxmox has no quorum (NFR-06).
     gate: Option<ClusterGate>,
     /// How long a claimed job is leased; renewed at a third of it while it runs.
@@ -134,6 +136,7 @@ impl Reconciler {
             registry,
             image_import: None,
             install: None,
+            backup_archives: None,
             gate: None,
             lease: LEASE,
         }
@@ -235,6 +238,9 @@ impl Reconciler {
         }
         if job.job_type == nephos_prov_image::import::JOB_TYPE {
             return self.run_image_import(&job, &worker).await.map(Some);
+        }
+        if job.job_type == crate::backup_reclaim::JOB_TYPE {
+            return self.run_backup_reclaim(&job, &worker).await.map(Some);
         }
         if job.job_type == nephos_prov_addon::agent_install::JOB_TYPE {
             return self.run_addon_install(&job, &worker).await.map(Some);

@@ -229,7 +229,7 @@ impl PveClient {
 /// Parse the VMID from a backup volume ID like
 /// `backup-nfs:backup/vzdump-qemu-10001-2024_01_01-010000.vma.zst` (LXC
 /// backups use `vzdump-lxc-` instead of `vzdump-qemu-`).
-fn backup_vmid(volid: &str) -> Option<u32> {
+pub(crate) fn backup_vmid(volid: &str) -> Option<u32> {
     let file = volid.split_once(':')?.1.rsplit('/').next()?;
     let rest = file
         .strip_prefix("vzdump-qemu-")

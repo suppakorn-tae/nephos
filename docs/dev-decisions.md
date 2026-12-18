@@ -1346,3 +1346,32 @@ rate-limited INFO line.
 - **Where to look.** `select last_error, wait_since from jobs where job_type = 'image_import' and
   last_error like 'waiting for%'`. An operator who sees a stuck import should check the Proxmox
   task or the test clone named in the reason; clearing it lets the next poll finish.
+
+## Project teardown reclaims backup archives and connection secrets (#1004)
+
+- **`finalize` waits for backup rows.** The `backups` rows of a deleting project are the only record of
+  archives on Proxmox backup storage; rows of deleted Virtual Machines (`vm_id` null) are kept on
+  purpose. After the resources are gone `finalize` queues one `backup_reclaim:<backup id>` job per
+  row (an existing job is left alone) and answers `Waiting` while any row remains, like the image
+  builds before it. The row cascade runs only when no row is left, so no archive loses its record.
+- **The engine does not call Proxmox.** The reconciler hands the job to a `BackupArchives` object
+  (`nephos-engine::backup_reclaim`), which the binary fills with `PveBackups` from `nephos-prov-vm`.
+  It deletes the archive through the new guarded `PveClient::delete_backup`, waits for the task, and
+  only then the engine deletes the row. A failed delete leaves the row, so the job retries after 60
+  seconds and the project keeps waiting. Without a provider, or while Proxmox is read-only, the job
+  is put back and the project waits (fail closed).
+- **`delete_backup` is guarded by the archive's own name.** There is no VM to check once it is deleted,
+  so it refuses anything but `<storage>:backup/vzdump-<qemu|lxc>-<vmid>-...` in that storage's
+  `backup/` directory, with the VMID equal to the recorded one and in the Nephos range (ISO-01). It
+  needs no row lookup of its own: the volume ID comes from the `backups` row Nephos wrote when it
+  created the archive. `delete_volume` still refuses backups (it only deletes what Nephos downloads).
+- **Where the archive lives.** The content call needs a node and the row has none, so the archive is
+  looked up on every online node. It counts as gone only when every node is online and answered; an
+  offline node, or a node where the storage is not enabled, makes the call fail and the project waits
+  (fail closed). A protected archive is refused by Proxmox and also keeps the project waiting until
+  an operator unprotects or removes it.
+- **Connection secrets go with the project row.** `finalize` reads the `oauth_secret_id` of the
+  project's own `tailscale_connections` before the cascade, and deletes those `secrets` rows right after
+  the project row (the connection cascades away with it, which frees the `restrict` key), in the same
+  transaction. A secret that something else still references rolls everything back and keeps the
+  project, with a WARN log. Global connections and other projects' secrets are never touched.

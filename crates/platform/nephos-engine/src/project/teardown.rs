@@ -8,7 +8,9 @@ use uuid::Uuid;
 use super::Result;
 use super::cascade::{cascade_in, lock_project};
 
+mod backups;
 mod images;
+mod secrets;
 
 /// The job type of the finalize job, one per project (`project-finalize:<id>`).
 pub const FINALIZE_JOB: &str = "project-finalize";
@@ -87,6 +89,11 @@ pub enum Finalized {
 /// one that is pending or still holds a template, source volume or VMID, and
 /// cascades only after the image worker has reclaimed them.
 ///
+/// It waits for the project's backup rows too: it queues the existing archive
+/// reclaim job of each and cascades only after the backup provider has deleted
+/// every archive and its row. The OAuth secrets of the project's Tailscale
+/// connection are deleted in the same transaction as the project row.
+///
 /// The check, the cascade and the row delete share one transaction under the
 /// project row lock, which also holds back a resource insert into the project,
 /// so the cascade never removes a row whose provider has not torn it down. A
@@ -130,10 +137,21 @@ pub async fn finalize(pool: &PgPool, project_id: Uuid) -> Result<Finalized> {
         tx.commit().await?;
         return Ok(Finalized::Waiting);
     }
+    // The backup rows are the only record of archives on Proxmox backup
+    // storage: the backup provider deletes each archive and then its row.
+    if backups::pending(&mut tx, &crate::queue::Queue::new(pool), project_id).await? {
+        tx.commit().await?;
+        return Ok(Finalized::Waiting);
+    }
+    let connection_secrets = secrets::of_connections(&mut tx, project_id).await?;
     cascade_in(&mut tx, project_id).await?;
-    if !delete_project_row(&mut tx, project_id).await? {
-        // Something still references the project: undo the cascade too and
-        // keep the project (fail closed).
+    // The Tailscale connection goes with the project row; its secret, which has
+    // no Proxmox asset, goes right after it in the same transaction.
+    if !delete_project_row(&mut tx, project_id).await?
+        || !secrets::delete(&mut tx, &connection_secrets).await?
+    {
+        // Something still references the project or a secret: undo the cascade
+        // too and keep the project (fail closed).
         tx.rollback().await?;
         return Ok(Finalized::Waiting);
     }
@@ -182,5 +200,7 @@ async fn adoption_pending(conn: &mut PgConnection, project_id: Uuid) -> Result<b
     .await?)
 }
 
+#[cfg(test)]
+mod backup_tests;
 #[cfg(test)]
 mod tests;

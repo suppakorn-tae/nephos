@@ -20,12 +20,14 @@ impl Engine {
         gate: ClusterGate,
         image_import: Option<nephos_prov_image::import::ImportWorker>,
         install_worker: Option<InstallWorker>,
+        backup_archives: Option<std::sync::Arc<dyn nephos_engine::backup_reclaim::BackupArchives>>,
     ) -> Self {
         let queue = Queue::new(&pool);
         let reconciler = Reconciler::new(pool, queue.clone(), registry)
             .with_gate(gate)
             .with_image_import(image_import)
-            .with_install_worker(install_worker);
+            .with_install_worker(install_worker)
+            .with_backup_archives(backup_archives);
         Self { queue, reconciler }
     }
 

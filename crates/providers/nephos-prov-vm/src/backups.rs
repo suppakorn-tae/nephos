@@ -89,7 +89,7 @@ pub trait VmBackups: Send + Sync {
 /// mutating request.
 #[derive(Clone, Debug)]
 pub struct PveBackups {
-    pve: PveClient,
+    pub(crate) pve: PveClient,
 }
 
 impl PveBackups {
@@ -178,6 +178,10 @@ impl VmBackups for PveBackups {
         Ok(())
     }
 }
+
+// Deletes a deleted project's archives for the engine's teardown.
+#[path = "backup_reclaim.rs"]
+mod backup_reclaim;
 
 #[cfg(test)]
 #[path = "backups_tests.rs"]
