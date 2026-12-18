@@ -4,7 +4,7 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
+import { createNephosClient } from '@/api/client';
 import type { components } from '@/api/schema';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -16,7 +16,7 @@ export type UpdatesOverview = components['schemas']['UpdatesOverview'];
 type Release = components['schemas']['ReleaseView'];
 
 const RUN_HREF = '/admin/updates/run';
-const client = () => createNephosClient({ baseUrl: DEFAULT_API_URL });
+const client = () => createNephosClient({ baseUrl: '' });
 
 export function Updates({ initialOverview }: { initialOverview: UpdatesOverview | undefined }) {
   const router = useRouter();

@@ -2,7 +2,7 @@
 'use client';
 
 import { useId, useState, type FormEvent } from 'react';
-import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
+import { createNephosClient } from '@/api/client';
 import type { components } from '@/api/schema';
 import { Button } from '@/components/ui/button';
 import { Dialog, Modal } from '@/components/ui/dialog';
@@ -49,7 +49,7 @@ export function QuotaDialog({ project, onClose, onSaved }: {
     setPending(true);
     setError('');
     try {
-      const client = createNephosClient({ baseUrl: DEFAULT_API_URL });
+      const client = createNephosClient({ baseUrl: '' });
       const response = await client.PUT('/api/admin/projects/{id}/quota', {
         params: { path: { id: project.id } }, body,
       });

@@ -78,7 +78,7 @@ function AddMemberDialog({
   ];
 
   async function loadUsers() {
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     const { data, error: err } = await client.GET('/api/admin/users');
     if (!err && data) {
       setUsers(data);
@@ -91,7 +91,7 @@ function AddMemberDialog({
     setPending(true);
     setError(null);
 
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     const { error: err } = await client.POST('/api/projects/{id}/members/{user_id}', {
       params: { path: { id: projectId, user_id: selectedUser.id } },
       body: { role },
@@ -234,7 +234,7 @@ function ChangeRoleDialog({
     setPending(true);
     setError(null);
 
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     const { error: err } = await client.PATCH('/api/projects/{id}/members/{user_id}', {
       params: { path: { id: projectId, user_id: member.id } },
       body: { role },
@@ -320,7 +320,7 @@ function RemoveMemberDialog({
 
     if (!projectId) return;
 
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     const { error: err } = await client.DELETE('/api/projects/{id}/members/{user_id}', {
       params: { path: { id: projectId, user_id: member.id } },
     });
@@ -434,7 +434,7 @@ export default function MembersPage() {
       setIsLoading(false);
       return;
     }
-    const client = createNephosClient();
+    const client = createNephosClient({ baseUrl: '' });
     client.GET('/api/projects/{id}/members', {
       params: { path: { id: projectId } },
     }).then(({ data, error }) => {

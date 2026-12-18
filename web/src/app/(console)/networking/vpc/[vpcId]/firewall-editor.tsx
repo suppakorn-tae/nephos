@@ -43,7 +43,7 @@ export function FirewallEditor({ projectId, vpcId }: { projectId: string; vpcId:
 
   useEffect(() => {
     let live = true;
-    createNephosClient().GET(path, { params: { path: { id: projectId, vpc_id: vpcId } }, credentials: 'include' })
+    createNephosClient({ baseUrl: '' }).GET(path, { params: { path: { id: projectId, vpc_id: vpcId } }, credentials: 'include' })
       .then(({ data, error }) => { if (live) { if (data) setFirewall(data); else setError(error?.error ?? 'Could not load firewall rules.'); } })
       .catch(() => { if (live) setError('Could not reach the firewall service.'); });
     return () => { live = false; };
@@ -69,7 +69,7 @@ export function FirewallEditor({ projectId, vpcId }: { projectId: string; vpcId:
     if (!firewall) return;
     setPending(true); setError('');
     try {
-      const result = await createNephosClient().PUT(path, { params, body: { inbound: firewall.inbound, outbound: firewall.outbound }, credentials: 'include' });
+      const result = await createNephosClient({ baseUrl: '' }).PUT(path, { params, body: { inbound: firewall.inbound, outbound: firewall.outbound }, credentials: 'include' });
       if (result.data) { setFirewall(result.data); setDirty(false); }
       else setError(result.error?.error ?? 'Could not save firewall rules.');
     } catch { setError('Could not reach the firewall service.'); }

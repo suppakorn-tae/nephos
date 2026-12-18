@@ -130,7 +130,7 @@ export function SourcePanel({ source, onOpenChange, onSaved, onDeleted }: Source
   const [releasesLoading, setReleasesLoading] = useState(source != null);
   const [releasesError, setReleasesError] = useState<string | null>(null);
 
-  const client = createNephosClient();
+  const client = createNephosClient({ baseUrl: '' });
 
   // Load the releases once per mounted (keyed) source.
   useEffect(() => {

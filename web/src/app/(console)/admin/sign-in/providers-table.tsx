@@ -126,7 +126,7 @@ export function ProvidersTable({ initialProviders }: ProvidersTableProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showClientSecret, setShowClientSecret] = useState(false);
 
-  const client = createNephosClient();
+  const client = createNephosClient({ baseUrl: '' });
 
   function validateForm(data: typeof formData, isEdit: boolean): Record<string, string> {
     const errors: Record<string, string> = {};

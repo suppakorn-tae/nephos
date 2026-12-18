@@ -120,7 +120,7 @@ export function UsersTable({ initialUsers }: UsersTableProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [resetPasswordResult, setResetPasswordResult] = useState<string | null>(null);
 
-  const client = createNephosClient();
+  const client = createNephosClient({ baseUrl: '' });
 
   function validateForm(data: typeof formData): Record<string, string> {
     const errors: Record<string, string> = {};

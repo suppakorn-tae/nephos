@@ -12,7 +12,7 @@ import { SshKeysSection } from './ssh-keys-section';
 import { SecuritySection } from './security-section';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/ui/tabs';
 import type { components } from '@/api/schema';
-import { createNephosClient, DEFAULT_API_URL } from '@/api/client';
+import { createNephosClient } from '@/api/client';
 
 type UserView = components['schemas']['ProfileView'];
 type ThemeMode = components['schemas']['ThemeMode'];
@@ -89,7 +89,7 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
 
     startTransition(async () => {
       try {
-        const client = createNephosClient({ baseUrl: DEFAULT_API_URL });
+        const client = createNephosClient({ baseUrl: '' });
         const response = await client.PATCH('/api/profile', {
           body: {
             first_name: formData.first_name,
@@ -130,7 +130,7 @@ export function ProfilePageClient({ initialUser }: ProfilePageClientProps) {
 
   const handleDeleteSshKey = async (keyId: string, keyName: string) => {
     try {
-      const client = createNephosClient({ baseUrl: DEFAULT_API_URL });
+      const client = createNephosClient({ baseUrl: '' });
       const response = await client.DELETE('/api/profile/ssh-keys/{id}', {
         params: { path: { id: keyId } },
       });

@@ -25,7 +25,7 @@ export interface ResetTotpDialogProps {
  * action (#589).
  */
 export function ResetTotpDialog({ user, onOpenChange }: ResetTotpDialogProps) {
-  const client = createNephosClient();
+  const client = createNephosClient({ baseUrl: '' });
 
   async function handleConfirm() {
     if (!user) return;

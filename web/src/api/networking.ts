@@ -19,7 +19,9 @@
 import { DEFAULT_API_URL } from './client';
 
 function baseUrl(): string {
-  // Mirror `./client.ts` exactly so these requests land on the same host.
+  // In the browser the requests go same-origin (the dashboard proxies /api); the
+  // absolute API URL is for the server side only. Otherwise mirror `./client.ts`.
+  if (typeof window !== 'undefined') return '';
   return process.env.NEPHOS_API_URL ?? DEFAULT_API_URL;
 }
 
