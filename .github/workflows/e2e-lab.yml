@@ -1,12 +1,13 @@
 name: e2e-lab
 
-# The nested-Proxmox lab job (#973): boots a single nested Proxmox VE 9 node
-# (the ci/pve pattern), registers it as a Nephos host with the lab seeder, starts
-# the nephos API + dashboard against it, and runs the Playwright + axe suite.
-# This is the job the create-Virtual-Machine flows (#792, #793, #794, #796) run
-# inside. It never touches a real home-lab host. It is opt-in per PR (label
-# `needs-lab`) and runs nightly on main; it is not a required check (`ci-ok` does
-# not depend on it).
+# The nested-Proxmox lab job (#973, #974): boots a single nested Proxmox VE 9
+# node (the ci/pve pattern), registers it as a Nephos host with the lab seeder,
+# starts the nephos API + dashboard against it, runs the Playwright + axe suite,
+# and (#974) builds a bootable cloud image into an offered catalog release whose
+# label is earned by the product's own test-boot. This is the job the
+# create-Virtual-Machine flows (#792, #793, #794, #796) run inside. It never
+# touches a real home-lab host. It is opt-in per PR (label `needs-lab`) and runs
+# nightly on main; it is not a required check (`ci-ok` does not depend on it).
 
 on:
   pull_request:
@@ -59,7 +60,9 @@ jobs:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # #974 adds an image download, a real test-boot of a 331 MB guest under TCG,
+    # and a catalog copy on top of the #973 job, so the budget grew with it.
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
     services:
@@ -83,7 +86,9 @@ jobs:
       - name: Install QEMU and helpers
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd
+          # sshfs bridges the nested guest's import storage onto the runner
+          # (the "Bridge the guest import storage" step below, #974 finding).
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso sshpass netcat-openbsd sshfs
 
       # The installed disk depends on the pinned ISO and the install scripts;
       # the same cache key as pve-contract.yml keeps one warm image per commit.
@@ -108,6 +113,44 @@ jobs:
           ci/pve/boot.sh
           ci/pve/provision.sh
 
+      # #974 finding (run 50041976017): the project-image upload path verifies
+      # the stored file through the worker host's read-only shared-storage
+      # mount — pve-client ProjectImage::verify_file reads
+      # <directory>/<filename>, and the import worker defaults the directory to
+      # /mnt/pve/<storage>/import (NEPHOS_IMAGE_IMPORT_DIR overrides). In
+      # production the API host mounts the shared storage there; in the lab the
+      # API runs on the runner while the fixture storage lives inside the nested
+      # guest (ci/pve/provision-remote.sh: dir storage "nephos-fixtures" at
+      # /var/lib/pve-fixtures), so the uploaded file is invisible to the worker:
+      # the upload and Proxmox's imgcopy task succeed, then verify_file fails
+      # forever with "could not read project image from shared storage" and the
+      # import job retries without ever settling. Bridge the guest's fixture
+      # directory onto the product's default mount path so the check reads the
+      # same bytes Proxmox stored. The guest path comes from the storage config
+      # itself, so it cannot drift from provision-remote.sh.
+      - name: Bridge the guest import storage onto the runner
+        run: |
+          . ci/pve/lib.sh
+          GUEST_FIXTURE_DIR=$(pve_ssh "pvesh get /storage/nephos-fixtures --output-format json" | jq -r '.path // empty')
+          if [ -z "$GUEST_FIXTURE_DIR" ]; then
+            echo "::error::could not read the nephos-fixtures storage path from the nested PVE"
+            exit 1
+          fi
+          echo "bridging guest $GUEST_FIXTURE_DIR -> /mnt/pve/nephos-fixtures (import verifies at /mnt/pve/nephos-fixtures/import)"
+          # FUSE requires the mounting user to own the mountpoint.
+          sudo mkdir -p /mnt/pve/nephos-fixtures
+          sudo chown "$(id -un)" /mnt/pve/nephos-fixtures
+          printf '%s\n' "$PVE_ROOT_PASSWORD" | sshfs -o password_stdin \
+            -o port="$PVE_SSH_PORT" -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+            -o reconnect -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "root@127.0.0.1:$GUEST_FIXTURE_DIR" /mnt/pve/nephos-fixtures
+          if ! mountpoint -q /mnt/pve/nephos-fixtures; then
+            echo "::error::the sshfs bridge mount failed"
+            exit 1
+          fi
+          ls -la /mnt/pve/nephos-fixtures
+
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build the API and the lab seeder
@@ -128,6 +171,35 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps chromium
 
+      # #974: a real bootable cloud image, acquired in CI (never checked in) and
+      # cached. Debian 12 genericcloud carries qemu-guest-agent so the test-boot
+      # can reach a `full` label, and the test-boot's console observation has
+      # Debian markers. cloud-images.debian.org is unreachable from the runner
+      # network, so use the official cloud.debian.org mirror. The mirror's
+      # "latest" target moves with each point release, so the download is checked
+      # as a valid qcow2 in-job instead of pinned to a SHA-256 that would go
+      # stale (the ci/pve fixture is pinned only because it is a static repo file).
+      - name: Restore the bootable cloud image
+        id: cloud-image
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/lab-image/debian12-genericcloud.qcow2
+          key: lab-cloud-image-debian12-genericcloud-v1
+      - name: Download the bootable cloud image (cache miss)
+        if: steps.cloud-image.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/lab-image
+          curl -fsSL -o ~/lab-image/debian12-genericcloud.qcow2.part \
+            https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+          qemu-img info ~/lab-image/debian12-genericcloud.qcow2.part > /dev/null
+          mv ~/lab-image/debian12-genericcloud.qcow2.part ~/lab-image/debian12-genericcloud.qcow2
+      - name: Save the bootable cloud image
+        if: steps.cloud-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/lab-image/debian12-genericcloud.qcow2
+          key: lab-cloud-image-debian12-genericcloud-v1
+
       - name: Create the database and the master key
         run: |
           PGPASSWORD=postgres createdb -h localhost -U postgres nephos
@@ -141,22 +213,38 @@ jobs:
           set -a
           . "$HOME/pve-nested/contract.env"
           set +a
+          # The lab now creates Virtual Machines (the image test-boot and the
+          # create-Virtual-Machine flow), so the VMID floor must clear the
+          # template VM 10000 that nephos-ipam does not know about (#973 finding,
+          # fixed here per Tae): match PVE_CONTRACT_NEW_VMID.
           NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
+          PVE_CONTRACT_VMID_MIN=19000 \
           ./target/release/nephos-lab-seed
 
       - name: Start the API and wait for it to be ready
         run: |
           # The nested lab has no usable KVM: guests run under TCG, so the
           # image test boot needs longer waits than the production defaults (#1010).
+          # #974 image worker: IMPORT_ORIGIN gates the embedded worker + URL
+          # imports; IMPORT_STORAGE is the import target; UPLOAD_STAGING_BYTES is
+          # the upload budget. NODE/STORAGE name the nested-PVE target for the
+          # security-pull loop (worker.rs warns "security build pulls disabled"
+          # without them); the image import itself resolves its node from the
+          # host_storages row nephos-lab-seed writes, not from NODE/STORAGE.
           NEPHOS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/nephos \
-          NEPHOS_ROLE=api \
+          NEPHOS_ROLE=all \
           NEPHOS_MASTER_KEY_FILE="$RUNNER_TEMP/master.key" \
           NEPHOS_PUBLIC_URL=http://localhost:3000 \
           NEPHOS_BOOTSTRAP_ADMIN=admin \
           NEPHOS_TESTBOOT_BOOT_DEADLINE_SECS=300 \
           NEPHOS_TESTBOOT_AGENT_DEADLINE_SECS=300 \
           NEPHOS_TESTBOOT_CLOUDINIT_DEADLINE_SECS=300 \
+          NEPHOS_IMAGE_IMPORT_ORIGIN=https://example.com \
+          NEPHOS_IMAGE_IMPORT_STORAGE=nephos-fixtures \
+          NEPHOS_IMAGE_UPLOAD_STAGING_BYTES=8589934592 \
+          NEPHOS_IMAGE_NODE="$PVE_CONTRACT_NODE" \
+          NEPHOS_IMAGE_STORAGE=nephos-fixtures \
           ./target/release/nephos serve > "$RUNNER_TEMP/nephos.log" 2>&1 &
           for _ in $(seq 1 60); do
             if curl -sf http://localhost:8080/readyz > /dev/null; then
@@ -188,6 +276,89 @@ jobs:
           echo "::add-mask::$BOOTSTRAP_PASSWORD"
           echo "NEPHOS_BOOTSTRAP_PASSWORD=$BOOTSTRAP_PASSWORD" >> "$GITHUB_ENV"
 
+      # #974: build a bootable image into an offered catalog release. The label is
+      # earned by the product's own test-boot (Tae's ruling: never seeded). Sign in
+      # as the bootstrap administrator; the session cookie is `Secure`, which curl
+      # over http will not store, so the token is replayed as an explicit Cookie
+      # header exactly like the API's own tests do. Then create the upload project
+      # and stream the qcow2 through the project image upload path, which queues
+      # the import + test-boot and bypasses the origin guard.
+      - name: Bootable image — sign in, create the project, upload
+        run: |
+          API=http://localhost:8080
+          IMAGE="$HOME/lab-image/debian12-genericcloud.qcow2"
+          LOGIN_HEADERS=$(curl -s -D - -o /dev/null -X POST "$API/api/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin\",\"password\":\"$NEPHOS_BOOTSTRAP_PASSWORD\"}" || true)
+          SESSION=$(printf '%s\n' "$LOGIN_HEADERS" | tr -d '\r' \
+            | sed -nE 's/^[Ss]et-[Cc]ookie: __Host-nephos=([^;]+).*/\1/p' | head -n1)
+          if [ -z "$SESSION" ]; then
+            echo "::error::sign-in returned no session cookie"
+            printf '%s\n' "$LOGIN_HEADERS"
+            exit 1
+          fi
+          echo "::add-mask::$SESSION"
+          echo "NEPHOS_SESSION=$SESSION" >> "$GITHUB_ENV"
+          PROJECT=$(curl -s -X POST "$API/api/projects" \
+            -H "Cookie: __Host-nephos=$SESSION" -H 'Content-Type: application/json' \
+            -d '{"name":"lab-images"}' | jq -r '.id // empty' || true)
+          if [ -z "$PROJECT" ]; then
+            echo "::error::could not create the lab project"; exit 1
+          fi
+          echo "LAB_PROJECT_ID=$PROJECT" >> "$GITHUB_ENV"
+          UPLOADED=$(curl -s -X POST "$API/api/projects/$PROJECT/images/upload?name=lab-debian12&format=qcow2" \
+            -H "Cookie: __Host-nephos=$SESSION" -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$IMAGE" || true)
+          echo "upload response: $UPLOADED"
+          BUILD_ID=$(printf '%s' "$UPLOADED" | jq -r '.build_id // empty' || true)
+          IMAGE_ID=$(printf '%s' "$UPLOADED" | jq -r '.id // empty' || true)
+          if [ -z "$BUILD_ID" ] || [ -z "$IMAGE_ID" ]; then
+            echo "::error::the image upload was not accepted"; exit 1
+          fi
+          echo "LAB_BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "LAB_IMAGE_ID=$IMAGE_ID" >> "$GITHUB_ENV"
+
+      # The embedded worker (NEPHOS_ROLE=all) imports the upload and test-boots a
+      # real clone under TCG; the earned label (full/basic) lands on the build.
+      - name: Bootable image — wait for the test-boot label
+        run: |
+          API=http://localhost:8080
+          for _ in $(seq 1 150); do
+            RESULT=$(curl -s "$API/api/projects/$LAB_PROJECT_ID/images/$LAB_IMAGE_ID" \
+              -H "Cookie: __Host-nephos=$NEPHOS_SESSION" | jq -r '.test_result // empty' || true)
+            case "$RESULT" in
+              full|basic) echo "test-boot earned label: $RESULT"; exit 0 ;;
+              failed) echo "::error::the image test-boot failed"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::the test-boot did not finish within 25 min"; exit 1
+
+      # Copy the tested build into the shared catalog, then assert the public
+      # catalog endpoints: a full/basic build is listed and its release is offered.
+      - name: Bootable image — copy to the catalog and assert offered
+        run: |
+          API=http://localhost:8080
+          COPIED=$(curl -s -X POST "$API/api/projects/$LAB_PROJECT_ID/images/builds/$LAB_BUILD_ID/copy-to-catalog" \
+            -H "Cookie: __Host-nephos=$NEPHOS_SESSION" -H 'Content-Type: application/json' \
+            -d '{"name":"lab-debian12"}')
+          echo "copy response: $COPIED"
+          for _ in $(seq 1 120); do
+            BUILDS=$(curl -s "$API/api/images/builds" -H "Cookie: __Host-nephos=$NEPHOS_SESSION" || true)
+            FAMILIES=$(curl -s "$API/api/images/families" -H "Cookie: __Host-nephos=$NEPHOS_SESSION" || true)
+            BUILD_OK=$(printf '%s' "$BUILDS" | jq -r '[.[] | select(.test_result=="full" or .test_result=="basic")] | length' 2>/dev/null || echo 0)
+            FAMILY_OK=$(printf '%s' "$FAMILIES" | jq -r '[.[] | select(.offered==true)] | length' 2>/dev/null || echo 0)
+            if [ "${BUILD_OK:-0}" -ge 1 ] && [ "${FAMILY_OK:-0}" -ge 1 ]; then
+              echo "catalog lists a full/basic build and an offered family"
+              printf '%s\n' "$BUILDS" | jq '[.[] | {id, test_result, limitations}]'
+              printf '%s\n' "$FAMILIES" | jq '[.[] | {id, distro, release, offered}]'
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::the copied image never appeared as an offered catalog build"
+          exit 1
+
       - name: Start the dashboard and wait for it
         working-directory: web
         run: |
@@ -209,13 +380,49 @@ jobs:
         working-directory: web
         run: NEPHOS_E2E_URL=http://localhost:3000 pnpm e2e
 
+      # #974: the import worker's failures surface only as the engine's
+      # top-level "run one reconcile job" warning (the cause chain is not
+      # logged and put_back clears jobs.last_error), so the failure diagnostics
+      # dump the state the worker leaves behind: the build row (pinned download
+      # node, test VMID, label), the queue rows, the seeded node rows eligible_node
+      # joins against, the live PVE node list online_nodes() sees, the pveproxy
+      # access log, and the bridge mount next to the guest's fixture directory.
       - name: Collect diagnostics
         if: failure()
         run: |
           mkdir -p ~/pve-nested/diag
           . ci/pve/lib.sh
           pve_ssh 'journalctl -b --no-pager -u pveproxy -u pvedaemon -u pve-cluster | tail -n 300' > ~/pve-nested/diag/pve-journal.txt 2>&1 || true
+          pve_ssh 'tail -n 150 /var/log/pveproxy/access.log' > ~/pve-nested/diag/pve-access-log.txt 2>&1 || true
           cp ~/pve-nested/*-serial.log ~/pve-nested/diag/ 2>/dev/null || true
+          export PGPASSWORD=postgres
+          PSQL="psql -h localhost -U postgres -d nephos -X -P pager=off"
+          $PSQL -c 'select * from image_builds' > ~/pve-nested/diag/db-image-builds.txt 2>&1 || true
+          $PSQL -c 'select id, job_type, dedupe_key, resource_id, run_after, attempts, last_error, lease_owner, lease_expires_at, created_at from jobs order by created_at' > ~/pve-nested/diag/db-jobs.txt 2>&1 || true
+          $PSQL -c 'select id, resource_kind, resource_name, action, status, image_build_id, error_message, created_at, finished_at from operations order by created_at desc limit 30' > ~/pve-nested/diag/db-operations.txt 2>&1 || true
+          $PSQL -c 'select * from hosts' > ~/pve-nested/diag/db-hosts.txt 2>&1 || true
+          $PSQL -c 'select * from host_storages' > ~/pve-nested/diag/db-host-storages.txt 2>&1 || true
+          # The eligible_node join (minus the live online-node filter) the import
+          # runs for the configured storage, so a missing/mismatched seed row shows.
+          $PSQL -c "select h.id, h.name, h.pve_node, h.maintenance, s.pve_storage from hosts h join host_storages s on s.host_id = h.id where s.pve_storage = 'nephos-fixtures'" >> ~/pve-nested/diag/db-hosts.txt 2>&1 || true
+          # What the API's online_nodes() sees. The token secret is already
+          # masked job-wide by provision.sh; the mask is re-armed defensively.
+          if [ -f "$HOME/pve-nested/contract.env" ]; then . "$HOME/pve-nested/contract.env"; fi
+          if [ -n "${PVE_CONTRACT_TOKEN_SECRET:-}" ]; then echo "::add-mask::$PVE_CONTRACT_TOKEN_SECRET"; fi
+          curl -sk "${PVE_CONTRACT_URL:-https://127.0.0.1:8006}/api2/json/nodes" \
+            -H "Authorization: PVEAPIToken=${PVE_CONTRACT_TOKEN_ID:-}=${PVE_CONTRACT_TOKEN_SECRET:-}" \
+            > ~/pve-nested/diag/pve-nodes.json 2>&1 || true
+          # The bridge mount and the guest's fixture directory side by side;
+          # timeouts keep a stale FUSE mount from hanging the diagnostics.
+          # (pve_ssh is a shell function, so the guest listing inlines it under
+          # `timeout`.)
+          { timeout 30 ls -laR /mnt/pve/nephos-fixtures; echo '--- guest ---'; \
+            timeout 30 sshpass -p "$PVE_ROOT_PASSWORD" ssh -p "$PVE_SSH_PORT" \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o LogLevel=ERROR -o ConnectTimeout=5 \
+              root@127.0.0.1 'ls -laR /var/lib/pve-fixtures'; } > ~/pve-nested/diag/import-mount.txt 2>&1 || true
+          # Import-relevant API log lines (the full nephos.log is uploaded too).
+          grep -iE 'image|import|quorum|reconcile|storage' "$RUNNER_TEMP/nephos.log" > ~/pve-nested/diag/nephos-import-lines.txt 2>&1 || true
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -226,6 +433,15 @@ jobs:
             ${{ runner.temp }}/nephos.log
             /home/runner/pve-nested/diag
           if-no-files-found: ignore
+      - name: Unmount the bridged import storage
+        if: always()
+        run: |
+          # Runs before the guest stops so the FUSE mount is not left stale;
+          # lazy umount is the fallback if the guest is already gone.
+          timeout 30 fusermount3 -u /mnt/pve/nephos-fixtures 2>/dev/null \
+            || timeout 30 fusermount -u /mnt/pve/nephos-fixtures 2>/dev/null \
+            || timeout 10 sudo umount -l /mnt/pve/nephos-fixtures 2>/dev/null \
+            || true
       - name: Stop the nested Proxmox
         if: always()
         run: ci/pve/stop.sh
