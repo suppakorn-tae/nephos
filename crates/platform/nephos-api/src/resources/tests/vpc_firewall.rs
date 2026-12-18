@@ -197,6 +197,7 @@ async fn identical_put_does_not_reconcile_a_ready_vpc() {
             sdn: Box::new(pve),
             pool: Some(pool.clone()),
             secrets: None,
+            evpn_controller: nephos_prov_vpc::DEFAULT_EVPN_CONTROLLER.to_owned(),
         },
     )));
     let worker = Reconciler::new(pool.clone(), Queue::new(pool), registry);

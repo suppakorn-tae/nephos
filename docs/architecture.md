@@ -400,6 +400,7 @@ The environment holds only what Nephos needs to start. Everything an admin chang
 | NEPHOS_TESTBOOT_BOOT_DEADLINE_SECS | `60`          | image test boot: wait for the VM to read `running`; whole seconds, 1 to 3600; set for hosts without KVM |
 | NEPHOS_TESTBOOT_AGENT_DEADLINE_SECS | `60`         | image test boot: wait for the guest agent to answer; same rules |
 | NEPHOS_TESTBOOT_CLOUDINIT_DEADLINE_SECS | `90`     | image test boot: wait for `cloud-init status` to report `done`; same rules |
+| NEPHOS_EVPN_CONTROLLER | `evpn-controller-1`      | name of the cluster's pre-created Proxmox EVPN controller that every VPC zone references; 1 to 64 letters, digits, `-`, `_` or `.`; an empty or invalid value stops the worker at start-up |
 
 Proxmox, Cloudflare, Tailscale, OIDC providers, IP pools, VPC range, image sources and host ratios are entered in *Administration* on first run and stored (secrets encrypted).
 

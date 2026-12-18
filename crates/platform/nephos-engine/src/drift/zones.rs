@@ -23,11 +23,15 @@ struct DbZone {
     updated_at: OffsetDateTime,
 }
 
+/// `zone_spec` gives the zone Nephos expects for an ID and VRF VNI. A spec
+/// without exit nodes leaves them to the host inventory: the zone's exit
+/// nodes must then be registered exit hosts (see [`exit_hosts`]).
 pub(super) async fn detect(
     pool: &PgPool,
     source: &dyn ProxmoxSource,
-    zone_spec: fn(String, u32) -> ZoneSpec,
+    zone_spec: impl Fn(String, u32) -> ZoneSpec,
 ) -> Result<u64> {
+    let exit_hosts = exit_hosts(pool).await?;
     let before = db_zones(pool).await?;
     let actual = source.list_running_zones().await?;
     let actual_by_id: HashMap<_, _> = actual.iter().map(|z| (z.id.as_str(), z)).collect();
@@ -64,7 +68,7 @@ pub(super) async fn detect(
                 if (db_zone.ready || db_zone.delete_failed) && zone.has_required_fields() =>
             {
                 let spec = zone_spec(id.clone(), db_zone.vrf_vni as u32);
-                let fields = differing_fields(&spec, zone);
+                let fields = differing_fields(&spec, zone, &exit_hosts);
                 if fields.is_empty() {
                     continue;
                 }
@@ -111,6 +115,21 @@ pub(super) async fn detect(
     Ok(findings)
 }
 
+/// The Proxmox node names of the hosts that may be exit nodes: the hosts with
+/// `exit_priority` set, or every host when none is marked (the same choice
+/// the VPC provider makes when it creates a zone).
+async fn exit_hosts(pool: &PgPool) -> Result<HashSet<String>> {
+    let nodes: Vec<String> = sqlx::query_scalar(
+        "select pve_node from hosts
+         where exit_priority is not null
+            or not exists (select 1 from hosts where exit_priority is not null)",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)?;
+    Ok(nodes.into_iter().collect())
+}
+
 async fn db_zones(pool: &PgPool) -> Result<HashMap<String, DbZone>> {
     // An explicit delete supersedes provisioning, as in the reconciler. Keep
     // terminal operations in the snapshot so a failed delete ends suppression
@@ -141,7 +160,29 @@ fn same_members(left: &[String], right: &[String]) -> bool {
     left.iter().collect::<HashSet<_>>() == right.iter().collect::<HashSet<_>>()
 }
 
-fn differing_fields(desired: &ZoneSpec, actual: &Zone) -> Vec<&'static str> {
+fn differing_fields(
+    desired: &ZoneSpec,
+    actual: &Zone,
+    exit_hosts: &HashSet<String>,
+) -> Vec<&'static str> {
+    // A spec without exit nodes leaves them to the host inventory: the zone
+    // needs exit nodes that are all exit hosts, and a primary among them.
+    let from_inventory = desired.exit_nodes.is_empty();
+    let (exit_nodes_differ, primary_differs) = if from_inventory {
+        (
+            actual.exit_nodes.is_empty()
+                || actual.exit_nodes.iter().any(|n| !exit_hosts.contains(n)),
+            actual
+                .exit_node_primary
+                .as_ref()
+                .is_none_or(|p| !actual.exit_nodes.contains(p)),
+        )
+    } else {
+        (
+            !same_members(&actual.exit_nodes, &desired.exit_nodes),
+            actual.exit_node_primary != desired.exit_node_primary,
+        )
+    };
     let mut fields: Vec<_> = [
         ("type", actual.kind != "evpn"),
         ("vrf-vxlan", actual.vrf_vxlan != Some(desired.vrf_vxlan)),
@@ -149,14 +190,8 @@ fn differing_fields(desired: &ZoneSpec, actual: &Zone) -> Vec<&'static str> {
             "controller",
             actual.controller.as_ref() != Some(&desired.controller),
         ),
-        (
-            "exitnodes",
-            !same_members(&actual.exit_nodes, &desired.exit_nodes),
-        ),
-        (
-            "exitnodes-primary",
-            actual.exit_node_primary != desired.exit_node_primary,
-        ),
+        ("exitnodes", exit_nodes_differ),
+        ("exitnodes-primary", primary_differs),
         ("nodes", !same_members(&actual.nodes, &desired.nodes)),
     ]
     .into_iter()

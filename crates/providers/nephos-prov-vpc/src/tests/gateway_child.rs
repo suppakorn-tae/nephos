@@ -17,6 +17,7 @@ async fn ready_vpc(pool: &PgPool) -> (VpcCtx, Resource<VpcSpec, VpcStatus>) {
         sdn: Box::new(FakeSdn::new().with_zone("nxabc123", Some(1000))),
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     (ctx, r)
 }

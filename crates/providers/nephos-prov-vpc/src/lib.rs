@@ -18,13 +18,19 @@
 use std::time::Duration;
 
 mod alloc;
+mod config;
+mod exit_nodes;
 mod gateway_child;
 mod sdn;
 mod tunnel;
 
+pub use config::{
+    DEFAULT_EVPN_CONTROLLER, EVPN_CONTROLLER_VAR, InvalidController, evpn_controller_from_env,
+    evpn_controller_from_lookup,
+};
 use gateway_child::finish_ready;
-use sdn::take_sdn_ticket;
-pub use sdn::{SdnClient, zone_spec};
+pub use sdn::{SdnClient, drift_zone_spec};
+use sdn::{desired_zone, take_sdn_ticket};
 
 use alloc::{allocate_vrf_vni, generate_sdn_zone_id, stored_vpcs_row, zones_taken};
 use async_trait::async_trait;
@@ -48,6 +54,9 @@ pub struct VpcCtx {
     pub pool: Option<PgPool>,
     /// Secret store for Cloudflare credentials and tunnel tokens.
     pub secrets: Option<nephos_store::secrets::SecretStore>,
+    /// The cluster's EVPN controller, referenced by every zone
+    /// (`NEPHOS_EVPN_CONTROLLER`, default `evpn-controller-1`).
+    pub evpn_controller: String,
 }
 
 /// What the user asks for when creating a VPC.
@@ -225,7 +234,10 @@ impl Provider for VpcProvider {
         };
 
         // Step 3: create the EVPN zone with its own VRF (NET-01).
-        let spec = zone_spec(sdn_zone.clone(), vrf_vni as u32);
+        let spec = match desired_zone(ctx, &sdn_zone, vrf_vni as u32).await {
+            Ok(spec) => spec,
+            Err(outcome) => return outcome,
+        };
         match ctx.sdn.ensure_zone(&spec).await {
             Ok(created) => {
                 if created {

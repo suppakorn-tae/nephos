@@ -15,6 +15,7 @@ async fn multiple_vpcs_per_project_get_unique_vrf_and_zone() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
 
     // Insert the resource rows the vpcs rows hang off.
@@ -69,6 +70,7 @@ async fn allocate_vrf_vni_is_unique_and_idempotent() {
         sdn: Box::new(FakeSdn::new()),
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
     let id1 = ResourceId::new();
     let id2 = ResourceId::new();
@@ -105,7 +107,11 @@ async fn reconcile_adopts_the_row_the_api_wrote() {
         sdn,
         pool: Some(pool.clone()),
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     };
+    // The two hosts the zone's exit nodes come from.
+    insert_host(&pool, "node-1", Some(105), true).await;
+    insert_host(&pool, "node-2", Some(155), true).await;
     let mut r = resource();
     insert_resource_row(&pool, r.id, "adopted-vpc")
         .await

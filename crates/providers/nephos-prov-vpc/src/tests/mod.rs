@@ -92,7 +92,7 @@ impl FakeSdn {
     }
 
     fn with_zone(self, id: &str, vrf_vxlan: Option<u32>) -> Self {
-        let spec = zone_spec(id.to_owned(), 1);
+        let spec = drift_zone_spec(DEFAULT_EVPN_CONTROLLER.to_owned())(id.to_owned(), 1);
         self.zones.lock().unwrap().push(Zone {
             id: spec.id,
             kind: "evpn".to_owned(),
@@ -152,7 +152,31 @@ pub(super) fn make_ctx(sdn: Box<dyn SdnClient>) -> VpcCtx {
         sdn,
         pool: None,
         secrets: None,
+        evpn_controller: crate::DEFAULT_EVPN_CONTROLLER.to_owned(),
     }
+}
+
+/// Registers a host: `healthy` = enrolled with a fresh heartbeat; a host that is
+/// not healthy has no agent yet. `exit_priority` marks it as an exit node.
+pub(super) async fn insert_host(
+    pool: &PgPool,
+    pve_node: &str,
+    exit_priority: Option<i16>,
+    healthy: bool,
+) {
+    sqlx::query(
+        "insert into hosts (name, pve_node, cpu_threads, memory_mib, exit_priority,
+                            agent_cert_fingerprint, agent_seen_at)
+         values ($1, $1, 8, 65536, $2,
+                 case when $3 then 'fp-' || $1 end,
+                 case when $3 then statement_timestamp() end)",
+    )
+    .bind(pve_node)
+    .bind(exit_priority)
+    .bind(healthy)
+    .execute(pool)
+    .await
+    .expect("insert the host");
 }
 
 #[test]
@@ -269,5 +293,7 @@ async fn parse_vpc_range_accepts_slash16_and_rejects_others() {
 }
 
 mod alloc;
+mod config;
+mod exit_nodes;
 mod gateway_child;
 mod reconcile;
