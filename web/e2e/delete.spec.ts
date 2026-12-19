@@ -161,8 +161,10 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     // 4 vCPU / 8192 MiB) is still running when this spec runs, and the lab
     // host leaves 4 vCPU threads and 1024 MiB beside it (the workflow seeds 8
     // threads and a 9216 MiB limit) — a second default-sized one would find
-    // no room. n1.micro (1 vCPU / 1024 MiB) fits exactly.
-    await page.getByRole('radio', { name: /n1\.micro/ }).click(UI_WAIT);
+    // no room. n1.micro (1 vCPU / 1024 MiB) fits exactly. The shape cards are
+    // React Aria radios with visually hidden inputs, so the click goes on the
+    // card's text (what the form's own tests do), not on the radio role.
+    await page.getByText('n1.micro', { exact: true }).click(UI_WAIT);
 
     await page.getByRole('button', { name: 'Create Virtual Machine' }).click();
     // The generated key pair is the default login; its one-time dialog gates
