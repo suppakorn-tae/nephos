@@ -213,7 +213,7 @@ mod tests {
         );
         assert_eq!(
             set.get("net0").unwrap().as_str(),
-            "vnet=nxsub1,macaddr=02:aa:bb:cc:dd:ee"
+            "virtio,bridge=nxsub1,macaddr=02:aa:bb:cc:dd:ee"
         );
         assert!(!set.contains_key("cpulimit"));
         assert!(!set.contains_key("cpuunits"));

@@ -30,7 +30,7 @@ impl MockFirewall {
                 "name": row.name, "cores": 2, "memory": 4096, "cpu": "x86-64-v3",
                 "hotplug": 1, "tags": format!("{TAG};nephos-uid-{}", row.id),
                 "description": format!("nephos-uid-{}", row.id),
-                "net0": format!("vnet=nxsub1,macaddr={}", row.status.mac_address),
+                "net0": format!("virtio,bridge=nxsub1,macaddr={}", row.status.mac_address),
             }),
             options: json!({"enable": 0, "digest": "options-digest"}),
             groups,
