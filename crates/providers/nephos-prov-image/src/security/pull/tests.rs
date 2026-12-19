@@ -83,6 +83,7 @@ fn pull_config() -> PullConfig {
             vmid_min: nephos_ipam::DEFAULT_VMID_MIN,
             task_timeout: Duration::from_millis(20),
             boot_deadline: Duration::from_millis(250),
+            console_deadline: Duration::from_millis(150),
             agent_deadline: Duration::from_millis(150),
             cloudinit_deadline: Duration::from_millis(150),
             packages_deadline: Duration::from_millis(100),

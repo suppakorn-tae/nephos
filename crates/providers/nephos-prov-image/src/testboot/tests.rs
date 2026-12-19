@@ -82,6 +82,10 @@ struct Plan {
     /// Reading the power status fails: the client says nothing useful.
     status_reads_fail: bool,
     console: Console,
+    /// The console ticket is refused for this many probes before it works:
+    /// scripts the slow-emulation race where the serial console is not up the
+    /// instant the VM reports running.
+    console_false_times: usize,
     /// The qemu-guest-agent answers pings.
     agent_up: bool,
     /// `cloud-init status` reports `status: done`.
@@ -108,6 +112,7 @@ impl Default for Plan {
             never_runs: false,
             status_reads_fail: false,
             console: Console::Works,
+            console_false_times: 0,
             agent_up: true,
             cloud_init_done: true,
             packages_out: Some("linux 6.8.0-45\ncloud-init 24.4-0ubuntu1\n"),
@@ -129,6 +134,7 @@ struct Observed {
     start_refusal: Option<(u16, String)>,
     deleted: bool,
     boot_polls: usize,
+    console_polls: usize,
     last_command: Vec<String>,
 }
 /// A fake [`VmOps`] the tests script, recording every call.
@@ -354,6 +360,16 @@ impl VmOps for Fake {
 
     async fn console_ok(&self, vmid: u32) -> Result<bool, PveError> {
         self.record(format!("console {vmid}"));
+        let polls = {
+            let mut o = self.observed.lock().expect("no poisoning");
+            o.console_polls += 1;
+            o.console_polls
+        };
+        // Script the slow-emulation race: the ticket is refused for the first
+        // `console_false_times` probes, then follows the plan.
+        if polls <= self.plan.console_false_times {
+            return Ok(false);
+        }
         match self.plan.console {
             Console::Works => Ok(true),
             Console::Dead => Ok(false),
@@ -370,6 +386,7 @@ pub(crate) fn fast_config() -> TestBootConfig {
         vmid_min: i32::try_from(VMID_FLOOR).expect("the floor fits the allocation range"),
         task_timeout: Duration::from_millis(20),
         boot_deadline: Duration::from_millis(250),
+        console_deadline: Duration::from_millis(150),
         agent_deadline: Duration::from_millis(150),
         cloudinit_deadline: Duration::from_millis(150),
         packages_deadline: Duration::from_millis(100),
@@ -561,6 +578,25 @@ async fn the_boot_deadline_decides_and_a_dead_console_fails_the_build() {
     assert!(
         !outcome.signals.agent,
         "the agent is not asked of a dead console"
+    );
+    assert_cleaned_up(&fake);
+}
+
+#[tokio::test]
+async fn a_console_that_comes_up_late_still_earns_a_label() {
+    // The lab race: the VM is running, but the serial console is not up for
+    // the first probes. The deadline loop keeps probing, so the build earns
+    // its label instead of failing on a single missed probe.
+    let plan = Plan {
+        console_false_times: 2,
+        ..Default::default()
+    };
+    let (outcome, fake) = run_scripted(plan).await;
+    assert_eq!(outcome.label, TestResult::Full);
+    assert!(outcome.signals.console, "the console answered in time");
+    assert!(
+        fake.observed().console_polls >= 3,
+        "the console was probed again after the first misses"
     );
     assert_cleaned_up(&fake);
 }

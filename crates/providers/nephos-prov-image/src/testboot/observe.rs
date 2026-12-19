@@ -45,9 +45,19 @@ impl TestBoot<'_> {
             }
             tokio::time::sleep(config.status_poll).await;
         }
-        // Console: does the console path answer at all (VM-09). A refused
-        // read (guard) surfaces as an error, not as a missing console.
-        signals.console = ops.console_ok(req.vmid).await?;
+        // Console: does the console path answer at all (VM-09). Under slow
+        // emulation the serial console is not up the instant the VM reports
+        // running, so give it until the deadline before calling it missing;
+        // a single probe there fails good images. A refused read (guard)
+        // surfaces as an error, not as a missing console.
+        let console_by = Instant::now() + config.console_deadline;
+        loop {
+            signals.console = ops.console_ok(req.vmid).await?;
+            if signals.console || Instant::now() >= console_by {
+                break;
+            }
+            tokio::time::sleep(config.status_poll).await;
+        }
         if !signals.console {
             return Ok((signals, None));
         }

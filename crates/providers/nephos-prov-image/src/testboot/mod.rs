@@ -136,6 +136,10 @@ pub struct TestBootConfig {
     pub task_timeout: Duration,
     /// How long to wait for the power status to read `running`.
     pub boot_deadline: Duration,
+    /// How long to wait for the console path to answer before calling the
+    /// console missing. Under slow emulation the serial console is not up the
+    /// instant the VM reports running, so the check is retried until then.
+    pub console_deadline: Duration,
     /// How long to wait for the guest agent to answer a ping.
     pub agent_deadline: Duration,
     /// How long to wait for `cloud-init status` to report `done`.
@@ -154,6 +158,7 @@ impl Default for TestBootConfig {
             vmid_min: nephos_ipam::DEFAULT_VMID_MIN,
             task_timeout: Duration::from_secs(60),
             boot_deadline: Duration::from_secs(60),
+            console_deadline: Duration::from_secs(60),
             agent_deadline: Duration::from_secs(60),
             cloudinit_deadline: Duration::from_secs(90),
             packages_deadline: Duration::from_secs(30),
