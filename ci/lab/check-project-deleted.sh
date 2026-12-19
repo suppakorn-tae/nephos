@@ -336,9 +336,12 @@ LOGIN_USER=$(printf '%s' "$FAMILIES" | jq -r --arg r "$RELEASE_ID" '.[] | select
 LOGIN_USER="${LOGIN_USER:-debian}"
 CLASS_ID=$(api GET /api/storage-classes | jq -r 'sort_by(.is_default) | reverse | .[0].id // empty')
 [ -n "$CLASS_ID" ] || fail "there is no storage class"
-SHAPE_JSON=$(api GET /api/shapes | jq -c '[.[].shapes[]] | (map(select(.is_default))[0] // .[0]) | {vcpu, memory_mib}')
-VCPU=$(printf '%s' "$SHAPE_JSON" | jq -r '.vcpu // 1')
-MEMORY_MIB=$(printf '%s' "$SHAPE_JSON" | jq -r '.memory_mib // 2048')
+# The smallest shape that boots: the Playwright flow's default-sized Virtual
+# Machine (4 vCPU / 8192 MiB) is still running when this script runs (the spec
+# has no teardown) and the lab host is seeded for exactly one of those, so a
+# second default-sized one finds no vCPU or memory room (run 50500649260).
+VCPU=1
+MEMORY_MIB=512
 
 # A throw-away key pair: the VM needs a login key; nobody logs in.
 ssh-keygen -q -t ed25519 -N '' -C 'lab-delete-check' -f "$WORK/key" >/dev/null
