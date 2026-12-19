@@ -247,8 +247,11 @@ pve_leftovers() {
 # db_leftovers <project id> <facts> — one line per row that should be gone.
 db_leftovers() {
   local p=$1 facts=$2 resources builds vmids
-  resources=$(jq -r '.resources | map("'" + . + "'") | join(",")' "$facts")
-  builds=$(jq -r '.builds | map("'" + . + "'") | join(",")' "$facts")
+  # The quote character goes in through --arg: a literal ' inside the single-
+  # quoted jq program below would end the bash string and mangle the program
+  # (run 50502575027: the IN list came out as "+ . + , + . +").
+  resources=$(jq -r --arg q "'" '(.resources // []) | map($q + . + $q) | join(",")' "$facts")
+  builds=$(jq -r --arg q "'" '(.builds // []) | map($q + . + $q) | join(",")' "$facts")
   vmids=$(jq -r '.vmids | join(",")' "$facts")
   q() { # q <label> <count sql>
     local n
