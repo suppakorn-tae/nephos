@@ -14,8 +14,7 @@
 // bootstrap administrator's one-time password. Plain `pnpm e2e` against the
 // Postgres-only stack skips it.
 
-import type { Page, Route } from '@playwright/test';
-import { test, expect, checkA11y } from './fixtures';
+import { test, expect, checkA11y, routeApiToStack } from './fixtures';
 
 const ADMIN_USER = process.env.NEPHOS_E2E_ADMIN_USER ?? 'admin';
 const ADMIN_PASSWORD = process.env.NEPHOS_E2E_ADMIN_PASSWORD;
@@ -36,47 +35,6 @@ const SUBNET_WAIT_MS = 2 * 60_000;
 // The lab API is slow (project creation queues engine jobs, lists wait on the
 // shared Postgres and PVE), so UI assertions get far more than the 5 s default.
 const UI_WAIT = { timeout: 60_000 };
-const API_URL = process.env.NEPHOS_E2E_API_URL ?? 'http://localhost:8080';
-
-/**
- * The dashboard's browser code calls `/api/...` on its own origin and expects a
- * reverse proxy in front of it (production); `next start` has no rewrite, and
- * the Create Project dialog even calls the API origin directly. The lab runs
- * the dashboard (:3000) and the API (:8080) side by side with no proxy, so this
- * stands in for it: every `/api/` request is answered by the API. The live
- * event stream cannot pass through `route.fetch` (it buffers), so it answers
- * 404 and the page falls back to the reload this test does.
- */
-async function routeApiToStack(page: Page): Promise<void> {
-  const handle = async (route: Route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    const origin = request.headers()['origin'];
-    const cors: Record<string, string> = origin
-      ? {
-          'access-control-allow-origin': origin,
-          'access-control-allow-credentials': 'true',
-          'access-control-allow-headers': request.headers()['access-control-request-headers'] ?? '*',
-          'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-        }
-      : {};
-    if (url.pathname === '/api/events') {
-      await route.fulfill({ status: 404, headers: cors });
-      return;
-    }
-    if (request.method() === 'OPTIONS') {
-      await route.fulfill({ status: 204, headers: cors });
-      return;
-    }
-    const response = await route.fetch({ url: `${API_URL}${url.pathname}${url.search}` });
-    await route.fulfill({ response, headers: { ...response.headers(), ...cors } });
-  };
-  await page.route(
-    (url) =>
-      url.pathname.startsWith('/api/') && [new URL(API_URL).port, new URL(process.env.NEPHOS_E2E_URL ?? 'http://localhost:3000').port].includes(url.port),
-    handle,
-  );
-}
 
 test.describe.configure({ retries: 0 });
 
