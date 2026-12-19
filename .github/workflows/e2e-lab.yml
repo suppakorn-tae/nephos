@@ -440,7 +440,7 @@ jobs:
         run: |
           NEPHOS_E2E_URL=http://localhost:3000 \
           NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
-          pnpm e2e -- --workers=1
+          pnpm e2e --workers=1
 
       # #796: deleting a project leaves nothing behind. Makes its own project
       # with a Virtual Machine (independent of the Playwright flow's project),
