@@ -35,6 +35,7 @@ const ADMISSION_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct UploadQuery {
     name: String,
     format: String,
+    login_user: Option<String>,
 }
 
 struct UploadBody;
@@ -57,6 +58,7 @@ impl utoipa::PartialSchema for UploadBody {
         ("project_id" = Uuid, Path, description = "Project ID"),
         ("name" = String, Query, description = "Project-unique name (lower-case letters, digits and dashes)"),
         ("format" = String, Query, description = "Image format: qcow2, raw, img or ova"),
+        ("login_user" = Option<String>, Query, description = "Default login user for this image (custom images ask for one on upload)"),
     ),
     request_body(content = inline(UploadBody), content_type = "application/octet-stream", description = "Image bytes, up to 32 GiB subject to the deployment's upload budget"),
     responses(
@@ -127,7 +129,11 @@ pub async fn upload_project_image(
             &caller,
             project,
             &query.name,
-            Submission::Upload { upload, budget },
+            Submission::Upload {
+                upload,
+                budget,
+                login_user: query.login_user,
+            },
         ),
     )
     .await

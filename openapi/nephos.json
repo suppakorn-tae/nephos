@@ -9628,6 +9628,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "login_user",
+            "in": "query",
+            "description": "Default login user for this image (custom images ask for one on upload)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {

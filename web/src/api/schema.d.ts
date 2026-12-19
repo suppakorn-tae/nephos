@@ -12545,6 +12545,8 @@ export interface operations {
                 name: string;
                 /** @description Image format: qcow2, raw, img or ova */
                 format: string;
+                /** @description Default login user for this image (custom images ask for one on upload) */
+                login_user?: string;
             };
             header?: never;
             path: {

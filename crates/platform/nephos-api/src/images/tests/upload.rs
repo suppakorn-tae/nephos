@@ -377,3 +377,58 @@ fn staged_descriptors(directory: &std::path::Path) -> usize {
         .filter(|target| target.parent() == Some(directory.as_path()))
         .count()
 }
+
+#[tokio::test]
+async fn upload_login_user_is_stored_on_the_release_and_surfaced_by_families() {
+    let Some(server) = upload_server(Some(4096)).await else {
+        return;
+    };
+    let (owner, token) = signed_in(&server, "image-owner", false).await;
+    let project =
+        nephos_store::projects::create_project(server.pool(), "images", None, owner.id, None)
+            .await
+            .unwrap();
+    let upload = |name: &str, extra_query: &str| {
+        upload_request(
+            &format!(
+                "/api/projects/{}/images/upload?name={name}&format=raw{extra_query}",
+                project.id
+            ),
+            &token,
+            Body::from(raw_disk(1024)),
+        )
+    };
+    let response = server
+        .send(upload("custom-image", "&login_user=debian"))
+        .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text);
+    let release: Uuid = response.json()["id"].as_str().unwrap().parse().unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("select login_user from image_releases where id = $1")
+            .bind(release)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("debian"));
+    // The family view reads the same column Create VM prefills the login user from.
+    let row: nephos_prov_image::sources::ImageRelease =
+        sqlx::query_as("select * from image_releases where id = $1")
+            .bind(release)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    let family = crate::images::FamilyView::from((row, false));
+    assert_eq!(family.login_user.as_deref(), Some("debian"));
+
+    // An upload without the parameter stays valid and stores no login user.
+    let plain = server.send(upload("plain-image", "")).await;
+    assert_eq!(plain.status, StatusCode::ACCEPTED, "{}", plain.text);
+    let plain_release: Uuid = plain.json()["id"].as_str().unwrap().parse().unwrap();
+    let plain_stored: Option<String> =
+        sqlx::query_scalar("select login_user from image_releases where id = $1")
+            .bind(plain_release)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert_eq!(plain_stored, None);
+}
