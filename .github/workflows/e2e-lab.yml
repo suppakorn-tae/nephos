@@ -423,6 +423,19 @@ jobs:
             exit 1
           fi
 
+      # The lab host is seeded for exactly one default-sized Virtual Machine
+      # (4 vCPU threads), but everything from here on creates more: the
+      # Playwright flow's create-vm machine (default shape) and its delete-flow
+      # machine (smallest shape), then the delete-check script's machine. The
+      # host gets room for the extra vCPUs before any of them are placed; the
+      # nested PVE runs guests under TCG, which tolerates vCPU overcommit. The
+      # memory budget is untouched: 512-1024 MiB guests on top of the running
+      # 8192 still fit the seeded 9216 MiB limit.
+      - name: Size the lab host for the test Virtual Machines
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -d nephos -X -v ON_ERROR_STOP=1 \
+            -c "update hosts set cpu_threads = 8"
+
       # #792: the whole suite runs here; e2e/create-vm.spec.ts is the lab-only
       # flow (sign in, create a project and a Virtual Machine, wait for Running)
       # and runs only because the bootstrap administrator's one-time password
@@ -450,17 +463,6 @@ jobs:
       # It runs even when the Playwright step failed (the stack is still up), so
       # its result is not hidden by an unrelated create-VM failure; it is skipped
       # only when Playwright never ran.
-      # The Playwright flow leaves its default-sized Virtual Machine running and
-      # the lab host is seeded for exactly one of those (4 vCPU threads). This
-      # flow creates a second, minimal one (1 vCPU / 512 MiB / 8 GiB), so the
-      # host gets room for one more vCPU. The nested PVE runs guests under TCG,
-      # which tolerates vCPU overcommit; 512 MiB on top of the running 8192
-      # still fits the seeded 9216 MiB memory limit.
-      - name: Size the lab host for the second test Virtual Machine
-        run: |
-          PGPASSWORD=postgres psql -h localhost -U postgres -d nephos -X -v ON_ERROR_STOP=1 \
-            -c "update hosts set cpu_threads = 8"
-
       - name: Deleting a project leaves nothing
         if: ${{ !cancelled() && (steps.playwright.conclusion == 'success' || steps.playwright.conclusion == 'failure') }}
         timeout-minutes: 45
