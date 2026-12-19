@@ -153,7 +153,11 @@ pub(super) async fn authorize_submission(
 
 pub(super) enum Submission {
     Url(Source),
-    Upload { upload: StagedUpload, budget: i64 },
+    Upload {
+        upload: StagedUpload,
+        budget: i64,
+        login_user: Option<String>,
+    },
 }
 
 pub(super) async fn submit(
@@ -163,20 +167,28 @@ pub(super) async fn submit(
     name: &str,
     submission: Submission,
 ) -> Result<ProjectImage, Error> {
-    let (url, format, checksum) = match &submission {
+    // The first match borrows the submission for the build columns; the login
+    // user travels with the release insert below (URL imports have none).
+    let (url, format, checksum, login_user) = match &submission {
         Submission::Url(source) => (
             Some(source.url().to_owned()),
             None,
             source.stored_checksum(),
+            None,
         ),
-        Submission::Upload { upload, .. } => {
-            (None, Some(upload.format()), upload.stored_checksum())
-        }
+        Submission::Upload {
+            upload, login_user, ..
+        } => (
+            None,
+            Some(upload.format()),
+            upload.stored_checksum(),
+            login_user.clone(),
+        ),
     };
     let mut tx = pool.begin().await?;
     let (reason, oid, size) = match submission {
         Submission::Url(_) => ("manual", None, None),
-        Submission::Upload { upload, budget } => {
+        Submission::Upload { upload, budget, .. } => {
             project_member(&mut *tx, caller, project)
                 .await?
                 .require_write()?;
@@ -191,12 +203,13 @@ pub(super) async fn submit(
     nephos_store::projects::lock_for_resource_write(&mut tx, project).await?;
     require_current_write(&mut tx, caller, project).await?;
     let created: Option<Uuid> = sqlx::query_scalar(
-        "insert into image_releases (project_id, distro, release, display_name, offered)
-         values ($1, 'custom', $2, $2, true)
+        "insert into image_releases (project_id, distro, release, display_name, offered, login_user)
+         values ($1, 'custom', $2, $2, true, $3)
          on conflict (source_id, project_id, release) do nothing returning id",
     )
     .bind(project)
     .bind(name)
+    .bind(login_user)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = created {
