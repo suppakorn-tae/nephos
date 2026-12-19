@@ -34,8 +34,11 @@ pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
             input.vnet_id
         );
     }
+    // PVE 9's netN schema has no `vnet` key: each VNet's bridge is named
+    // after the vnet id, so the NIC attaches to `bridge=<vnet_id>` with the
+    // model as the positional key (same shape as pve-client's create).
     format!(
-        "vnet={},macaddr={}",
+        "virtio,bridge={},macaddr={}",
         input.vnet_id, input.status.mac_address
     )
 }
