@@ -428,6 +428,11 @@ jobs:
       # and runs only because the bootstrap administrator's one-time password
       # (extracted when the API started) is passed in. It waits up to 20 min for
       # Running under TCG, so the step gets its own budget.
+      # One worker: two files creating a project at the same time contend on the
+      # nested PVE's SDN serialisation, and the losing dialog sat pending past
+      # any reasonable wait (runs 50496760744, 50498685776) while both projects
+      # did land. Serial also matches how the delete flow is written (its steps
+      # assume the project it just created).
       - name: Playwright + axe
         id: playwright
         working-directory: web
@@ -435,7 +440,7 @@ jobs:
         run: |
           NEPHOS_E2E_URL=http://localhost:3000 \
           NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
-          pnpm e2e
+          pnpm e2e -- --workers=1
 
       # #796: deleting a project leaves nothing behind. Makes its own project
       # with a Virtual Machine (independent of the Playwright flow's project),
