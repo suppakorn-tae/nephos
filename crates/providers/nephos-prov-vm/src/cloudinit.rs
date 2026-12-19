@@ -2,7 +2,7 @@
 //! pure function of the spec, so a retry computes the same values (ARC-03).
 //!
 //! The address itself is not part of cloud-init: the gateway's dnsmasq serves
-//! DHCP with a reservation for the VM's MAC (AD-06), so `ipconfig0=dhcp` and
+//! DHCP with a reservation for the VM's MAC (AD-06), so `ipconfig0=ip=dhcp` and
 //! `nameserver` points at the gateway, which also answers DNS for
 //! `<name>.<vpc>.internal` (ARC-09).
 
@@ -148,13 +148,14 @@ pub fn cloud_init(input: &CloudInitInput) -> (BTreeMap<String, String>, Vec<Stri
         }
         None => delete.push("cipassword".into()),
     }
-    // The gateway reserves this MAC's address (AD-06); the guest must ask
-    // for DHCP, never a static address.
-    set.insert("ipconfig0".into(), "dhcp".into());
+    // The gateway reserves this MAC's address (AD-06); the guest must ask for
+    // DHCP. Proxmox's ipconfigN wants `ip=dhcp`, not a bare `dhcp` (#1039).
+    set.insert("ipconfig0".into(), "ip=dhcp".into());
     if let Some(ns) = input.nameserver {
         set.insert("nameserver".into(), ns.to_string());
     }
-    set.insert("hostname".into(), input.hostname.clone());
+    // No `hostname` key: Proxmox's QEMU cloud-init schema rejects it (#1039);
+    // the guest keeps the image's hostname (user-data generation is a follow-up).
     if let Some(domain) = &input.search_domain {
         set.insert("searchdomain".into(), domain.clone());
     }
@@ -214,10 +215,9 @@ fn matches_config((set, delete): &(BTreeMap<String, String>, Vec<String>), vm: &
         && delete.iter().all(|key| !vm.config.contains_key(key))
 }
 
-/// The restore uses the new QEMU name as the cloud-init hostname.
+/// The cloud-init update for a VM restored from a snapshot.
 pub(crate) fn restore_cloud_init_update(input: &CloudInitInput, vm: &Vm) -> Option<VmConfigUpdate> {
     let (mut set, mut delete) = cloud_init(input);
-    set.remove("hostname");
     set.insert("ipconfig0".into(), "ip=dhcp".into());
     if input.ssh_keys.is_empty() {
         delete.push("sshkeys".into());
@@ -258,13 +258,31 @@ mod tests {
             set.get("sshkeys").unwrap().as_str(),
             "ssh-ed25519%20AAAA%20test%40nephos%0Assh-rsa%20BBBB%20other%40nephos"
         );
-        assert_eq!(set.get("ipconfig0").unwrap(), "dhcp");
+        assert_eq!(set.get("ipconfig0").unwrap(), "ip=dhcp");
         assert_eq!(set.get("nameserver").unwrap(), "172.16.5.2");
-        assert_eq!(set.get("hostname").unwrap(), "web-1");
         assert_eq!(set.get("searchdomain").unwrap(), "vpc-1.internal");
         assert_eq!(set.get("ciupgrade").unwrap(), "1");
         assert_eq!(set.get("serial0").unwrap(), "socket");
         assert_eq!(delete, vec!["cipassword".to_owned()]);
+    }
+
+    #[test]
+    fn emitted_keys_are_exactly_the_proxmox_schema_set() {
+        // Golden: pin the emitted key set so a stray `hostname` cannot slip back (#1039).
+        let (set, _) = cloud_init(&input());
+        let keys: Vec<&str> = set.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "ciupgrade",
+                "ciuser",
+                "ipconfig0",
+                "nameserver",
+                "searchdomain",
+                "serial0",
+                "sshkeys",
+            ]
+        );
     }
 
     #[test]
