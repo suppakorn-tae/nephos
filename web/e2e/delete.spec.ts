@@ -14,7 +14,7 @@
 // Postgres-only stack skips it.
 
 import type { Page } from '@playwright/test';
-import { test, expect, checkA11y } from './fixtures';
+import { test, expect, checkA11y, routeApiToStack } from './fixtures';
 
 const ADMIN_USER = process.env.NEPHOS_E2E_ADMIN_USER ?? 'admin';
 const ADMIN_PASSWORD = process.env.NEPHOS_E2E_ADMIN_PASSWORD;
@@ -26,9 +26,8 @@ const VM_DELETE_WAIT_MS = 15 * 60_000;
 const PROJECT_DELETE_WAIT_MS = 15 * 60_000;
 const TEST_TIMEOUT_MS = 60 * 60_000;
 const POLL_INTERVAL_MS = 10_000;
-// The lab runs the e2e files in parallel workers; two projects being created
-// at once contend on the nested Proxmox's SDN serialisation, so a project's
-// create response can take well over Playwright's 5 s default to come back.
+// The lab API is slow (project creation queues engine jobs, lists wait on the
+// shared Postgres and PVE), so UI assertions get far more than the 5 s default.
 const UI_WAIT = { timeout: 60_000 };
 
 // Resource kinds a fresh project can hold (the VM, its default network and the
@@ -92,6 +91,7 @@ async function pollUntil(
 
 test('delete a Virtual Machine and its project, and nothing is left', async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+  await routeApiToStack(page);
   const projectName = `e2e-del-${Date.now().toString(36)}`;
   let projectId = '';
   let vmId = '';
