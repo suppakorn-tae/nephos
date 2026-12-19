@@ -342,11 +342,15 @@ MEMORY_MIB=$(printf '%s' "$SHAPE_JSON" | jq -r '.memory_mib // 2048')
 
 # A throw-away key pair: the VM needs a login key; nobody logs in.
 ssh-keygen -q -t ed25519 -N '' -C 'lab-delete-check' -f "$WORK/key" >/dev/null
+# An 8 GiB disk, not the form default of 20: the lab's seeded fixtures storage
+# is 32 GiB and the Playwright create-VM flow's VM already took 20 of it, so a
+# second default-sized VM would find "no host has room". The size is irrelevant
+# here — the check is that deleting the project leaves nothing behind.
 BODY=$(jq -n --arg build "$BUILD_ID" --arg subnet "$SUBNET_ID" --arg class "$CLASS_ID" \
   --arg power "$VM_POWER" --arg login "$LOGIN_USER" --argjson vcpu "$VCPU" --argjson mem "$MEMORY_MIB" \
   --rawfile key "$WORK/key.pub" \
   '{name: "del-vm", spec: {image_build_id: $build, subnet_id: $subnet,
-    boot_storage_class_id: $class, login_user: $login, vcpu: $vcpu, memory_mib: $mem, boot_disk_gib: 20,
+    boot_storage_class_id: $class, login_user: $login, vcpu: $vcpu, memory_mib: $mem, boot_disk_gib: 8,
     desired_power: $power, ssh_public_keys: [$key | rtrimstr("\n")]}}')
 log "creating a Virtual Machine in $PROJECT_ID (power $VM_POWER)"
 VM_ID=$(api POST "/api/projects/$PROJECT_ID/vm" "$BODY" | jq -r '.resource_id // empty') ||
