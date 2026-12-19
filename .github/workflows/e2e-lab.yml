@@ -62,7 +62,9 @@ jobs:
     runs-on: ubuntu-latest
     # #974 adds an image download, a real test-boot of a 331 MB guest under TCG,
     # and a catalog copy on top of the #973 job, so the budget grew with it.
-    timeout-minutes: 60
+    # #796 adds a second Virtual Machine (create, up, delete) after the
+    # Playwright flow, each waiting minutes under TCG, so the budget grew again.
+    timeout-minutes: 100
     env:
       CARGO_TERM_COLOR: always
     services:
@@ -426,12 +428,37 @@ jobs:
       # (extracted when the API started) is passed in. It waits up to 20 min for
       # Running under TCG, so the step gets its own budget.
       - name: Playwright + axe
+        id: playwright
         working-directory: web
         timeout-minutes: 30
         run: |
           NEPHOS_E2E_URL=http://localhost:3000 \
           NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
           pnpm e2e
+
+      # #796: deleting a project leaves nothing behind. Makes its own project
+      # with a Virtual Machine (independent of the Playwright flow's project),
+      # deletes it through the API and asserts that no database row and no
+      # Proxmox object (guest, pool member, SDN zone/VNet/subnet, firewall
+      # group or IP set, volume) is left, printing the list of leftovers.
+      # It runs even when the Playwright step failed (the stack is still up), so
+      # its result is not hidden by an unrelated create-VM failure; it is skipped
+      # only when Playwright never ran.
+      # The Playwright flow leaves its default-sized Virtual Machine running and
+      # the lab host is seeded for exactly one of those (4 vCPU threads). This
+      # flow creates a second, minimal one (1 vCPU / 512 MiB / 8 GiB), so the
+      # host gets room for one more vCPU. The nested PVE runs guests under TCG,
+      # which tolerates vCPU overcommit; 512 MiB on top of the running 8192
+      # still fits the seeded 9216 MiB memory limit.
+      - name: Size the lab host for the second test Virtual Machine
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -d nephos -X -v ON_ERROR_STOP=1 \
+            -c "update hosts set cpu_threads = 8"
+
+      - name: Deleting a project leaves nothing
+        if: ${{ !cancelled() && (steps.playwright.conclusion == 'success' || steps.playwright.conclusion == 'failure') }}
+        timeout-minutes: 45
+        run: ci/lab/check-project-deleted.sh
 
       # #974: the import worker's failures surface only as the engine's
       # top-level "run one reconcile job" warning (the cause chain is not
@@ -455,6 +482,8 @@ jobs:
           $PSQL -c 'select id, resource_kind, resource_name, action, status, image_build_id, error_message, created_at, finished_at from operations order by created_at desc limit 30' > ~/pve-nested/diag/db-operations.txt 2>&1 || true
           $PSQL -c 'select * from hosts' > ~/pve-nested/diag/db-hosts.txt 2>&1 || true
           $PSQL -c 'select * from resources order by created_at' > ~/pve-nested/diag/db-resources.txt 2>&1 || true
+          $PSQL -c 'select id, name, deleting_at from projects' > ~/pve-nested/diag/db-projects.txt 2>&1 || true
+          pve_ssh 'pvesh get /cluster/resources --type vm; pvesh get /cluster/sdn/vnets; pvesh get /cluster/sdn/zones' > ~/pve-nested/diag/pve-guests-sdn.txt 2>&1 || true
           $PSQL -c 'select * from host_storages' > ~/pve-nested/diag/db-host-storages.txt 2>&1 || true
           # The eligible_node join (minus the live online-node filter) the import
           # runs for the configured storage, so a missing/mismatched seed row shows.
