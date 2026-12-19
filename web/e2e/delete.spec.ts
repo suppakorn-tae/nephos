@@ -170,7 +170,24 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     // The generated key pair is the default login; its one-time dialog gates
     // the move to the new machine's page.
     await page.getByRole('button', { name: 'I saved the key' }).click();
-    await page.waitForURL(/\/compute\/virtual-machines\/[^/]+$/);
+    // The form lives at /compute/virtual-machines/new, and the machine page's
+    // URL shape also matches that path, so the wait must exclude it: taking
+    // the id and name off the form page captured "new" and "Create Virtual
+    // Machine" (run 50522426620: the confirm dialog is named after the real
+    // machine, so the stale values never matched).
+    await page.waitForURL(
+      (url) => {
+        const path = url.pathname;
+        return (
+          /\/compute\/virtual-machines\/[^/]+$/.test(path) && path !== '/compute/virtual-machines/new'
+        );
+      },
+      UI_WAIT,
+    );
+    // The URL changes before the machine loads; the Delete button is the
+    // first thing that only exists once it has, and the heading then holds
+    // the machine's name.
+    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeVisible(UI_WAIT);
     vmId = new URL(page.url()).pathname.split('/').pop() ?? '';
     vmName = (await page.getByRole('heading', { level: 1 }).innerText()).trim();
     expect(vmId).not.toBe('');
