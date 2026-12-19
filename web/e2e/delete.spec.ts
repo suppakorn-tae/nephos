@@ -131,9 +131,9 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
 
   await test.step('create a Virtual Machine from the offered image', async () => {
     await page.goto('/compute/virtual-machines/new');
-    await expect(page.getByRole('heading', { name: 'Create Virtual Machine' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Create Virtual Machine' })).toBeVisible(UI_WAIT);
     const image = page.getByRole('region', { name: 'Image' });
-    await expect(image.getByRole('radio', { checked: true })).toBeVisible();
+    await expect(image.getByRole('radio', { checked: true })).toBeVisible(UI_WAIT);
 
     await page.getByRole('button', { name: 'Create Virtual Machine' }).click();
     // The generated key pair is the default login; its one-time dialog gates
