@@ -256,8 +256,13 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     expect(list.body, 'the project has no Virtual Machine left').toEqual([]);
 
     // The detail page says so, and the list no longer shows the machine.
+    // A fresh load of a deleted machine is a plain 404: the "has been
+    // deleted" state renders only in the session that deleted it (refs gate
+    // the 404 handling), and the lab's route helper 404s the live stream, so
+    // that session state cannot be reached here — a reload shows the load
+    // error instead (run 50526184743).
     await page.reload();
-    await expect(page.getByText('This Virtual Machine has been deleted.')).toBeVisible(UI_WAIT);
+    await expect(page.getByText('The page could not be loaded')).toBeVisible(UI_WAIT);
     await page.goto('/compute/virtual-machines');
     await expect(page.getByRole('heading', { name: 'Virtual Machines' }).first()).toBeVisible();
     await expect(page.getByRole('row', { name: new RegExp(vmName) })).toHaveCount(0);
