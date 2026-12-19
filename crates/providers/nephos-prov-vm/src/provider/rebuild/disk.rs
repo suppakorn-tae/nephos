@@ -164,7 +164,7 @@ impl VmProvider {
     }
 
     /// `cloud-init`: apply the VM's current cloud-init settings (user, keys,
-    /// hostname, network; never the vendor data reference), then write the
+    /// network; never the vendor data reference), then write the
     /// cloud-init drive again, so the fresh OS runs first boot. The MACs and
     /// addresses come from the same rows, so they do not change.
     pub(super) async fn rebuild_cloud_init(
