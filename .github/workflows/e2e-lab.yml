@@ -330,7 +330,7 @@ jobs:
             echo "::error::could not create the lab project"; exit 1
           fi
           echo "LAB_PROJECT_ID=$PROJECT" >> "$GITHUB_ENV"
-          UPLOADED=$(curl -s -X POST "$API/api/projects/$PROJECT/images/upload?name=lab-debian12&format=qcow2" \
+          UPLOADED=$(curl -s -X POST "$API/api/projects/$PROJECT/images/upload?name=lab-debian12&format=qcow2&login_user=debian" \
             -H "Cookie: __Host-nephos=$SESSION" -H 'Content-Type: application/octet-stream' \
             --data-binary @"$IMAGE" || true)
           echo "upload response: $UPLOADED"
