@@ -302,7 +302,7 @@ async fn failed_power_op_on_a_ready_vm_keeps_its_address_and_vmid() {
             "name": "web-1", "cores": 2, "memory": 4096, "cpu": "x86-64-v3",
             "hotplug": 1, "tags": format!("{TAG};nephos-uid-{id}"),
             "description": format!("nephos-uid-{id}"),
-            "net0": format!("virtio,bridge=nxsub1,macaddr={mac}"),
+            "net0": format!("virtio={mac},bridge=nxsub1"),
         }),
     );
     f.on(

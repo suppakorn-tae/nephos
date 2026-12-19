@@ -17,6 +17,9 @@ pub(crate) struct FakePveInner {
     hold_shutdown: bool,
     volume_storage: Option<MockVolumeStorage>,
     firewall: Option<super::firewall::MockFirewall>,
+    /// The last `net0` written through a config PUT, so the config GET can
+    /// echo back PVE's normalised readback instead of the raw string.
+    net0: Option<String>,
 }
 
 #[derive(Clone)]
@@ -113,6 +116,18 @@ impl FakePve {
         {
             return response;
         }
+        // Model Proxmox: a config write is remembered, so the later config
+        // GET can answer with it. Only `net0` is tracked: the tests assert
+        // the NIC's normalised readback (see `normalise_net0`).
+        if method == Method::PUT && path.ends_with("/config") {
+            let form = axum::extract::Query::<HashMap<String, String>>::try_from_uri(
+                &format!("/?{body}").parse().unwrap(),
+            )
+            .unwrap();
+            if let Some(net0) = form.0.get("net0") {
+                guard.net0 = Some(net0.clone());
+            }
+        }
         // Model Proxmox: a power POST flips what `status/current` reports.
         if method == Method::POST
             && let Some(base) = path
@@ -192,13 +207,25 @@ impl FakePve {
         {
             config.insert(format!("unused{slot}"), disk);
         }
+        let written_net0 = guard.net0.clone();
         match guard.routes.get_mut(&key) {
             Some(answers) => {
-                let (status, body) = if answers.len() > 1 {
+                let (status, mut body) = if answers.len() > 1 {
                     answers.pop_front().unwrap()
                 } else {
                     answers.front().cloned().unwrap()
                 };
+                // Model Proxmox VE 9: every netN update is normalised
+                // through `parse_net` + `print_net`, so a written net0
+                // reads back in the canonical combined form, never the raw
+                // string that was written (#1037).
+                if method == Method::GET
+                    && path.ends_with("/config")
+                    && let Some(net0) = &written_net0
+                    && let Some(data) = body.get_mut("data").and_then(Value::as_object_mut)
+                {
+                    data.insert("net0".into(), json!(normalise_net0(net0)));
+                }
                 (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
             }
             None => (
@@ -245,4 +272,45 @@ impl FakePve {
             .cloned()
             .collect()
     }
+}
+
+/// Proxmox VE 9 normalises every netN config update through `parse_net` +
+/// `print_net` (qemu-server `src/PVE/API2/Qemu.pm`): the NIC model is the
+/// positional default key, combined with `macaddr` through its keyAlias,
+/// and the remaining keys print sorted alphabetically. A written
+/// `{model},bridge=<vnet>,macaddr=<mac>` or `{model}=<mac>,bridge=<vnet>`
+/// therefore reads back as the canonical `{model}=<mac>,bridge=<vnet>` —
+/// the same shape the adoption tests assert from real readback (#1037).
+fn normalise_net0(written: &str) -> String {
+    let mut fields = written.split(',');
+    let first = fields.next().unwrap_or_default();
+    // The model key either stands alone (`virtio,...`) or carries the
+    // macaddr as its combined keyAlias value (`virtio=<mac>,...`).
+    let (model, mut macaddr) = match first.split_once('=') {
+        Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
+        None => (first.to_owned(), None),
+    };
+    let mut extras = std::collections::BTreeMap::new();
+    for field in fields {
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        if key == "macaddr" {
+            macaddr = Some(value.to_owned());
+        } else {
+            extras.insert(key, value);
+        }
+    }
+    let mut out = model;
+    if let Some(mac) = macaddr {
+        out.push('=');
+        out.push_str(&mac);
+    }
+    for (key, value) in extras {
+        out.push(',');
+        out.push_str(key);
+        if !value.is_empty() {
+            out.push('=');
+            out.push_str(value);
+        }
+    }
+    out
 }

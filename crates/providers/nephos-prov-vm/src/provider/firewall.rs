@@ -35,11 +35,16 @@ pub(crate) fn nic_config(input: &ConfigureInput, restore: bool) -> String {
         );
     }
     // PVE 9's netN schema has no `vnet` key: each VNet's bridge is named
-    // after the vnet id, so the NIC attaches to `bridge=<vnet_id>` with the
-    // model as the positional key (same shape as pve-client's create).
+    // after the vnet id, so the NIC attaches to `bridge=<vnet_id>`. PVE
+    // normalises every netN update through `parse_net` + `print_net`
+    // (qemu-server src/PVE/API2/Qemu.pm), which prints the model as the
+    // positional default key combined with `macaddr` via its keyAlias:
+    // `virtio=<mac>,bridge=<vnet_id>` (the same shape as the branch above).
+    // Any other spelling never equals the normalised readback, so
+    // `configure_diff` would re-send net0 on every pass (#1037).
     format!(
-        "virtio,bridge={},macaddr={}",
-        input.vnet_id, input.status.mac_address
+        "virtio={},bridge={}",
+        input.status.mac_address, input.vnet_id
     )
 }
 
