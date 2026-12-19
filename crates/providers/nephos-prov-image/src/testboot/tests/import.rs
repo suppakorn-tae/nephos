@@ -1,6 +1,10 @@
 //! Tests console-only boots and exposes the leased-clone fixture.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Form, Json, Router,
@@ -15,6 +19,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     import::{Error as ImportError, ImportWorker},
+    testboot::{VmOps, test_vm_name},
     testutil::{hold_template_vmid, mock_pve},
 };
 
