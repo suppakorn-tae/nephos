@@ -22,6 +22,10 @@ const ADMIN_PASSWORD = process.env.NEPHOS_E2E_ADMIN_PASSWORD;
 // A TCG-emulated clone, start and teardown under nested Proxmox are slow. A
 // retry would repeat the whole flow, so it is off for this file.
 const RUNNING_WAIT_MS = 20 * 60_000;
+// The default subnet's row appears only once the engine has provisioned it
+// (the subnet provider allocates its CIDR after the VPC's SDN zone exists);
+// the create-vm spec measured 36-60 s on the lab.
+const SUBNET_WAIT_MS = 2 * 60_000;
 const VM_DELETE_WAIT_MS = 15 * 60_000;
 const PROJECT_DELETE_WAIT_MS = 15 * 60_000;
 const TEST_TIMEOUT_MS = 60 * 60_000;
@@ -129,11 +133,36 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     projectId = created?.id ?? '';
   });
 
+  await test.step('the default subnet row is visible', async () => {
+    await page.goto('/networking/vpc');
+    await page.getByRole('link', { name: 'default-vpc' }).click(UI_WAIT);
+    // The project's default subnet resource exists from creation, but the
+    // detail table lists the allocated `subnets` row, which the subnet
+    // provider writes only after the VPC's SDN zone exists — tens of seconds
+    // on the lab. The Virtual Machine form needs that subnet: the create POST
+    // was refused 422 about 30 s after the project (run 50507740169). Poll
+    // with reloads, like the create-vm spec does.
+    const row = page.getByRole('row', { name: /default-subnet/ });
+    const deadline = Date.now() + SUBNET_WAIT_MS;
+    while (!(await row.isVisible()) && Date.now() < deadline) {
+      await page.waitForTimeout(POLL_INTERVAL_MS);
+      await page.reload();
+      await page.waitForTimeout(1_000);
+    }
+    await expect(row).toBeVisible({ timeout: 5_000 });
+  });
+
   await test.step('create a Virtual Machine from the offered image', async () => {
     await page.goto('/compute/virtual-machines/new');
     await expect(page.getByRole('heading', { name: 'Create Virtual Machine' })).toBeVisible(UI_WAIT);
     const image = page.getByRole('region', { name: 'Image' });
     await expect(image.getByRole('radio', { checked: true })).toBeVisible(UI_WAIT);
+    // The smallest shape: the create flow's Virtual Machine (default shape,
+    // 4 vCPU / 8192 MiB) is still running when this spec runs, and the lab
+    // host leaves 4 vCPU threads and 1024 MiB beside it (the workflow seeds 8
+    // threads and a 9216 MiB limit) — a second default-sized one would find
+    // no room. n1.micro (1 vCPU / 1024 MiB) fits exactly.
+    await page.getByRole('radio', { name: /n1\.micro/ }).click(UI_WAIT);
 
     await page.getByRole('button', { name: 'Create Virtual Machine' }).click();
     // The generated key pair is the default login; its one-time dialog gates
