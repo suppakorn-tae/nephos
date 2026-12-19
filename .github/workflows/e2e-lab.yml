@@ -109,6 +109,13 @@ jobs:
           key: ${{ steps.disk.outputs.cache-primary-key }}
 
       - name: Boot the nested Proxmox and provision it
+        # The default VM shape (n1.medium: 4 vCPU / 8192 MiB, VM-02) needs a
+        # node that can hold an 8 GiB guest plus PVE's own services, so the
+        # nested PVE boots with more memory than ci/pve/lib.sh's 6144 default.
+        # The lab seeder records the matching host size and an explicit
+        # placement ceiling for this value; keep the two in sync.
+        env:
+          PVE_MEM: 10240
         run: |
           ci/pve/boot.sh
           ci/pve/provision.sh
@@ -323,7 +330,7 @@ jobs:
             echo "::error::could not create the lab project"; exit 1
           fi
           echo "LAB_PROJECT_ID=$PROJECT" >> "$GITHUB_ENV"
-          UPLOADED=$(curl -s -X POST "$API/api/projects/$PROJECT/images/upload?name=lab-debian12&format=qcow2" \
+          UPLOADED=$(curl -s -X POST "$API/api/projects/$PROJECT/images/upload?name=lab-debian12&format=qcow2&login_user=debian" \
             -H "Cookie: __Host-nephos=$SESSION" -H 'Content-Type: application/octet-stream' \
             --data-binary @"$IMAGE" || true)
           echo "upload response: $UPLOADED"
@@ -413,9 +420,18 @@ jobs:
             exit 1
           fi
 
+      # #792: the whole suite runs here; e2e/create-vm.spec.ts is the lab-only
+      # flow (sign in, create a project and a Virtual Machine, wait for Running)
+      # and runs only because the bootstrap administrator's one-time password
+      # (extracted when the API started) is passed in. It waits up to 20 min for
+      # Running under TCG, so the step gets its own budget.
       - name: Playwright + axe
         working-directory: web
-        run: NEPHOS_E2E_URL=http://localhost:3000 pnpm e2e
+        timeout-minutes: 30
+        run: |
+          NEPHOS_E2E_URL=http://localhost:3000 \
+          NEPHOS_E2E_ADMIN_PASSWORD="$NEPHOS_BOOTSTRAP_PASSWORD" \
+          pnpm e2e
 
       # #974: the import worker's failures surface only as the engine's
       # top-level "run one reconcile job" warning (the cause chain is not
@@ -438,6 +454,7 @@ jobs:
           $PSQL -c 'select id, job_type, dedupe_key, resource_id, run_after, attempts, last_error, lease_owner, lease_expires_at, created_at from jobs order by created_at' > ~/pve-nested/diag/db-jobs.txt 2>&1 || true
           $PSQL -c 'select id, resource_kind, resource_name, action, status, image_build_id, error_message, created_at, finished_at from operations order by created_at desc limit 30' > ~/pve-nested/diag/db-operations.txt 2>&1 || true
           $PSQL -c 'select * from hosts' > ~/pve-nested/diag/db-hosts.txt 2>&1 || true
+          $PSQL -c 'select * from resources order by created_at' > ~/pve-nested/diag/db-resources.txt 2>&1 || true
           $PSQL -c 'select * from host_storages' > ~/pve-nested/diag/db-host-storages.txt 2>&1 || true
           # The eligible_node join (minus the live online-node filter) the import
           # runs for the configured storage, so a missing/mismatched seed row shows.

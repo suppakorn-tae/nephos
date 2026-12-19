@@ -213,7 +213,13 @@ export function toCreateBody(
 ): WriteResourceRequest {
   const spec: Record<string, unknown> = {};
   const build = resolvedBuild(data, form);
-  if (build) spec.image_build_id = build.id;
+  if (build) {
+    spec.image_build_id = build.id;
+    // KEY-01: the API requires the login user; it is the image family's
+    // default (the picker shows it), resolved through the build's release.
+    const family = data.families.find((f) => f.id === build.release_id);
+    if (family?.login_user) spec.login_user = family.login_user;
+  }
   if (form.subnetId) spec.subnet_id = form.subnetId;
   if (form.shapeId) spec.shape_id = form.shapeId;
   spec.vcpu = form.vcpu;

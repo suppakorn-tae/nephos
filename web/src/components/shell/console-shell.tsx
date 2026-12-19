@@ -13,6 +13,7 @@ import type { Project, ShellUser } from './shell-types';
 import { Sidebar } from './sidebar';
 import { TopBar } from './top-bar';
 import { ThemeProvider } from '../theme-provider';
+import { AnnouncerGuard } from '../ui/dialog';
 
 export interface ConsoleShellProps {
   kinds: readonly KindEntry[];
@@ -33,6 +34,9 @@ function ShellFrame({
 
   return (
     <LiveEventsProvider project={project?.id}>
+      {/* Sweeps live-announcer nodes react-aria lands after a fast-closing
+          dialog; must outlive any single dialog, so it lives in the shell. */}
+      <AnnouncerGuard />
       <a
         href="#main-content"
         className="sr-only z-[60] bg-layer px-4 py-2 text-sm font-medium text-accent-text focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:outline-2 focus:outline-focus"

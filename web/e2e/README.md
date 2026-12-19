@@ -71,3 +71,12 @@ Import `test` from `./fixtures`, not from `@playwright/test`: the fixture
 file adds an auto fixture that runs axe on the page after every test. For a
 check in the middle of a test (after a navigation or a state change), call
 `checkA11y(page)` yourself.
+
+## Lab-only tests
+
+`create-vm.spec.ts` (#792) signs in as the bootstrap administrator, creates a
+project and a Virtual Machine from the offered image, and waits for **Running**
+(the PVE power state, not a guest boot). It needs the nested-Proxmox lab stack
+(the `e2e-lab` workflow) and runs only when `NEPHOS_E2E_ADMIN_PASSWORD` is set
+(`NEPHOS_E2E_ADMIN_USER` defaults to `admin`); without it the test is skipped,
+so the Postgres-only `e2e` workflow stays green.

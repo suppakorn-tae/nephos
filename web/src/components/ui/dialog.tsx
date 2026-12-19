@@ -25,6 +25,17 @@ export interface ModalProps extends Omit<ModalOverlayProps, 'className' | 'child
 const WIDTHS = { sm: 'max-w-md', md: 'max-w-xl', lg: 'max-w-3xl' } as const;
 
 /**
+ * Drops live-announcer nodes whose `aria-labelledby` target is no longer in
+ * the DOM. React Aria's LiveAnnouncer is vanilla DOM outside React, so its
+ * nodes can appear or outlive their target with no re-render to clean up.
+ */
+function removeDanglingAnnouncerNodes() {
+  document.querySelectorAll('div[role="img"][aria-labelledby]').forEach((el) => {
+    if (!document.getElementById(el.getAttribute('aria-labelledby') ?? '')) el.remove();
+  });
+}
+
+/**
  * Drops React Aria live-announcer nodes whose target has unmounted.
  *
  * RAC announces a focused button's pending transitions through a visually
@@ -35,16 +46,54 @@ const WIDTHS = { sm: 'max-w-md', md: 'max-w-xl', lg: 'max-w-3xl' } as const;
  * gone, so removing it loses nothing an announcement could still convey.
  * Rendered inside every `Modal`; the cleanup runs as the dialog content
  * unmounts, after the DOM removal has already happened.
+ *
+ * This sweep is one-shot, though: React Aria inserts the session's first
+ * announcer node ~100 ms after `announce()` runs (the LiveAnnouncer waits for
+ * the live region to attach), so a dialog that closes inside that window — a
+ * submit the API answers fast — leaves the node to land after this cleanup.
+ * {@link AnnouncerGuard} covers that case app-wide.
  */
 function AnnouncerCleanup() {
   useEffect(
     () => () => {
-      document.querySelectorAll('div[role="img"][aria-labelledby]').forEach((el) => {
-        if (!document.getElementById(el.getAttribute('aria-labelledby') ?? '')) el.remove();
-      });
+      removeDanglingAnnouncerNodes();
     },
     [],
   );
+  return null;
+}
+
+/**
+ * Continuous announcer hygiene for a mounted page: sweeps dangling
+ * live-announcer nodes whenever the DOM changes, so a node can never outlive
+ * its target no matter when it lands.
+ *
+ * React Aria inserts the first live-announcer node of a browser session ~100
+ * ms after `announce()` runs (the LiveAnnouncer waits for the live region to
+ * attach). The one-shot {@link AnnouncerCleanup} in `Modal` misses a node
+ * that lands after its dialog closed: a create-project submit the API answers
+ * within that window leaves the node pointing at the unmounted button, and
+ * axe fails the page (`role-img-alt`; the e2e lab on /projects, #1013). The
+ * observer also covers announcements from buttons outside any dialog. The
+ * sweep only removes nodes whose target is gone, so announcements whose
+ * button is still mounted are untouched. Rendered once in `ConsoleShell`.
+ */
+export function AnnouncerGuard() {
+  useEffect(() => {
+    removeDanglingAnnouncerNodes();
+    let queued = false;
+    const observer = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      // Coalesce a burst of mutations into one sweep per microtask.
+      queueMicrotask(() => {
+        queued = false;
+        removeDanglingAnnouncerNodes();
+      });
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
   return null;
 }
 
