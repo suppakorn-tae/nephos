@@ -55,9 +55,14 @@ async function cookieHeader(page: Page): Promise<string> {
   return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
 }
 
-/** GETs a console API path (same origin as the dashboard) as the signed-in user. */
+// The lab API's address. `page.request` runs outside the browser, so it does
+// not pass through `routeApiToStack` (which only stands in for browser
+// requests); API reads go to the API origin directly with the page's cookie.
+const API_URL = process.env.NEPHOS_E2E_API_URL ?? 'http://localhost:8080';
+
+/** GETs a console API path as the signed-in user. */
 async function apiGet(page: Page, path: string): Promise<{ status: number; body: unknown }> {
-  const response = await page.request.get(path, { headers: { Cookie: await cookieHeader(page) } });
+  const response = await page.request.get(`${API_URL}${path}`, { headers: { Cookie: await cookieHeader(page) } });
   const text = await response.text();
   let body: unknown = null;
   try {
@@ -102,8 +107,8 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     await page.getByRole('textbox', { name: 'Username' }).fill(ADMIN_USER);
     await page.getByLabel('Password').fill(ADMIN_PASSWORD ?? '');
     await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.waitForURL((url) => url.pathname === '/');
-    await expect(page.getByRole('button', { name: /^Project:/ })).toBeVisible();
+    await page.waitForURL((url) => url.pathname === '/', UI_WAIT);
+    await expect(page.getByRole('button', { name: /^Project:/ })).toBeVisible(UI_WAIT);
   });
 
   await test.step('create a project and switch to it', async () => {
@@ -213,7 +218,7 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
   await test.step('delete the project through the confirm dialog', async () => {
     await page.goto('/projects');
     const row = page.getByRole('row', { name: new RegExp(projectName) });
-    await expect(row).toBeVisible();
+    await expect(row).toBeVisible(UI_WAIT);
     await checkA11y(page);
     await row.getByRole('button', { name: 'Delete' }).click();
 

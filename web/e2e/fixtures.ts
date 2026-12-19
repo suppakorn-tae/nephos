@@ -25,6 +25,11 @@ function describeTarget(target: Target): string {
  * covers the state a test ends on.
  */
 export async function checkA11y(page: Page): Promise<void> {
+  // Next.js can leave the document without a <title> for a moment while it
+  // re-renders after a router.refresh() (e.g. right after a create); axe's
+  // document-title rule flags that race (runs 50502575027, 50505515975). Give
+  // the title a moment; if it never arrives, axe still reports it.
+  await page.waitForFunction(() => document.title !== '', { timeout: 15_000 }).catch(() => {});
   const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
   if (results.violations.length > 0) {
     const lines = results.violations
