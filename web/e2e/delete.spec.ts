@@ -26,6 +26,10 @@ const VM_DELETE_WAIT_MS = 15 * 60_000;
 const PROJECT_DELETE_WAIT_MS = 15 * 60_000;
 const TEST_TIMEOUT_MS = 60 * 60_000;
 const POLL_INTERVAL_MS = 10_000;
+// The lab runs the e2e files in parallel workers; two projects being created
+// at once contend on the nested Proxmox's SDN serialisation, so a project's
+// create response can take well over Playwright's 5 s default to come back.
+const UI_WAIT = { timeout: 60_000 };
 
 // Resource kinds a fresh project can hold (the VM, its default network and the
 // things created next to it). After the project delete, every one must be empty.
@@ -108,12 +112,12 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('textbox', { name: 'Name' }).fill(projectName);
     await dialog.getByRole('button', { name: 'Create', exact: true }).click();
-    await expect(dialog).toBeHidden();
-    await expect(page.getByRole('row', { name: new RegExp(projectName) })).toBeVisible();
+    await expect(dialog).toBeHidden(UI_WAIT);
+    await expect(page.getByRole('row', { name: new RegExp(projectName) })).toBeVisible(UI_WAIT);
 
     await page.getByRole('button', { name: /^Project:/ }).click();
     await page.getByRole('option', { name: projectName }).click();
-    await expect(page.getByRole('button', { name: `Project: ${projectName}` })).toBeVisible();
+    await expect(page.getByRole('button', { name: `Project: ${projectName}` })).toBeVisible(UI_WAIT);
 
     const created = (await listProjects(page)).find((project) => project.name === projectName);
     expect(created, `the API lists ${projectName}`).toBeDefined();
@@ -179,7 +183,7 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     const body = (await response.json()) as { operation_id?: string | null };
     deleteOperationId = body.operation_id ?? '';
     expect(deleteOperationId, 'the delete returns its operation id').not.toBe('');
-    await expect(dialog).toBeHidden();
+    await expect(dialog).toBeHidden(UI_WAIT);
   });
 
   await test.step('the Virtual Machine delete finishes and the machine is gone', async () => {
@@ -200,7 +204,7 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
 
     // The detail page says so, and the list no longer shows the machine.
     await page.reload();
-    await expect(page.getByText('This Virtual Machine has been deleted.')).toBeVisible();
+    await expect(page.getByText('This Virtual Machine has been deleted.')).toBeVisible(UI_WAIT);
     await page.goto('/compute/virtual-machines');
     await expect(page.getByRole('heading', { name: 'Virtual Machines' }).first()).toBeVisible();
     await expect(page.getByRole('row', { name: new RegExp(vmName) })).toHaveCount(0);
@@ -220,7 +224,7 @@ test('delete a Virtual Machine and its project, and nothing is left', async ({ p
     await dialog.getByRole('textbox', { name: `Type ${projectName} to confirm` }).fill(projectName);
     await expect(confirm).toBeEnabled();
     await confirm.click();
-    await expect(dialog).toBeHidden();
+    await expect(dialog).toBeHidden(UI_WAIT);
   });
 
   await test.step('the project is gone from the list and the API', async () => {
