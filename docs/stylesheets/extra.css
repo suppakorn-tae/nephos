@@ -217,49 +217,6 @@ summary.docs-nav-heading::-webkit-details-marker { display: none; }
 .md-nav--secondary .md-nav__title { color: var(--docs-muted); }
 .docs-breadcrumbs { color: var(--docs-muted); font-size: .73rem; margin-bottom: .6rem; }
 
-.page-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .45rem 0;
-  padding: .65rem 0 .95rem;
-  margin-bottom: 1.3rem;
-  border-bottom: 1px solid var(--docs-rule);
-}
-
-.md-typeset .page-actions :is(a, button) {
-  display: inline-flex;
-  align-items: center;
-  gap: .32rem;
-  padding: .1rem .7rem;
-  border-inline-end: 1px solid var(--docs-control-border);
-  color: var(--docs-muted);
-  font-size: .73rem;
-  line-height: 1.25;
-}
-
-.page-actions button { cursor: pointer; }
-.md-typeset .page-actions button[hidden] { display: none; }
-.md-typeset .page-actions button { padding-inline-start: 0; }
-.md-typeset .page-actions a:last-child { border-inline-end: 0; }
-
-.md-typeset .page-actions :is(a, button):hover,
-.md-typeset .page-actions :is(a, button):focus-visible { color: var(--md-typeset-a-color); }
-
-.page-actions svg {
-  width: .82rem;
-  height: .82rem;
-  fill: currentColor;
-}
-
-.page-action-status {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-
 .md-typeset :is(.admonition, details) {
   --docs-callout: var(--md-accent-fg-color);
   border: 1px solid var(--docs-callout);
@@ -318,16 +275,11 @@ summary.docs-nav-heading::-webkit-details-marker { display: none; }
 .md-typeset .home-cards .home-card:hover,
 .md-typeset .home-cards .home-card:focus-visible { border-color: var(--md-accent-fg-color); }
 
-:is(.page-actions, .home-cards, .docs-navigation, .docs-header) :focus-visible {
+:is(.home-cards, .docs-navigation, .docs-header) :focus-visible {
   outline: 2px solid var(--md-accent-fg-color);
   outline-offset: 2px;
 }
 
 @media screen and (max-width: 35em) {
   .home-cards { grid-template-columns: 1fr; }
-  .md-typeset .page-actions { gap: .65rem .9rem; }
-  .md-typeset .page-actions :is(a, button) {
-    padding-inline: 0;
-    border: 0;
-  }
 }
