@@ -78,6 +78,8 @@ nav:
       - Chaos checklist: operations/chaos-checklist.md
   - Compare:
       - Platform comparison: user/comparison.md
+  - Reference:
+      - API guide: reference/api.md
   - Development:
       - Development guide: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
 exclude_docs: |
