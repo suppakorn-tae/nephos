@@ -57,6 +57,7 @@ nav:
       - Members, roles and quotas: user/members.md
       - Profile and tokens: user/profile.md
       - Catalog and IP pools: user/admin-catalog.md
+      - Administration: user/administration.md
   - Concepts:
       - Overview: concepts/index.md
       - Projects and resources: concepts/projects.md
