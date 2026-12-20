@@ -3,7 +3,7 @@ name = "nephos-prov-gateway"
 description = "Provider for kind gateway: the VPC's unprivileged LXC."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

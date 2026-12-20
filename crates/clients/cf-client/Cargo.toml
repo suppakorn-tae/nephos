@@ -3,7 +3,7 @@ name = "cf-client"
 description = "Cloudflare API client: tunnels (remote-managed), DNS records."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

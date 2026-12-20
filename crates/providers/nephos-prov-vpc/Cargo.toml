@@ -3,7 +3,7 @@ name = "nephos-prov-vpc"
 description = "Provider for kind vpc: EVPN zone + VRF per VPC, short SDN IDs, several VPCs per project."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

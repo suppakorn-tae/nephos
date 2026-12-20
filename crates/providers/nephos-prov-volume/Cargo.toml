@@ -3,7 +3,7 @@ name = "nephos-prov-volume"
 description = "Provider for standalone block volume creation and deletion."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

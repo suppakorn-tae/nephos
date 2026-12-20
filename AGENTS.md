@@ -123,4 +123,5 @@ Lockfiles and per-crate `Cargo.toml` files are not hotspots.
 
 ## Licence
 
-PolyForm Shield 1.0.0 (source-available, see `LICENSE.md`). Don't add code or dependencies under licences that conflict with it (no AGPL/GPL code copied in; permissive dependencies are fine).
+Nephos uses the copyleft [AGPL-3.0-only](LICENSE.md) licence. Under section 13, anyone running a modified Nephos for users over a network must offer them the corresponding source.
+Use AGPL-compatible dependencies and code, including MIT, Apache-2.0, permissive BSD, GPLv3 and AGPLv3. Exclude proprietary, PolyForm and SSPL code.
