@@ -13,6 +13,9 @@ internal.
 
 ## Authentication
 
+The OpenAPI contract declares two authentication schemes, `sessionCookie`
+and `bearerToken`.
+
 - **Session cookie.** Send a local username and password to
   `POST /api/auth/login`. A `200` sets the `__Host-nephos` session cookie.
   If the account uses TOTP, `202` sets a pending cookie. Send that cookie and

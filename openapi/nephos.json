@@ -337,7 +337,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/admin/adoptions/candidates": {
@@ -390,7 +395,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/admin/adoptions/{id}/confirm": {
@@ -482,7 +492,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/admin/adoptions/{id}/rollback": {
@@ -574,7 +589,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/admin/agent-tokens": {
@@ -4028,7 +4048,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/auth/login": {
@@ -4100,7 +4125,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/auth/login/totp": {
@@ -4182,7 +4208,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/auth/logout": {
@@ -4217,7 +4244,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/auth/me": {
@@ -4331,7 +4359,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/auth/oidc/{provider}/authorize": {
@@ -4387,7 +4416,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/auth/password": {
@@ -4452,7 +4482,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/auth/providers": {
@@ -5762,7 +5797,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/profile/security/totp/confirm": {
@@ -5843,7 +5883,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/profile/security/totp/disable": {
@@ -5917,7 +5962,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/profile/security/totp/enrol": {
@@ -5998,7 +6048,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/profile/ssh-keys": {
@@ -6223,7 +6278,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -6291,7 +6351,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/profile/tokens/{id}": {
@@ -6346,7 +6411,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/projects": {
@@ -9986,7 +10056,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/healthz": {
@@ -10001,7 +10076,8 @@
           "200": {
             "description": "The process is running"
           }
-        }
+        },
+        "security": []
       }
     },
     "/readyz": {
@@ -10033,7 +10109,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     }
   },
@@ -15273,6 +15350,26 @@
           }
         }
       }
+    },
+    "securitySchemes": {
+      "bearerToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Create a personal API token in Profile → API tokens. It carries your current permissions."
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-nephos"
+      }
     }
-  }
+  },
+  "security": [
+    {
+      "sessionCookie": []
+    },
+    {
+      "bearerToken": []
+    }
+  ]
 }
