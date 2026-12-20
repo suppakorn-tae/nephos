@@ -24,8 +24,8 @@ mod updates;
         version = env!("CARGO_PKG_VERSION"),
         description = "The public API the Nephos dashboard and CLI are built on.",
         license(
-            name = "PolyForm Shield License 1.0.0",
-            url = "https://polyformproject.org/licenses/shield/1.0.0"
+            name = "AGPL-3.0-only",
+            url = "https://www.gnu.org/licenses/agpl-3.0.html"
         )
     ),
     modifiers(&MergeDomains)

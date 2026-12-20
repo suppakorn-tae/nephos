@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/suppakorn-tae/nephos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/suppakorn-tae/nephos/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="LICENSE.md"><img alt="License: PolyForm Shield 1.0.0" src="https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue"></a>
+  <a href="LICENSE.md"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-blue"></a>
   <a href="https://www.conventionalcommits.org/en/v1.0.0/"><img alt="Conventional Commits 1.0.0" src="https://img.shields.io/badge/Conventional%20Commits-1.0.0-fe5196?logo=conventionalcommits&logoColor=white"></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024%20edition-b7410e?logo=rust&logoColor=white">
   <img alt="PostgreSQL 19" src="https://img.shields.io/badge/PostgreSQL-19-4169e1?logo=postgresql&logoColor=white">
@@ -57,4 +57,6 @@ Start at [docs/](docs/README.md). Contributors and coding agents: read [AGENTS.m
 
 ## Licence
 
-[PolyForm Shield 1.0.0](LICENSE.md) — source-available. You may use, modify and share Nephos for any purpose except providing a product that competes with it.
+Nephos is free software under the GNU Affero General Public License version 3 ([AGPL-3.0-only](LICENSE.md)). If you run a modified Nephos for users over a network, section 13 requires you to offer them the corresponding source at no charge. Nephos comes with no warranty.
+
+Copyright (C) 2026 Suppakorn Krabtong

@@ -2,6 +2,12 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-20 — Nephos adopts AGPL-3.0-only (#1091)
+
+- At Tae's request, Nephos moved from PolyForm Shield 1.0.0 to AGPL-3.0-only. Copyleft and the section 13 network source requirement replace the non-compete clause.
+- Operators can run Nephos for any purpose, including commercial hosting. If they run a modified version for users over a network, they must offer those users the corresponding source at no charge.
+- Contributors can use AGPL-compatible code and dependencies. When they distribute Nephos modifications, the AGPL's copyleft terms apply.
+
 ## 2026-12-17 — A subnet waits for its parent VPC instead of failing (#992)
 
 - **Problem.** The default VPC and subnet are created together, so the subnet can reconcile before the VPC has its `vpcs` row. The `subnets_vpc_id_fkey` violation came back as `Failed("allocation failed: ...")`.

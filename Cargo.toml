@@ -31,7 +31,7 @@ members = [
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-license-file = "LICENSE.md"
+license = "AGPL-3.0-only"
 repository = "https://github.com/suppakorn-tae/nephos"
 
 # Shared dependency versions. Crates use `name.workspace = true`.
