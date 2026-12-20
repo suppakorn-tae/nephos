@@ -64,6 +64,7 @@ nav:
       - Projects and resources: concepts/projects.md
       - Networking: concepts/networking.md
       - Provisioning: concepts/provisioning.md
+      - Storage: concepts/storage.md
   - Installation:
       - Install Nephos: install/README.md
   - Operations:
