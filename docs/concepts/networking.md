@@ -1,10 +1,10 @@
-<!-- Explains the planned network isolation and access paths. -->
+<!-- Explains network isolation and access paths. -->
 # Networking and access paths
 
-Explore the planned VPC isolation and access paths.
+Explore VPC isolation and access paths.
 
-!!! warning "Early development"
-    Nephos is in **early development**. The end-to-end paths below are planned and are not available yet, even where parts have been implemented or tested in a nested lab. The diagrams show the intended design, not a deployment configuration.
+!!! warning "Test release"
+    Nephos is a first test release: use it in a disposable lab. The full installation checklist on real hardware has not been verified end to end. The end-to-end paths below are implemented and lab-tested, not a deployment configuration. The diagrams show the intended design.
 
 ## VPC isolation and placement
 
@@ -12,18 +12,18 @@ Explore the planned VPC isolation and access paths.
 
 1. A project owns its VPCs. A project can have several VPCs, each with its own gateway, subnets and firewall. **Expected result:** project ownership groups resources; it does not combine their networks ([NET-14](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#vpc-gateways-and-exit-nodes)).
 2. Each VPC is a Proxmox SDN EVPN zone with its own VRF. Each subnet is a VNet with its own VXLAN network identifier and a non-overlapping /24 from a configurable range. A VPC can contain multiple, non-adjacent subnets. **Expected result:** VXLAN carries the overlay across hosts; the VRF separates VPC routing, while subnets in the same VPC can route to each other ([NET-01, NET-02, NET-06](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#address-plan)).
-3. Each VPC has an unprivileged gateway container inside its boundary. Its stored configuration lets Nephos rebuild it. The planned gateway provides DHCP reservations and internal DNS, as well as access agents. DHCP supplies MTU 1450 to leave room for VXLAN overhead. **Expected result:** machines use reserved addresses and can resolve internal names; a gateway outage stops new leases and gateway access paths, while existing leases continue until expiry ([NET-11](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#vpc-gateways-and-exit-nodes), [AD-06 and AD-12](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md#why-addresses-come-from-the-gateway)).
+3. Each VPC has an unprivileged gateway container inside its boundary. Its stored configuration lets Nephos rebuild it. The gateway provides DHCP reservations and internal DNS, as well as access agents. DHCP supplies MTU 1450 to leave room for VXLAN overhead. **Expected result:** machines use reserved addresses and can resolve internal names; a gateway outage stops new leases and gateway access paths, while existing leases continue until expiry ([NET-11](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#vpc-gateways-and-exit-nodes), [AD-06 and AD-12](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md#why-addresses-come-from-the-gateway)).
 4. Two Proxmox exit nodes have a different role: egress routing and source NAT, plus 1:1 NAT for pseudo-public addresses. A standby takes over when the primary fails. **Expected result:** VPC traffic can leave through the egress network, and attached pseudo-public addresses can move to the standby; existing connections can drop during failover ([NET-12](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#vpc-gateways-and-exit-nodes)).
-5. The VPC firewall defaults to allowing internal and outbound traffic and denying inbound traffic. Security groups govern traffic to Virtual Machines. **Expected result:** separate VRFs and firewall policy restrict cross-VPC traffic; the planned pseudo-public path is the specified exception, subject to the target's security groups ([NET-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#address-plan), [IP-07](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#pseudo-public-ips-uc-07), [FW-01–FW-03](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#firewall-uc-11)).
+5. The VPC firewall defaults to allowing internal and outbound traffic and denying inbound traffic. Security groups govern traffic to Virtual Machines. **Expected result:** separate VRFs and firewall policy restrict cross-VPC traffic; the pseudo-public path is the specified exception, subject to the target's security groups ([NET-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#address-plan), [IP-07](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#pseudo-public-ips-uc-07), [FW-01–FW-03](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#firewall-uc-11)).
 
-Proxmox applies SDN changes cluster-wide. The planned batched applier serializes those changes rather than racing parallel applies ([AD-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md#the-provider-contract)). The nested lab tested parts of egress and failover; that does not establish production availability ([development decisions](https://github.com/suppakorn-tae/nephos/blob/main/docs/dev-decisions.md)).
+Proxmox applies SDN changes cluster-wide. The batched applier serializes those changes rather than racing parallel applies ([AD-05](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md#the-provider-contract)). The nested lab tested parts of egress and failover; that does not establish production availability ([development decisions](https://github.com/suppakorn-tae/nephos/blob/main/docs/dev-decisions.md)).
 
-## Planned access paths
+## Access paths
 
-![Planned access paths: LAN through exit node NAT, tailnet directly to a machine or through a VPC gateway, internet HTTP through Cloudflare and a gateway, and LAN or tailnet through private DNS to the dashboard.](access-paths.drawio.svg)
+![Access paths: LAN through exit node NAT, tailnet directly to a machine or through a VPC gateway, internet HTTP through Cloudflare and a gateway, and LAN or tailnet through private DNS to the dashboard.](access-paths.drawio.svg)
 
 !!! warning
-    All four paths below are planned and not available yet as complete Nephos workflows. Network access and firewall permission are both required; adding a route does not by itself grant access.
+    Network access and firewall permission are both required; adding a route does not by itself grant access.
 
 ### LAN pseudo-public address
 

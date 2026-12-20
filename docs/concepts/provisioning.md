@@ -3,7 +3,7 @@
 
 Follow the provisioning and reconciliation flow for a Virtual Machine.
 
-Nephos is in [early development](https://github.com/suppakorn-tae/nephos/blob/main/README.md); it is not usable yet. The flow below describes implemented building blocks and identifies the wider design where it is still planned. PostgreSQL holds desired state; a worker reconciles that state with Proxmox ([ARC-01, ARC-02, ARC-03, ARC-07](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#architecture)). See the [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md) for the provider contract and retry rules.
+Nephos is a first test release: use it in a disposable lab. The full installation checklist on real hardware has not been verified end to end. The flow below describes implemented building blocks and identifies the wider design where it is still planned. PostgreSQL holds desired state; a worker reconciles that state with Proxmox ([ARC-01, ARC-02, ARC-03, ARC-07](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md#architecture)). See the [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md) for the provider contract and retry rules.
 
 ![Sequence from dashboard request through stored state, a clone task, checkpoint, and retry](provisioning.drawio.svg)
 
