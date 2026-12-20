@@ -4,7 +4,7 @@
 Review the prerequisites and steps for the checked-in Compose example.
 
 !!! warning "Early development"
-    See the [v0.1.0 test release notes](../releases/v0.1.0.md) before trying the checked-in [Compose example](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md) in a disposable lab. A clean installation and the real-hardware checks below have yet to be verified as a complete release workflow. Automated real-host checks are still pending.
+    See the [v0.2.0 test release notes](../releases/v0.2.0.md) before trying the checked-in [Compose example](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md) in a disposable lab. A clean installation and the real-hardware checks below have yet to be verified as a complete release workflow. Automated real-host checks are still pending.
 
 !!! note "Before you begin"
     1. Prepare a panel machine with Docker Compose and Proxmox VE 9 hosts. The [system requirements](https://github.com/suppakorn-tae/nephos/blob/main/deploy/README.md#system-requirements) give starting sizes: 2 vCPU, 2 GiB memory and 20 GB disk for the panel; 4 threads and 16 GiB memory per host. Use two exit nodes for failover. Expected result: the panel and hosts meet these starting sizes.

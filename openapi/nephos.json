@@ -7,7 +7,7 @@
       "name": "PolyForm Shield License 1.0.0",
       "url": "https://polyformproject.org/licenses/shield/1.0.0"
     },
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "paths": {
     "/api/addons": {

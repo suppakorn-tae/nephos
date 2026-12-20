@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cf-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "reqwest 0.13.5",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "nephos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-ipam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nephos-store",
  "sqlx",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-lab-seed"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "nephos-store",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "nephos-core",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-addon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "nephos-core",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nephos-core",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-image"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-ip"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "nephos-core",
@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-route"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-secgroup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-subnet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-tsnode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-vm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-volume"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-prov-vpc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-sched"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "nephos-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "pve-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures",
@@ -4612,7 +4612,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "ts-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "reqwest 0.13.5",
