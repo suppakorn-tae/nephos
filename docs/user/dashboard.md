@@ -54,11 +54,6 @@ see it too; with no choice stored, the first project you can access is used.
 The **Quotas** entry (`/projects`) shows the selected project's usage against
 its quota.
 
-!!! note
-    Some older guides and warnings still describe the switcher as a
-    placeholder. It selects real projects now; the placeholder warnings are
-    being refreshed.
-
 ## Notifications and live state
 
 The bell shows the unread count and opens a panel with your alerts (MON-05).
