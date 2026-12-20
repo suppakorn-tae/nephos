@@ -59,6 +59,7 @@ nav:
       - Catalog and IP pools: user/admin-catalog.md
   - Concepts:
       - Overview: concepts/index.md
+      - Projects and resources: concepts/projects.md
       - Networking: concepts/networking.md
       - Provisioning: concepts/provisioning.md
   - Installation:
