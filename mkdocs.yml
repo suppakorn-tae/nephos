@@ -62,6 +62,7 @@ nav:
   - Concepts:
       - Overview: concepts/index.md
       - Projects and resources: concepts/projects.md
+      - Images, shapes and toolchains: concepts/images.md
       - Networking: concepts/networking.md
       - Provisioning: concepts/provisioning.md
       - Storage: concepts/storage.md
