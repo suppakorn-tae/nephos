@@ -6,9 +6,9 @@ hide:
 <!-- Introduces Nephos and directs readers to user and operator guides. -->
 # Nephos documentation
 
-Nephos is a planned cloud control plane on Proxmox VE 9, bringing projects, private networks, and one-click Virtual Machines together.
+Nephos is a cloud control plane on Proxmox VE 9, currently a test release, bringing projects, private networks, and one-click Virtual Machines together.
 
-!!! warning "Early development"
+!!! warning "Test release"
     [v0.2.0](releases/v0.2.0.md) is the latest **test release**. Use it in a disposable lab. The full installation checklist on real hardware has yet to be verified end to end.
 
 ## Find your path
@@ -27,4 +27,4 @@ Nephos is a planned cloud control plane on Proxmox VE 9, bringing projects, priv
 
 </div>
 
-Nephos is intended for people running Proxmox in a home lab or small team who want to share it with project users. Read the [requirements](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md) and [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md) for the planned capabilities and design.
+Nephos is intended for people running Proxmox in a home lab or small team who want to share it with project users. Read the [requirements](https://github.com/suppakorn-tae/nephos/blob/main/docs/requirements.md) and [architecture](https://github.com/suppakorn-tae/nephos/blob/main/docs/architecture.md) for the capabilities and design.
