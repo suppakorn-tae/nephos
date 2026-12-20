@@ -80,6 +80,7 @@ nav:
       - Platform comparison: user/comparison.md
   - Reference:
       - API guide: reference/api.md
+      - Troubleshooting: reference/troubleshooting.md
   - Development:
       - Development guide: https://github.com/suppakorn-tae/nephos/blob/main/docs/README.md
 exclude_docs: |
