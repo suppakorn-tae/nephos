@@ -71,6 +71,7 @@ nav:
       - Install Nephos: install/README.md
   - Operations:
       - Overview: operations/index.md
+      - Hosts and agents: operations/hosts-agents.md
       - Runbook: operations/runbook.md
       - Backup and restore: operations/backup-restore.md
       - Upgrade: operations/upgrade.md
