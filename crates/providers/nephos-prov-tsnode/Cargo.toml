@@ -3,7 +3,7 @@ name = "nephos-prov-tsnode"
 description = "Provider for kind tsnode: Tailscale machine and network (subnet router) access."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

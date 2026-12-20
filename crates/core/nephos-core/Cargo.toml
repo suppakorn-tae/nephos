@@ -3,7 +3,7 @@ name = "nephos-core"
 description = "Shared domain types: IDs (UUIDv7), resource kinds, the Provider trait, errors. Hotspot."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

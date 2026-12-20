@@ -3,7 +3,7 @@ name = "nephos-prov-subnet"
 description = "Provider for kind subnet: VXLAN VNet + SDN subnet."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

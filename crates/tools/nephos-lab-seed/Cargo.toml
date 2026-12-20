@@ -3,7 +3,7 @@ name = "nephos-lab-seed"
 description = "CI lab tool: registers the nested-Proxmox node (one proxmox_connections + one hosts row) for the e2e-lab workflow."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

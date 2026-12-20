@@ -3,7 +3,7 @@ name = "nephos-prov-vm"
 description = "Provider for kind vm: place, clone, configure, cloud-init, start, ready."
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 
