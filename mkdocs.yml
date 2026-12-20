@@ -52,6 +52,7 @@ nav:
       - Overview: user/dashboard.md
       - Public access: user/public-access.md
       - Virtual Machines: user/virtual-machines.md
+      - Storage: user/storage.md
       - Networking: user/networking.md
   - Concepts:
       - Overview: concepts/index.md
