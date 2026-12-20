@@ -10,11 +10,13 @@ The [VPC topology](../concepts/vpc-topology.drawio.svg) and
 [access paths](../concepts/access-paths.drawio.svg) diagrams carry the network
 model; [Networking and access paths](../concepts/networking.md) explains it.
 
-!!! warning "Early development"
-    Nephos is in early development. The **Subnets** sidebar page is a
-    placeholder that says **This page is not built yet**; subnets are on the
-    VPC detail page. The end-to-end access paths on the concept page are
-    planned and not available yet as complete workflows.
+!!! warning "Test release"
+    Nephos is a first test release: use it in a disposable lab. The full
+    installation checklist on real hardware has not been verified end to end.
+    The end-to-end access paths on the concept page are implemented and
+    lab-tested, not a deployment configuration. The **Subnets** sidebar page is
+    still a placeholder that says **This page is not built yet**; subnets are
+    on the VPC detail page.
 
 ## VPC Networks list
 

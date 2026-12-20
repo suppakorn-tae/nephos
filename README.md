@@ -15,10 +15,10 @@
   <img alt="PostgreSQL 19" src="https://img.shields.io/badge/PostgreSQL-19-4169e1?logo=postgresql&logoColor=white">
   <img alt="Proxmox VE 9" src="https://img.shields.io/badge/Proxmox%20VE-9-e57000?logo=proxmox&logoColor=white">
   <img alt="Next.js" src="https://img.shields.io/badge/Next.js-server-000000?logo=nextdotjs&logoColor=white">
-  <img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-orange">
+  <img alt="Status: test release" src="https://img.shields.io/badge/status-test%20release-orange">
 </p>
 
-> **Status: early development.** Nothing here is usable yet. Follow progress on the [project board](https://github.com/users/suppakorn-tae/projects/2).
+> **Status: first test release.** Use it in a disposable lab. The full installation checklist on real hardware has not been verified end to end. Follow progress on the [project board](https://github.com/users/suppakorn-tae/projects/2).
 
 ## What it is
 
