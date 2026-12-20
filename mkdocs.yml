@@ -31,8 +31,6 @@ theme:
     - content.code.copy
 extra_css:
   - stylesheets/extra.css
-extra_javascript:
-  - javascripts/page-actions.js
 markdown_extensions:
   - admonition
   - pymdownx.details
