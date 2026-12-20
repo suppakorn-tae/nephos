@@ -3,12 +3,6 @@
 
 Explore the intended steps for creating and connecting to a Virtual Machine.
 
-!!! warning "Availability"
-    The complete dashboard walkthrough is **not available yet**. The project
-    switcher currently shows a placeholder, so it cannot select a real project.
-    Creating a project does not make it selectable there yet. The steps below
-    describe the shipped controls to use when project selection is available.
-
 !!! note "Before you begin"
     Use a nested or disposable environment. Sign in and ask for the Owner or
     Member role in the project; Viewer is read-only and cannot open the console.
@@ -19,10 +13,8 @@ Explore the intended steps for creating and connecting to a Virtual Machine.
 1. Open **Projects**. To create a project, choose **New Project**, enter a
     **Name** and optional **Description** in **Create Project**, and choose
     **Create**. Or use an existing project you can access. Choose it in the
-    top bar's **Project** switcher when real project selection is available.
-
-    Expected result: The selected project appears in the top bar. Today the
-    switcher only shows a placeholder, even after creating a project.
+    top bar's **Project** switcher. The choice is remembered in a cookie
+    across visits.
 
 2. Open **Networking** → **VPC Networks** and open the project's
     `default-vpc`. Check **Subnets** for `default-subnet` and its range. New
