@@ -50,6 +50,7 @@ nav:
       - First Virtual Machine: user/quickstart.md
   - Dashboard:
       - Overview: user/dashboard.md
+      - Public access: user/public-access.md
       - Virtual Machines: user/virtual-machines.md
       - Networking: user/networking.md
   - Concepts:
