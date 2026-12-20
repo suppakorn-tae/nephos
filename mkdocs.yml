@@ -58,6 +58,7 @@ nav:
       - Profile and tokens: user/profile.md
       - Catalog and IP pools: user/admin-catalog.md
       - Administration: user/administration.md
+      - Connections and adoptions: user/admin-connections.md
   - Concepts:
       - Overview: concepts/index.md
       - Projects and resources: concepts/projects.md
