@@ -55,6 +55,7 @@ nav:
       - Storage: user/storage.md
       - Networking: user/networking.md
       - Members, roles and quotas: user/members.md
+      - Profile and tokens: user/profile.md
   - Concepts:
       - Overview: concepts/index.md
       - Networking: concepts/networking.md
