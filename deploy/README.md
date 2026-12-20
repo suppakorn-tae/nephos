@@ -30,7 +30,6 @@ all on one origin (`NEPHOS_DOMAIN`).
   - ZFS: the ARC limit (Proxmox defaults to 10 % of RAM, at most 16 GiB).
   - Ceph: about 4–5 GiB per OSD on that node.
   - **VMs and containers Nephos does not manage on that node** (for example your own workstation VM). Nephos cannot see them (its Proxmox token is limited to its own pool, ISO-02), so the limit is how it leaves room for them.
-- **Disk, per storage**: optional cap in GiB for what Nephos puts on each storage.
 
 A Proxmox node that runs no `nephos-node` agent is never used by Nephos and needs nothing here.
 

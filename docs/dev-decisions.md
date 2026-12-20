@@ -2,6 +2,11 @@
 
 Decisions made after the design docs, newest first. Format: date — decision (why). Agents add answers to `needs-decision` issues here.
 
+## 2026-12-20 — Hosts has no per-storage disk cap (#1087)
+
+- The Hosts page exposes a thread limit and a memory limit only. `deploy/README.md` had documented a per-storage disk cap "in GiB" that no panel control, API field or settings key implements, so the claim is removed rather than the feature invented.
+- A per-storage placement cap stays an open idea, not a promise: if it is wanted, it needs its own issue with an engine and API design.
+
 ## 2026-12-20 — Nephos adopts AGPL-3.0-only (#1091)
 
 - At Tae's request, Nephos moved from PolyForm Shield 1.0.0 to AGPL-3.0-only. Copyleft and the section 13 network source requirement replace the non-compete clause.
