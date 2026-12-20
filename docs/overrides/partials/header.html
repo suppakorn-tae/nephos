@@ -6,7 +6,7 @@
         {% include ".icons/material/menu.svg" %}
       </label>
       <a href="{{ nav.homepage.url | url }}" class="docs-brand-link">
-        <img src="{{ config.theme.logo | url }}" alt="" width="32" height="24">
+        {% include "partials/logo.html" %}
         {{ config.site_name }}
       </a>
     </div>

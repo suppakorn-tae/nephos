@@ -65,12 +65,20 @@ code, kbd, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
 .docs-brand-link img {
   display: block;
+  height: 1.2rem;
+  width: auto;
   object-fit: contain;
 }
 
-[data-md-color-scheme="slate"] :is(.docs-brand-link, .docs-navigation .md-logo) img {
-  content: url('../brand/nephos-mark-dark.svg');
-}
+.brand-mark { display: none; }
+.docs-brand-link .brand-mark,
+.docs-navigation .md-nav__title .md-logo .brand-mark { display: none; }
+.docs-brand-link .brand-mark--on-light,
+.docs-navigation .md-nav__title .md-logo .brand-mark--on-dark { display: block; }
+[data-md-color-scheme="slate"] .docs-brand-link .brand-mark--on-light,
+[data-md-color-scheme="slate"] .docs-navigation .md-nav__title .md-logo .brand-mark--on-dark { display: none; }
+[data-md-color-scheme="slate"] .docs-brand-link .brand-mark--on-dark,
+[data-md-color-scheme="slate"] .docs-navigation .md-nav__title .md-logo .brand-mark--on-light { display: block; }
 
 .docs-header .md-header__source {
   margin-left: 0;
