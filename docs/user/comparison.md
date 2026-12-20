@@ -2,14 +2,14 @@
 
 # How Nephos compares
 
-Compare the planned Nephos workflow with other platforms.
+Compare the Nephos workflow with other platforms.
 
 !!! warning "Availability"
-    Sources checked on 2026-12-10. Nephos is in early development and is **not available yet**. Its entries below describe the planned design, not a usable release. The Datacenter Manager description uses its 1.2.1 documentation; the other external links are current documentation rather than pinned releases.
+    Sources checked on 2026-12-10. Nephos is a first test release: use it in a disposable lab. The full installation checklist on real hardware has not been verified end to end. The Datacenter Manager description uses its 1.2.1 documentation; the other external links are current documentation rather than pinned releases.
 
 | Platform | Primary purpose | Underlying infrastructure | Resource and network model | Who operates it | Sources |
 | --- | --- | --- | --- | --- | --- |
-| Nephos | Planned: a cloud workflow with projects and Virtual Machines. [Requirements][req] | Planned: a control plane on Proxmox VE 9. [README][readme] | Planned: project resources and VPCs, each with a Proxmox SDN EVPN zone and its own VRF. [Requirements][req] | Planned: an administrator sets it up; users work in their projects. [Requirements][req] | [README][readme], [requirements][req], [architecture][arch] |
+| Nephos | A cloud workflow with projects and Virtual Machines. [Requirements][req] | A control plane on Proxmox VE 9. [README][readme] | Project resources and VPCs, each with a Proxmox SDN EVPN zone and its own VRF. [Requirements][req] | An administrator sets it up; users work in their projects. [Requirements][req] | [README][readme], [requirements][req], [architecture][arch] |
 | Proxmox VE | Server virtualization management. [Overview][pve] | Integrates KVM and Linux Containers. [Overview][pve] | Manages Virtual Machines and containers, with software-defined networking and storage. [Overview][pve] | Administrators manage hosts and clusters through its web interface. [Overview][pve] | [Proxmox VE overview][pve] |
 | Proxmox Datacenter Manager | Central management across Proxmox installations. [Introduction][pdm] | Connects Proxmox VE and Proxmox Backup Server installations as remotes. [Introduction][pdm] | Shows resources across remotes; detailed network and cluster setup stays in each remote's interface. [Introduction][pdm] | Administrators monitor and control resources across remotes. [Introduction][pdm] | [Datacenter Manager 1.2.1 introduction][pdm] |
 | Incus | Manages system containers and Virtual Machines. [Incus documentation][incus] | Runs instances on a single machine or across a cluster. [Incus documentation][incus] | Projects group resources; managed networks include bridges and OVN networks. [Projects][incus-projects], [networking][incus-net] | Administrators manage the server and can restrict users to projects. [Projects][incus-projects] | [Incus documentation][incus], [projects][incus-projects], [networking][incus-net] |
@@ -17,10 +17,7 @@ Compare the planned Nephos workflow with other platforms.
 
 ## Where each fits
 
-- **Nephos** is planned for people who already run Proxmox VE and want a project-based cloud workflow. Its planned architecture stores desired state in PostgreSQL and applies changes through jobs; its isolation design limits managed Virtual Machines by tag, pool and ID range. [Requirements][req], [architecture][arch]
-
-    !!! warning
-        These capabilities are not available yet.
+- **Nephos** is for people who already run Proxmox VE and want a project-based cloud workflow. It stores desired state in PostgreSQL and applies changes through jobs; isolation rules limit managed Virtual Machines by tag, pool and ID range. These capabilities ship in [v0.1.0](../releases/v0.1.0.md). [Requirements][req], [architecture][arch]
 - **Proxmox VE** is the native place to administer virtualization on a host or cluster, including guests, storage and networking. [Overview][pve]
 - **Proxmox Datacenter Manager** provides a central view and operations across multiple remotes, while detailed configuration remains with each remote. [Introduction][pdm]
 - **Incus** is a separate instance manager for system containers and Virtual Machines, with projects and managed networks. [Incus documentation][incus], [projects][incus-projects], [networking][incus-net]
