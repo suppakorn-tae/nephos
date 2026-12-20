@@ -50,6 +50,8 @@ nav:
   - Home: index.md
   - Getting Started:
       - First Virtual Machine: user/quickstart.md
+  - Dashboard:
+      - Overview: user/dashboard.md
   - Concepts:
       - Overview: concepts/index.md
       - Networking: concepts/networking.md

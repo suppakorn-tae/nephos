@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700" content='&lt;mxfile host="app.diagrams.net"&gt;&lt;diagram name="Dashboard layout" id="dashboard layout"&gt;&lt;mxGraphModel dx="1200" dy="700" grid="1" gridSize="10" page="1" pageWidth="1200" pageHeight="700"&gt;&lt;root&gt;&lt;mxCell id="0" /&gt;&lt;mxCell id="1" parent="0" /&gt;&lt;mxCell id="2" value="The Nephos console: top bar, sidebar and one page area" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#f5f6f8;strokeColor=#64748b;fontSize=15;" vertex="1" parent="1"&gt;&lt;mxGeometry x="20" y="15" width="1160" height="40" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="3" value="" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#f5f6f8;strokeColor=#64748b;fontSize=15;" vertex="1" parent="1"&gt;&lt;mxGeometry x="20" y="70" width="1160" height="612" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="4" value="Top bar — project switcher · command palette · theme · notifications · user menu" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#eff5ff;strokeColor=#5065aa;fontSize=15;" vertex="1" parent="1"&gt;&lt;mxGeometry x="36" y="86" width="1128" height="48" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="5" value="" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#f5f6f8;strokeColor=#64748b;fontSize=15;" vertex="1" parent="1"&gt;&lt;mxGeometry x="36" y="150" width="416" height="516" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="6" value="Sidebar — built from the kind registry" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=13;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="166" width="380" height="36" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="7" value="Compute
+Virtual Machines · Images · Devices" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="214" width="380" height="52" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="8" value="Storage
+Block Volumes · Snapshots · Backups" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="276" width="380" height="52" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="9" value="Networking
+VPC Networks · Subnets · Security Groups
+Pseudo-public IPs · Public Endpoints · Tailscale" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="338" width="380" height="68" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="10" value="Identity &amp;amp; Access
+Members &amp;amp; Roles" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="416" width="380" height="52" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="11" value="Observability
+Monitoring · Alerts · Activity Log" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="478" width="380" height="52" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="12" value="Project
+Quotas · Settings" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="540" width="380" height="52" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="13" value="Administration
+administrators only" style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="54" y="602" width="380" height="52" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="14" value="Page area
+The page you pick in the sidebar renders here." style="rounded=1;whiteSpace=wrap;html=0;fillColor=white;strokeColor=#5065aa;fontSize=13;" vertex="1" parent="1"&gt;&lt;mxGeometry x="468" y="150" width="696" height="380" as="geometry" /&gt;&lt;/mxCell&gt;&lt;mxCell id="15" value="Not built yet — honest placeholders
+Dashboard home · Monitoring · Alerts · Activity Log · Settings ·
+Snapshots and Tailscale pages (their UI lives on the machine
+detail page) · Images · Devices · Subnets list" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#fff7e6;strokeColor=#b45309;fontSize=12;" vertex="1" parent="1"&gt;&lt;mxGeometry x="468" y="550" width="696" height="116" as="geometry" /&gt;&lt;/mxCell&gt;&lt;/root&gt;&lt;/mxGraphModel&gt;&lt;/diagram&gt;&lt;/mxfile&gt;'>
+<g font-family="sans-serif">
+<rect width="1200" height="700" fill="white"/>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+<rect x="20" y="15" width="1160" height="40" rx="8" fill="#f5f6f8" stroke="#64748b" stroke-width="2"/>
+<text x="600.0" y="40.0" text-anchor="middle" font-family="sans-serif" font-size="15" fill="#17233a">The Nephos console: top bar, sidebar and one page area</text>
+<rect x="20" y="70" width="1160" height="612" rx="8" fill="#f5f6f8" stroke="#64748b" stroke-width="2"/>
+
+<rect x="36" y="86" width="1128" height="48" rx="8" fill="#eff5ff" stroke="#5065aa" stroke-width="2"/>
+<text x="600.0" y="115.0" text-anchor="middle" font-family="sans-serif" font-size="15" fill="#17233a">Top bar — project switcher · command palette · theme · notifications · user menu</text>
+<rect x="36" y="150" width="416" height="516" rx="8" fill="#f5f6f8" stroke="#64748b" stroke-width="2"/>
+
+<rect x="54" y="166" width="380" height="36" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="188.3" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#17233a">Sidebar — built from the kind registry</text>
+<rect x="54" y="214" width="380" height="52" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="236.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Compute</text>
+<text x="244.0" y="252.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Virtual Machines · Images · Devices</text>
+<rect x="54" y="276" width="380" height="52" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="298.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Storage</text>
+<text x="244.0" y="314.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Block Volumes · Snapshots · Backups</text>
+<rect x="54" y="338" width="380" height="68" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="360.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Networking</text>
+<text x="244.0" y="376.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">VPC Networks · Subnets · Security Groups</text>
+<text x="244.0" y="392.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Pseudo-public IPs · Public Endpoints · Tailscale</text>
+<rect x="54" y="416" width="380" height="52" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="438.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Identity &amp; Access</text>
+<text x="244.0" y="454.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Members &amp; Roles</text>
+<rect x="54" y="478" width="380" height="52" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="500.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Observability</text>
+<text x="244.0" y="516.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Monitoring · Alerts · Activity Log</text>
+<rect x="54" y="540" width="380" height="52" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="562.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Project</text>
+<text x="244.0" y="578.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Quotas · Settings</text>
+<rect x="54" y="602" width="380" height="52" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="244.0" y="624.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Administration</text>
+<text x="244.0" y="640.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">administrators only</text>
+<rect x="468" y="150" width="696" height="380" rx="8" fill="white" stroke="#5065aa" stroke-width="2"/>
+<text x="816.0" y="335.8" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#17233a">Page area</text>
+<text x="816.0" y="352.8" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#17233a">The page you pick in the sidebar renders here.</text>
+<rect x="468" y="550" width="696" height="116" rx="8" fill="#fff7e6" stroke="#b45309" stroke-width="2"/>
+<text x="816.0" y="588.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Not built yet — honest placeholders</text>
+<text x="816.0" y="604.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Dashboard home · Monitoring · Alerts · Activity Log · Settings ·</text>
+<text x="816.0" y="620.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">Snapshots and Tailscale pages (their UI lives on the machine</text>
+<text x="816.0" y="636.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#17233a">detail page) · Images · Devices · Subnets list</text>
+</g>
+</svg>
