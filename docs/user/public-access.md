@@ -47,9 +47,9 @@ The Tailscale sidebar page is not built yet; the enrolment buttons live on the V
 
 ## What these paths are not
 
-None of these paths is general inbound access to a VPC. Publishing a route, attaching a pseudo-public IP, or joining a tailnet does not by itself grant access: security groups and the VPC firewall still decide what reaches a machine. The firewall defaults to allowing internal and outbound traffic and denying inbound traffic. See the planned access paths in [Networking and access paths](../concepts/networking.md), including the `access-paths.drawio.svg` diagram.
+None of these paths is general inbound access to a VPC. Publishing a route, attaching a pseudo-public IP, or joining a tailnet does not by itself grant access: security groups and the VPC firewall still decide what reaches a machine. The firewall defaults to allowing internal and outbound traffic and denying inbound traffic. See the access paths in [Networking and access paths](../concepts/networking.md), including the `access-paths.drawio.svg` diagram.
 
 ## Related guides
 
-- [Networking and access paths](../concepts/networking.md) — the planned access paths.
+- [Networking and access paths](../concepts/networking.md) — the access paths.
 - [Operator incident runbook](../operations/runbook.md) — administration tasks, including IP pools and Cloudflare and Tailscale connections.
